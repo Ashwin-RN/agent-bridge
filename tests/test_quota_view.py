@@ -105,7 +105,7 @@ def test_full_reading_shape_order_read_at_and_compact_size() -> None:
     # Oldest reading used is Claude's (-12m).
     assert view["read_at"] == _iso_offset(minutes=-12)
     assert view["unread"] == []
-    assert view["order"] == ["codex", "agy_claude_gpt", "agy_gemini"]
+    assert view["order"] == ["codex", "agy_gemini", "agy_claude_gpt"]
     assert "claude" not in view["order"]
 
     by_pool = {p["pool"]: p for p in view["pools"]}
@@ -129,6 +129,55 @@ def test_full_reading_shape_order_read_at_and_compact_size() -> None:
     compact = json.dumps(view, separators=(",", ":"))
     assert len(compact.encode("utf-8")) <= 2500
     assert '"models"' not in compact
+
+
+def test_untouched_agy_claude_gpt_does_not_outrank_healthy_primary_pools() -> None:
+    readings = {
+        "codex": {
+            "backend": "codex",
+            "status": "ok",
+            "fetched_at": _iso_offset(minutes=-1),
+            "windows": [
+                {"window": "5h", "remaining_percent": 65.0, "reset_time": _iso_offset(hours=3)},
+                {"window": "weekly", "remaining_percent": 60.0, "reset_time": _iso_offset(days=4)},
+            ],
+        },
+        "neon": {
+            "backend": "neon",
+            "status": "ok",
+            "fetched_at": _iso_offset(minutes=-1),
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "windows": [
+                        {"id": "gemini-5h", "window": "5h", "remaining_percent": 55.0, "reset_time": _iso_offset(hours=3)},
+                        {"id": "gemini-weekly", "window": "weekly", "remaining_percent": 55.0, "reset_time": _iso_offset(days=4)},
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "windows": [
+                        {"id": "3p-5h", "window": "5h", "remaining_percent": 100.0, "reset_time": None, "signal": "idle_full"},
+                        {"id": "3p-weekly", "window": "weekly", "remaining_percent": 100.0, "reset_time": None, "signal": "idle_full"},
+                    ],
+                },
+            ],
+        },
+    }
+    view = build_quota_view(readings, now=NOW)
+    assert view["order"] == ["codex", "agy_gemini", "agy_claude_gpt"]
+    assert view["summary"].startswith("Route to codex first")
+    by_pool = {p["pool"]: p for p in view["pools"]}
+    assert by_pool["agy_claude_gpt"]["priority"] == "normal"
+
+    # When agy_claude_gpt is expiring soon with unused weekly quota, it still rises to first.
+    readings["neon"]["groups"][1]["windows"] = [
+        {"id": "3p-5h", "window": "5h", "remaining_percent": 80.0, "reset_time": _iso_offset(hours=4)},
+        {"id": "3p-weekly", "window": "weekly", "remaining_percent": 50.0, "reset_time": _iso_offset(hours=12)},
+    ]
+    expiring_view = build_quota_view(readings, now=NOW)
+    assert expiring_view["order"][0] == "agy_claude_gpt"
+    assert expiring_view["summary"].startswith("Use agy_claude_gpt first")
 
 
 def test_unread_claude_not_flagged_as_failure_while_failed_pools_named_in_summary() -> None:

@@ -276,7 +276,7 @@ Null fields are omitted.
 | `response` | Paged reply text (default up to 20,000 chars, max 100,000). Omitted when `response_file=True` writes a file |
 | `response_offset`, `response_truncated`, `response_total_chars`, `next_offset`, `response_note` | Present when a reply is paged or was cut at the 200,000-character storage cap |
 | `response_file`, `response_head`, `response_total_chars` | File path, first 400 characters, and original reply length. If the reply was cut at the storage cap, the file contains the kept portion and the tool result includes `response_truncated: true` and `response_note` |
-| `warning` | Present on an empty completed reply, or when `response_file=True` fell back to a paged reply |
+| `warning` | Present on an empty completed reply, when `fast=True` is used on `codex` (higher quota burn), or when `response_file=True` fell back to a paged reply |
 | `usage`, `usage_status` | `{"total_tokens": N}` by default (full token breakdown with `verbose=True`). `usage_status` is omitted when `"exact"` and shown for `"delta"`, `"partial"` or `"missing"` |
 | `failure_reason`, `provider_state`, `retry_guidance`, `error`, `exit_code`, `cleanup_seconds`, `stderr_tail` | Present on non-completed terminal jobs |
 | `provider_metrics`, `attempts` | Included only with `verbose=True` (`attempts` when more than one attempt ran) |
@@ -297,7 +297,7 @@ Pass `response_file=True` on `run` or `jobs` to keep a long reply out of the con
 | `auth_error` | The CLI is not signed in | Sign in to that CLI again (or add an API key variable to `AGENT_BRIDGE_CHILD_ENV_KEEP` if using key auth) |
 | `model_unavailable` | The model was rejected, or the pool has no model to offer | Call `backends(refresh_models=True)` or pick another model |
 | `transient_service` | A network or server error | Retry a read-only task; inspect `git status`/`git diff` first on an edit task |
-| `interactive_fallback` | `agy` fell back to interactive approval prompts | Use `codex` with `mode="edit"` and `worktree=True` |
+| `interactive_fallback` | `agy` fell back to interactive approval prompts | Use `codex` or `claude` with `mode="edit"` and `worktree=True` |
 | `permission_error` | The sandbox denied an action, or `agy`/`claude` was denied an action and ended with no reply | Use `mode="edit"` or `extra_dirs` if writes were intended, or tell the agent to use file tools |
 | `cli_error` | Any other CLI failure, missing CLI, a session held by another job, or a stream that ended without its final event | Read `error` and `stderr_tail`, check `backends`, and inspect `git diff` on edit tasks |
 | `launch_error` | The subprocess could not be started safely | Read `error` |

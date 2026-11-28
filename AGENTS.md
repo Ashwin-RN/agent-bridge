@@ -3,7 +3,7 @@
 ## Prod craft
 
 - **Targeted check:** `uv run pytest tests/<file> -k <name>`. **Full check:** `uv run pytest` (about a minute, no quota).
-- **Live bridge:** a checkout that a host has registered is running code. Build in a Git worktree with its own `uv sync`; leave the registered checkout's `.venv` alone.
+- **Live bridge:** a checkout that a host has registered is running code. Build code or dependency changes in a Git worktree with its own `uv sync`; leave the registered checkout's `.venv` alone.
 - **Throwaway state:** any bridge you start by hand gets `AGENT_BRIDGE_STATE_DIR` set to a temp folder. New code changes `~/.agent-bridge/bridge.db` the first time it opens it.
 - **Tests start no real CLI:** point `agy_bin`, `codex_bin` and `claude_bin` at a path that does not exist, and play the one under test with a stand-in script.
 - **Live checks:** `scripts/live-checks/` runs the real CLIs in a temp state folder and spends a little quota. Run by hand before a release or after a change to a runner, the tool surface or the task rows; its README lists the commands.

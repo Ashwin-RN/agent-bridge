@@ -986,7 +986,7 @@ class NeonRunner:
         if request.mode == "edit" and init_permission_mode == "request-review":
             final_notice_parts.append(
                 "Antigravity headless session initialized with permission_mode='request-review'; "
-                "non-edit tool prompts may require interactive approval (for unattended full edits prefer Codex)."
+                "non-edit tool prompts may require interactive approval (for unattended full edits prefer codex or claude)."
             )
         combined_notice = " ".join(final_notice_parts) if final_notice_parts else None
 
