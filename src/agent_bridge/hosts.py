@@ -815,9 +815,10 @@ def detect_running_host(client_name: str | None, ancestor_process_names: Sequenc
                 return host
     for process in ancestor_process_names:
         key = _process_key(process)
-        for host in HOSTS:
-            if key in host.process_names and not _ruled_out_by_client_name(host, client_name):
-                return host
+        matches = [host for host in HOSTS if key in host.process_names]
+        if matches:
+            # The nearest host-named ancestor decides, even when the client name rules it out.
+            return next((host for host in matches if not _ruled_out_by_client_name(host, client_name)), None)
     return None
 
 
