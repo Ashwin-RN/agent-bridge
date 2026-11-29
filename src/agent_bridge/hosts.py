@@ -187,6 +187,7 @@ ROO_DOCS = "https://roocodeinc.github.io/Roo-Code/features/mcp/using-mcp-in-roo"
 CLINE_DOCS = "https://docs.cline.bot/mcp/configuring-mcp-servers"
 GROK_GUIDE ="https://github.com/xai-org/grok-build/tree/main/crates/codegen/xai-grok-pager/docs/user-guide"
 CLAUDE_DESKTOP_DOCS = "https://modelcontextprotocol.io/docs/develop/connect-local-servers"
+CLAUDE_CONNECTOR_DOCS = "https://claude.com/docs/connectors/building"
 
 HOSTS: tuple[Host, ...] = (
     Host(
@@ -671,15 +672,15 @@ HOSTS: tuple[Host, ...] = (
         ),
         timeout=Timeout(
             key=None,
-            default_seconds=60,
+            default_seconds=240,
             raisable=False,
-            source=Source(
-                "unverified",
-                note="no documented limit; user reports give 60 s to about 4 minutes, so the shorter is assumed",
+            source=docs(
+                CLAUDE_CONNECTOR_DOCS,
+                "Tool call timeout, claude.ai and Desktop: 240 seconds per tool call; stated for connectors, taken to hold for local servers too",
             ),
         ),
         client_names=("claude-ai",),
-        detect_source=Source("unverified", note="client name from third-party reports, not read from the app's log"),
+        detect_source=Source("unverified", note="client name claude.ai sends, from third-party reports; not read from the app's log"),
         notes=("Register it by hand: see docs/install.md, Claude desktop app.",),
     ),
 )
