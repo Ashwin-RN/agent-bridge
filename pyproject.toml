@@ -1,7 +1,7 @@
 [project]
 name = "agent-bridge"
 version = "0.1.0"
-description = "Lightweight local stdio MCP server that lets any AI coding CLI (Claude Code, Codex, Antigravity) run the others as subagents over existing CLI subscriptions."
+description = "Let your AI coding CLI hand tasks to other CLIs on your machine and bring the answers back into the same chat, using your existing subscriptions."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

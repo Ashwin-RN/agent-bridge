@@ -1,48 +1,52 @@
 # agent-bridge
 
-agent-bridge lets the AI coding CLI you are sitting in hand work to the other ones on your machine and get the answer back in the same chat.
+Use more than one AI coding assistant without switching windows.
 
-It is a small local MCP server. Your CLI (the host) calls its tools, the bridge runs the `codex`, `agy` (Antigravity) or `claude` CLI as a subprocess, and the reply comes back as a tool result.
+agent-bridge lets the coding CLI you're working in hand a task to another one on your machine and brings the answer back into the same chat. That task might be a review, a second opinion, some research or a contained edit.
+
+It runs locally and uses the subscriptions you already have. You don't need API keys, a web app or a background service. The bridge starts when your CLI opens and stops when it closes.
+
+## How it works
+
+The bridge is a small MCP server that your CLI calls like any other tool. It starts the other CLI, hands over the task and passes the reply back.
 
 ```
-you -> host CLI -> agent-bridge -> codex, agy or claude -> reply -> host CLI -> you
+you → your CLI → agent-bridge → another CLI → reply → your CLI → you
 ```
 
-The host can be Claude Code, Codex, Antigravity or any other MCP client. From Claude Code you reach Codex and Gemini; from Codex or Antigravity you reach Claude the same way.
+Most supported CLIs can sit on either side, so the one you type into today can do the work tomorrow.
 
-It uses the CLI subscriptions you already have. There are no API keys, no web app and no background service: the bridge runs only while a host that registered it is open.
+## What you can do
 
-What you can do with it:
+- Get a review or a second opinion from a different model before you commit.
+- Run several tasks in parallel across different models (up to 8 at once per window by default).
+- Let another agent make changes in its own Git worktree, so your checkout stays untouched (on CLIs that support it).
+- Pick up a conversation with an agent you started earlier.
+- See how much of each subscription is left before you spend it, where the CLI reports it.
+- Look back at everything the bridge has run, broken down by model and period.
 
-- Ask a second model for a review, a second opinion or a piece of research.
-- Fan out parallel tasks across different models (up to 8 concurrent jobs per window by default).
-- Let Codex or Claude edit code in its own Git worktree, away from your checkout.
-- Carry on a conversation with an agent you started earlier.
-- See how much of each subscription's quota is left before you spend it.
-- See everything the bridge has run, by backend, pool and model, for a period you choose, from its own records.
+## Supported CLIs
 
-## What you need
+Throughout these docs, the CLI you type into is the **host** and the one doing the work is the **backend**. Support for each CLI is kept separate from the rest of the bridge, so the list can grow.
 
-| Thing | Why |
-|---|---|
-| [`uv`](https://docs.astral.sh/uv/getting-started/installation/) | Installs and runs the bridge. It fetches Python 3.12 itself if the machine has none |
-| `git` | To clone the repository; also for worktree edits and code review |
-| A host: Claude Code, Codex, Antigravity or another stdio MCP client | The CLI that calls the bridge |
-| `codex` CLI, signed in | The `codex` backend |
-| `agy` CLI 1.5.7 or newer, signed in | Gemini, Claude and GPT models on Antigravity |
-| `claude` CLI (Claude Code) 2.1.259 or newer, signed in | The `claude` backend (see [Claude as a backend](docs/backends-and-models.md#claude-as-a-backend)) |
+| CLI | Host | Backend |
+|---|---|---|
+| Claude Code (`claude`) 2.1.259 or newer | Yes | Yes |
+| Codex (`codex`) | Yes | Yes |
+| Antigravity (`agy`) 1.5.7 or newer | Yes (not yet tested as a host) | Yes, with models from several providers |
+| Any other stdio MCP client | Yes (set up from its docs, not yet tested) | No |
 
-You need at least one of `codex`, `agy` and `claude` besides your host. A missing CLI shows `command_found: false` in `backends` and its jobs fail; everything else works. The same CLI can be the host in one window and a backend in another.
+You need a host and at least one backend. They can even be the same CLI, if you want a fresh session of it to take a task. A CLI you haven't installed just shows up as unavailable, and everything else keeps working.
 
-Developed and tested on Windows 11. macOS and Linux are written for but not yet run: see [known limits](docs/known-limits.md).
+Developed and tested on Windows 11. macOS and Linux are supported in the code but haven't been run on real machines yet. See [known limits](docs/known-limits.md).
 
-## Install
+## Setup
 
-Every step is per machine. Nothing here needs an API key.
+You do this once on each machine. None of it needs an API key.
 
-1. **Install `uv`** from its [install page](https://docs.astral.sh/uv/getting-started/installation/).
+1. **Install `uv`.** It installs and runs the bridge, and fetches Python 3.12 if the machine doesn't have it. Get it from the [uv install page](https://docs.astral.sh/uv/getting-started/installation/). You also need `git`.
 
-2. **Install each CLI you want, and sign in to it once in a terminal.** Start the CLI and follow its sign-in prompt; a job on a CLI that is not signed in fails with `auth_error`. Then check they are on `PATH`:
+2. **Install the CLIs you want and sign in to each once.** Open each one in a terminal and follow its sign-in prompt. A job sent to a CLI that isn't signed in fails with an authentication error. Then check that each one is on your `PATH`:
 
    ```
    uv --version
@@ -52,7 +56,9 @@ Every step is per machine. Nothing here needs an API key.
    agy --version
    ```
 
-3. **Get the bridge and run its installer:**
+   Skip any line for a CLI you don't use.
+
+3. **Get the bridge and run its installer.**
 
    ```
    git clone https://github.com/Ashwin-RN/agent-bridge.git
@@ -61,19 +67,19 @@ Every step is per machine. Nothing here needs an API key.
    uv run agent-bridge install
    ```
 
-   Keep the folder: the hosts start the bridge from the Python inside its `.venv`.
+   Leave this folder in place, because your CLIs run the bridge from its `.venv`.
 
-   `install` finds the host CLIs on the machine, shows a diff for each file it would change and asks before each write. It registers the bridge, raises each host's tool-call limit, offers the status line and the two skills (`bridge-usage`, `bridge-routing`), and backs up every file it changes. `uv run agent-bridge install --print` shows all of it and writes nothing.
+   The installer finds the CLIs on your machine and shows a diff for every file it would change. It asks before each write and backs up anything it touches. It registers the bridge, raises tool-call time limits and sets tool approvals where a CLI needs them, and offers a status line where a CLI has one, plus two skills (`bridge-usage` and `bridge-routing`). To see all of that without writing anything, run `uv run agent-bridge install --print`.
 
-4. **Add the suggested lines to your global instructions file.** `install` ends by printing the lines in [`skills/host-instructions.md`](skills/host-instructions.md). Paste them into `CLAUDE.md` (Claude Code) or `AGENTS.md` (Codex, Antigravity) so the host reads the quota and loads `bridge-routing` before it delegates. The installer never edits that file.
+4. **Add the suggested lines to your global instructions.** At the end, the installer prints the lines from [`skills/host-instructions.md`](skills/host-instructions.md). Paste them into each host's global instructions file. They tell your CLI to check quota and load `bridge-routing` before it hands work off. The installer never edits that file itself.
 
-5. **Restart every host window**, or reconnect `agent-bridge` in it.
+5. **Restart every open CLI window**, or reconnect `agent-bridge` in each one.
 
-6. **Check the setup:** `uv run agent-bridge doctor`. It only reads, and gives a fix for anything it flags: backend versions, registrations, timeouts, approvals, the skills and the state database.
+6. **Check the setup** with `uv run agent-bridge doctor`. It changes nothing, and suggests a fix for anything it flags.
 
-Registering by hand, what `install` writes per host, and hosts beyond Claude Code, Codex and Antigravity are in [docs/install.md](docs/install.md).
+Registering by hand, exactly what the installer writes and other MCP clients are covered in [docs/install.md](docs/install.md).
 
-### Update
+### Updating
 
 ```
 git pull
@@ -81,76 +87,75 @@ uv sync
 uv run agent-bridge install
 ```
 
-Then restart every host window together: windows left open keep running the old code. The database in `~/.agent-bridge` is brought up to date by the bridge itself. Details are in [Update an existing install](docs/install.md#update-an-existing-install).
+Then restart all your CLI windows together, because a window left open keeps running the old code. The bridge updates its own database in `~/.agent-bridge`. More in [Update an existing install](docs/install.md#update-an-existing-install).
 
-### A second machine
+### Another machine
 
-Repeat Install there. What carries over and what does not:
+Follow Setup on the new machine. Here's what's shared and what stays local:
 
-| | |
+| | Shared or per machine |
 |---|---|
-| Subscription quota | Shared: it belongs to your accounts, so every machine draws on the same windows |
+| Subscription quota | Shared. It belongs to your accounts, so every machine draws from the same allowance |
 | Job history, replies and quota readings | Per machine, in `~/.agent-bridge` |
-| Host registrations, skills, instruction lines | Per machine: `install` sets them up again |
+| Registrations, skills and instruction lines | Per machine. The installer sets them up again |
 | CLI sign-ins | Per machine |
 
-## Check it works
+## Check that it works
 
-In a restarted host window, ask:
+Open a fresh CLI window and ask:
 
-> Call backends on agent-bridge and tell me which backends are healthy.
+> Ask agent-bridge which backends are ready to use.
 
-A healthy backend has `command_found`, `healthy` and `available` all `true`, and a `version`. For `agy` the reply also lists the live models and what each shortcut resolves to today. Check that `nesting` reads `{"nested": false}`; `host` and `wait_cap` show the detected host and its tool-call wait cap.
+A backend that's ready shows as both healthy and available, with its version. One that's installed but too old, or whose model list can't be read, shows as healthy but not available, with an error saying why. Where a backend offers a changing set of models, the reply lists today's.
 
-## Your first tasks
+## Using it
 
-You talk to your host in plain words. It picks the tool and the arguments. Naming the bridge and the backend helps.
+Talk to your CLI in plain words and it picks the right call. Mentioning agent-bridge and the CLI or model you want helps.
 
-| You say | The host calls |
+| You say | What happens |
 |---|---|
-| "Ask Codex through agent-bridge whether this function has a race." | `run` (with `wait_seconds`, or collected by `jobs` / a task row) |
-| "Start a Gemini agent in the background to map how auth works in this repo, and carry on." | `run`, later `jobs` |
-| "Get a review of my uncommitted changes from both Codex and Gemini." | two parallel `run` calls with `review={}` |
-| "Have Codex make this refactor in an isolated worktree." | `run` with `mode="edit"`, `worktree=True` |
-| "How much quota is left on each pool?" | `usage` with `quota=True` |
+| "Ask another model through agent-bridge whether this function has a race." | One job runs and the answer comes back |
+| "Start a background agent to map how auth works in this repo, and carry on." | The job runs while you keep working, and your CLI picks up the reply when it's done |
+| "Get my uncommitted changes reviewed by two different models." | Two reviews run in parallel |
+| "Make this refactor in an isolated worktree." | The agent edits in its own worktree and you review the result before bringing it over |
+| "How much quota is left?" | Remaining quota for each subscription, live where the CLI reports it, otherwise from its last job |
 
-## Seeing what is running
+## Seeing what's running
 
-- **Task rows in Claude Code.** Claude Code supports MCP tasks, so each `run` appears as a background task row whose summary is the job's `line`. Claude Code polls the bridge and delivers the finished reply when the job ends, with no polling by the model.
-- **Status line.** `uv run agent-bridge status --line` reads `bridge.db` read-only and prints one line for a host's status line (nothing when idle); `--lines` prints one line per running job:
+- **In your CLI.** Where your CLI supports MCP background tasks, each job appears as its own task row and the reply is delivered when it finishes. Elsewhere, your CLI collects the reply itself.
+- **Status line.** `uv run agent-bridge status --line` prints one line for your CLI's status bar while a job runs, and nothing when idle. `--lines` prints one line per running job:
 
-```
-bridge: codex · requested gpt-6.2-sol · xhigh · running 2m10s · reading jobs.py
-```
+  ```
+  bridge: <backend> · <model> · <effort> · running 2m10s · reading jobs.py
+  ```
 
-- **Live watch and snapshots.** `uv run agent-bridge status --watch` redraws a table of running and recently finished jobs from every window of every host until Ctrl+C. `uv run agent-bridge status` prints the table once, and `--json` prints one snapshot as JSON.
+- **Live view.** `uv run agent-bridge status --watch` shows running and recent jobs from every window until you press Ctrl+C. Run `uv run agent-bridge status` for a one-off snapshot, or add `--json` to get it as JSON.
 
-A Codex model reads `requested` because the Codex CLI does not report which model ran, so the bridge shows what was asked for (`agy` and `claude` report the model that ran).
+## What to know about safety
 
-## Safety
+- The bridge doesn't sandbox anything itself. Each CLI follows its own permission rules.
+- Read-only mode is enforced by the CLI where it has a mode for it. Where it doesn't, read-only is only an instruction in the prompt, so check `git status` after a run that matters.
+- By default, environment variables whose names look like credentials are stripped before a job starts. The filter checks names, not values, and some backends handle this their own way: see [docs/safety.md](docs/safety.md).
+- The bridge itself never commits, pushes or merges. An agent in edit mode can commit, and not every backend blocks a push, so check its work before you bring it over.
+- A task and the files it reads go to that CLI's provider, under your account there.
+- Replies are stored as plain text in `~/.agent-bridge`.
 
-- The bridge does not sandbox anything itself; it relies on each CLI's own rules.
-- Read-only on `agy` is an instruction in the prompt and not a sandbox.
-- For Codex and `agy` jobs, `AGENT_BRIDGE_CHILD_ENV=trim` (default) drops environment variables whose names look like credentials.
-- The bridge never commits, pushes or merges.
-- A subagent's prompt and the files it reads go to that CLI's provider, under your account there.
-- Replies are stored in plain text in the state folder (`~/.agent-bridge/bridge.db` and `replies/`).
-- Full details on modes, child environment, worktrees and nesting limits are in [docs/safety.md](docs/safety.md).
+Modes, worktrees, environment filtering and nesting limits are covered in [docs/safety.md](docs/safety.md).
 
 ## Documentation
 
-| Page | Covers |
+| Page | What's in it |
 |---|---|
-| [docs/install.md](docs/install.md) | `agent-bridge install`, manual registration, other hosts, skills, the suggested instruction lines, update and uninstall |
-| [docs/backends-and-models.md](docs/backends-and-models.md) | Backend names, `agy` model shortcuts, Codex and Claude defaults and plan rules |
-| [docs/tools.md](docs/tools.md) | The five MCP tools, arguments, reply shapes, paging, failure reasons and retries |
-| [docs/safety.md](docs/safety.md) | What a subagent can touch, child environment filtering, edits in a Git worktree, and nesting prevention |
-| [docs/quota-and-usage.md](docs/quota-and-usage.md) | The four quota pools, reading quota, usage counts and skills |
-| [docs/troubleshooting.md](docs/troubleshooting.md) | Common problems, timeouts and waiting, and resuming a session |
-| [docs/known-limits.md](docs/known-limits.md) | Known limits and unverified paths |
-| [docs/internals.md](docs/internals.md) | Key ideas, how it works inside, state on disk, environment variables and development |
-| [docs/verification-log.md](docs/verification-log.md) | Dated test runs and measured observations behind the rules |
-| [docs/hosts-and-backends.md](docs/hosts-and-backends.md) | Research notes on named-agent UIs and other CLIs as backends |
+| [Install](docs/install.md) | The installer, registering by hand, other MCP clients, skills, updating and uninstalling |
+| [Backends and models](docs/backends-and-models.md) | Backend names, model shortcuts, defaults and plan rules |
+| [Tools](docs/tools.md) | The five MCP tools: arguments, replies, paging, failures and retries |
+| [Safety](docs/safety.md) | What a job can touch, environment filtering, worktree edits and nesting |
+| [Quota and usage](docs/quota-and-usage.md) | Quota pools, reading quota and usage history |
+| [Troubleshooting](docs/troubleshooting.md) | Common problems, timeouts and resuming a session |
+| [Known limits](docs/known-limits.md) | What's untested or not yet handled |
+| [Internals](docs/internals.md) | How it works inside, state on disk, environment variables and development |
+| [Verification log](docs/verification-log.md) | Dated test runs behind the rules |
+| [Hosts and backends](docs/hosts-and-backends.md) | Research notes on other CLIs and MCP clients |
 
 ## License
 
