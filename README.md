@@ -34,6 +34,7 @@ Throughout these docs, the CLI you type into is the **host** and the one doing t
 | Claude Code (`claude`) 2.1.259 or newer | Yes | Yes |
 | Codex (`codex`) | Yes | Yes |
 | Antigravity (`agy`) 1.5.7 or newer | Yes (not yet tested as a host) | Yes, with models from several providers |
+| Claude desktop app, in chats and Projects | Yes, set up by hand (not yet tested) | No |
 | Any other stdio MCP client | Yes (set up from its docs, not yet tested) | No |
 
 You need a host and at least one backend. They can even be the same CLI, if you want a fresh session of it to take a task. A CLI you haven't installed just shows up as unavailable, and everything else keeps working.
@@ -78,6 +79,10 @@ You do this once on each machine. None of it needs an API key.
 6. **Check the setup** with `uv run agent-bridge doctor`. It changes nothing, and suggests a fix for anything it flags.
 
 Registering by hand, exactly what the installer writes and other MCP clients are covered in [docs/install.md](docs/install.md).
+
+### Using it from the Claude desktop app
+
+You can use the bridge from chats and Projects in the Claude desktop app, on the same machine. Chats in a browser or on mobile can't start it, because it's a program running on your computer. The installer doesn't cover the app yet. It takes a few lines in the app's config file, and the steps are in [Claude desktop app](docs/install.md#claude-desktop-app-chats-and-projects).
 
 ### Updating
 

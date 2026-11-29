@@ -104,6 +104,54 @@ The `--` is needed because `-m` starts with a dash. That command sets no timeout
 
 Antigravity asks before each MCP tool call until you allow it. To allow the bridge's tools once and for all, add `"mcp(agent-bridge/*)"` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`. A headless `agy -p` run cannot ask, so it needs that rule.
 
+### Claude desktop app (chats and Projects)
+
+The bridge works in the Claude desktop app on the machine where it's installed, both in ordinary chats and inside Projects. Chats on claude.ai in a browser or in the mobile apps can't start it, because it's a local program that runs the CLIs on your own computer.
+
+`agent-bridge install` doesn't set up the desktop app, so register it by hand. This setup is written from the app's documentation and hasn't been tested yet.
+
+1. **Do Setup first.** Clone the repository, run `uv sync`, and install and sign in to at least one backend CLI, as in the [README](../README.md#setup).
+
+2. **Open the config file.** In the app, go to **Settings → Developer → Edit Config**. That opens `claude_desktop_config.json`, which by default lives in `%APPDATA%\Claude\` on Windows and `~/Library/Application Support/Claude/` on macOS.
+
+3. **Add the bridge**, keeping any servers already in the file:
+
+   ```json
+   {
+     "mcpServers": {
+       "agent-bridge": {
+         "command": "<python>",
+         "args": ["-m", "agent_bridge"]
+       }
+     }
+   }
+   ```
+
+   On Windows, double every backslash in the path, for example `"C:\\path\\to\\agent-bridge\\.venv\\Scripts\\python.exe"`. If the app can't find a backend CLI that works in your terminal, add an `"env"` block with its full path, such as `"AGENT_BRIDGE_CODEX_BIN"` (see [internals](internals.md) for the full list).
+
+4. **Quit the app completely and reopen it.** Closing the window isn't enough, so quit it from the system tray or the menu bar.
+
+5. **Check it.** In a new chat, `agent-bridge` should be listed among your connectors (the **+** menu, under **Connectors**). Ask Claude "Which agent-bridge backends are ready?" and check you get a list back. Try once in a Project as well if you plan to use one.
+
+6. **Give Claude a few house rules.** Paste these lines into a Project's instructions, or into your profile preferences to cover every chat:
+
+   ```
+   agent-bridge runs tasks on the other coding CLIs on this computer.
+   - Always pass the repository folder as an absolute cwd when starting a job.
+   - Keep wait_seconds at 30 or less on run and jobs.
+   - When run returns a receipt, keep following its next call with jobs until the job has finished, then give me the reply.
+   - Default to read-only. Ask me before any job with mode="edit".
+   ```
+
+   The lines in [`skills/host-instructions.md`](../skills/host-instructions.md) are written for coding CLIs that can load the routing skill, so they don't fit the app as they are.
+
+How it behaves in the app:
+
+- **Name the folder.** A chat has no working folder of its own, so say which repository the job is about ("review the changes in `C:\code\my-app`"). Without one, the job runs in whatever folder the bridge started in.
+- **Claude checks back on long jobs.** The app stops a tool call that runs too long, and the bridge may not recognise the app well enough to keep its waits short for you, which is why the house rules cap each wait. A long job takes several check-ins. It keeps running in between, as long as the app stays open. If Claude stops checking, ask it to collect the job.
+- **Approvals.** The app may ask before each tool call until you allow the bridge's tools.
+- **If the tools don't appear,** check `mcp.log` and `mcp-server-agent-bridge.log` in `%APPDATA%\Claude\logs\` on Windows or `~/Library/Logs/Claude/` on macOS. Some Windows installs keep the config and logs in a different folder, so if your edits seem to have no effect, look for another copy of `claude_desktop_config.json`.
+
 ### Any other MCP client
 
 Point it at the same command over stdio. Give tool calls a timeout of several minutes if the client has one.
