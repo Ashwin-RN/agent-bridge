@@ -59,9 +59,9 @@ def test_claude_desktop_app_is_known_by_its_client_name_and_gets_a_fixed_cap() -
     # Red when the desktop app's client name is missing: it is then taken for Claude Code, uncapped.
     host = host_limits.identify_host("claude-ai", ("node", "Claude.exe"))
     assert host is get_host("claude-desktop")
-    assert host_limits.wait_cap_seconds(host) == 50
+    assert host_limits.wait_cap_seconds(host) == 230
     wait, notice = host_limits.cap_wait(300, host)
-    assert wait == 50 and notice is not None and "this limit is fixed" in notice
+    assert wait == 230 and notice is not None and "this limit is fixed" in notice
 
 
 def test_a_claude_process_with_another_client_name_is_not_taken_for_claude_code() -> None:
