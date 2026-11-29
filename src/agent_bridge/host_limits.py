@@ -48,7 +48,7 @@ def identify_host(client_name: str | None, ancestors: Sequence[str] | None = Non
     for process in processes:
         # A shell or unrelated program between the server and a host breaks the evidence.
         if _executable_name(process) not in _LAUNCHER_PROCESSES:
-            return detect_running_host(None, (process,))
+            return detect_running_host(client_name, (process,))
     return None
 
 

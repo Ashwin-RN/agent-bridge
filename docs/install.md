@@ -138,7 +138,6 @@ The bridge works in the Claude desktop app on the machine where it's installed, 
    ```
    agent-bridge runs tasks on the other coding CLIs on this computer.
    - Always pass the repository folder as an absolute cwd when starting a job.
-   - Keep wait_seconds at 30 or less on run and jobs.
    - When run returns a receipt, keep following its next call with jobs until the job has finished, then give me the reply.
    - Default to read-only. Ask me before any job with mode="edit".
    ```
@@ -148,7 +147,7 @@ The bridge works in the Claude desktop app on the machine where it's installed, 
 How it behaves in the app:
 
 - **Name the folder.** A chat has no working folder of its own, so say which repository the job is about ("review the changes in `C:\code\my-app`"). Without one, the job runs in whatever folder the bridge started in.
-- **Claude checks back on long jobs.** The app stops a tool call that runs too long, and the bridge may not recognise the app well enough to keep its waits short for you, which is why the house rules cap each wait. A long job takes several check-ins. It keeps running in between, as long as the app stays open. If Claude stops checking, ask it to collect the job.
+- **Claude checks back on long jobs.** The app stops a tool call that runs too long. The bridge recognises the app and keeps each wait to 50 seconds, under the 60 seconds it assumes for the app. A long job takes several check-ins. It keeps running in between, as long as the app stays open. If Claude stops checking, ask it to collect the job. To confirm the bridge recognised the app, ask for `backends`: `host` should read `claude-desktop`.
 - **Approvals.** The app may ask before each tool call until you allow the bridge's tools.
 - **If the tools don't appear,** check `mcp.log` and `mcp-server-agent-bridge.log` in `%APPDATA%\Claude\logs\` on Windows or `~/Library/Logs/Claude/` on macOS. Some Windows installs keep the config and logs in a different folder, so if your edits seem to have no effect, look for another copy of `claude_desktop_config.json`.
 
@@ -162,7 +161,7 @@ Each registration is separate. Registering the bridge in Codex does not change w
 
 ## Other hosts
 
-`src/agent_bridge/hosts.py` also holds entries for eleven other hosts. None of these eleven has been tested end-to-end on a real machine. Each fact in `hosts.py` carries its provenance:
+`src/agent_bridge/hosts.py` also holds entries for twelve other hosts. None of these twelve has been tested end-to-end on a real machine. Each fact in `hosts.py` carries its provenance:
 
 - `run`: read from a real configuration on the author's machine, or from the CLI's own `--help`.
 - `docs`: read from the vendor's documentation page (`install` prints a note saying the entry was written from documentation and not tested on this machine).
@@ -181,6 +180,7 @@ Each registration is separate. Registering the bridge in Codex does not change w
 | Zed (`zed`) | `<xdg_config>/zed/settings.json` / `<project>/.zed/settings.json` | None verified (`context_server_timeout` defaults to 60 s; per-server unit contradicted) | Project config `docs`; user config `unverified` (Linux path only in docs, macOS disagrees, Windows inferred; snippet printed); timeout, skills, detection `unverified`. Comments in `settings.json` are never rewritten |
 | Roo Code (`roo`) | None documented / `<project>/.roo/mcp.json` | `timeout` (s; default 60, raised to 600) | Config `docs` (no documented disk path for global `mcp_settings.json`; user scope prints snippet); timeout, skills `docs`; detection `unverified` |
 | Cline (`cline`) | `~/.cline/data/settings/cline_mcp_settings.json` / none | None verified (set in UI; key and default not on official pages) | Config `docs` (Cline CLI file; IDE extension path not documented); timeout `unverified`; register, skills `docs`; detection `unverified` |
+| Claude desktop app (`claude-desktop`) | `claude_desktop_config.json`, by hand (see [Claude desktop app](#claude-desktop-app-chats-and-projects)) / none | None; assumed fixed at 60 s | Config `docs` (snippet printed, never written; never detected as installed); timeout `unverified` (user reports give 60 s to about 4 min); detection by client name `claude-ai`, `unverified` |
 
 `<vscode_user>` is `%APPDATA%/Code/User` on Windows, `~/Library/Application Support/Code/User` on macOS, and `<xdg_config>/Code/User` on Linux. `<xdg_config>` is `$XDG_CONFIG_HOME` if set, else `~/.config`.
 

@@ -55,6 +55,29 @@ def test_client(client: str, expected: str) -> None:
     assert host_limits.identify_host(client, ("codex",)) is get_host(expected)
 
 
+def test_claude_desktop_app_is_known_by_its_client_name_and_gets_a_fixed_cap() -> None:
+    # Red when the desktop app's client name is missing: it is then taken for Claude Code, uncapped.
+    host = host_limits.identify_host("claude-ai", ("node", "Claude.exe"))
+    assert host is get_host("claude-desktop")
+    assert host_limits.wait_cap_seconds(host) == 50
+    wait, notice = host_limits.cap_wait(300, host)
+    assert wait == 50 and notice is not None and "this limit is fixed" in notice
+
+
+def test_a_claude_process_with_another_client_name_is_not_taken_for_claude_code() -> None:
+    # Red when the ancestor fallback ignores a client name that rules Claude Code out.
+    host = host_limits.identify_host("some-new-claude-client", ("node", "Claude.exe"))
+    assert host is None
+    assert host_limits.wait_cap_seconds(host) == 20
+
+
+def test_claude_code_is_still_found_by_name_or_by_process_alone() -> None:
+    # Red when the rule-out also drops Claude Code's own name or a nameless client.
+    assert host_limits.identify_host("claude-code", ("claude",)) is get_host("claude-code")
+    assert host_limits.identify_host(None, ("node", "claude")) is get_host("claude-code")
+    assert host_limits.wait_cap_seconds(get_host("claude-code")) is None
+
+
 def test_ancestor(monkeypatch: pytest.MonkeyPatch) -> None:
     # Red when the ancestor fallback is removed.
     monkeypatch.setattr(host_limits, "ancestor_process_names", lambda: ("node", "agy", "codex"))
