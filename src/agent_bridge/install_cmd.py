@@ -848,7 +848,7 @@ def config_path(host: Host, roots: Roots, scope: str) -> tuple[Path | None, str 
     """The host's MCP file for the scope, or None with the reason it cannot be written."""
     template = host.user_config if scope == "user" else host.project_config
     if template is None:
-        return None, f"{host.label} has no documented {scope}-scope MCP file"
+        return None, f"{host.label} has no {scope}-scope MCP file the installer can write"
     source = host.config_path_source(scope)
     if not usable(source):
         note = f": {source.note}" if source.note else ""

@@ -186,6 +186,7 @@ KIRO_DOCS = "https://kiro.dev/docs/mcp/configuration/"
 ROO_DOCS = "https://roocodeinc.github.io/Roo-Code/features/mcp/using-mcp-in-roo"
 CLINE_DOCS = "https://docs.cline.bot/mcp/configuring-mcp-servers"
 GROK_GUIDE ="https://github.com/xai-org/grok-build/tree/main/crates/codegen/xai-grok-pager/docs/user-guide"
+CLAUDE_DESKTOP_DOCS = "https://modelcontextprotocol.io/docs/develop/connect-local-servers"
 
 HOSTS: tuple[Host, ...] = (
     Host(
@@ -653,6 +654,34 @@ HOSTS: tuple[Host, ...] = (
         skills_source=docs("https://docs.cline.bot/customization/skills.md"),
         process_names=("cline",),
     ),
+    Host(
+        name="claude-desktop",
+        label="Claude desktop app",
+        # No binary or marker: install and doctor never pick it on their own. Its process is also
+        # named `claude`, so only the client name tells it apart from Claude Code.
+        binaries=(),
+        markers=(),
+        format="json-mcpServers",
+        user_config=None,
+        project_config=None,
+        entry=_STDIO,
+        config_source=docs(
+            CLAUDE_DESKTOP_DOCS,
+            "claude_desktop_config.json, opened from Settings > Developer > Edit Config; its folder differs by OS",
+        ),
+        timeout=Timeout(
+            key=None,
+            default_seconds=60,
+            raisable=False,
+            source=Source(
+                "unverified",
+                note="no documented limit; user reports give 60 s to about 4 minutes, so the shorter is assumed",
+            ),
+        ),
+        client_names=("claude-ai",),
+        detect_source=Source("unverified", note="client name from third-party reports, not read from the app's log"),
+        notes=("Register it by hand: see docs/install.md, Claude desktop app.",),
+    ),
 )
 
 HOSTS_BY_NAME: dict[str, Host] = {host.name: host for host in HOSTS}
@@ -786,10 +815,21 @@ def detect_running_host(client_name: str | None, ancestor_process_names: Sequenc
                 return host
     for process in ancestor_process_names:
         key = _process_key(process)
-        for host in HOSTS:
-            if key in host.process_names:
-                return host
+        matches = [host for host in HOSTS if key in host.process_names]
+        if matches:
+            # The nearest host-named ancestor decides, even when the client name rules it out.
+            return next((host for host in matches if not _ruled_out_by_client_name(host, client_name)), None)
     return None
+
+
+def _ruled_out_by_client_name(host: Host, client_name: str | None) -> bool:
+    """A host whose client name a real run confirmed is not the host when the client says otherwise.
+
+    The Claude desktop app and Claude Code both run as `claude`, and Claude Code has no wait cap,
+    so a desktop app sending an unexpected name must not be taken for Claude Code.
+    """
+    has_names = bool(host.client_names or host.client_prefixes)
+    return bool(client_name and client_name.strip()) and has_names and host.detect_source.kind == "run"
 
 
 def provenance_rows() -> list[tuple[str, str, str, str, str]]:

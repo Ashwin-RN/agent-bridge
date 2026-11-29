@@ -21,7 +21,7 @@
 
 - **One process per window.** Each host window starts its own bridge over stdio. All of them, whichever CLI started them, share `bridge.db`, opened in WAL mode, so any window can list every job.
 - **Task rows and progress.** Hosts that declare the MCP tasks extension (`io.modelcontextprotocol/tasks`, such as Claude Code) receive each `run` as a task row polled via `tasks/get` and cancelled via `tasks/cancel`. Other hosts receive receipts and, while a `run` or `jobs` call waits, MCP progress notifications carrying the job status line.
-- **Host wait capping.** The server identifies its host from MCP `clientInfo.name` or its ancestor process, reads that host's configured or default tool-call limit, and caps `wait_seconds` 10 seconds below it (or 20 seconds for an unrecognised host).
+- **Host wait capping.** The server identifies its host from MCP `clientInfo.name` or its ancestor process, reads that host's configured or default tool-call limit, and caps `wait_seconds` 10 seconds below it (or 20 seconds for an unrecognised host). A host whose client name a real run confirmed is never picked from its process name when the client sends a different name: the Claude desktop app and Claude Code both run as `claude`, and only Claude Code has no cap.
 - **No second level.** A bridge started inside a bridge job refuses `run`. It is found by a marker variable or by a bridge process among its parents.
 - **Sessions take turns.** A turn claims its session in the database before it starts. A second turn on the same session waits for the claim, in any window.
 - **One deadline.** Queueing, model lookup, worktree setup, the run and any retry all share the job's single deadline.

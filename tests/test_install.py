@@ -630,7 +630,10 @@ def test_detect_running_host_by_client_name() -> None:
 def test_detect_running_host_by_nearest_ancestor_process() -> None:
     assert detect_running_host(None, ["python.exe", "node.exe", "codex.exe", "pwsh.exe"]).name == "codex"
     assert detect_running_host(None, [r"C:\Program Files\agy\agy.exe", "claude.exe"]).name == "antigravity"
-    assert detect_running_host("unknown-client", ["/usr/bin/claude"]).name == "claude-code"
+    assert detect_running_host(None, ["/usr/bin/claude"]).name == "claude-code"
+    # Claude Code's client name is confirmed by a real run, so a client that says otherwise is not it.
+    assert detect_running_host("unknown-client", ["/usr/bin/claude"]) is None
+    assert detect_running_host("unknown-client", ["claude.exe", "codex.exe"]) is None  # no fall-through past it
     assert detect_running_host(None, ["node", "bash", "python3"]) is None
 
 
