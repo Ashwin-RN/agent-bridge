@@ -46,6 +46,14 @@ def test_the_routing_skill_frontmatter_names_its_folder_in_one_sentence() -> Non
     assert len(body) < 60
 
 
+def test_the_usage_skill_frontmatter_names_its_folder() -> None:
+    path = REPO / "skills" / "bridge-usage" / "SKILL.md"
+    fields, body = _frontmatter(path.read_text(encoding="utf-8"))
+    assert fields["name"] == path.parent.name
+    assert fields["description"].endswith(".")
+    assert len(body) < 40
+
+
 def test_the_host_instructions_name_the_five_tools_and_the_routing_skill() -> None:
     text = install_cmd.packaged_host_instructions()
     assert text == (REPO / "skills" / "host-instructions.md").read_text(encoding="utf-8")

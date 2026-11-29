@@ -739,8 +739,12 @@ def build_quota_view(quota: dict[str, Any], *, now: float | None = None) -> dict
             resets_part = f", resets in {vw_5h['resets_in']}" if vw_5h.get("resets_in") else ""
             note = f"{vw_5h['left_percent']}% of 5h window unused{resets_part}"
         elif (wk_sig == "idle_full" or vw_wk is None) and (w5_sig == "idle_full" or vw_5h is None):
-            priority = "high"
-            note = "untouched (100% left; timer starts on first use)"
+            if pool == "agy_claude_gpt":
+                priority = "normal"
+                note = "untouched (100% left; high-drain pool, prefer codex or agy_gemini for routine work)"
+            else:
+                priority = "high"
+                note = "untouched (100% left; timer starts on first use)"
         elif wk_sig in {"low", "burning_fast"} or w5_sig == "low":
             priority = "conserve"
             note = f"running low ({_pct_summary(vw_5h, vw_wk)})"
@@ -784,12 +788,14 @@ def build_quota_view(quota: dict[str, Any], *, now: float | None = None) -> dict
         and p["priority"] not in {"avoid", "stale", "unknown"}
     ]
 
-    def _order_key(p: dict[str, Any]) -> tuple[int, float, float]:
+    def _order_key(p: dict[str, Any]) -> tuple[int, int, float, float]:
         prio, eff, wk_secs = sort_meta[p["pool"]]
         rank = priority_rank.get(prio, 3)
         if rank == 0:
-            return (rank, wk_secs, -eff)
-        return (rank, -eff, wk_secs)
+            return (0, 0, wk_secs, -eff)
+        # Keep the fast-draining agy_claude_gpt pool behind primary pools unless it is expiring soon.
+        secondary = 1 if p["pool"] == "agy_claude_gpt" else 0
+        return (1, secondary * 10 + rank, -eff, wk_secs)
 
     routable_sorted = sorted(routable, key=_order_key)
     order = [p["pool"] for p in routable_sorted]

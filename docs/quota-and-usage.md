@@ -99,6 +99,6 @@ With no period it shows today. `session` shows only the window you are typing in
 
 Notes on host behaviour (see the [verification log](verification-log.md#usage-dashboard-skill-headless-checks-2026-11-26-and-2026-11-27)):
 
-- `codex exec` runs `usage` without an approval override because the tool is marked read-only.
+- `codex exec` needs `default_tools_approval_mode = "approve"` (written by `agent-bridge install --host codex`) to call `usage` non-interactively, because the bridge tools are not annotated `readOnlyHint=True`.
 - In Antigravity, a project-level entry named `agent-bridge` in `<project>/.agents/mcp_config.json` does not replace one with the same name in `~/.gemini/config/mcp_config.json`.
 - Because Claude Code passes only the structured part of a tool result to its model while Codex and Antigravity pass the text part, `usage(view="dashboard")` returns one object sent as both.

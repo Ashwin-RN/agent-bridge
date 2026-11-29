@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Run `agent-bridge doctor` first to check backend CLIs, host registrations, timeouts, headless approval rules, the `bridge-usage` skill, the state database and `AGENT_BRIDGE_PARENT_JOB`.
+Run `agent-bridge doctor` first to check backend CLIs, host registrations, timeouts, headless approval rules, the `bridge-usage` and `bridge-routing` skills, the state database and `AGENT_BRIDGE_PARENT_JOB`.
 
 ## Common problems
 
@@ -29,7 +29,7 @@ Run `agent-bridge doctor` first to check backend CLIs, host registrations, timeo
 | `usage(quota=True)` is slow, or a pool shows `priority: "unknown"` | It starts both `codex` and `agy` to read live numbers. Check `unread` for the reason, check that the CLI is signed in, and try again |
 | "must be cancelled from that window" | The job belongs to another open host window. Cancel it there |
 | `owner_exited` | The host window that ran the job closed. For an edit job, check what it left, then run it again |
-| `interactive_fallback` | `agy` wanted an approval. Use Codex with `mode="edit"` and `worktree=True` |
+| `interactive_fallback` | `agy` wanted an approval. Use `codex` or `claude` with `mode="edit"` and `worktree=True` |
 | `agy` jobs fail with `permission_error` on ordinary shell commands | `agy` is older than 1.5.7, or its `settings.json` pins a mode with `agentMode`. Update `agy`, or remove `agentMode`, so a headless run uses its default mode |
 | `/bridge-usage` or `$bridge-usage` says the bridge is out of date | The bridge that host runs has no `usage` tool yet. Update it as in [Update an existing install](install.md#update-an-existing-install), then reconnect it in that host |
 | The skill does not show up in a host | It is not in a folder that host reads, or the host started before it was copied. See [Install the skills](install.md#install-the-skills), then open a new chat |

@@ -81,7 +81,6 @@ AGENT_BRIDGE_DEFAULT_TIMEOUT = "900"
 | `AGENT_BRIDGE_MAX_STORED_JOBS` | `500` | Jobs kept in the database. At least 20 |
 | `AGENT_BRIDGE_MODELS_TTL_SECONDS` | `900` | How long the `agy` model list is cached. At least 30 |
 | `AGENT_BRIDGE_QUOTA_TTL_SECONDS` | `120` | How long a quota reading is cached. At least 10 |
-| `AGENT_BRIDGE_OWNER_STALE_SECONDS` | `30` | How long before a silent window's jobs may be treated as abandoned. At least 5 |
 | `AGENT_BRIDGE_STATE_DIR` | `~/.agent-bridge` | Where the database, model cache, reply files and worktrees live |
 | `AGENT_BRIDGE_AGY_BIN` | found on `PATH` | The full path to `agy` |
 | `AGENT_BRIDGE_CODEX_BIN` | found on `PATH` | The full path to `codex` |
