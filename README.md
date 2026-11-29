@@ -41,6 +41,16 @@ You need a host and at least one backend. They can even be the same CLI, if you 
 
 Developed and tested on Windows 11. macOS and Linux are supported in the code but haven't been run on real machines yet. See [known limits](docs/known-limits.md).
 
+### Other hosts, not yet tested
+
+The installer also has setup entries for these hosts. None has been tested end to end with the bridge. Some need a config snippet pasted by hand, and some have limits of their own, such as a reported 60-second tool-call limit in Cursor's CLI. See [other hosts](docs/install.md#other-hosts) for each one's details.
+
+- OpenCode, Cursor, GitHub Copilot CLI, VS Code (GitHub Copilot)
+- Gemini CLI, Qwen Code, Grok Build
+- Kiro, Zed, Roo Code, Cline
+
+Tried one? [Open an issue](https://github.com/Ashwin-RN/agent-bridge/issues/new) with the host and its version, your OS, and what happened when you called `run` and `jobs`.
+
 ## Setup
 
 You do this once on each machine. None of it needs an API key.
@@ -161,6 +171,10 @@ Modes, worktrees, environment filtering and nesting limits are covered in [docs/
 | [Internals](docs/internals.md) | How it works inside, state on disk, environment variables and development |
 | [Verification log](docs/verification-log.md) | Dated test runs behind the rules |
 | [Hosts and backends](docs/hosts-and-backends.md) | Research notes on other CLIs and MCP clients |
+
+## Contributing
+
+Reports from hosts marked untested are the most useful thing right now (see [other hosts](#other-hosts-not-yet-tested)). Pull requests for new backends are welcome: [adding a backend](docs/hosts-and-backends.md#what-a-new-backend-costs-in-this-codebase) shows what one takes.
 
 ## License
 
