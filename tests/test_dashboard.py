@@ -560,7 +560,7 @@ async def test_the_view_opens_with_what_is_left_of_each_subscription(
     d = await manager.usage_dashboard(period="all")
 
     # Every pool, in the same order each time, whether or not it could be read.
-    assert [p["pool"] for p in d["quota"]["pools"]] == ["codex", "agy_gemini", "agy_claude_gpt", "claude"]
+    assert [p["pool"] for p in d["quota"]["pools"]] == ["codex", "agy_gemini", "agy_claude_gpt", "claude", "nvidia"]
     pools = _pools(d)
     assert (pools["codex"]["five_hour"]["remaining_percent"], pools["codex"]["weekly"]["remaining_percent"]) == (56, 36)
     assert pools["agy_gemini"]["weekly"]["remaining_percent"] == 79.3
@@ -682,12 +682,12 @@ async def test_the_text_lists_models_under_their_pool_and_only_the_caveats_that_
     assert d["by_model"]["neon:claude-sonnet-5-5-high"]["quota_pool"] == "agy_claude_gpt"
     lines = d["text"].splitlines()
     used = lines[lines.index(_line(d["text"], "USED THROUGH THE BRIDGE")) :]
-    names = [line.split("  ")[1 if not line.startswith("    ") else 2] for line in used[2:9]]
+    names = [line.split("  ")[1 if not line.startswith("    ") else 2] for line in used[2:10]]
     assert names == [
         "Codex", "gpt-6.2-sol", "Antigravity Gemini", "gemini-4-neon-high",
-        "Antigravity Claude+GPT", "claude-sonnet-5-5-high", "Claude plan",
+        "Antigravity Claude+GPT", "claude-sonnet-5-5-high", "Claude plan", "NVIDIA free tier",
     ]
-    assert used[9].split() == ["total", "3", "1,270", "6s"]
+    assert used[10].split() == ["total", "3", "1,270", "6s"]
     assert "  outcomes: 3 completed" in lines
 
     # Nothing is under any caveat but the stretch before the first record, which is not a zero.
@@ -810,7 +810,7 @@ def test_an_odd_reading_is_shown_for_what_it_says() -> None:
         }
     )
     pools = {p["pool"]: p for p in section["pools"]}
-    assert [p["pool"] for p in section["pools"]] == ["codex", "agy_gemini", "agy_claude_gpt", "claude"]
+    assert [p["pool"] for p in section["pools"]] == ["codex", "agy_gemini", "agy_claude_gpt", "claude", "nvidia"]
 
     assert pools["codex"]["weekly"]["remaining_percent"] == 1.5 and pools["codex"]["weekly"]["state"] == "ok"
     assert pools["codex"]["five_hour"] is None

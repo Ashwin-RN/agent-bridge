@@ -46,6 +46,7 @@ class Capabilities:
     model_encodes_effort: bool = False
     cumulative_session_usage: bool = False
     tracks_native_subagents: bool = False
+    strict_session_ownership: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +226,7 @@ class BackendAdapter(ABC):
         """Return argv prefix locating the CLI without going through a shell."""
 
     async def check_health(self, runner: Any) -> dict[str, Any]:
-        from agent_bridge.runners import _check_cli_health
+        from agent_bridge.runners import _check_cli_health, probe_env
 
         try:
             cmd = runner.resolve_command()
@@ -238,7 +239,7 @@ class BackendAdapter(ABC):
                 "version": None,
                 "error": str(exc),
             }
-        healthy, version, err = await _check_cli_health(cmd)
+        healthy, version, err = await _check_cli_health(cmd, env=probe_env(getattr(runner, "_settings", None)))
         return {
             "command_found": True,
             "healthy": healthy,

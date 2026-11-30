@@ -17,6 +17,7 @@ The tools are those of the MCP server named `agent-bridge`. Its own instructions
 | `codex` | `codex` |
 | `agy_claude_gpt` | `agy-claude`, `agy-opus`, `agy-gpt` |
 | `claude` | `claude`. Never in `order`: it is the user's own plan, shared with their own sessions |
+| `nvidia` | `nvidia` (`nemotron`, `nim`). Never in `order`: rate-limited free tier, no quota read-out |
 
 - A `pools` entry with `priority` `use_before_reset` loses its unused weekly quota soon. Give it every job it can do, even where another backend fits a little better.
 - `fast=True` on a `codex` job is quicker at about twice the quota. Pass it only when the `codex` entry is `use_before_reset`.
@@ -32,6 +33,7 @@ The tools are those of the MCP server named `agent-bridge`. Its own instructions
 | Unattended edit | `codex`, or `claude` (see Edits) |
 | More Claude or GPT capacity | `agy-claude`, `agy-opus`, `agy-gpt`: only when `agy_claude_gpt` is `use_before_reset`, or the user's Claude plan is low. They drain that pool fast |
 | The user's own Claude plan | `claude`, with `sonnet`, `opus`, `haiku` or `fable` |
+| Read-only scoping, second opinions, bulk reading (non-private code) | `nvidia` (`nemotron`, `nim`): default Nemotron 3 Ultra. Never private material or secrets (they go to NVIDIA); rate-limited free tier, so not for long builds |
 
 ## Shape
 

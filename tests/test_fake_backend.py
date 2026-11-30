@@ -225,7 +225,7 @@ async def test_fourth_backend_without_declared_pool_in_quota_view(tmp_path: Path
             out = _data(await mcp.call_tool("usage", {"period": "all", "quota": True}))
             quota = out["quota"]
             pools = quota["pools"]
-            assert [p["pool"] for p in pools] == ["codex", "agy_gemini", "agy_claude_gpt", "claude", "echo"]
+            assert [p["pool"] for p in pools] == ["codex", "agy_gemini", "agy_claude_gpt", "claude", "nvidia", "echo"]
             echo_pool = pools[-1]
             assert echo_pool["backend"] == "echo"
             assert echo_pool["priority"] == "unknown"

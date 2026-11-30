@@ -494,7 +494,7 @@ class ClaudeRunner:
         return resolve_claude_command(self._settings.claude_bin)
 
     async def check_health(self) -> dict[str, Any]:
-        from agent_bridge.runners import _check_cli_health
+        from agent_bridge.runners import _check_cli_health, probe_env
 
         try:
             cmd = self.resolve_command()
@@ -507,7 +507,7 @@ class ClaudeRunner:
                 "version": None,
                 "error": str(exc),
             }
-        healthy, version, err = await _check_cli_health(cmd)
+        healthy, version, err = await _check_cli_health(cmd, env=probe_env(self._settings))
         available = healthy
         parsed = parse_claude_version(version)
         if healthy and parsed is not None and parsed < CLAUDE_MIN_VERSION:
@@ -565,6 +565,7 @@ class ClaudeRunner:
         )
 
     def build_env(self, request: RunRequest) -> dict[str, str]:
+        from agent_bridge.backends.nvidia import strip_env_var
         from agent_bridge.nesting import CLAUDE_SESSION_ENV, subagent_env
 
         drop: tuple[str, ...] = CLAUDE_SESSION_ENV
@@ -572,7 +573,9 @@ class ClaudeRunner:
             # With one of these set, `claude` bills that API account even when it is signed in to a plan.
             # The job is filed under the plan's pool, so the variable is left out unless asked for.
             drop = (*drop, *CLAUDE_API_CREDENTIAL_ENV)
-        return subagent_env(job_id=request.job_id, owner_id=request.owner_id, drop=drop)
+        env = subagent_env(job_id=request.job_id, owner_id=request.owner_id, drop=drop)
+        strip_env_var(env, self._settings.nvidia_key_env)
+        return env
 
     async def _run_once(
         self,

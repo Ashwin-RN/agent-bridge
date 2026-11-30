@@ -3727,5 +3727,5 @@ def test_missing_backend_error_lists_agy_pool_shortcuts(tmp_path: Path) -> None:
         manager.prepare_request(backend=None, prompt="continue", resume_from="raw-session-123")
     assert (
         str(exc_info.value)
-        == "backend is required ('neon', 'agy-claude', 'agy-opus', 'agy-gpt', 'codex', or 'claude')."
+        == "backend is required ('neon', 'agy-claude', 'agy-opus', 'agy-gpt', 'codex', 'claude', or 'nvidia')."
     )

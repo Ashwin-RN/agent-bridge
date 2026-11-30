@@ -566,11 +566,11 @@ async def test_usage_with_quota_adds_the_one_quota_shape_for_every_pool(tmp_path
         quota = out["quota"]
         assert set(quota) == {"read_at", "pools", "order", "unread", "summary"}
         # Every pool once, whatever the filter, and no second copy of the readings anywhere.
-        assert [p["pool"] for p in quota["pools"]] == ["codex", "agy_gemini", "agy_claude_gpt", "claude"]
+        assert [p["pool"] for p in quota["pools"]] == ["codex", "agy_gemini", "agy_claude_gpt", "claude", "nvidia"]
         assert "quota_advisory" not in out and "upcoming_resets" not in json.dumps(out)
         # Each pool was asked for, though none can be read here: none is missing for want of a reading.
         reasons = {u["pool"]: u["reason"] for u in quota["unread"]}
-        assert set(reasons) == {"codex", "agy_gemini", "agy_claude_gpt", "claude"}
+        assert set(reasons) == {"codex", "agy_gemini", "agy_claude_gpt", "claude", "nvidia"}
         assert "no reading provided" not in reasons.values()
         assert reasons["claude"] == "no reading: no Claude job has reported one"
     finally:

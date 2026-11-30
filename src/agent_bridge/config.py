@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,6 +18,14 @@ from agent_bridge.backends.codex import (
     DEFAULT_CODEX_EFFORT,
     DEFAULT_CODEX_MODEL,
     read_codex_local_defaults,
+)
+from agent_bridge.backends.nvidia import (
+    DEFAULT_NVIDIA_BASE_URL,
+    DEFAULT_NVIDIA_EFFORT,
+    DEFAULT_NVIDIA_KEY_ENV,
+    DEFAULT_NVIDIA_MODEL,
+    default_nvidia_codex_home,
+    validate_nvidia_key_env,
 )
 from agent_bridge.backends.registry import get_default_registry
 
@@ -151,6 +159,14 @@ class Settings:
     child_env_keep: frozenset[str] = frozenset()
     # Optional per-backend settings map for additional adapters.
     backend_options: Mapping[str, Any] | None = None
+    default_nvidia_model: str = DEFAULT_NVIDIA_MODEL
+    default_nvidia_effort: EffortLevel | None = DEFAULT_NVIDIA_EFFORT
+    nvidia_key_env: str = DEFAULT_NVIDIA_KEY_ENV
+    nvidia_base_url: str = DEFAULT_NVIDIA_BASE_URL
+    nvidia_codex_home: Path = field(default_factory=default_nvidia_codex_home)
+
+    def __post_init__(self) -> None:
+        validate_nvidia_key_env(self.nvidia_key_env)
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -189,6 +205,40 @@ class Settings:
             default_claude_effort = None
         else:
             default_claude_effort = normalize_effort(raw_claude_effort)
+
+        raw_nvidia_model = os.environ.get("AGENT_BRIDGE_NVIDIA_MODEL")
+        if (
+            raw_nvidia_model is None
+            or not raw_nvidia_model.strip()
+            or raw_nvidia_model.strip().lower() in _INHERIT_TOKENS
+        ):
+            default_nvidia_model = DEFAULT_NVIDIA_MODEL
+        else:
+            default_nvidia_model = raw_nvidia_model.strip()
+
+        raw_nvidia_effort = os.environ.get("AGENT_BRIDGE_NVIDIA_EFFORT")
+        if raw_nvidia_effort is None or not raw_nvidia_effort.strip():
+            default_nvidia_effort: EffortLevel | None = DEFAULT_NVIDIA_EFFORT
+        elif raw_nvidia_effort.strip().lower() in _INHERIT_TOKENS:
+            default_nvidia_effort = None
+        else:
+            default_nvidia_effort = normalize_effort(raw_nvidia_effort)
+
+        raw_nvidia_key_env = os.environ.get("AGENT_BRIDGE_NVIDIA_KEY_ENV")
+        if raw_nvidia_key_env is None or raw_nvidia_key_env == "":
+            nvidia_key_env = DEFAULT_NVIDIA_KEY_ENV
+        else:
+            nvidia_key_env = validate_nvidia_key_env(raw_nvidia_key_env)
+
+        nvidia_base_url = (
+            os.environ.get("AGENT_BRIDGE_NVIDIA_BASE_URL", "").strip() or DEFAULT_NVIDIA_BASE_URL
+        )
+        raw_nvidia_codex_home = os.environ.get("AGENT_BRIDGE_NVIDIA_CODEX_HOME", "").strip()
+        nvidia_codex_home = (
+            Path(raw_nvidia_codex_home).expanduser()
+            if raw_nvidia_codex_home
+            else default_nvidia_codex_home()
+        )
 
         raw_claude_auth = os.environ.get("AGENT_BRIDGE_CLAUDE_AUTH", "").strip().lower() or "plan"
         if raw_claude_auth not in {"plan", "inherit"}:
@@ -244,6 +294,11 @@ class Settings:
             claude_auth=raw_claude_auth,
             child_env=raw_child_env,
             child_env_keep=child_env_keep,
+            default_nvidia_model=default_nvidia_model,
+            default_nvidia_effort=default_nvidia_effort,
+            nvidia_key_env=nvidia_key_env,
+            nvidia_base_url=nvidia_base_url,
+            nvidia_codex_home=nvidia_codex_home,
         )
 
 
@@ -254,6 +309,10 @@ __all__ = [
     "DEFAULT_CLAUDE_MODEL",
     "DEFAULT_CODEX_EFFORT",
     "DEFAULT_CODEX_MODEL",
+    "DEFAULT_NVIDIA_BASE_URL",
+    "DEFAULT_NVIDIA_EFFORT",
+    "DEFAULT_NVIDIA_KEY_ENV",
+    "DEFAULT_NVIDIA_MODEL",
     "EFFORT_ALIASES",
     "EffortLevel",
     "ExecutionMode",

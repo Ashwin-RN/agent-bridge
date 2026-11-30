@@ -66,8 +66,9 @@ async def test_stdio_mcp_handshake_tools_and_default_timeout(
             assert dash_payload["text"].startswith("agent-bridge usage, session")
             # The quota bars are not ASCII, and reach the host whole.
             assert "  Claude plan             " + "\u2588" * 8 + "\u2591" * 2 + "  75%" in dash_payload["text"]
-            claude_pool = dash_payload["quota"]["pools"][-1]
+            claude_pool = next(p for p in dash_payload["quota"]["pools"] if p["pool"] == "claude")
             assert (claude_pool["pool"], claude_pool["five_hour"]["left_percent"]) == ("claude", 75)
+            assert dash_payload["quota"]["pools"][-1]["pool"] == "nvidia"
 
             usage_res = await session.call_tool("usage", {"period": "session"})
             assert not usage_res.is_error
@@ -103,7 +104,7 @@ async def test_stdio_mcp_handshake_tools_and_default_timeout(
             # The host is not assumed to be any one CLI, and every backend is offered to it.
             assert "whichever CLI you are" in init.instructions
             assert "your Claude Code subscription" not in init.instructions
-            for backend_name in ("`codex`", "`neon`", "`claude`"):
+            for backend_name in ("`codex`", "`neon`", "`claude`", "`nvidia`"):
                 assert backend_name in init.instructions
 
             # A refusal reaches the host with its reason, not as a bare "Error executing tool".
@@ -115,4 +116,4 @@ async def test_stdio_mcp_handshake_tools_and_default_timeout(
                 {"backend": "neon", "prompt": "x", "mode": "edit", "worktree": True},
             )
             assert wt.is_error
-            assert "only supported for the 'codex' and 'claude' backends" in wt.content[0].text
+            assert "only supported for the 'codex', 'claude', and 'nvidia' backends" in wt.content[0].text

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -374,16 +375,22 @@ def parse_neon_usage_envelope(
     )
 
 
-async def fetch_neon_quota(agy_cmd: list[str], *, timeout_seconds: float = 15.0) -> dict[str, Any]:
+async def fetch_neon_quota(
+    agy_cmd: list[str],
+    *,
+    timeout_seconds: float = 15.0,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Perform a short-lived one-shot `agy --output-format json --print=/usage` probe."""
     import asyncio
 
-    from agent_bridge import process_control
+    from agent_bridge import process_control, runners
     from agent_bridge.quota import _iso_now
 
     ts = _iso_now()
     managed = None
     deadline = time.monotonic() + max(0.1, timeout_seconds)
+    proc_env = env if env is not None else runners.probe_env()
     try:
         proc, managed = await process_control.spawn_managed_process(
             *agy_cmd,
@@ -398,6 +405,7 @@ async def fetch_neon_quota(agy_cmd: list[str], *, timeout_seconds: float = 15.0)
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             timeout=max(0.05, deadline - time.monotonic()),
+            env=proc_env,
         )
         rem = deadline - time.monotonic()
         if rem <= 0:
@@ -512,7 +520,7 @@ class NeonRunner:
         return resolve_agy_command(self._settings.agy_bin)
 
     async def check_health(self) -> dict[str, Any]:
-        from agent_bridge.runners import _check_cli_health
+        from agent_bridge.runners import _check_cli_health, probe_env
 
         try:
             cmd = self.resolve_command()
@@ -525,7 +533,7 @@ class NeonRunner:
                 "version": None,
                 "error": str(exc),
             }
-        healthy, version, err = await _check_cli_health(cmd)
+        healthy, version, err = await _check_cli_health(cmd, env=probe_env(self._settings))
         return {
             "command_found": True,
             "healthy": healthy,
@@ -539,6 +547,7 @@ class NeonRunner:
         import asyncio
 
         from agent_bridge.process_control import communicate_managed, spawn_managed_process
+        from agent_bridge.runners import probe_env
 
         cmd = [*self.resolve_command(), "models"]
         deadline = time.monotonic() + 20.0
@@ -550,6 +559,7 @@ class NeonRunner:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 timeout=max(0.1, deadline - time.monotonic()),
+                env=probe_env(self._settings),
             )
             io_rem = deadline - time.monotonic()
             if io_rem <= 0:
@@ -1742,7 +1752,12 @@ class AgyAdapter(BackendAdapter):
             cmd = runner.resolve_command()
         except Exception as exc:
             return {"backend": "neon", "status": "unknown", "error": str(exc)}
-        res = await fetch_neon_quota(cmd)
+        from agent_bridge.runners import probe_env
+
+        if "env" in inspect.signature(fetch_neon_quota).parameters:
+            res = await fetch_neon_quota(cmd, env=probe_env(getattr(runner, "_settings", None)))
+        else:
+            res = await fetch_neon_quota(cmd)
         res = enrich_quota_reading(res)
         res["cached"] = False
         if save_to_cache and res.get("status") == "ok":

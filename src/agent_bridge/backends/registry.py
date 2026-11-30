@@ -140,11 +140,13 @@ def build_default_registry() -> BackendRegistry:
     from agent_bridge.backends.agy import AgyAdapter
     from agent_bridge.backends.claude import ClaudeAdapter
     from agent_bridge.backends.codex import CodexAdapter
+    from agent_bridge.backends.nvidia import NvidiaAdapter
 
     registry = BackendRegistry()
     registry.register(AgyAdapter())
     registry.register(CodexAdapter())
     registry.register(ClaudeAdapter())
+    registry.register(NvidiaAdapter())
     return registry
 
 

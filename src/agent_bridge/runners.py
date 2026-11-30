@@ -10,7 +10,7 @@ import os
 import re
 import shutil
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -51,15 +51,68 @@ OnAttemptCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 OnWorktreePlannedCallback = Callable[[dict[str, str | None]], None]
 
 
-def job_env(settings: Settings, request: RunRequest, *, cli: str) -> dict[str, str]:
+def probe_env(
+    settings: Settings | None = None,
+    *,
+    base: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Environment for version, health, model, quota, and git probes: never carries the NVIDIA key."""
+    from agent_bridge.backends.nvidia import (
+        DEFAULT_NVIDIA_KEY_ENV,
+        strip_env_var,
+        validate_nvidia_key_env,
+    )
+
+    env = dict(os.environ if base is None else base)
+    names: list[str] = []
+    if settings is not None:
+        names.append(settings.nvidia_key_env)
+    raw_env = os.environ.get("AGENT_BRIDGE_NVIDIA_KEY_ENV")
+    if raw_env:
+        try:
+            names.append(validate_nvidia_key_env(raw_env))
+        except ValueError:
+            pass
+    if not names:
+        names.append(DEFAULT_NVIDIA_KEY_ENV)
+    for name in names:
+        strip_env_var(env, name)
+    return env
+
+
+def job_env(
+    settings: Settings,
+    request: RunRequest,
+    *,
+    cli: str,
+    allow_nvidia_key: bool = False,
+    base: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Build a marked subagent environment, filtering by variable name in trim mode.
 
     The filter logs exclusions and explicit exceptions by name. It does not inspect values such as
     URLs. Backends with custom credential policies may override `build_env` on their adapter.
     """
-    candidates = credential_env_names(os.environ) if settings.child_env != "inherit" else []
-    kept = [name for name in candidates if name in settings.child_env_keep]
-    dropped = [name for name in candidates if name not in settings.child_env_keep]
+    from agent_bridge.backends.nvidia import env_name_matches, strip_env_var
+
+    source = os.environ if base is None else base
+    nvidia_key_env = settings.nvidia_key_env
+    candidates = credential_env_names(source) if settings.child_env != "inherit" else []
+    if allow_nvidia_key:
+        candidates = [name for name in candidates if not env_name_matches(name, nvidia_key_env)]
+        kept = [name for name in candidates if name in settings.child_env_keep]
+        dropped = [name for name in candidates if name not in settings.child_env_keep]
+    else:
+        kept = [
+            name
+            for name in candidates
+            if name in settings.child_env_keep and not env_name_matches(name, nvidia_key_env)
+        ]
+        dropped = [
+            name
+            for name in candidates
+            if name not in settings.child_env_keep or env_name_matches(name, nvidia_key_env)
+        ]
     if kept:
         logger.info(
             "Kept in %s job %s's environment via AGENT_BRIDGE_CHILD_ENV_KEEP: %s.",
@@ -73,7 +126,10 @@ def job_env(settings: Settings, request: RunRequest, *, cli: str) -> dict[str, s
             request.job_id,
             ", ".join(dropped),
         )
-    return subagent_env(job_id=request.job_id, owner_id=request.owner_id, drop=dropped)
+    env = subagent_env(job_id=request.job_id, owner_id=request.owner_id, base=source, drop=dropped)
+    if not allow_nvidia_key:
+        strip_env_var(env, nvidia_key_env)
+    return env
 
 
 async def _maybe_await(cb: Callable[..., Any] | None, *args: Any) -> None:
@@ -390,6 +446,7 @@ async def _run_git(
     *,
     cwd: str,
     timeout_seconds: float = 15.0,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     """Run a git subprocess with ManagedProcess tracking and a single deadline covering startup + IO."""
     git_bin = shutil.which("git")
@@ -397,6 +454,7 @@ async def _run_git(
         raise RuntimeError("`git` executable not found in PATH.")
     deadline = time.monotonic() + max(0.01, timeout_seconds)
     managed: ManagedProcess | None = None
+    proc_env = env if env is not None else probe_env()
     try:
         spawn_rem = deadline - time.monotonic()
         if spawn_rem <= 0:
@@ -409,6 +467,7 @@ async def _run_git(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             timeout=spawn_rem,
+            env=proc_env,
         )
         io_rem = deadline - time.monotonic()
         if io_rem <= 0:
@@ -659,10 +718,15 @@ async def prepare_job_worktree(
 prepare_codex_worktree = prepare_job_worktree
 
 
-async def _check_cli_health(cmd: list[str]) -> tuple[bool, str | None, str | None]:
+async def _check_cli_health(
+    cmd: list[str],
+    *,
+    env: dict[str, str] | None = None,
+) -> tuple[bool, str | None, str | None]:
     """Run `<cmd> --version` and return `(healthy, version_line, error_msg)`."""
     deadline = time.monotonic() + 10.0
     managed: ManagedProcess | None = None
+    proc_env = env if env is not None else probe_env()
     try:
         proc, managed = await spawn_managed_process(
             *cmd,
@@ -671,6 +735,7 @@ async def _check_cli_health(cmd: list[str]) -> tuple[bool, str | None, str | Non
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             timeout=max(0.1, deadline - time.monotonic()),
+            env=proc_env,
         )
         io_rem = deadline - time.monotonic()
         if io_rem <= 0:

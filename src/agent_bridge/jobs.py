@@ -162,6 +162,7 @@ class JobManager:
         neon_runner: Any | None = None,
         codex_runner: Any | None = None,
         claude_runner: Any | None = None,
+        nvidia_runner: Any | None = None,
         store: BridgeStore | None = None,
         owner_id: str | None = None,
         pid: int | None = None,
@@ -191,6 +192,7 @@ class JobManager:
             ("neon", neon_runner),
             ("codex", codex_runner),
             ("claude", claude_runner),
+            ("nvidia", nvidia_runner),
         ):
             if override is not None:
                 self._runners[name] = override
@@ -262,6 +264,14 @@ class JobManager:
     @claude_runner.setter
     def claude_runner(self, value: Any) -> None:
         self._runners["claude"] = value
+
+    @property
+    def nvidia_runner(self) -> Any:
+        return self.runner_for("nvidia")
+
+    @nvidia_runner.setter
+    def nvidia_runner(self, value: Any) -> None:
+        self._runners["nvidia"] = value
 
     def runner_for(self, backend: str) -> Any:
         runner = self._runners.get(backend)
@@ -473,6 +483,26 @@ class JobManager:
 
         if resolved_session_id and not adapter.capabilities.resume:
             raise ValueError(f"Backend {resolved_backend!r} does not support resuming sessions.")
+
+        if resolved_session_id and adapter.capabilities.strict_session_ownership and resume_from_job_id is None:
+            owners = self.store.session_backends(resolved_session_id)
+            for rec in (*self._local_jobs.values(), *self._terminal_uncommitted.values()):
+                vis = self._visible_record(rec)
+                if vis.session_id == resolved_session_id and (
+                    vis.provider_invoked or vis.status in {"running", "completed"}
+                ):
+                    owners.add(vis.backend)
+            if resolved_backend not in owners:
+                foreign = sorted(owners)
+                if foreign:
+                    raise ValueError(
+                        f"Session {resolved_session_id!r} belongs to backend {foreign[0]!r}, "
+                        f"not {resolved_backend!r}."
+                    )
+                raise ValueError(
+                    f"Session {resolved_session_id!r} does not belong to any {resolved_backend!r} job "
+                    f"and cannot be resumed on {resolved_backend!r}."
+                )
 
         # Also inherit latest executed session context when resuming by raw session_id (or if newer turn exists).
         if resolved_session_id:

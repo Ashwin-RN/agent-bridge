@@ -1,4 +1,4 @@
-"""Fast, lightweight stdio MCP server exposing Neon (`agy`), Codex (`codex`) and Claude (`claude`) subagents.
+"""Fast, lightweight stdio MCP server exposing Neon (`agy`), Codex (`codex`), Claude (`claude`) and NVIDIA (`nvidia`) subagents.
 
 Any MCP client can be the host: Claude Code, Codex, Antigravity or another. Nothing here assumes which.
 
@@ -48,11 +48,11 @@ PROGRESS_INTERVAL_SECONDS = 5.0
 
 SERVER_INSTRUCTIONS = """
 agent-bridge runs the other AI coding CLIs on this machine as subagent jobs, whichever CLI you \
-are: `codex`, `neon` (agy; also `agy-claude`, `agy-opus`, `agy-gpt`), `claude`. `run` starts one \
-job and returns at once; `jobs` collects replies, or lists jobs; `cancel` stops a job; `usage` \
-shows what ran, and with quota=True what quota is left: call that before a fan-out; `backends` \
-checks the CLIs. Default mode is read_only. `completed` only means a job ended: read its \
-`response`.
+are: `codex`, `neon` (agy; also `agy-claude`, `agy-opus`, `agy-gpt`), `claude`, `nvidia`. `run` \
+starts one job and returns at once; `jobs` collects replies, or lists jobs; `cancel` stops a job; \
+`usage` shows what ran, and with quota=True what quota is left: call that before a fan-out; \
+`backends` checks the CLIs. Default mode is read_only. `completed` only means a job ended: read \
+its `response`.
 
 - Fan out by calling `run` once per job, in parallel, routed by the `order` of `usage(quota=True)`.
 - Collect a job with the call in its receipt's `next`: `jobs(job_ids=[...], wait_seconds=...)`. A \
@@ -60,7 +60,7 @@ long reply comes in pages; call again with the `next_offset` it gives. `response
 long reply out of the conversation.
 - `resume_from` takes a job_id or session_id and inherits cwd, worktree, model, effort and \
 parent_run. Pass `cwd` on new jobs only.
-- `mode="edit"` lets a job change files; `worktree=True` (codex, claude) gives it its own Git worktree.
+- `mode="edit"` lets a job change files; `worktree=True` (codex, claude, nvidia) gives it its own Git worktree.
 - To show the user the quota and what the bridge ran, call `usage(view="dashboard")` and show its \
 `text` unchanged.
 - A job the bridge started cannot start bridge jobs: there `run` is refused with `nested_bridge`.
@@ -433,10 +433,11 @@ def create_server(
 
     mcp = MCPServer(
         name="agent-bridge",
-        title="Agent Bridge (Neon, Codex & Claude Subagents)",
+        title="Agent Bridge (Neon, Codex, Claude & NVIDIA Subagents)",
         description=(
-            "Delegate tasks and code reviews to Antigravity (Neon), Codex CLI and Claude Code subagents "
-            "from any MCP host, with shared SQLite state, dynamic models, and usage/quota visibility."
+            "Delegate tasks and code reviews to Antigravity (Neon), Codex CLI, Claude Code and "
+            "NVIDIA-hosted subagents from any MCP host, with shared SQLite state, dynamic models, "
+            "and usage/quota visibility."
         ),
         instructions=NESTED_INSTRUCTIONS if nest.nested else SERVER_INSTRUCTIONS,
         lifespan=lifespan,
@@ -454,7 +455,7 @@ def create_server(
         ctx: Context,
         backend: Annotated[
             str | None,
-            Field(description="codex, neon (agy), agy-claude, agy-opus, agy-gpt or claude. "
+            Field(description="codex, neon (agy), agy-claude, agy-opus, agy-gpt, claude or nvidia. "
                   "May be left out with resume_from."),
         ] = None,
         prompt: str = "",
@@ -470,7 +471,7 @@ def create_server(
         wait_seconds: Annotated[int, Field(description="Wait up to this long before answering (max 300).")] = 0,
         response_file: ResponseFile = False,
         resume_from: Annotated[str | None, Field(description="A prior job_id or session_id.")] = None,
-        worktree: Annotated[bool, Field(description="codex/claude edit jobs: own Git worktree.")] = False,
+        worktree: Annotated[bool, Field(description="codex/claude/nvidia edit jobs: own Git worktree.")] = False,
         extra_dirs: list[str] | None = None,
         label: str | None = None,
         parent_run: Annotated[str | None, Field(description="Groups jobs for jobs and usage.")] = None,

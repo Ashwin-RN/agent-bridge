@@ -1501,6 +1501,21 @@ class BridgeStore:
         with self._tx(write=True) as cur:
             cur.execute("DELETE FROM session_claims WHERE job_id = ?", (job_id,))
 
+    def session_backends(self, session_id: str) -> set[str]:
+        """Return every backend that owns a recorded job or usage row for `session_id`."""
+        with self._tx(write=False) as cur:
+            rows = cur.execute(
+                """
+                SELECT DISTINCT backend FROM jobs
+                WHERE session_id = ? AND (provider_invoked = 1 OR status IN ('running', 'completed'))
+                UNION
+                SELECT DISTINCT backend FROM usage_events
+                WHERE session_id = ?
+                """,
+                (session_id, session_id),
+            ).fetchall()
+            return {str(r["backend"]) for r in rows if r["backend"]}
+
     def get_latest_session_context(
         self,
         backend: str,
