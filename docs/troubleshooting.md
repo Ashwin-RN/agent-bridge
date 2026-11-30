@@ -18,15 +18,18 @@ Run `agent-bridge doctor` first to check backend CLIs, host registrations, timeo
 | A `claude` job fails with `auth_error` | Claude Code is not signed in for that user. Run `claude auth login`, or `claude` and `/login` |
 | A `claude` job in `read_only` ends with "denied" in its reply | It tried to write or to run a changing command. That is the mode working. Use `mode="edit"` if you meant it to change things |
 | `command_found: false` for a backend | That CLI is not on `PATH`. Install it, or set `AGENT_BRIDGE_AGY_BIN`, `AGENT_BRIDGE_CODEX_BIN` or `AGENT_BRIDGE_CLAUDE_BIN` |
-| `auth_error` on Codex or `agy` | Sign in to that CLI in a terminal, then try again. If you use an API-key sign-in, add its variable name to `AGENT_BRIDGE_CHILD_ENV_KEEP` (default `AGENT_BRIDGE_CHILD_ENV=trim` drops credential-named variables) |
-| `cli_error`: output ended without its final event | The CLI exited 0 but stopped before its final event (`turn.completed` for Codex, a result event with status for `agy`, or `result` for Claude). Any partial `response` is kept. Read `response` and `stderr_tail`, check `backends`, and inspect `git status`/`git diff` on edit tasks before retrying |
+| `auth_error` on `codex` or `neon` | Sign in to the CLI in a terminal. If using key-based CLI sign-in, add its variable name to `AGENT_BRIDGE_CHILD_ENV_KEEP`. The hosted API key is reserved for `nvidia` |
+| `nvidia` shows `key_present: false` or returns `auth_error` | Check that the configured variable has a valid key for the selected endpoint and that the host passes it to the bridge. Restart the host, then call `backends` again. See [Set up the key](../README.md#set-up-the-key) |
+| The bridge fails to start with `Invalid AGENT_BRIDGE_NVIDIA_KEY_ENV` | Set it to a variable name such as `NVIDIA_API_KEY`, then restart the host. Put the key itself in the named variable |
+| `nvidia` returns `quota_exceeded` | The endpoint may be rate limiting requests or rejecting them for lack of credits. Check the provider's limits or credit balance, or switch backends. The bridge has no quota reading for `nvidia` |
+| `cli_error`: output ended without its final event | The CLI exited 0 but stopped before its final event (`turn.completed` for `codex` and `nvidia`, a result event with status for `agy`, or `result` for Claude). Any partial `response` is kept. Read `response` and `stderr_tail`, check `backends`, and inspect `git status`/`git diff` on edit tasks before retrying |
 | An `agy` job comes back with one line such as "I'll start by reading the files", or with no reply | `agy` denied an action it could not ask about, most often a shell command, and ended the turn. With no reply the job fails with `permission_error`; with a line of text it still reads `completed`. Resume it and tell it to use its file tools |
 | The reply points to a report file instead of holding the answer | `agy` wrote its answer to a file in its own data folder. Open that file, or ask for the answer in the reply itself |
 | `timed_out` on a job that was doing fine | The 300 second default. Pass a larger `timeout_seconds` |
 | `timed_out` after a few seconds, with `provider_timeout_still_running` and an `error` about quota | The pool is out of quota; `agy` sometimes reports it this way. The `error` text gives the reset time. Use another pool until then |
 | `prior_turn_uncertain` on a resume | The last turn on that session may not have stopped. See [Resuming a session](#resuming-a-session) |
 | A resume ran on a different model than before | A shortcut backend such as `agy-opus` was passed on the resume. Pass plain `neon` or leave `backend` out |
-| `usage(quota=True)` is slow, or a pool shows `priority: "unknown"` | It starts both `codex` and `agy` to read live numbers. Check `unread` for the reason, check that the CLI is signed in, and try again |
+| `usage(quota=True)` is slow, or a pool shows `priority: "unknown"` | The live CLI probes take time. Check `unread` for the reason. The `nvidia` pool always shows `unknown` because it has no read-out |
 | "must be cancelled from that window" | The job belongs to another open host window. Cancel it there |
 | `owner_exited` | The host window that ran the job closed. For an edit job, check what it left, then run it again |
 | `interactive_fallback` | `agy` wanted an approval. Use `codex` or `claude` with `mode="edit"` and `worktree=True` |
@@ -37,7 +40,7 @@ Run `agent-bridge doctor` first to check backend CLIs, host registrations, timeo
 
 ## Timeouts and waiting
 
-- `timeout_seconds` is the job's deadline: 300 seconds unless you set it, clamped to 10–3600. The clock starts when the job is queued, so waiting for a slot or for a session uses it up. At the deadline the subprocesses are killed and the job ends `timed_out`.
+- `timeout_seconds` is the job's deadline: 300 seconds unless you set it, clamped to 10 through 3600. The clock starts when the job is queued, so waiting for a slot or for a session uses it up. At the deadline the subprocesses are killed and the job ends `timed_out`.
 - `wait_seconds` is only how long the tool call waits (default `0`, max `300`). `run` returns a receipt right away when `wait_seconds=0` or when the wait expires before the job ends; collect the job with the `jobs` call in `next`.
 - 300 seconds is tight for real work, and time spent queued comes off the same clock. Give jobs that read large files or do substantial work a larger `timeout_seconds` (see [verification log](verification-log.md#timeouts-and-large-reads)).
 - Waits on `run` and `jobs` are automatically capped 10 seconds under the detected host's tool-call limit (and at most 300 seconds). An unrecognised host gets a conservative 20 second cap (`30 - 10`). Claude Code has no practical cap on stdio (and receives `run` as an MCP task row without waiting). A shortened wait whose job has not finished carries `wait_note`. `backends` reports `host` and `wait_cap`. The limit is read once when the host window starts its bridge: after raising a host's tool-call limit, restart that window.
@@ -50,10 +53,10 @@ Run `agent-bridge doctor` first to check backend CLIs, host registrations, timeo
 Pass `resume_from` with a `job_id` or a `session_id`. The new turn continues that conversation.
 
 - Carried over: the backend, the folder or worktree, the model, the effort and `parent_run`.
-- Pass the plain backend, `neon`, `codex` or `claude`, or leave `backend` out. A shortcut such as `agy-opus` brings its own default model (`claude-opus-high`) and replaces the one the session was using.
+- With a `job_id`, leave `backend` out to use that job's backend. With a raw `session_id`, pass its backend: `neon`, `codex`, `claude` or `nvidia`. A shortcut such as `agy-opus` brings its own model default and replaces the session's model.
 - Leave `cwd` out. A resumed session stays in its recorded folder or worktree; a different `cwd` is ignored unless you also pass `relocate_cwd=True`.
 - You may change the model. If that moves the session to another quota pool, `model_notice` says so.
-- You cannot change the backend, and `extra_dirs` is refused on a Codex resume.
+- Resume on the original backend. A raw session ID must belong to an existing `nvidia` job to resume there. Omit `extra_dirs` on `codex` and `nvidia` resumes.
 - Two turns on one session never run at once. The second waits, in any window, and the wait counts against its timeout.
 
 If the earlier turn ended with `provider_state` `possibly_running` or `unknown`, the bridge will not resume by itself: the old turn may still be writing. The job fails with `prior_turn_uncertain`. Check that the old turn is over (for an edit job, look at `git status` and `git diff`), then resume with `confirm_prior_job_id="<that job_id>"`.

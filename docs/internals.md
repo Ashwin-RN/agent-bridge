@@ -6,14 +6,14 @@
 |---|---|
 | Host | The CLI you are talking to, which calls the bridge: Claude Code, Codex, Antigravity or another MCP client |
 | Subagent | One run of `codex`, `agy` or `claude` that the bridge starts for you |
-| Backend | Which CLI runs the job: `codex`, `neon` (the name the bridge uses for `agy`) or `claude` |
+| Backend | Which adapter runs the job: `codex`, `neon`, `claude` or `nvidia`. The last uses the `codex` CLI with an API key and a separate home folder |
 | Model | The model the CLI is asked to use. Shortcuts such as `neon-high` or `claude-opus` pick the newest version for you |
 | Effort | How hard the model thinks: `low`, `medium`, `high`, `xhigh`. Higher is slower and uses more quota |
-| Quota pool | One subscription allowance. There are four, each with its own 5 hour and weekly limit |
+| Quota pool | A group the bridge tracks usage against. There are 4 subscription pools and 1 API pool (`nvidia`) with no quota read-out |
 | Job | One task handed to the bridge. It has a `job_id` such as `codex-1a2b3c4d` |
 | Session | The conversation a job belongs to, kept by the CLI. A resume adds a turn to it |
 | Mode | `read_only` (the default) or `edit` |
-| Worktree | A separate Git checkout on its own branch, made for one Codex or Claude edit job |
+| Worktree | A separate Git checkout on its own branch for an edit job on `codex`, `claude` or `nvidia` |
 | `parent_run` | A free label you choose to group related jobs, for example `auth-review`. You can filter jobs and usage by it |
 | Window | One running host. Each has its own bridge process; they share one database |
 
@@ -33,25 +33,25 @@
 
 ## What is kept on disk
 
-Everything is under `~/.agent-bridge` (or `AGENT_BRIDGE_STATE_DIR`):
+Bridge state lives under `~/.agent-bridge` (or `AGENT_BRIDGE_STATE_DIR`).
 
 | Path | What is in it |
 |---|---|
 | `bridge.db` | A SQLite database shared by every window of every host: jobs, sessions, usage and the last quota reading |
 | `agy_models_cache.json` | The last model list from `agy` |
 | `replies/` | Full replies written as `<job_id>.md` when a call passes `response_file=True` |
-| `worktrees/` | Worktrees made for Codex and Claude edit jobs. Never deleted by the bridge |
+| `worktrees/` | Worktrees made for edit jobs on `codex`, `claude` and `nvidia`. They stay until you remove them |
 
 What to know about the database:
 
 - Each job's full reply is stored in plain text (up to 200,000 characters), with the first 120 characters of its prompt, any error text, the folder paths and the token counts. The full prompt is not stored.
 - The newest 500 jobs are kept; older finished ones are deleted. Usage counts are kept for good.
-- Nothing is sent anywhere by the bridge itself. The CLIs keep their own histories in their own folders.
+- The CLI sends requests to its provider or configured endpoint. CLI histories live in their own folders. The `nvidia` backend uses `~/.codex-nvidia` by default.
 - Do not share `bridge.db` or `replies/` if your replies hold anything private.
 
 ## Configuration
 
-Settings are environment variables, read once when the bridge starts. Set them where you register the server, then open a new chat in that host. Each host's registration has its own:
+Settings are environment variables read when the bridge starts. Set them in the environment that launches the server, then restart the host. For key variables and forwarding, see [Set up the key](../README.md#set-up-the-key). You can also set non-secret values in the server registration.
 
 ```
 # Claude Code
@@ -74,8 +74,13 @@ AGENT_BRIDGE_DEFAULT_TIMEOUT = "900"
 | `AGENT_BRIDGE_CLAUDE_MODEL` | `sonnet` | The model for `backend="claude"` when none is named. `auto`, `latest`, `default`, `inherit` or `cli` leaves the choice to Claude Code |
 | `AGENT_BRIDGE_CLAUDE_EFFORT` | `high` | The Claude effort: `low`, `medium`, `high`, `xhigh`. `inherit`, `cli`, `default` or `auto` leaves it to Claude Code. An unknown value stops the bridge from starting |
 | `AGENT_BRIDGE_CLAUDE_AUTH` | `plan` | `plan` leaves `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` out of a Claude job, so it runs on the plan `claude` is signed in to. `inherit` passes them on. An unknown value stops the bridge from starting |
-| `AGENT_BRIDGE_CHILD_ENV` | `trim` | `trim` drops credential-named variables from Codex and `agy` job environments. `inherit` passes the environment through unchanged. An unknown value stops the bridge from starting. See [Child environment](safety.md#child-environment) |
-| `AGENT_BRIDGE_CHILD_ENV_KEEP` | unset | Comma-separated exact variable names exempted from `AGENT_BRIDGE_CHILD_ENV=trim` (matched case-insensitively on Windows). Use for API-key sign-ins to Codex or `agy` |
+| `AGENT_BRIDGE_NVIDIA_MODEL` | `nvidia/nemotron-3-ultra-550b-a55b` | Default model ID served by the configured Responses API endpoint |
+| `AGENT_BRIDGE_NVIDIA_EFFORT` | `high` | Default effort: `low`, `medium`, `high` or `xhigh`. `inherit`, `cli`, `default`, `auto` or `latest` leaves it to the backend's separate Codex config |
+| `AGENT_BRIDGE_NVIDIA_KEY_ENV` | `NVIDIA_API_KEY` | Name of the key variable. An invalid name stops the bridge from starting |
+| `AGENT_BRIDGE_NVIDIA_BASE_URL` | `https://integrate.api.nvidia.com/v1` | Base URL of the Responses API endpoint |
+| `AGENT_BRIDGE_NVIDIA_CODEX_HOME` | `~/.codex-nvidia` | Separate `CODEX_HOME` for `nvidia` jobs |
+| `AGENT_BRIDGE_CHILD_ENV` | `trim` | `trim` drops credential-named variables from `codex`, `neon` and `nvidia` jobs. `inherit` skips that name filter. Both modes reserve the configured hosted API key for `nvidia` jobs. An unknown value stops the bridge from starting. See [Child environment](safety.md#child-environment) |
+| `AGENT_BRIDGE_CHILD_ENV_KEEP` | unset | Comma-separated exact names to keep under `trim` (matched case-insensitively on Windows). The `nvidia` key variable stays reserved for its own backend |
 | `AGENT_BRIDGE_DEFAULT_TIMEOUT` | `300` | The job deadline in seconds when a call gives none. Kept within 10 to 3600 |
 | `AGENT_BRIDGE_MAX_CONCURRENT` | `8` | Jobs running at once in one window. At least 1 |
 | `AGENT_BRIDGE_MAX_STORED_JOBS` | `500` | Jobs kept in the database. At least 20 |
@@ -83,11 +88,11 @@ AGENT_BRIDGE_DEFAULT_TIMEOUT = "900"
 | `AGENT_BRIDGE_QUOTA_TTL_SECONDS` | `120` | How long a quota reading is cached. At least 10 |
 | `AGENT_BRIDGE_STATE_DIR` | `~/.agent-bridge` | Where the database, model cache, reply files and worktrees live |
 | `AGENT_BRIDGE_AGY_BIN` | found on `PATH` | The full path to `agy` |
-| `AGENT_BRIDGE_CODEX_BIN` | found on `PATH` | The full path to `codex` |
+| `AGENT_BRIDGE_CODEX_BIN` | found on `PATH` | The full path to `codex`, shared by the `codex` and `nvidia` backends |
 | `AGENT_BRIDGE_CLAUDE_BIN` | found on `PATH` | The full path to `claude` |
 | `AGENT_BRIDGE_DEFAULT_CWD` | where the bridge starts | The folder used when a call gives no `cwd` |
 | `AGENT_BRIDGE_PARENT_JOB`, `AGENT_BRIDGE_PARENT_OWNER` | unset | Set by the bridge for its subagents. Do not set them yourself: a bridge that sees the first one refuses to start jobs |
-| `CODEX_HOME` | `~/.codex` | Where the bridge looks for Codex's `config.toml` |
+| `CODEX_HOME` | `~/.codex` | Where the bridge looks for the `codex` backend's `config.toml`. The `nvidia` backend sets its own home |
 
 ## Development
 
@@ -110,7 +115,7 @@ The test suite uses stand-ins for the CLIs, a throwaway state folder, and spends
 | `dashboard.py` | The usage dashboard: its figures and its text view |
 | `jobs.py` | Requests, queueing, sessions, waiting and cancelling |
 | `backends/base.py`, `backends/registry.py` | What a backend adapter states (names, pools, defaults, capability flags, command line, output reduction, usage mapping, quota reading, health) and the registry core code asks |
-| `backends/agy.py`, `backends/codex.py`, `backends/claude.py` | One adapter per CLI: everything specific to that backend |
+| `backends/agy.py`, `backends/codex.py`, `backends/claude.py`, `backends/nvidia.py` | One adapter per backend. `codex` and `nvidia` share the Codex turn runner |
 | `runners.py` | What every backend shares: the child environment, retries, failure classes, Git worktrees. Also re-exports the moved names |
 | `claude_runner.py` | Re-exports only; the code is in `backends/claude.py` |
 | `nesting.py` | Nesting detection, process identity, and child-environment filtering |

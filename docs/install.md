@@ -37,7 +37,7 @@ Useful options:
 | `--no-skill` | Do not offer the two skills |
 | `--no-instructions` | Do not print the suggested lines for the global instructions file |
 
-After installing, restart each host or reconnect `agent-bridge` in it.
+After installing, restart each host or reconnect `agent-bridge` in it. For a new or changed API key, restart the host process so it picks up the environment.
 
 Run `agent-bridge doctor` (or `uv run agent-bridge doctor`) to verify the setup. It only reads: it checks backend CLIs and minimum versions (`agy` 1.5.7+, `claude` 2.1.259+; Windows `.cmd`/`.bat` launchers are printed to run manually rather than executed), each detected host's registration, command path, tool-call time limit, headless approval rule and `bridge-usage`/`bridge-routing` skills, the state folder and `bridge.db`, and whether `AGENT_BRIDGE_PARENT_JOB` is set. Pass `--json` for JSON output.
 
@@ -110,7 +110,7 @@ The bridge works in the Claude desktop app on the machine where it's installed, 
 
 `agent-bridge install` doesn't set up the desktop app, so register it by hand. This setup is written from the app's documentation and hasn't been tested yet.
 
-1. **Do Setup first.** Clone the repository, run `uv sync`, and install and sign in to at least one backend CLI, as in the [README](../README.md#setup).
+1. **Do Setup first.** Clone the repository, run `uv sync`, and install at least one backend CLI, as in the [README](../README.md#setup). Sign in for subscription jobs or set up a key for [hosted API jobs](../README.md#hosted-model-apis).
 
 2. **Open the config file.** In the app, go to **Settings → Developer → Edit Config**. That opens `claude_desktop_config.json`, which by default lives in `%APPDATA%\Claude\` on Windows and `~/Library/Application Support/Claude/` on macOS.
 
@@ -157,7 +157,18 @@ Point it at the same command over stdio. Give tool calls a timeout of several mi
 
 Open a new chat in the host after registering. A host that was already running keeps its old tool list until it reconnects.
 
-Each registration is separate. Registering the bridge in Codex does not change what Claude Code sees, and the other way round. All of them share one database, so a job started from one host shows up in `jobs` from another.
+Register the bridge in each host you use. By default, the registrations share 1 database, so a job started in one host shows up in `jobs` from another.
+
+## Hosted API environment
+
+The bridge reads the key from its process environment. Set the key and endpoint
+settings before starting the host. For OS commands and forwarding by host, see
+[Set up the key](../README.md#set-up-the-key). If a desktop launcher skips your
+shell profile, start the host from a terminal that has the variables or set them
+in its launch environment.
+
+`doctor` checks the shared `codex` binary. To check the key, call `backends` from
+the host and look for `key_present: true` on `nvidia`.
 
 ## Other hosts
 
@@ -227,7 +238,15 @@ The server's own instructions already cover the basics of the five tools. The li
 
 ## Seeing jobs in the host
 
-Claude Code shows each `run` as a background task row natively through the MCP tasks extension. `agent-bridge status --line` (configured by `agent-bridge install` on Claude Code and Antigravity) and `agent-bridge status --watch` show running jobs across every host without spending tokens.
+Run `agent-bridge status --watch` in a terminal to see jobs across all host windows.
+
+| Host | What it shows |
+|---|---|
+| Claude Code | MCP task rows for `run` in sessions that support them. The host polls and delivers the reply. The installer offers a status line |
+| Codex | Job receipts and replies in chat |
+| Antigravity | Job receipts and replies in chat. The installer offers a status line |
+| Claude desktop app | Job receipts and replies in chat. See the [desktop setup notes](#claude-desktop-app-chats-and-projects) |
+| Other stdio MCP clients | Job receipts and replies in chat. Progress display depends on the client |
 
 For notes on how other hosts draw background work or named wrapper agents, see [docs/hosts-and-backends.md](hosts-and-backends.md).
 
@@ -247,17 +266,13 @@ These steps are written so that you can hand them to an agent on the machine: "p
 
    Every test should pass. They spend no quota.
 
-2. Check the CLIs you use and your registrations: run `uv run agent-bridge doctor`, or check by hand that `agy --version` is 1.5.7 or newer, `claude --version` is 2.1.259 or newer, `codex --version` answers, and each is signed in. Update a CLI that is older.
+2. Run `uv run agent-bridge doctor` to check CLI versions and registrations. Update any CLI below its minimum version. Check sign-in for the subscription backends you use.
 
 3. Check each host's registration still points at this folder: `claude mcp get agent-bridge`, `codex mcp list`, `agy mcp list`. If one is missing or needs updating (such as Codex's `tool_timeout_sec` or the usage skill), run `uv run agent-bridge install` or edit it as in [Registration by hand](#registration-by-hand).
 
 4. Restart every open host window, or reconnect `agent-bridge` in each one (`/mcp` in Claude Code and in `agy`). A running window keeps the old code and its older final-write rules until then. An agent cannot do this step for the chat it is running in: do it yourself, then open a new chat.
 
-5. In the new chat, confirm the new code is live. Ask the host to run this through the bridge on `backend="neon"`, `model="hydrogen-medium"`, read only, in the cloned folder:
-
-   > Run the shell command `git log --oneline -1` and tell me what it prints, in one line.
-
-   A current install answers with the commit line and ends with a sentence saying no file was changed. An old install comes back with no reply.
+5. In the new chat, call `backends` and check that the backends you use are available. Ask the host to run a short read-only job on one of them. For `nvidia`, also check `key_present: true`.
 
 6. Optional: install or refresh the skills via `uv run agent-bridge install` or [Install the skills](#install-the-skills), and add the short [Optional instructions snippet](#optional-instructions-snippet) to your host's instructions file.
 

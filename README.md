@@ -4,7 +4,7 @@ Use more than one AI coding assistant without switching windows.
 
 agent-bridge lets the coding CLI you're working in hand a task to another one on your machine and brings the answer back into the same chat. That task might be a review, a second opinion, some research or a contained edit.
 
-It runs locally and uses the subscriptions you already have. You don't need API keys, a web app or a background service. The bridge starts when your CLI opens and stops when it closes.
+It runs locally and uses the subscriptions you already have. You can also use a [hosted model API](#hosted-model-apis) with a key. You don't need a web app or a background service. The bridge starts when your CLI opens and stops when it closes.
 
 ## How it works
 
@@ -32,7 +32,7 @@ Throughout these docs, the CLI you type into is the **host** and the one doing t
 | CLI | Host | Backend |
 |---|---|---|
 | Claude Code (`claude`) 2.1.259 or newer | Yes | Yes |
-| Codex (`codex`) | Yes | Yes |
+| Codex (`codex`) | Yes | Yes. [API-key jobs](#hosted-model-apis) use this CLI and a key without a subscription or CLI sign-in |
 | Antigravity (`agy`) 1.5.7 or newer | Yes (not yet tested as a host) | Yes, with models from several providers |
 | Claude desktop app, in chats and Projects | Yes, set up by hand (not yet tested) | No |
 | Any other stdio MCP client | Yes (set up from its docs, not yet tested) | No |
@@ -53,11 +53,11 @@ Tried one? [Open an issue](https://github.com/Ashwin-RN/agent-bridge/issues/new)
 
 ## Setup
 
-You do this once on each machine. None of it needs an API key.
+You do this once on each machine. Follow [Hosted model APIs](#hosted-model-apis) to set up key-based jobs.
 
 1. **Install `uv`.** It installs and runs the bridge, and fetches Python 3.12 if the machine doesn't have it. Get it from the [uv install page](https://docs.astral.sh/uv/getting-started/installation/). You also need `git`.
 
-2. **Install the CLIs you want and sign in to each once.** Open each one in a terminal and follow its sign-in prompt. A job sent to a CLI that isn't signed in fails with an authentication error. Then check that each one is on your `PATH`:
+2. **Install the CLIs you want.** For each subscription backend you plan to use, open its CLI in a terminal and follow its sign-in prompt. A subscription job sent to a CLI that isn't signed in fails with an authentication error. Then check that each one is on your `PATH`:
 
    ```
    uv --version
@@ -114,6 +114,93 @@ Follow Setup on the new machine. Here's what's shared and what stays local:
 | Job history, replies and quota readings | Per machine, in `~/.agent-bridge` |
 | Registrations, skills and instruction lines | Per machine. The installer sets them up again |
 | CLI sign-ins | Per machine |
+| Hosted API key and settings | Set them on each machine where you run key-based jobs |
+
+## Hosted model APIs
+
+| Backend | Aliases | CLI | Default endpoint | Default model |
+|---|---|---|---|---|
+| `nvidia` | `nemotron`, `nim` | `codex` | NVIDIA hosted API | Nemotron 3 Ultra |
+
+This backend uses a key to run the CLI against an API compatible with the OpenAI
+Responses API. Pass a model ID the endpoint serves as `model` to override the default.
+
+### Set up the key
+
+1. Get a key from your endpoint operator. For the default endpoint, get one at [build.nvidia.com](https://build.nvidia.com/).
+2. Save the key in a user environment variable. Replace the placeholder with your key.
+
+   | OS | Set `NVIDIA_API_KEY` |
+   |---|---|
+   | Windows | In PowerShell, run `[Environment]::SetEnvironmentVariable("NVIDIA_API_KEY", "<your-api-key>", "User")` |
+   | macOS | Add `export NVIDIA_API_KEY='<your-api-key>'` to your shell profile (for example, `~/.zprofile` with Zsh) |
+   | Linux | Add `export NVIDIA_API_KEY='<your-api-key>'` to the profile your shell loads (for example, `~/.bashrc` for interactive Bash) |
+
+3. If you chose a different variable name, set `AGENT_BRIDGE_NVIDIA_KEY_ENV` to
+   that name using the same method. The default is `NVIDIA_API_KEY`.
+4. Fully restart every host window from an environment that has the new variables.
+   A host started earlier keeps its old environment. The host starts the bridge
+   over stdio and must pass the variables to it. If a desktop launcher skips
+   your shell profile, start the app from a terminal that has the variables or
+   set them in the app's launch environment.
+
+   | Host | Where the variables must be visible |
+   |---|---|
+   | Claude Code | In the environment that starts the host and its stdio server. The server entry is in `~/.claude.json` or the project's `.mcp.json` |
+   | Codex | In the host's environment. Add the key variable name and any custom setting names to `env_vars` in `[mcp_servers.agent-bridge]` in the active `config.toml` so the host forwards them |
+   | Antigravity | In the environment that starts the CLI, app or IDE and its stdio server. The server entry is in `~/.gemini/config/mcp_config.json` or the project's `.agents/mcp_config.json` |
+   | Claude desktop app | In the app's launch environment. Quit the app fully before reopening. See [desktop setup](docs/install.md#claude-desktop-app-chats-and-projects) |
+   | Other stdio MCP client | In the environment passed to the server command. If the client filters variables, use its MCP environment settings to forward them |
+
+5. In each restarted host, call `backends` and look for `key_present: true` on
+   `nvidia`. This checks that the bridge sees a non-empty key. To check that the
+   endpoint accepts it, try `run(backend="nvidia", prompt="Reply with OK.")`.
+
+### Settings
+
+| Environment variable | Default | What it sets |
+|---|---|---|
+| `AGENT_BRIDGE_NVIDIA_MODEL` | `nvidia/nemotron-3-ultra-550b-a55b` | Model used when the job omits `model` |
+| `AGENT_BRIDGE_NVIDIA_EFFORT` | `high` | Default reasoning effort |
+| `AGENT_BRIDGE_NVIDIA_KEY_ENV` | `NVIDIA_API_KEY` | Name of the variable holding the key. An invalid name stops the whole bridge from starting. Use letters, digits and underscores, starting with a letter or underscore |
+| `AGENT_BRIDGE_NVIDIA_BASE_URL` | `https://integrate.api.nvidia.com/v1` | Base URL for the Responses API |
+| `AGENT_BRIDGE_NVIDIA_CODEX_HOME` | `~/.codex-nvidia` | Separate home folder for this backend's CLI config, profiles and sessions. Keep it separate from your usual `CODEX_HOME` |
+
+The bridge server sends the key only to `nvidia` job CLI processes. It leaves
+it out of other jobs and health probes. The CLI excludes it from the model's
+shell commands. You can resume only sessions started by this backend. The
+`nvidia` quota pool has no quota read-out, and `fast` is unavailable.
+
+Prompts and every file a job reads go to the endpoint operator. Keep private
+material and secrets off hosted endpoints. The default free tier has rate
+limits. Use it for reviews, scoping and second opinions. Use another backend
+for long builds.
+
+### Other endpoints
+
+Use the same setup with the key variable below. Set
+`AGENT_BRIDGE_NVIDIA_BASE_URL` to the matching URL. Set `AGENT_BRIDGE_NVIDIA_MODEL`
+to a model the endpoint serves, or pass the ID as `model` on each job. Restart
+the hosts and check `backends` again. Use `backend="nvidia"` in `run`.
+
+| Endpoint | `AGENT_BRIDGE_NVIDIA_BASE_URL` | Key variable | Model example | Tested |
+|---|---|---|---|---|
+| NVIDIA hosted (default) | `https://integrate.api.nvidia.com/v1` | Your choice, such as `NVIDIA_API_KEY` | `nvidia/nemotron-3-ultra-550b-a55b` | Yes, read-only on Windows 11 with Codex 0.172.0 |
+| [Hugging Face Inference Providers](https://huggingface.co/docs/inference-providers/integrations/codex) | `https://router.huggingface.co/v1` | `HF_TOKEN`, an access token with Inference Providers permission | `<org>/<repo>`, optionally with a suffix such as `:cheapest`, for example `deepseek-ai/DeepSeek-V4.1-Flash:cheapest` | Not yet run |
+| [Local `transformers serve`](https://huggingface.co/docs/transformers/main/serve-cli/serving.md) | `http://localhost:8000/v1` | Any variable with a non-empty value, such as `LOCAL_MODEL_KEY` set to `local`. The bridge requires one | The model the local server loads | Not yet run |
+
+- Each bridge process uses 1 set of settings and 1 endpoint at a time. Jobs
+  and quota still say `nvidia`, the dashboard still says "NVIDIA free tier",
+  and the backend's error guidance still says NVIDIA.
+- The endpoint and model must support streamed Responses API requests with
+  function tools. Codex has dropped Chat Completions support for custom
+  providers. The bridge turns off Codex's web search tool for this backend.
+- The Hugging Face router bills Responses API calls against Inference Providers
+  credits. Buy credits or use credits included in a paid plan. Free accounts have
+  no free monthly credits for this API. [Responses API guide](https://huggingface.co/docs/inference-providers/guides/responses-api)
+- To run a model locally, run `pip install "transformers[serving]"`, then start
+  `transformers serve`. Your machine needs enough memory to hold the model.
+  [Serve CLI guide](https://huggingface.co/docs/transformers/main/serve-cli/serving.md)
 
 ## Check that it works
 
@@ -121,7 +208,7 @@ Open a fresh CLI window and ask:
 
 > Ask agent-bridge which backends are ready to use.
 
-A backend that's ready shows as both healthy and available, with its version. One that's installed but too old, or whose model list can't be read, shows as healthy but not available, with an error saying why. Where a backend offers a changing set of models, the reply lists today's.
+A backend that's ready shows as both healthy and available, with its version. One that's installed but too old, or whose model list can't be read, shows as healthy but not available, with an error saying why. Where a backend offers a changing set of models, the reply lists today's. For key-based jobs, also check [key presence](#set-up-the-key).
 
 ## Using it
 
@@ -150,9 +237,9 @@ Talk to your CLI in plain words and it picks the right call. Mentioning agent-br
 
 - The bridge doesn't sandbox anything itself. Each CLI follows its own permission rules.
 - Read-only mode is enforced by the CLI where it has a mode for it. Where it doesn't, read-only is only an instruction in the prompt, so check `git status` after a run that matters.
-- By default, environment variables whose names look like credentials are stripped before a job starts. The filter checks names, not values, and some backends handle this their own way: see [docs/safety.md](docs/safety.md).
+- By default, environment variables whose names look like credentials are stripped before a job starts. The filter checks names, not values, and some backends handle this their own way. The bridge server passes the hosted API key only to its own backend's job CLI, even with `AGENT_BRIDGE_CHILD_ENV=inherit` or a keep-list entry. See [docs/safety.md](docs/safety.md).
 - The bridge itself never commits, pushes or merges. An agent in edit mode can commit, and not every backend blocks a push, so check its work before you bring it over.
-- A task and the files it reads go to that CLI's provider, under your account there.
+- A task and the files it reads go to the job's model provider. For key-based jobs, that's the operator of the configured endpoint.
 - Replies are stored as plain text in `~/.agent-bridge`.
 
 Modes, worktrees, environment filtering and nesting limits are covered in [docs/safety.md](docs/safety.md).
@@ -162,10 +249,10 @@ Modes, worktrees, environment filtering and nesting limits are covered in [docs/
 | Page | What's in it |
 |---|---|
 | [Install](docs/install.md) | The installer, registering by hand, other MCP clients, skills, updating and uninstalling |
-| [Backends and models](docs/backends-and-models.md) | Backend names, model shortcuts, defaults and plan rules |
+| [Backends and models](docs/backends-and-models.md) | Backend names, model shortcuts, defaults, plan rules and API-key jobs |
 | [Tools](docs/tools.md) | The five MCP tools: arguments, replies, paging, failures and retries |
 | [Safety](docs/safety.md) | What a job can touch, environment filtering, worktree edits and nesting |
-| [Quota and usage](docs/quota-and-usage.md) | Quota pools, reading quota and usage history |
+| [Quota and usage](docs/quota-and-usage.md) | The 5 quota pools, reading quota and usage history |
 | [Troubleshooting](docs/troubleshooting.md) | Common problems, timeouts and resuming a session |
 | [Known limits](docs/known-limits.md) | What's untested or not yet handled |
 | [Internals](docs/internals.md) | How it works inside, state on disk, environment variables and development |
@@ -175,6 +262,11 @@ Modes, worktrees, environment filtering and nesting limits are covered in [docs/
 ## Contributing
 
 Reports from hosts marked untested are the most useful thing right now (see [other hosts](#other-hosts-not-yet-tested)). Pull requests for new backends are welcome: [adding a backend](docs/hosts-and-backends.md#what-a-new-backend-costs-in-this-codebase) shows what one takes.
+
+A Hugging Face backend with its own name, quota pool and dashboard label would
+let its models run alongside the existing API-key backend. The
+[adapter](src/agent_bridge/backends/nvidia.py) and [tests](tests/test_nvidia_backend.py)
+show the pattern. [Internals](docs/internals.md) explains how the adapters fit together.
 
 ## License
 

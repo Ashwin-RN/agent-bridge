@@ -1,15 +1,16 @@
 # Quota and usage
 
-## The four pools
+## The 5 pools
 
 | Pool | What counts against it | Where the numbers come from |
 |---|---|---|
-| `codex` | Every Codex job | Your Codex subscription, read through `codex app-server` |
+| `codex` | Every job on the `codex` backend | Your Codex subscription, read through `codex app-server` |
 | `agy_gemini` | Gemini models on `agy` | Antigravity's `/usage`, read through `agy` |
 | `agy_claude_gpt` | Claude and GPT-OSS models on `agy` | The same reading |
-| `claude` | Every job on the `claude` backend | Your Claude plan. Not read live: see below |
+| `claude` | Every job on the `claude` backend | Your Claude plan, as reported by earlier jobs |
+| `nvidia` | Every job on the `nvidia` backend, including alternate endpoints | No quota read-out. The dashboard label is "NVIDIA free tier" |
 
-Each pool has a 5 hour window and a weekly window. The Claude and GPT pool on `agy` is separate from your Claude plan and from Codex.
+The subscription pools can report 5 hour and weekly windows. The Claude and GPT pool on `agy` is separate from your Claude plan and from Codex.
 
 ## Reading the quota
 
@@ -20,8 +21,8 @@ Top-level fields of `quota`:
 | Field | Meaning |
 |---|---|
 | `read_at` | Oldest ISO timestamp among the readings used, or `null` if none succeeded |
-| `pools` | Always all four pools in fixed order: `codex`, `agy_gemini`, `agy_claude_gpt`, `claude` |
-| `order` | Usable routable pools, best first. Excludes `claude` and any pool with priority `avoid`, `stale` or `unknown` |
+| `pools` | All 5 pools in display order: `codex`, `agy_gemini`, `agy_claude_gpt`, `claude`, `nvidia` |
+| `order` | Usable routable pools, best first. Excludes `claude`, `nvidia` and pools with priority `avoid`, `stale` or `unknown` |
 | `unread` | List of `{"pool", "reason"}` for pools with no usable reading (and any unrecognised Antigravity group) |
 | `summary` | One-sentence routing summary; names any pool whose read failed |
 
@@ -64,6 +65,8 @@ The `claude` pool is different. Claude Code has no command that prints the plan 
 - The reading does not see your own Claude use since that job.
 - `claude` is never listed in `order` and never marked `use_before_reset`: that allowance is shared with your own Claude Code and claude.ai sessions, so a job uses it only when it names `backend="claude"`.
 
+The `nvidia` pool always has `null` windows and `priority: "unknown"`. It appears in `unread` with the reason `rate-limited free tier (no quota read-out)`. That reason does not count as a failed reading in `summary`. Job counts and reported tokens still appear in usage totals.
+
 A quota reading is a snapshot. A few large jobs can use up a 5 hour window that looked nearly full a moment ago.
 
 ## Usage
@@ -74,7 +77,7 @@ Without `quota=True`, `usage()` reports only what the bridge itself ran: `scope`
 - A job that was retried counts as one run with two attempts.
 - Work you do in `codex`, `agy` or `claude` outside the bridge is not in these counts. For `codex` and `agy` it does show in the quota reading.
 - For `claude`, `input_tokens` includes cache reads and cache writes, and `cached_tokens` is the cache-read part. `provider_metrics.session_cost_usd_estimate` is Claude Code's own list-price estimate (on a resume it includes earlier turns). For new sessions with native subagents, the bridge sums Claude Code's per-model token counts when available and sets `provider_metrics.usage_scope` to `whole_job`. Resumed sessions use the main agent's per-turn counts. Provider metrics retain the main agent's token figures and report `native_subagents` when Claude Code supplies it, including zero.
-- Codex's built-in review (`run` with `review` and no `focus` or `prompt`) reports no token counts, so it shows as 0 tokens.
+- The built-in CLI review (`run` with `review` and no `focus` or `prompt` on `codex` or `nvidia`) can finish without a token count. Check `runs_without_full_count`.
 
 ## Skills
 

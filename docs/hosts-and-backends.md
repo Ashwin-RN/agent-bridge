@@ -87,7 +87,7 @@ A backend needs seven things. Claude, added in this change, is the worked exampl
 | Model and effort | `--model`, `--effort` |
 | A read-only mode and an edit mode that never wait for a person | `--permission-mode dontAsk` or `auto`, with `--permission-prompts none` |
 | Token usage | In the `result` event |
-| Terms that allow a script to drive it on a subscription login | Read the README section; "allowed" is a reading of Anthropic's wording, not a stated permission |
+| Terms for scripted use on a subscription login | See the sign-in notes in [Claude as a backend](backends-and-models.md#claude-as-a-backend) |
 
 ### Summary
 
@@ -137,7 +137,7 @@ None of the five has a documented command that prints the remaining quota. Each 
 
 - Headless: `opencode run --format json "List the TODO comments"`. [read: [CLI commands](https://opencode.ai/docs/cli/commands/)] Model: `opencode run --model anthropic/claude-sonnet-5-5`, with effort as a suffix or variant. [read: [models](https://opencode.ai/docs/models/)]
 - Reported: JSONL events carry `sessionID`, text parts and token counts; `--session <id>` continues; `--agent plan` is read-only; a run can wait forever on an "ask" permission unless permissions are set to allow in `opencode.json`. [reported]
-- OpenCode is a harness, not a subscription. What a job draws on is whichever provider it is pointed at, and that provider's terms apply. Using it to reach Claude on a Claude plan would run into the same Anthropic rule quoted in the README, from the wrong side: it is a third-party client using the subscription login.
+- OpenCode is a harness, not a subscription. What a job draws on is whichever provider it is pointed at, and that provider's terms apply. Using it to reach Claude on a Claude plan would run into the Anthropic rule quoted in [Claude as a backend](backends-and-models.md#claude-as-a-backend), from the wrong side: it is a third-party client using the subscription login.
 
 ### What a new backend costs in this codebase
 
@@ -154,9 +154,9 @@ A backend is one adapter: a subclass of `BackendAdapter` (`src/agent_bridge/back
 | How its token fields map onto the bridge's five | `normalize_usage` |
 | A quota reading, if it has one | `read_quota`; without it the pool shows "no quota read-out" |
 
-`tests/test_fake_backend.py` is the worked example: a fourth backend defined in the test alone, whose job runs through `run` and `jobs`, is listed by `backends`, and is counted in `usage`, the quota view and the dashboard.
+`tests/test_fake_backend.py` defines a test adapter. It runs through `run` and `jobs`, appears in `backends`, and is counted in `usage`, the quota view and the dashboard. The built-in [API-key backend](backends-and-models.md#api-key-backend) is an example of a backend that shares another adapter's CLI and turn runner.
 
-Still outside the adapter: the tool descriptions and server instructions name the three CLIs in prose; `config.py` holds each built-in's settings (`*_MODEL`, `*_EFFORT`, `*_BIN`); `JobManager` keeps the `neon_runner`, `codex_runner` and `claude_runner` keywords for the tests that pass stand-ins; the quota advice in `quota.py` takes the Codex and Claude default-model labels by name; and the SQL in `storage.py` that guesses a pool for an old row with none knows `neon`. No table change is needed: backend and pool are plain text columns.
+The server's tool descriptions name the built-in backends. Their environment settings live in `config.py`. Tests can pass runner stand-ins to `JobManager`. The database stores backend and pool names as text, so adding a name needs no schema change.
 
 Before the code, two things per tool, in this order: read its terms for scripted use on the sign-in you mean to use, then run it by hand once in each mode and keep the output. For Claude that hand run found three things no document had: the output carries the plan limits, `auto` mode works headless on a plan, and `auto` allowed a `git push` the prompt asked for.
 
