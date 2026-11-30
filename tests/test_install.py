@@ -395,7 +395,6 @@ def test_codex_toml_gains_the_table_and_keeps_every_other_line(run: Run, home: P
         "args": ["-m", "agent_bridge"],
         "tool_timeout_sec": 600,
         "default_tools_approval_mode": "approve",
-        "env_vars": list(install_cmd.CODEX_NVIDIA_ENV_VARS),
     }
     old = tomllib.loads(CODEX_TOML)
     del data["mcp_servers"]["agent-bridge"]
@@ -1033,80 +1032,3 @@ def test_install_suggests_the_host_instructions_and_writes_them_nowhere(run: Run
 def test_install_with_no_instructions_leaves_the_suggestion_out(run: Run) -> None:
     assert run.install("--host", "claude-code", "--yes", "--no-status-line", "--no-instructions") == 0
     assert "Suggested: add these lines" not in run.text
-
-
-def test_codex_install_merges_existing_env_vars_and_includes_custom_nvidia_key_env(
-    run: Run, home: Path, python: Path
-) -> None:
-    existing = CODEX_TOML + (
-        "\n[mcp_servers.agent-bridge]\n"
-        f"command = '{python}'\n"
-        'args = ["-m", "agent_bridge"]\n'
-        'env_vars = ["MY_CUSTOM_VAR", "NVIDIA_API_KEY"]\n'
-    )
-    config = _write(home / ".codex" / "config.toml", existing)
-    custom_env = {"AGENT_BRIDGE_NVIDIA_KEY_ENV": "Nvidia_kimi_key"}
-    assert run.install("--host", "codex", "--yes", "--no-skill", env=custom_env) == 0
-    table = tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]["agent-bridge"]
-    assert table["env_vars"] == [
-        "MY_CUSTOM_VAR",
-        "NVIDIA_API_KEY",
-        "AGENT_BRIDGE_NVIDIA_KEY_ENV",
-        "AGENT_BRIDGE_NVIDIA_MODEL",
-        "AGENT_BRIDGE_NVIDIA_EFFORT",
-        "AGENT_BRIDGE_NVIDIA_BASE_URL",
-        "AGENT_BRIDGE_NVIDIA_CODEX_HOME",
-        "Nvidia_kimi_key",
-    ]
-    # Second run with the same environment is idempotent.
-    before = config.read_bytes()
-    assert run.install("--host", "codex", "--yes", "--no-skill", env=custom_env) == 0
-    assert config.read_bytes() == before
-    assert "already set: registration" in run.text
-
-    # An invalid AGENT_BRIDGE_NVIDIA_KEY_ENV (e.g. a pasted secret with hyphens) is never written to env_vars.
-    bad_home = home / "bad"
-    bad_home.mkdir()
-    bad_run = Run(bad_home, python)
-    _write(bad_home / ".codex" / "config.toml", CODEX_TOML)
-    assert bad_run.install(
-        "--host", "codex", "--yes", "--no-skill",
-        env={"AGENT_BRIDGE_NVIDIA_KEY_ENV": "nvapi-secret-do-not-write"},
-    ) == 0
-    bad_table = tomllib.loads((bad_home / ".codex" / "config.toml").read_text(encoding="utf-8"))["mcp_servers"]["agent-bridge"]
-    assert "nvapi-secret-do-not-write" not in bad_table["env_vars"]
-
-
-def test_doctor_checks_nvidia_backend_and_codex_env_vars(home: Path, python: Path) -> None:
-    _good_home(home, python)
-    # 1. No key set: optional warn (does not fail doctor), no extra Codex nvidia env_vars check.
-    code, checks = _doctor(home, env={})
-    assert code == 0
-    assert checks["backend nvidia"]["status"] == "warn"
-    assert "NVIDIA_API_KEY not set" in checks["backend nvidia"]["detail"]
-    assert "Codex: nvidia env_vars" not in checks
-
-    # 2. Key set, but Codex config.toml lacks env_vars: backend nvidia is ok, Codex warns with install fix.
-    code, checks = _doctor(home, env={"AGENT_BRIDGE_NVIDIA_KEY_ENV": "Nvidia_kimi_key", "Nvidia_kimi_key": "nvapi-test"})
-    assert code == 0
-    assert checks["backend nvidia"]["status"] == "ok"
-    assert "Nvidia_kimi_key" in checks["backend nvidia"]["detail"]
-    assert checks["Codex: nvidia env_vars"]["status"] == "warn"
-    assert "Nvidia_kimi_key" in checks["Codex: nvidia env_vars"]["detail"]
-    assert checks["Codex: nvidia env_vars"]["fix"] == "agent-bridge install --host codex"
-
-    # 3. After install updates Codex env_vars, doctor reports ok for Codex: nvidia env_vars too.
-    assert Run(home, python).install(
-        "--host", "codex", "--yes", "--no-skill",
-        env={"AGENT_BRIDGE_NVIDIA_KEY_ENV": "Nvidia_kimi_key", "Nvidia_kimi_key": "nvapi-test"},
-    ) == 0
-    code, checks = _doctor(home, env={"AGENT_BRIDGE_NVIDIA_KEY_ENV": "Nvidia_kimi_key", "Nvidia_kimi_key": "nvapi-test"})
-    assert code == 0
-    assert checks["Codex: nvidia env_vars"]["status"] == "ok"
-
-    # 4. Invalid AGENT_BRIDGE_NVIDIA_KEY_ENV fails doctor without echoing the invalid value.
-    code, checks = _doctor(home, env={"AGENT_BRIDGE_NVIDIA_KEY_ENV": "nvapi-leaked-sentinel"})
-    assert code == 1
-    assert checks["backend nvidia"]["status"] == "fail"
-    assert "nvapi-leaked-sentinel" not in checks["backend nvidia"]["detail"]
-    assert "nvapi-leaked-sentinel" not in checks["backend nvidia"]["fix"]

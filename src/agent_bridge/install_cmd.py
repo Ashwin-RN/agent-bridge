@@ -39,11 +39,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agent_bridge import hosts as hosts_mod
-from agent_bridge.backends.nvidia import (
-    DEFAULT_NVIDIA_KEY_ENV,
-    env_name_matches,
-    validate_nvidia_key_env,
-)
 from agent_bridge.hosts import HOSTS, SERVER_NAME, WANTED_TIMEOUT_SECONDS, Host, Roots, Source
 from agent_bridge.nesting import CREDENTIAL_NAME_RE
 
@@ -58,59 +53,6 @@ BACKEND_FLOORS: dict[str, tuple[int, ...] | None] = {
     "agy": (1, 5, 7),
     "claude": (2, 1, 259),
 }
-
-# Variable names Codex forwards to agent-bridge so hosted-API jobs work out of the box when Codex is the host.
-CODEX_NVIDIA_ENV_VARS: tuple[str, ...] = (
-    DEFAULT_NVIDIA_KEY_ENV,
-    "AGENT_BRIDGE_NVIDIA_KEY_ENV",
-    "AGENT_BRIDGE_NVIDIA_MODEL",
-    "AGENT_BRIDGE_NVIDIA_EFFORT",
-    "AGENT_BRIDGE_NVIDIA_BASE_URL",
-    "AGENT_BRIDGE_NVIDIA_CODEX_HOME",
-)
-
-
-def _configured_nvidia_key_env(env: Mapping[str, str] | None) -> tuple[str | None, str | None]:
-    """Return `(key_env_name, validation_error)` from `env` without ever echoing an invalid value."""
-    if not env:
-        return DEFAULT_NVIDIA_KEY_ENV, None
-    raw: str | None = None
-    for k, v in env.items():
-        if env_name_matches(k, "AGENT_BRIDGE_NVIDIA_KEY_ENV"):
-            raw = v
-            break
-    if raw is None or raw == "":
-        return DEFAULT_NVIDIA_KEY_ENV, None
-    try:
-        return validate_nvidia_key_env(raw), None
-    except ValueError:
-        return None, "invalid AGENT_BRIDGE_NVIDIA_KEY_ENV (must be a variable name, not a key value)"
-
-
-def _has_env_value(env: Mapping[str, str] | None, name: str) -> bool:
-    if not env:
-        return False
-    for k, v in env.items():
-        if env_name_matches(k, name):
-            return bool(v.strip())
-    return False
-
-
-def codex_env_vars(
-    env: Mapping[str, str] | None = None,
-    *,
-    existing: Sequence[str] = (),
-) -> list[str]:
-    """Variable names Codex should forward to `agent-bridge`, preserving any user entries."""
-    merged: list[str] = [item for item in existing if isinstance(item, str) and item]
-    wanted: list[str] = list(CODEX_NVIDIA_ENV_VARS)
-    key_env, err = _configured_nvidia_key_env(env)
-    if err is None and key_env and not any(env_name_matches(w, key_env) for w in wanted):
-        wanted.append(key_env)
-    for name in wanted:
-        if not any(env_name_matches(seen, name) for seen in merged):
-            merged.append(name)
-    return merged
 
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 PathLookup = Callable[[str], str | None]
@@ -584,14 +526,7 @@ def usable(source: Source) -> bool:
     return source.kind in ("run", "docs")
 
 
-def entry_values(
-    host: Host,
-    command: str,
-    args: Sequence[str],
-    approve: bool,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
+def entry_values(host: Host, command: str, args: Sequence[str], approve: bool) -> dict[str, Any]:
     """Keys of the server entry (dotted for nested keys) and the values the bridge wants."""
     values: dict[str, Any] = {}
     for key, template in host.entry.items():
@@ -608,8 +543,6 @@ def entry_values(
         and (approval.by_default or approve)
     ):
         values[approval.key] = approval.value
-    if host.name == "codex":
-        values["env_vars"] = codex_env_vars(env)
     return values
 
 
@@ -923,29 +856,14 @@ def config_path(host: Host, roots: Roots, scope: str) -> tuple[Path | None, str 
     return roots.path(template), None
 
 
-def plan_registration(
-    host: Host,
-    roots: Roots,
-    opts: Options,
-    planner: Planner,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> Path | None:
+def plan_registration(host: Host, roots: Roots, opts: Options, planner: Planner) -> Path | None:
     path, why_not = config_path(host, roots, opts.scope)
-    values = entry_values(host, opts.command, opts.args, opts.approve, env=env)
+    values = entry_values(host, opts.command, opts.args, opts.approve)
     if why_not is not None:
         where = str(path) if path else f"{host.label}'s MCP settings"
         planner.snippets.append(Snippet(where, entry_snippet(host, values), why_not))
         return None
     assert path is not None
-    if host.name == "codex":
-        try:
-            existing = registered_entry(host, path) if _exists(path) else None
-        except (Unsafe, OSError):
-            existing = None
-        if isinstance(existing, dict) and isinstance(existing.get("env_vars"), list):
-            if all(isinstance(item, str) for item in existing["env_vars"]):
-                values["env_vars"] = codex_env_vars(env, existing=existing["env_vars"])
     timeout_key = host.timeout.key if host.timeout.file is None else None
     if is_toml(host):
         planner.add_toml(path, "registration", entry_path(host), values, timeout_key)
@@ -1118,15 +1036,12 @@ class Session:
         out: Out,
         ask: Ask,
         path_lookup: PathLookup,
-        *,
-        env: Mapping[str, str] | None = None,
     ) -> None:
         self.opts = opts
         self.roots = roots
         self.out = out
         self.ask = ask
         self.path_lookup = path_lookup
-        self.env = env
         self.skill_paths: set[Path] = set()
 
     def confirm(self, prompt: str) -> bool:
@@ -1196,7 +1111,7 @@ class Session:
             self.out(f"note: no verified key raises {host.label}'s tool-call limit; set it to {WANTED_TIMEOUT_SECONDS} s in its settings if it has one")
 
         planner = Planner(self.roots, opts)
-        registration = plan_registration(host, self.roots, opts, planner, env=self.env)
+        registration = plan_registration(host, self.roots, opts, planner)
         plan_side_files(host, self.roots, opts, planner)
         plan_status_line(host, self.roots, opts, planner, registration)
         plan_skill(host, self.roots, opts, planner, self.skill_paths)
@@ -1357,7 +1272,7 @@ def run_install(
         print_only=args.print_only,
         yes=args.yes,
     )
-    session = Session(opts, roots, out, ask, path_lookup, env=env)
+    session = Session(opts, roots, out, ask, path_lookup)
     out(f"command: {' '.join([command, *cmd_args])}")
     executable = command
     if not re.search(r"[/\\]", command):
@@ -1433,7 +1348,6 @@ def _version_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
 def check_backends(env: Mapping[str, str], path_lookup: PathLookup, runner: Runner) -> list[Check]:
     checks: list[Check] = []
     found_any = False
-    codex_found = False
     for name, floor in BACKEND_FLOORS.items():
         override = (env.get(f"AGENT_BRIDGE_{name.upper()}_BIN") or "").strip()
         binary = override or path_lookup(name)
@@ -1442,8 +1356,6 @@ def check_backends(env: Mapping[str, str], path_lookup: PathLookup, runner: Runn
             checks.append(Check(label, "warn", "not found on PATH", f"install {name}, or set AGENT_BRIDGE_{name.upper()}_BIN"))
             continue
         found_any = True
-        if name == "codex":
-            codex_found = True
         if hosts_mod.is_batch_launcher(binary):
             checks.append(Check(label, "warn", f"{binary} is a Windows batch launcher", "run manually: " + _manual_command([binary, "--version"])))
             continue
@@ -1465,44 +1377,6 @@ def check_backends(env: Mapping[str, str], path_lookup: PathLookup, runner: Runn
             checks.append(Check(label, "ok", f"{shown}{extra}"))
     if not found_any:
         checks.append(Check("backends", "fail", "none of codex, agy, claude was found", "install at least one backend CLI"))
-    key_env, key_env_err = _configured_nvidia_key_env(env)
-    if key_env_err is not None:
-        checks.append(
-            Check(
-                "backend nvidia",
-                "fail",
-                key_env_err,
-                "set AGENT_BRIDGE_NVIDIA_KEY_ENV to a variable name like NVIDIA_API_KEY",
-            )
-        )
-    elif not codex_found:
-        checks.append(
-            Check(
-                "backend nvidia",
-                "warn",
-                "needs codex CLI on PATH",
-                "install codex, or set AGENT_BRIDGE_CODEX_BIN",
-            )
-        )
-    elif key_env and _has_env_value(env, key_env):
-        checks.append(Check("backend nvidia", "ok", f"ready (via codex; {key_env} set)"))
-    else:
-        var_name = key_env or DEFAULT_NVIDIA_KEY_ENV
-        if sys.platform == "win32":
-            set_hint = (
-                f'in PowerShell: [Environment]::SetEnvironmentVariable("{var_name}", "<your-key>", "User"), '
-                "then restart all hosts"
-            )
-        else:
-            set_hint = f'export {var_name}="<your-key>" in your shell profile, then restart all hosts'
-        checks.append(
-            Check(
-                "backend nvidia",
-                "warn",
-                f"{var_name} not set (optional; needed only for nvidia jobs)",
-                set_hint,
-            )
-        )
     return checks
 
 
@@ -1561,14 +1435,7 @@ def _entry_command(host: Host, entry: Any) -> str | None:
     return command if isinstance(command, str) else None
 
 
-def check_host(
-    host: Host,
-    roots: Roots,
-    path_lookup: PathLookup,
-    skills: Mapping[str, bytes],
-    *,
-    env: Mapping[str, str] | None = None,
-) -> list[Check]:
+def check_host(host: Host, roots: Roots, path_lookup: PathLookup, skills: Mapping[str, bytes]) -> list[Check]:
     fix = f"agent-bridge install --host {host.name}"
     checks: list[Check] = []
     label = host.label
@@ -1622,41 +1489,6 @@ def check_host(
             checks.append(Check(f"{label}: approval", "ok", f"{approval.key} has {approval.value}"))
         else:
             checks.append(Check(f"{label}: approval", "warn", f"{approval.key} lacks {approval.value!r}: headless runs fail on bridge tools", fix))
-    if entry is not None and host.name == "codex":
-        key_env, key_env_err = _configured_nvidia_key_env(env)
-        if key_env_err is None and key_env:
-            custom_env_set = _has_env_value(env, "AGENT_BRIDGE_NVIDIA_KEY_ENV")
-            key_set = _has_env_value(env, key_env)
-            if key_set or custom_env_set:
-                required = [key_env]
-                if custom_env_set and not env_name_matches(key_env, "AGENT_BRIDGE_NVIDIA_KEY_ENV"):
-                    required.append("AGENT_BRIDGE_NVIDIA_KEY_ENV")
-                raw_env_vars = entry.get("env_vars") if isinstance(entry, dict) else None
-                configured = (
-                    [item for item in raw_env_vars if isinstance(item, str)]
-                    if isinstance(raw_env_vars, list)
-                    else []
-                )
-                missing = [
-                    name for name in required if not any(env_name_matches(seen, name) for seen in configured)
-                ]
-                if missing:
-                    checks.append(
-                        Check(
-                            f"{label}: nvidia env_vars",
-                            "warn",
-                            f"env_vars lacks {', '.join(missing)}: Codex will not forward it to agent-bridge",
-                            fix,
-                        )
-                    )
-                else:
-                    checks.append(
-                        Check(
-                            f"{label}: nvidia env_vars",
-                            "ok",
-                            f"env_vars forwards {', '.join(required)}",
-                        )
-                    )
     if host.skills_user and usable(host.skills_source):
         for name, skill in skills.items():
             skill_path = roots.path(host.skills_user) / name / "SKILL.md"
@@ -1723,7 +1555,7 @@ def run_doctor(
     if not detected:
         checks.append(Check("hosts", "warn", "no host found on this machine", "agent-bridge install --host NAME"))
     for host in detected:
-        checks += check_host(host, roots, path_lookup, skills, env=env)
+        checks += check_host(host, roots, path_lookup, skills)
     checks += check_state(args.state_dir.expanduser() if args.state_dir is not None else state_dir)
     if (env.get(ENV_PARENT_JOB) or "").strip():
         checks.append(Check("nesting", "fail", f"{ENV_PARENT_JOB} is set: a bridge started here refuses to start jobs", f"unset {ENV_PARENT_JOB} (it is meant only for a bridge's own subagents)"))
