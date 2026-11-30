@@ -106,7 +106,22 @@ Then restart all your CLI windows together, because a window left open keeps run
 
 ### Another machine
 
-Follow Setup on the new machine. Here's what's shared and what stays local:
+To bring up a second laptop with the same setup (including hosted API jobs):
+
+1. Install `uv`, `git`, and the CLIs you want, then sign in to any subscription CLIs you use.
+2. Save your hosted API key in a user environment variable (see [Set up the key](#set-up-the-key) below). If you use a custom variable name, set `AGENT_BRIDGE_NVIDIA_KEY_ENV` before running `install`.
+3. Clone, sync and install:
+
+   ```
+   git clone https://github.com/Ashwin-RN/agent-bridge.git
+   cd agent-bridge
+   uv sync
+   uv run agent-bridge install
+   ```
+
+4. Fully restart all open host windows (and VS Code if you launch CLIs inside it), then run `uv run agent-bridge doctor`.
+
+Here's what's shared and what stays local:
 
 | | Shared or per machine |
 |---|---|
@@ -147,14 +162,15 @@ Responses API. Pass a model ID the endpoint serves as `model` to override the de
    | Host | Where the variables must be visible |
    |---|---|
    | Claude Code | In the environment that starts the host and its stdio server. The server entry is in `~/.claude.json` or the project's `.mcp.json` |
-   | Codex | In the host's environment. Add the key variable name and any custom setting names to `env_vars` in `[mcp_servers.agent-bridge]` in the active `config.toml` so the host forwards them |
+   | Codex | In the host's environment. `agent-bridge install` adds `env_vars` to `[mcp_servers.agent-bridge]` in `config.toml` automatically (including any custom `AGENT_BRIDGE_NVIDIA_KEY_ENV` set at install time; rerun `uv run agent-bridge install --host codex` if you set a custom name later) |
    | Antigravity | In the environment that starts the CLI, app or IDE and its stdio server. The server entry is in `~/.gemini/config/mcp_config.json` or the project's `.agents/mcp_config.json` |
    | Claude desktop app | In the app's launch environment. Quit the app fully before reopening. See [desktop setup](docs/install.md#claude-desktop-app-chats-and-projects) |
    | Other stdio MCP client | In the environment passed to the server command. If the client filters variables, use its MCP environment settings to forward them |
 
-5. In each restarted host, call `backends` and look for `key_present: true` on
-   `nvidia`. This checks that the bridge sees a non-empty key. To check that the
-   endpoint accepts it, try `run(backend="nvidia", prompt="Reply with OK.")`.
+5. Run `uv run agent-bridge doctor` in a fresh terminal to confirm the key is visible
+   and forwarded. Then in each restarted host, call `backends` and look for
+   `key_present: true` on `nvidia`. To check that the endpoint accepts it, try
+   `run(backend="nvidia", prompt="Reply with OK.")`.
 
 ### Settings
 
@@ -168,8 +184,11 @@ Responses API. Pass a model ID the endpoint serves as `model` to override the de
 
 The bridge server sends the key only to `nvidia` job CLI processes. It leaves
 it out of other jobs and health probes. The CLI excludes it from the model's
-shell commands. You can resume only sessions started by this backend. The
-`nvidia` quota pool has no quota read-out, and `fast` is unavailable.
+shell commands. On Windows, `nvidia` jobs prefer the built-in MXC sandbox and
+fall back to `unelevated` on older Windows builds, so they never clash with
+normal Codex sandbox accounts or trigger admin prompts. You can resume only
+sessions started by this backend. The `nvidia` quota pool has no quota read-out,
+and `fast` is unavailable.
 
 Prompts and every file a job reads go to the endpoint operator. Keep private
 material and secrets off hosted endpoints. The default free tier has rate

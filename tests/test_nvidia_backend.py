@@ -295,13 +295,21 @@ def test_nvidia_adapter_shape_aliases_and_flags_on_all_three_launch_forms(tmp_pa
         "-c", 'web_search="disabled"',
     ]
     if sys.platform == "win32":
-        expected_flags.extend(["-c", 'windows.sandbox="elevated"'])
+        expected_flags.extend([
+            "-c", "features.prefer_mxc=true",
+            "-c", 'windows.sandbox="unelevated"',
+        ])
     expected_flags.extend(["-c", 'shell_environment_policy.exclude=["Custom_NV_Key"]'])
     assert nvidia_config_flags(base_url=custom_url, key_env="Custom_NV_Key") == expected_flags
 
-    # Verify Windows-only sandbox flag toggles by platform.
-    assert 'windows.sandbox="elevated"' in nvidia_config_flags(is_windows=True)
-    assert 'windows.sandbox="elevated"' not in nvidia_config_flags(is_windows=False)
+    # Verify Windows-only sandbox flags toggle by platform and never force elevated mode.
+    win_flags = nvidia_config_flags(is_windows=True)
+    non_win_flags = nvidia_config_flags(is_windows=False)
+    assert "features.prefer_mxc=true" in win_flags
+    assert 'windows.sandbox="unelevated"' in win_flags
+    assert 'windows.sandbox="elevated"' not in win_flags
+    assert "features.prefer_mxc=true" not in non_win_flags
+    assert 'windows.sandbox="unelevated"' not in non_win_flags
 
     # All three launch forms: new run, resume, built-in review.
     requests = [

@@ -173,7 +173,17 @@ def nvidia_config_flags(
         'web_search="disabled"',
     ]
     if win:
-        flags.extend(["-c", 'windows.sandbox="elevated"'])
+        # Prefer Windows 11's native MXC container sandbox and fall back to unelevated on
+        # older Windows builds, avoiding elevated's shared local sandbox accounts (which
+        # clash with ~/.codex across separate CODEX_HOME folders and re-trigger UAC prompts).
+        flags.extend(
+            [
+                "-c",
+                "features.prefer_mxc=true",
+                "-c",
+                'windows.sandbox="unelevated"',
+            ]
+        )
     flags.extend(["-c", f"shell_environment_policy.exclude={json.dumps([validated_key_env])}"])
     return flags
 
