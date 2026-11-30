@@ -167,15 +167,19 @@ Responses API. Pass a model ID the endpoint serves as `model` to override the de
 | `AGENT_BRIDGE_NVIDIA_CODEX_HOME` | `~/.codex-nvidia` | Separate home folder for this backend's CLI config, profiles and sessions. Keep it separate from your usual `CODEX_HOME` |
 
 The bridge server sends the key only to `nvidia` job CLI processes. It leaves
-it out of other jobs and health probes. The CLI excludes it from the model's
-shell commands. You can resume only sessions started by this backend. The
-`nvidia` quota pool has no quota read-out, and `fast` is unavailable.
+it out of other jobs and health probes. The CLI leaves it out of the
+environment of the model's shell commands, but a command may still be able to
+read it from where you saved it. On Windows, commands in both sandboxes below
+could read a saved user variable in testing. Use a key you can revoke. You can
+resume only sessions started by this backend. The `nvidia` quota pool has no
+quota read-out, and `fast` is unavailable.
 
-On Windows, `nvidia` jobs ask for Codex's MXC sandbox when Windows supports it,
-and the `unelevated` sandbox when it doesn't. A managed Codex policy can choose a
-different one. MXC and `unelevated` don't use the Windows accounts that Codex's
-`elevated` sandbox sets up. `unelevated` is weaker: in testing it blocked file writes, but a command
-could still open a direct internet connection, which MXC blocked. Both were
+On Windows, `nvidia` jobs ask for Codex's MXC sandbox when it is available and
+allowed, and the `unelevated` sandbox when it isn't. A managed Codex policy can
+choose a different one. MXC and `unelevated` don't use the Windows accounts that
+Codex's `elevated` sandbox sets up. Both blocked file writes in testing. MXC also
+blocked a direct internet connection, but `unelevated` let one out. MXC stops
+any background process a command leaves running when the command ends. Both were
 tested with read-only jobs on one Windows 11 PC with Codex 0.172.0. The
 `unelevated` test ran with MXC turned off.
 
