@@ -1,0 +1,180 @@
+"""An orchestrator that plays a script: the stand-in every screen test and demo runs against.
+
+It starts no process. `script` maps what the user does to the events that follow:
+
+    ScriptedOrchestrator(
+        ready=SessionReady(...),
+        turns=[[TurnStarted("t1"), Activity(...), TurnEnded("t1")], ...],
+    )
+
+Each `send()` plays the next list in `turns`, waiting `delay` seconds between events. An
+`ApprovalRequested` in a turn pauses that turn until `answer()` is called for it. `interrupt()`
+drops the rest of the running turn, closes open approvals and ends the turn as interrupted. `push()`
+delivers events outside any script (a background task update, a turn the user did not start).
+Every call is recorded in `calls`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Mapping, Sequence
+from typing import Any
+
+from agent_bridge.chat.contract import (
+    ApprovalClosed,
+    ApprovalRequested,
+    Busy,
+    Call,
+    ChatEvent,
+    ImageAttachment,
+    OrchestratorError,
+    SessionEnded,
+    SessionOptions,
+    SessionReady,
+    StateChanged,
+    TurnEnded,
+    TurnStarted,
+    UsageUpdated,
+)
+
+
+class ScriptedOrchestrator:
+    name = "scripted"
+
+    def __init__(
+        self,
+        ready: SessionReady,
+        turns: Sequence[Sequence[ChatEvent]] = (),
+        *,
+        delay: float = 0.0,
+        usage: UsageUpdated | None = None,
+    ) -> None:
+        self.ready = ready
+        self.turns = [list(turn) for turn in turns]
+        self.delay = delay
+        self.usage = usage
+        self.calls: list[Call] = []
+        self._queue: asyncio.Queue[ChatEvent | None] = asyncio.Queue()
+        self._turn_task: asyncio.Task[None] | None = None
+        self._turn_id: str | None = None
+        self._open: dict[str, asyncio.Future[None]] = {}
+        self._closed = False
+
+    # --- the Orchestrator methods ---
+
+    async def start(self, options: SessionOptions) -> None:
+        self.calls.append(Call("start", (options,)))
+        self._queue.put_nowait(self.ready)
+
+    async def events(self) -> AsyncIterator[ChatEvent]:
+        while True:
+            event = await self._queue.get()
+            if event is None:
+                return
+            yield event
+            if isinstance(event, SessionEnded):
+                return
+
+    async def send(self, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
+        self.calls.append(Call("send", (text, tuple(attachments))))
+        if self._turn_task is not None and not self._turn_task.done():
+            raise Busy("A turn is still running.")
+        if not self.turns:
+            raise OrchestratorError("The script has no more turns.")
+        turn = self.turns.pop(0)
+        if turn and isinstance(turn[0], TurnStarted):
+            # Contract rule 2: the user's TurnStarted is queued before send() returns.
+            self._turn_id = turn[0].turn_id
+            self._queue.put_nowait(turn.pop(0))
+        self._turn_task = asyncio.create_task(self._play(turn))
+
+    async def interrupt(self) -> None:
+        self.calls.append(Call("interrupt"))
+        await self._stop_turn()
+
+    async def _stop_turn(self) -> None:
+        task = self._turn_task
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        for request_id in list(self._open):
+            self._open.pop(request_id).cancel()
+            self._queue.put_nowait(ApprovalClosed(request_id, "cancelled"))
+        if self._turn_id is not None:
+            self._queue.put_nowait(TurnEnded(self._turn_id, "interrupted"))
+            self._turn_id = None
+
+    async def answer(
+        self,
+        request_id: str,
+        option_id: str,
+        *,
+        edited_input: dict[str, Any] | str | None = None,
+        message: str | None = None,
+        answers: Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
+        kwargs: dict[str, Any] = {"edited_input": edited_input, "message": message}
+        if answers is not None:
+            kwargs["answers"] = {key: tuple(value) for key, value in answers.items()}
+        self.calls.append(Call("answer", (request_id, option_id), kwargs))
+        waiter = self._open.pop(request_id, None)
+        if waiter is None:
+            raise OrchestratorError(f"No open approval {request_id}.")
+        self._queue.put_nowait(ApprovalClosed(request_id, "answered"))
+        waiter.set_result(None)
+
+    async def set_model(self, model: str, effort: str | None = None) -> None:
+        self.calls.append(Call("set_model", (model, effort)))
+        self._queue.put_nowait(StateChanged(model=model, effort=effort))
+
+    async def set_effort(self, effort: str) -> None:
+        self.calls.append(Call("set_effort", (effort,)))
+        self._queue.put_nowait(StateChanged(effort=effort))
+
+    async def set_mode(self, mode: str) -> None:
+        self.calls.append(Call("set_mode", (mode,)))
+        self._queue.put_nowait(StateChanged(mode=mode))
+
+    async def refresh_usage(self) -> None:
+        self.calls.append(Call("refresh_usage"))
+        if self.usage is not None:
+            self._queue.put_nowait(self.usage)
+
+    async def stop_task(self, task_id: str) -> None:
+        self.calls.append(Call("stop_task", (task_id,)))
+
+    async def close(self) -> None:
+        self.calls.append(Call("close"))
+        if self._closed:
+            return
+        self._closed = True
+        await self._stop_turn()  # contract rule 9: a running turn is ended before SessionEnded
+        self._queue.put_nowait(SessionEnded("closed", 0))
+
+    # --- for tests ---
+
+    def push(self, *events: ChatEvent) -> None:
+        """Deliver events now, outside any scripted turn."""
+        for event in events:
+            self._queue.put_nowait(event)
+
+    def called(self, name: str) -> list[Call]:
+        return [call for call in self.calls if call.name == name]
+
+    async def _play(self, turn: list[ChatEvent]) -> None:
+        for event in turn:
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            if isinstance(event, TurnStarted):
+                self._turn_id = event.turn_id
+            self._queue.put_nowait(event)
+            if isinstance(event, ApprovalRequested):
+                waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                self._open[event.request_id] = waiter
+                await waiter
+            if isinstance(event, TurnEnded):
+                self._turn_id = None

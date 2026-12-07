@@ -271,6 +271,32 @@ It prints the job's backend, model, label, folder and the first lines of its pro
 
 It exits with 1 when there is no stream log for the job id given, 3 when the state folder has no stream logs yet, and 4 when the log is removed while it is being read. Claude Code does not report a command's exit code in its stream, and `agy` reports 1 for any failing command, so `watch` shows what the CLI reported.
 
+## Chat app
+
+`abc` is a terminal chat app that talks to an agent through the bridge. It needs Textual, which is an optional extra, so the MCP bridge installs exactly as before without it:
+
+```
+uv sync --extra chat
+uv run abc
+```
+
+With pip, install `agent-bridge[chat]`. Without the extra, `abc` prints one line saying how to install it and exits with 1.
+
+`uv run abc --demo` plays a built-in script instead of starting an agent: streaming replies, tool steps, an edit with its diff, a command approval, a plan approval, the slash menu, the model picker and background task rows. It spends no quota. Type anything and press Enter to play the next part of the script.
+
+| Option | What it does |
+|---|---|
+| `--orchestrator NAME` | The agent to talk to (default `claude`) |
+| `--model M`, `--effort E`, `--mode MODE` | The model, reasoning effort and permission mode to start with |
+| `--continue`, `--resume ID` | Reopen the last session, or the session with this id |
+| `--dangerously-skip-permissions` | Let the agent act without asking |
+| `--chrome` | Let the agent use the browser extension |
+| `--demo` | Play the built-in script |
+
+In the app, Enter sends; Shift+Enter, Ctrl+J or a backslash before Enter adds a line. Esc closes a menu or interrupts the agent, Shift+Tab or Alt+M changes the permission mode, Alt+P picks the model, Ctrl+O expands tool output, Ctrl+End jumps to the newest text, and Ctrl+C copies a selection or, pressed twice, exits. Type `/` for the command menu, and `/help` for the full list. The prompt history is kept in `chat/history.jsonl` under the state folder.
+
+The tests of the app need the extra too: run `uv sync --extra chat` before `uv run pytest`.
+
 ## Update and uninstall
 
 ### Update an existing install

@@ -63,6 +63,28 @@ Every job writes what its CLI prints to `streams/<job_id>.jsonl` as it arrives, 
 - An error while opening or writing the file turns the log off for that job and is otherwise ignored, so the log can never change how a job ends.
 - When a finished job's row is pruned, its stream file is deleted too, along with any stream file whose row is already gone. A file another process holds open (Windows refuses to delete it) is left and tried again at a later prune.
 
+## The chat contract and the Claude route
+
+`src/agent_bridge/chat/contract.py` is the one interface between the chat screen and the agent behind it. An orchestrator takes calls (`start`, `send`, `interrupt`, `answer`, `set_model`, `set_effort`, `set_mode`, `refresh_usage`, `stop_task`, `close`) and gives one ordered stream of events from `events()`. The numbered rules in that file are the contract; `scripted.py` is a stand-in orchestrator the screen is built against.
+
+`chat/claude.py` is the Claude Code orchestrator. It keeps one `claude -p` process running for the whole session, with stream-json on both sides, `--include-partial-messages` and `--permission-prompt-tool stdio`, and talks to it in JSON lines:
+
+- Session start writes `initialize`. Its reply gives the models, the slash commands, the version and the mode, so `SessionReady` comes at once. Claude Code sends its `system/init` line only after the first message; that line sends `SessionReady` again with the same session id, now with the tools and MCP servers.
+- Text and thinking arrive as `message_delta` and `thinking_delta` activity, read by the same `stream_events` parser as job logs. Each piece carries the `item_id` of the whole message that follows it. Claude Code usually streams thinking as empty pieces, which give nothing.
+- A `can_use_tool` request becomes an approval. Bash and PowerShell are `command`, file writes are `edit`, `mcp__*` tools are `mcp`, and ExitPlanMode is `plan`, with the plan's Markdown in `detail`. "Allow always" is offered only when Claude Code sends permission suggestions, and the answer sends them back as `updatedPermissions`. A refusal always carries a message, because Claude Code requires one.
+- `set_model`, `set_permission_mode`, `get_context_usage` and `stop_task` are control requests. Effort is set with `apply_flag_settings` (`effortLevel`), which takes low, medium, high and xhigh but not max. A model switch is reported by its alias (`haiku`), not by the full model id.
+- Claude Code's ask-the-user tool (`AskUserQuestion`) is an approval of kind `question` carrying `questions`. `answer(answers=...)` writes them into the tool input as `answers`, keyed by each question's own text, several choices joined with a comma.
+- A command and a plan name their own text in `edit_text`, so the user edits the command line or the plan and the answer carries a string. Any other tool's input is edited as a JSON object.
+- If Claude Code never confirms an interrupt, the adapter ends the turn after a grace period. What that turn still sends afterwards is dropped until its `result`, or until the `init` line of the user's next turn, so it cannot open a turn of its own.
+- A control request that Claude Code turns down (a model it will not switch to, a mode it will not enter) comes back as `CallFailed`, naming the orchestrator method, in or out of a turn. Nothing has changed unless a `StateChanged` says so.
+- `send()` queues the turn's `TurnStarted` before it returns, so an interrupt straight after it always ends in `TurnEnded`.
+- `interrupt()` refuses any open approval with `interrupt: true`, closes it as `cancelled` and sends `interrupt`. The `result` that follows ends the turn as `interrupted`.
+- Background tasks come as `task_*` lines. A bridge job is recognised by its `agent-bridge` `run` call, and its job id is read from that call's result. When a task ends after the turn, Claude Code starts a turn by itself, which is reported with `origin="agent"`.
+- The child gets the host's environment without the variables that mark a nested Claude Code session or a bridge job. `CLAUDE_AUTO_BACKGROUND_TASKS=1` and `MCP_PROTOCOL_NEGOTIATION=auto` are added, then `SessionOptions.env`.
+- A binary that cannot start ends the session with `failed_to_start`. A process that dies during a turn ends the turn as `failed` and the session as `crashed`. A line that cannot be read becomes a notice and reading goes on. `close()` ends the whole process tree and can be called twice.
+
+The tests play sanitised captures from `tests/fixtures/chat/` through `tests/chat_standin.py`, which also records every line the adapter writes. `scripts/live-checks/chat_claude_session.py` drives one real session by hand.
+
 ## Configuration
 
 Settings are environment variables read when the bridge starts. Set them in the environment that launches the server, then restart the host. For key variables and forwarding, see [Set up the key](../README.md#set-up-the-key). You can also set non-secret values in the server registration.
@@ -127,6 +149,7 @@ The test suite uses stand-ins for the CLIs, a throwaway state folder, and spends
 | `status_cmd.py`, `status_text.py` | `agent-bridge status` read-only snapshots and one-line formatting |
 | `stream_events.py` | Reads a job's stream log and turns the `codex`, `claude` and `agy` stream formats into one event shape |
 | `watch_cmd.py` | `agent-bridge watch`: follows one job's stream log and prints a line per event |
+| `chat/claude.py` | The chat orchestrator for Claude Code: one long-running `claude -p` session behind the chat contract |
 | `server.py` | The five MCP tools |
 | `dashboard.py` | The usage dashboard: its figures and its text view |
 | `jobs.py` | Requests, queueing, sessions, waiting and cancelling |

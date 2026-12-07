@@ -40,6 +40,7 @@ EVENT_KINDS = frozenset(
         "message",
         "message_delta",
         "thinking",
+        "thinking_delta",
         "tool_call",
         "tool_result",
         "command",
@@ -365,13 +366,34 @@ _CLAUDE_EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 _CLAUDE_QUIET_SYSTEM = {"thinking_tokens", "task_updated", "status", "hook_started", "hook_response"}
 
 
+_CLAUDE_STREAM_QUIET = {"message_delta", "message_stop", "content_block_stop", "ping"}
+_CLAUDE_MESSAGES_KEPT = 64
+
+
 class _ClaudeParser:
+    """Claude Code `stream-json`, with or without `--include-partial-messages`.
+
+    With that flag, `stream_event` lines carry the API's own stream: `message_start` names the
+    message, `content_block_start` opens block `index`, and `content_block_delta` adds a piece of
+    text or thinking to it. The whole block then comes again as an `assistant` line. A text or
+    thinking block's `item_id` is `<message id>:<block index>` in both, so the pieces and the whole
+    block pair up. An `assistant` line carries no index: it is taken from the streamed block of the
+    same type that is not yet paired, or else from the block's place among the message's lines.
+    """
+
     def __init__(self) -> None:
         self._tools: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._stream_message: dict[str | None, str] = {}  # parent -> id of the message being streamed
+        self._streamed: dict[str, list[tuple[int, str]]] = {}  # message id -> (index, block type) started
+        self._paired: dict[str, set[int]] = {}  # message id -> indexes an assistant line already took
+        self._seen: dict[str, int] = {}  # message id -> blocks seen in assistant lines
 
     def feed(self, obj: dict[str, Any]) -> list[StreamEvent]:
         etype = obj.get("type")
         parent = _str_or_none(obj.get("parent_tool_use_id"))
+        if etype == "stream_event":
+            event = obj.get("event")
+            return self._stream(event, parent) if isinstance(event, dict) else []
         if etype == "system":
             return self._system(obj)
         if etype == "assistant":
@@ -419,21 +441,83 @@ class _ClaudeParser:
             return [StreamEvent("notice", text=text, item_id=task_id, parent_id=parent, status=status, raw_type=raw)]
         return [StreamEvent("notice", text=f"claude system {sub}", raw_type=raw)]
 
+    def _stream(self, event: dict[str, Any], parent: str | None) -> list[StreamEvent]:
+        etype = event.get("type")
+        raw = f"stream_event/{etype}"
+        if etype == "message_start":
+            message = event.get("message")
+            msg_id = _str_or_none(message.get("id")) if isinstance(message, dict) else None
+            if msg_id:
+                self._stream_message[parent] = msg_id
+                self._remember(msg_id)
+                self._streamed.setdefault(msg_id, [])
+            return []
+        msg_id = self._stream_message.get(parent)
+        index = _int_or_none(event.get("index"))
+        if etype == "content_block_start":
+            block = event.get("content_block")
+            btype = block.get("type") if isinstance(block, dict) else None
+            if msg_id and index is not None and isinstance(btype, str):
+                self._streamed.setdefault(msg_id, []).append((index, btype))
+            return []
+        if etype == "content_block_delta":
+            delta = event.get("delta")
+            if not isinstance(delta, dict) or msg_id is None or index is None:
+                return []
+            item_id = f"{msg_id}:{index}"
+            dtype = delta.get("type")
+            raw = f"{raw}/{dtype}"
+            if dtype == "text_delta":
+                text = delta.get("text")
+                if isinstance(text, str) and text:
+                    return [StreamEvent("message_delta", text=text, item_id=item_id, parent_id=parent, raw_type=raw)]
+            elif dtype == "thinking_delta":
+                # Claude Code often streams thinking as empty pieces (only a token estimate): nothing to show.
+                text = delta.get("thinking")
+                if isinstance(text, str) and text:
+                    return [StreamEvent("thinking_delta", text=text, item_id=item_id, parent_id=parent, raw_type=raw)]
+            return []  # signature_delta, input_json_delta: the whole block follows as an assistant line
+        if etype in _CLAUDE_STREAM_QUIET:
+            return []
+        return [StreamEvent("notice", text=f"unrecognised claude stream event {etype!r}", raw_type=raw)]
+
+    def _remember(self, msg_id: str) -> None:
+        """Keep the pairing state of the last few messages only."""
+        for table in (self._streamed, self._paired, self._seen):
+            while len(table) > _CLAUDE_MESSAGES_KEPT:
+                table.pop(next(iter(table)))
+
+    def _block_id(self, msg_id: str | None, btype: str) -> str | None:
+        if not msg_id:
+            return None
+        ordinal = self._seen.get(msg_id, 0)
+        self._seen[msg_id] = ordinal + 1
+        self._remember(msg_id)
+        paired = self._paired.setdefault(msg_id, set())
+        for index, started_type in self._streamed.get(msg_id, ()):
+            if started_type == btype and index not in paired:
+                paired.add(index)
+                return f"{msg_id}:{index}"
+        return f"{msg_id}:{ordinal}"
+
     def _assistant(self, obj: dict[str, Any], parent: str | None) -> list[StreamEvent]:
         message = obj.get("message")
         content = message.get("content") if isinstance(message, dict) else None
+        msg_id = _str_or_none(message.get("id")) if isinstance(message, dict) else None
         events: list[StreamEvent] = []
         for block in content if isinstance(content, list) else []:
             if not isinstance(block, dict):
                 continue
             btype = block.get("type")
             raw = f"assistant/{btype}"
+            block_id = self._block_id(msg_id, btype) if isinstance(btype, str) else None
             if btype == "text":
-                events.append(StreamEvent("message", text=_str_or_none(block.get("text")), parent_id=parent, raw_type=raw))
+                events.append(StreamEvent("message", text=_str_or_none(block.get("text")), item_id=block_id,
+                                          parent_id=parent, raw_type=raw))
             elif btype == "thinking":
                 text = block.get("thinking")
                 if isinstance(text, str) and text.strip():
-                    events.append(StreamEvent("thinking", text=text, parent_id=parent, raw_type=raw))
+                    events.append(StreamEvent("thinking", text=text, item_id=block_id, parent_id=parent, raw_type=raw))
             elif btype == "tool_use":
                 name = str(block.get("name") or "")
                 tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}

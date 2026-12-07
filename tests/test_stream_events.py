@@ -307,3 +307,68 @@ def test_a_file_replaced_by_a_shorter_one_is_gone(tmp_path: Path) -> None:
     path.write_bytes(_rec(k="header", v=1))
     with pytest.raises(StreamGone):
         reader.poll()
+
+
+# --- Claude with --include-partial-messages ----------------------------------------------------
+
+CHAT_FIXTURES = Path(__file__).parent / "fixtures" / "chat"
+
+
+def _claude_wire(name: str) -> list[str]:
+    """The lines Claude Code wrote in one captured chat session (`tests/fixtures/chat/<name>.jsonl`)."""
+    rows = [json.loads(line) for line in (CHAT_FIXTURES / name).read_text(encoding="utf-8").splitlines()]
+    return [json.dumps(r["msg"]) for r in rows if r["dir"] == "in"]
+
+
+def test_claude_text_pieces_pair_with_the_whole_message_by_item_id() -> None:
+    events = parse_lines("claude", _claude_wire("stream.jsonl"))
+    first = _kind(events, "message")[0]
+    pieces = [e for e in _kind(events, "message_delta") if e.item_id == first.item_id]
+    assert first.item_id == "msg_demo0001:1"
+    assert len(pieces) == 80 and "".join(p.text or "" for p in pieces) == first.text
+    assert {e.item_id for e in _kind(events, "message_delta")} == {"msg_demo0001:1", "msg_demo0002:0"}
+
+
+def test_claude_thinking_pieces_pair_with_the_whole_thinking_and_empty_pieces_give_nothing() -> None:
+    lines = [
+        {"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_t", "content": []}}},
+        {"type": "stream_event", "event": {"type": "content_block_start", "index": 0,
+                                           "content_block": {"type": "thinking", "thinking": ""}}},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                           "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 50}}},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                           "delta": {"type": "thinking_delta", "thinking": "Weigh the "}}},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                           "delta": {"type": "thinking_delta", "thinking": "options."}}},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                           "delta": {"type": "signature_delta", "signature": "sig"}}},
+        {"type": "assistant", "message": {"id": "msg_t", "content": [{"type": "thinking", "thinking": "Weigh the options."}]}},
+        {"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}},
+    ]
+    events = parse_lines("claude", [json.dumps(x) for x in lines])
+    assert [(e.kind, e.text, e.item_id) for e in events] == [
+        ("thinking_delta", "Weigh the ", "msg_t:0"),
+        ("thinking_delta", "options.", "msg_t:0"),
+        ("thinking", "Weigh the options.", "msg_t:0"),
+    ]
+
+
+def test_claude_stream_bookkeeping_lines_give_nothing() -> None:
+    lines = [
+        {"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_b", "content": []}}},
+        {"type": "stream_event", "event": {"type": "content_block_start", "index": 0,
+                                           "content_block": {"type": "tool_use", "id": "toolu_b", "name": "Read", "input": {}}}},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                           "delta": {"type": "input_json_delta", "partial_json": "{\"file"}}},
+        {"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}},
+        {"type": "stream_event", "event": {"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+                                           "usage": {"output_tokens": 3}}},
+        {"type": "stream_event", "event": {"type": "message_stop"}},
+    ]
+    assert parse_lines("claude", [json.dumps(x) for x in lines]) == []
+
+
+def test_claude_whole_blocks_without_a_stream_are_numbered_by_their_place_in_the_message() -> None:
+    events = parse_lines("claude", _claude_wire("permission.jsonl"))
+    message = _kind(events, "message")[-1]
+    assert message.item_id == "msg_demo0004:1" and message.text.startswith("I created `probe.txt`")

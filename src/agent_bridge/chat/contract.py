@@ -1,0 +1,375 @@
+"""The contract between the chat screen and whatever runs the conversation.
+
+An *orchestrator* is one persistent agent session: Claude Code over its stream-json route, Codex
+over `app-server`, agy over ACP, later a model behind an API key or a local server. The screen
+knows nothing about any of them. It calls the methods of `Orchestrator` and draws the `ChatEvent`s
+that come back. Everything a route can do differently (which models, which permission modes, which
+answers an approval offers) is data in these events, never a branch in the screen.
+
+Rules every orchestrator keeps:
+
+1. `SessionReady` is the first event. It is sent again whenever the session's facts change as a
+   whole (a cleared or resumed session) or become known late (tools and servers a route reports only
+   after the first message). A repeat is the same session with newer facts: the screen updates in
+   place and keeps its transcript. Only a session that cannot start has no `SessionReady`: its one
+   event is `SessionEnded(reason="failed_to_start")`.
+2. A turn is everything between `TurnStarted` and the `TurnEnded` with the same `turn_id`. Turns do
+   not overlap. `origin="agent"` marks a turn the user did not start (a background task finished and
+   the agent picked it up). The `TurnStarted` of a turn the user started is queued before `send()`
+   returns, so an `interrupt()` straight after `send()` always ends in a `TurnEnded`. A `turn_id` is
+   the orchestrator's own name for the turn; a route's id for it may come later or not at all.
+3. `Activity` and `ApprovalRequested` arrive only inside a turn. A repeated `SessionReady`,
+   `ApprovalClosed`, `TaskUpdated`, `UsageUpdated`, `StateChanged`, `CommandsChanged` and
+   `CallFailed` may arrive at any time.
+4. Streamed text: `Activity` events of kind `message_delta` (and `thinking_delta`) carry the next
+   piece of text for one `item_id`; the `message` (or `thinking`) event with the same `item_id`
+   carries the whole text and replaces what the pieces built. A route that does not stream sends
+   only the whole one. A route that sends only pieces is valid too: pieces with no `item_id` and no
+   whole text after them. Such a run of pieces is one text, and it is over when any event that is
+   not a piece of the same kind arrives, or at `TurnEnded`.
+5. `tool_call`/`tool_result` and `command`/`command_result` pair by `item_id`. A `file_edit` with
+   the `item_id` of an open `tool_call` is that call's result. A step with no result by `TurnEnded`
+   is over; the screen closes it. `parent_id` names the tool call of the agent's own sub-agent that
+   the step belongs to.
+6. An `ApprovalRequested` stays open until `answer()` is called for it or `ApprovalClosed` arrives.
+   After `interrupt()`, open approvals are closed with reason `cancelled` before `TurnEnded`. A
+   request with `questions` asks the user something: it is answered with `answers` and an allowing
+   option, or refused like any other.
+7. `send()` while a turn is running raises `Busy`: the screen keeps its own queue.
+8. No method blocks on the agent's reply. Results come back as events. A call the route can tell is
+   impossible raises at once (`Unsupported`, `Busy`, `OrchestratorError`); a call the agent turns
+   down afterwards (a model it will not switch to, a mode it will not enter) comes back as
+   `CallFailed`, and nothing has changed unless a `StateChanged` says so.
+9. `SessionEnded` is the last event, whichever way the session stopped, and `events()` then ends.
+   A turn still running is ended first: `ApprovalClosed` for what is open, then `TurnEnded`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol, runtime_checkable
+
+from agent_bridge.stream_events import StreamEvent
+
+# --- What an orchestrator offers ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Choice:
+    """One pickable value: a permission mode, an effort level."""
+
+    id: str
+    label: str
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class ModelChoice:
+    id: str
+    label: str
+    description: str = ""
+    efforts: tuple[str, ...] = ()
+    default_effort: str | None = None
+
+
+@dataclass(frozen=True)
+class Capabilities:
+    """What this route can do. The screen hides or greys what is missing; it never guesses."""
+
+    models: tuple[ModelChoice, ...] = ()
+    efforts: tuple[str, ...] = ()  # used when a model lists none of its own
+    modes: tuple[Choice, ...] = ()  # permission modes, in the order Shift+Tab cycles them
+    plan_mode_id: str | None = None  # the id in `modes` that is plan mode, if there is one
+    switch_model: bool = False  # set_model works after the session started
+    switch_effort: bool = False
+    switch_mode: bool = False
+    images: bool = False
+    interrupt: bool = True
+    resume: bool = False
+    context_meter: bool = False  # UsageUpdated carries context_used and context_size
+    slash_passthrough: bool = False  # a "/name args" message is run by the agent as a command
+    background_tasks: bool = False  # TaskUpdated events arrive
+    stop_task: bool = False
+
+
+@dataclass(frozen=True)
+class SlashCommand:
+    name: str  # without the leading slash
+    description: str = ""
+    argument_hint: str = ""
+    source: str = ""  # "builtin", "skill", "plugin", "mcp", as far as the route tells
+
+
+@dataclass(frozen=True)
+class McpServer:
+    name: str
+    status: str = ""  # the route's own word: connected, failed, needs-auth
+
+
+@dataclass(frozen=True)
+class SessionOptions:
+    cwd: str
+    model: str | None = None
+    effort: str | None = None
+    mode: str | None = None
+    resume: str | None = None  # a session id to reopen
+    continue_last: bool = False
+    skip_permissions: bool = False
+    chrome: bool = False
+    extra_args: tuple[str, ...] = ()
+    env: Mapping[str, str] | None = None  # added to the child's environment
+
+
+@dataclass(frozen=True)
+class ImageAttachment:
+    """An image for the next message: a file on disk, or bytes held in memory (a pasted image)."""
+
+    path: str | None = None
+    data: bytes | None = None
+    media_type: str = "image/png"
+
+
+# --- Events ---------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SessionReady:
+    session_id: str | None
+    model: str | None
+    effort: str | None
+    mode: str | None
+    cwd: str
+    capabilities: Capabilities
+    slash_commands: tuple[SlashCommand, ...] = ()
+    mcp_servers: tuple[McpServer, ...] = ()
+    tools: tuple[str, ...] = ()
+    orchestrator: str = ""  # "claude", "codex", "agy", ...
+    version: str | None = None  # the CLI's own version, when it reports one
+
+
+@dataclass(frozen=True)
+class TurnStarted:
+    turn_id: str
+    origin: Literal["user", "agent"] = "user"
+
+
+@dataclass(frozen=True)
+class Activity:
+    """One step of the agent's work, in the shape `stream_events` already gives every CLI's output."""
+
+    event: StreamEvent
+
+
+@dataclass(frozen=True)
+class ApprovalOption:
+    id: str
+    label: str
+    kind: Literal["allow_once", "allow_always", "deny", "other"] = "other"
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class QuestionOption:
+    label: str
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class Question:
+    """One thing the agent asks the user, inside an `ApprovalRequested`."""
+
+    id: str  # the key of this question in `answer(answers=...)`
+    text: str
+    header: str = ""  # a word or two naming the question
+    options: tuple[QuestionOption, ...] = ()
+    multi_select: bool = False
+    allow_text: bool = True  # the user may type an answer of their own
+
+
+@dataclass(frozen=True)
+class ApprovalRequested:
+    """The agent wants to do something and waits for the user. The route supplies the answers."""
+
+    request_id: str
+    kind: Literal["command", "edit", "tool", "mcp", "plan", "question", "other"]
+    title: str
+    options: tuple[ApprovalOption, ...]
+    tool: str | None = None
+    input: dict[str, Any] | str | None = None
+    detail: str | None = None  # the command line, the plan's Markdown, a diff: whatever is to be read
+    can_edit_input: bool = False  # answer() accepts edited_input (a changed command, an edited plan)
+    edit_text: str | None = None  # with can_edit_input: the text to edit (the command line, the plan);
+    #                               answer() then takes the edited text as a str. None: `input` is edited.
+    questions: tuple[Question, ...] = ()  # kind "question": answered with answer(answers=...)
+    can_add_message: bool = False  # answer() accepts message (said to the agent with a refusal)
+    item_id: str | None = None  # the tool call this is about, when the route ties them
+    parent_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ApprovalClosed:
+    request_id: str
+    reason: Literal["answered", "cancelled", "timed_out"] = "answered"
+
+
+@dataclass(frozen=True)
+class TaskUpdated:
+    """A background task of the agent: a bridge job, one of its own sub-agents, a long command."""
+
+    task_id: str
+    state: Literal["started", "progress", "finished", "failed", "stopped"]
+    kind: str = ""  # "bridge", "agent", "shell", as far as the route tells
+    label: str | None = None
+    detail: str | None = None  # the latest activity line
+    job_id: str | None = None  # the bridge job id, when the task is a bridge job and the id is known
+    backend: str | None = None
+    usage: dict[str, int] | None = None
+    item_id: str | None = None  # the tool call that started it
+
+
+@dataclass(frozen=True)
+class RateLimit:
+    name: str  # the route's own name for the window: "five_hour", "weekly", ...
+    used_percent: float | None = None
+    resets_at: str | None = None  # ISO 8601, UTC
+    status: str | None = None
+
+
+@dataclass(frozen=True)
+class UsageUpdated:
+    context_used: int | None = None  # tokens in the context window now
+    context_size: int | None = None
+    tokens: dict[str, int] | None = None  # the last turn's counts
+    cost_usd: float | None = None
+    limits: tuple[RateLimit, ...] = ()
+
+
+@dataclass(frozen=True)
+class StateChanged:
+    """The model, effort or mode changed, whoever changed it. None means that one did not."""
+
+    model: str | None = None
+    effort: str | None = None
+    mode: str | None = None
+
+
+@dataclass(frozen=True)
+class CallFailed:
+    """A call that returned without an error was turned down by the agent afterwards."""
+
+    call: str  # the Orchestrator method: "set_model", "set_effort", "set_mode", "refresh_usage", "stop_task", ...
+    message: str  # fit to show to the user
+
+
+@dataclass(frozen=True)
+class CommandsChanged:
+    slash_commands: tuple[SlashCommand, ...] = ()
+
+
+@dataclass(frozen=True)
+class TurnEnded:
+    turn_id: str
+    status: Literal["completed", "interrupted", "failed"] = "completed"
+    error: str | None = None
+    usage: dict[str, int] | None = None
+    duration_s: float | None = None
+
+
+@dataclass(frozen=True)
+class SessionEnded:
+    reason: str = "closed"  # "closed", "exited", "crashed", "failed_to_start"
+    exit_code: int | None = None
+    error: str | None = None
+
+
+ChatEvent = (
+    SessionReady
+    | TurnStarted
+    | Activity
+    | ApprovalRequested
+    | ApprovalClosed
+    | TaskUpdated
+    | UsageUpdated
+    | StateChanged
+    | CommandsChanged
+    | CallFailed
+    | TurnEnded
+    | SessionEnded
+)
+
+
+# --- Errors ---------------------------------------------------------------------------------------
+
+
+class OrchestratorError(Exception):
+    """A call could not be carried out. The message is fit to show to the user."""
+
+
+class Busy(OrchestratorError):
+    """`send()` was called while a turn is running."""
+
+
+class Unsupported(OrchestratorError):
+    """This route cannot do that (see `Capabilities`)."""
+
+
+# --- The orchestrator -----------------------------------------------------------------------------
+
+
+@runtime_checkable
+class Orchestrator(Protocol):
+    name: str
+
+    async def start(self, options: SessionOptions) -> None:
+        """Start the session. Returns once the process is running; `SessionReady` follows as an event.
+
+        A session that cannot start still ends in `SessionEnded(reason="failed_to_start")`.
+        """
+
+    def events(self) -> AsyncIterator[ChatEvent]:
+        """The session's events, in order, for one consumer. Ends after `SessionEnded`."""
+
+    async def send(self, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
+        """Send the user's message and start a turn. Raises `Busy` while a turn is running."""
+
+    async def interrupt(self) -> None:
+        """Stop the running turn, and anything it left running. Does nothing between turns."""
+
+    async def answer(
+        self,
+        request_id: str,
+        option_id: str,
+        *,
+        edited_input: dict[str, Any] | str | None = None,
+        message: str | None = None,
+        answers: Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
+        """Answer an open approval with one of its options.
+
+        `answers` goes with a request that has `questions`: for each `Question.id`, the labels the
+        user chose or the text they typed.
+        """
+
+    async def set_model(self, model: str, effort: str | None = None) -> None: ...
+
+    async def set_effort(self, effort: str) -> None: ...
+
+    async def set_mode(self, mode: str) -> None: ...
+
+    async def refresh_usage(self) -> None:
+        """Ask the route for current usage. The answer comes as `UsageUpdated`."""
+
+    async def stop_task(self, task_id: str) -> None: ...
+
+    async def close(self) -> None:
+        """End the session and leave no process behind. Safe to call twice."""
+
+
+@dataclass
+class Call:
+    """One method call a test double received."""
+
+    name: str
+    args: tuple[Any, ...] = ()
+    kwargs: dict[str, Any] = field(default_factory=dict)

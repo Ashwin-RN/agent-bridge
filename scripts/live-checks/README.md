@@ -12,6 +12,7 @@ Run from the checkout:
 | `uv run python scripts/live-checks/smoke_resume.py` | A second turn with `resume_from` on each backend keeps the session and recalls a word from the first turn. Name backends to run fewer. | Two tiny jobs on Codex (effort low), Gemini Flash and Claude Haiku |
 | `uv run python scripts/live-checks/smoke_review.py` | Codex's own review of an uncommitted change, through `run` with `review`, completes and names the changed line. | A small Codex review at effort low |
 | `uv run python scripts/live-checks/task_rows_claude_code.py` | Claude Code is given a bridge job as a background task: the bridge answers `run` with a task, Claude Code polls it with `tasks/get`, and the result reaches the model. Prints the client name seen on the wire. | A short Claude Haiku session and one tiny Codex job |
+| `uv run python scripts/live-checks/chat_claude_session.py` | The chat orchestrator drives one real Claude Code session: two turns with an approval allowed always and one denied, a mode, model and effort switch, a context refresh, a background task stopped with `stop_task`, an interrupt with an approval open, and a reply after it. `--wire <file>` keeps every JSON line. Loads no MCP server. | A short Claude Haiku session at effort low |
 
 `tee.py` copies every line between a host and a stdio server to a log file; `task_rows_claude_code.py` uses it and prints where the log is.
 

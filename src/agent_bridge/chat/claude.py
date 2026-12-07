@@ -1,0 +1,1171 @@
+"""Claude Code as a chat orchestrator: one `claude -p` process kept running for the whole session.
+
+The route, as tested against Claude Code 2.1.337:
+
+    claude -p --input-format stream-json --output-format stream-json --verbose
+           --include-partial-messages --permission-prompt-tool stdio [session flags]
+
+- A user turn goes in on stdin as `{"type": "user", "message": {"role": "user", "content": [...]}}`.
+  A message that starts with `/` is run by Claude Code as a slash command.
+- Control goes both ways as `control_request` / `control_response`. This adapter sends `initialize`,
+  `set_model`, `set_permission_mode`, `apply_flag_settings` (effort), `get_context_usage`,
+  `interrupt` and `stop_task`. Claude Code sends `can_use_tool` and is answered with
+  `{"behavior": "allow", "updatedInput": ...}` (plus `updatedPermissions` for "allow always") or
+  `{"behavior": "deny", "message": ...}`. Any other request it sends is answered with an error, so it
+  never waits on this side.
+- Claude Code writes `system/init` at the start of every turn, not when it starts. So `SessionReady`
+  comes first from the `initialize` reply (models, efforts, slash commands, version, mode), and once
+  more when the first `init` line brings the tools and MCP servers. The second one carries the same
+  `session_id` (a new session is started with `--session-id`); it completes the facts, it does not
+  clear the conversation. A later `init` with another session id (after `/clear`) sends it again.
+- Text and thinking stream as `stream_event` lines (the `--include-partial-messages` flag) and are
+  parsed by `stream_events`, the same parser that reads every bridge job's stream.
+- Background tasks (shell commands, sub-agents, agent-bridge jobs) arrive as `system` lines
+  `task_started`, `task_progress`, `task_updated`, `task_notification`. They need
+  `CLAUDE_AUTO_BACKGROUND_TASKS=1` and `MCP_PROTOCOL_NEGOTIATION=auto` in the child's environment.
+  When one finishes after the turn ended, Claude Code starts a turn by itself: `TurnStarted(origin="agent")`.
+
+The rules of `contract.py` hold here:
+
+1. `SessionReady` is the first event. It is sent again when the session's facts change as a whole:
+   the first `init` line (tools and MCP servers become known) and a new session id (`/clear`).
+2. A turn is everything between `TurnStarted` and the `TurnEnded` with the same `turn_id`. Turns do
+   not overlap. `send()` opens a user turn; a line of agent work with no turn open opens an agent one.
+3. `Activity` and `ApprovalRequested` arrive only inside a turn. `TaskUpdated`, `UsageUpdated`,
+   `StateChanged` and `CommandsChanged` may arrive at any time.
+4. `message_delta` / `thinking_delta` pieces share their `item_id` (`<message id>:<block index>`)
+   with the whole `message` / `thinking` that follows.
+5. Tool calls and results pair by the tool use id; `parent_id` names the sub-agent's tool call.
+6. An approval stays open until `answer()` or `ApprovalClosed`. `interrupt()` closes open approvals
+   as `cancelled` before the turn's `TurnEnded("interrupted")`.
+7. `send()` while a turn is running raises `Busy`.
+8. No method waits for Claude's reply; replies come back as events.
+9. `SessionEnded` is the last event, whichever way the session stopped, and `events()` then ends.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import collections
+import json
+import os
+import re
+import uuid
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from agent_bridge.chat.contract import (
+    Activity,
+    ApprovalClosed,
+    ApprovalOption,
+    ApprovalRequested,
+    Busy,
+    CallFailed,
+    Capabilities,
+    ChatEvent,
+    Choice,
+    CommandsChanged,
+    ImageAttachment,
+    McpServer,
+    ModelChoice,
+    OrchestratorError,
+    Question,
+    QuestionOption,
+    RateLimit,
+    SessionEnded,
+    SessionOptions,
+    SessionReady,
+    SlashCommand,
+    StateChanged,
+    TaskUpdated,
+    TurnEnded,
+    TurnStarted,
+    Unsupported,
+    UsageUpdated,
+)
+from agent_bridge.nesting import CLAUDE_SESSION_ENV, ENV_PARENT_JOB, ENV_PARENT_OWNER
+from agent_bridge.stream_events import StreamEvent, StreamParser
+
+ROUTE_ARGS: tuple[str, ...] = (
+    "-p",
+    "--input-format", "stream-json",
+    "--output-format", "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--permission-prompt-tool", "stdio",
+)
+
+# Set in the child: without them Claude Code reports no background tasks on this route.
+CHILD_ENV: dict[str, str] = {"CLAUDE_AUTO_BACKGROUND_TASKS": "1", "MCP_PROTOCOL_NEGOTIATION": "auto"}
+
+# User settings that start with CLAUDE_CODE_ but do not mark a running session; they are kept.
+_KEEP_CLAUDE_CODE_ENV = frozenset({"CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"})
+
+# Permission modes in the order Shift+Tab cycles them in Claude Code. `auto` is offered when a model
+# supports it, `bypassPermissions` only when the session was started with it allowed.
+MODE_CYCLE: tuple[Choice, ...] = (
+    Choice("default", "Default", "Ask before edits and commands"),
+    Choice("acceptEdits", "Accept edits", "Make file edits without asking"),
+    Choice("plan", "Plan", "Read and plan; change nothing until the plan is approved"),
+    Choice("auto", "Auto", "A classifier decides what needs asking"),
+    Choice("bypassPermissions", "Bypass permissions", "Ask nothing"),
+)
+_OTHER_MODES = {"dontAsk": Choice("dontAsk", "Don't ask", "Refuse anything that would ask")}
+# `--permission-mode` has no `default`; its `manual` starts in the mode the session reports as `default`.
+_MODE_FLAG = {"default": "manual"}
+
+# The levels `apply_flag_settings {"effortLevel"}` accepts (Claude Code's settings schema).
+EFFORT_SETTING_LEVELS = ("low", "medium", "high", "xhigh")
+
+# The Orchestrator method behind each control request, for `CallFailed.call`.
+_CALL_OF_REQUEST = {
+    "initialize": "start",
+    "set_model": "set_model",
+    "set_permission_mode": "set_mode",
+    "apply_flag_settings": "set_effort",
+    "get_context_usage": "refresh_usage",
+    "stop_task": "stop_task",
+    "interrupt": "interrupt",
+}
+
+_COMMAND_TOOLS = {"Bash", "PowerShell"}
+_QUESTION_TOOL = "AskUserQuestion"
+_EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+_BRIDGE_RUN_TOOL = re.compile(r"^mcp__agent[-_]bridge__run$")
+_BRIDGE_JOB_STARTED = re.compile(r"server-side task ([A-Za-z0-9_.-]+?)\.?(?:\s|$)")
+_BRIDGE_JOB_FIELD = re.compile(r'"job_id"\s*:\s*"([^"]+)"')
+_TASK_KIND = {"local_bash": "shell", "local_agent": "agent"}
+_TASK_DONE = {"completed": "finished", "failed": "failed", "stopped": "stopped", "killed": "stopped"}
+_STDERR_KEPT = 20
+_READ_CHUNK = 1 << 16
+
+
+def host_env(base: Mapping[str, str] | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The child's environment: `base` (this process's own by default) as a host, not a nested session.
+
+    Drops what marks a running Claude Code session (`CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT` and the
+    `CLAUDE_CODE_*` variables a session sets for its children) and what marks a bridge job
+    (`AGENT_BRIDGE_PARENT_JOB`, `AGENT_BRIDGE_PARENT_OWNER`). Everything else is kept, the two
+    background-task variables are set, and `extra` is added last.
+    """
+    env = dict(os.environ if base is None else base)
+    drop = {"CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", ENV_PARENT_JOB, ENV_PARENT_OWNER, *CLAUDE_SESSION_ENV}
+    for key in list(env):
+        upper = key.upper()
+        if upper in drop or (upper.startswith("CLAUDE_CODE_") and upper not in _KEEP_CLAUDE_CODE_ENV):
+            env.pop(key)
+    env.update(CHILD_ENV)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def build_args(options: SessionOptions, *, session_id: str | None = None) -> list[str]:
+    """The `claude` arguments after the executable, for `options`."""
+    args = list(ROUTE_ARGS)
+    if options.model:
+        args += ["--model", options.model]
+    if options.effort:
+        args += ["--effort", options.effort]
+    if options.mode:
+        args += ["--permission-mode", _MODE_FLAG.get(options.mode, options.mode)]
+    if options.skip_permissions:
+        args.append("--dangerously-skip-permissions")
+    if options.resume:
+        args += ["--resume", options.resume]
+    elif options.continue_last:
+        args.append("--continue")
+    elif session_id:
+        args += ["--session-id", session_id]
+    if options.chrome:
+        args.append("--chrome")
+    args += list(options.extra_args)
+    return args
+
+
+@dataclass
+class _Approval:
+    request_id: str
+    kind: str
+    tool: str
+    input: dict[str, Any]
+    suggestions: list[Any]
+    options: tuple[ApprovalOption, ...]
+
+
+@dataclass
+class _Task:
+    kind: str = ""
+    label: str | None = None
+    item_id: str | None = None
+    job_id: str | None = None
+    backend: str | None = None
+    ended: str | None = None  # the end state already sent, so a repeat of it is sent only with news
+
+
+@dataclass
+class _Pending:
+    subtype: str
+    value: Any = None
+
+
+@dataclass
+class _Facts:
+    session_id: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    mode: str | None = None
+    tools: tuple[str, ...] = ()
+    mcp: tuple[McpServer, ...] = ()
+    commands: tuple[SlashCommand, ...] = ()
+    command_names: frozenset[str] = frozenset()
+    version: str | None = None
+    models: list[dict[str, Any]] = field(default_factory=list)
+
+
+class ClaudeOrchestrator:
+    """`Orchestrator` for Claude Code over its stream-json route. See the module docstring.
+
+    `command` is the argv that starts Claude Code (a test passes a stand-in script); by default it is
+    found the way the bridge finds `claude`, or from `claude_bin`. `base_env` replaces this process's
+    environment as the base of the child's. `wire_log` is called with `("in"|"out", object)` for every
+    JSON line read or written, for a live check to print.
+    """
+
+    name = "claude"
+
+    def __init__(
+        self,
+        *,
+        command: Sequence[str] | None = None,
+        claude_bin: str | None = None,
+        base_env: Mapping[str, str] | None = None,
+        wire_log: Callable[[str, Any], None] | None = None,
+        close_grace_seconds: float = 3.0,
+        interrupt_grace_seconds: float = 20.0,
+        new_session_id: Callable[[], str] = lambda: str(uuid.uuid4()),
+    ) -> None:
+        self._command = list(command) if command else None
+        self._claude_bin = claude_bin
+        self._base_env = base_env
+        self._wire_log = wire_log
+        self._close_grace = close_grace_seconds
+        self._interrupt_grace = interrupt_grace_seconds
+        self._stale = False
+        self._new_session_id = new_session_id
+
+        self._queue: asyncio.Queue[ChatEvent] = asyncio.Queue()
+        self._parser = StreamParser("claude")
+        self._proc: asyncio.subprocess.Process | None = None
+        self._managed: Any = None
+        self._tasks: list[asyncio.Task[Any]] = []
+        self._reader: asyncio.Task[None] | None = None
+        self._write_lock = asyncio.Lock()
+        self._stderr: collections.deque[str] = collections.deque(maxlen=_STDERR_KEPT)
+
+        self._options: SessionOptions | None = None
+        self._facts = _Facts()
+        self._requested_model: str | None = None
+        self._ready_sent = False
+        self._init_seen = False
+        self._started = False
+        self._closing = False
+        self._ended = False
+
+        self._turn_id: str | None = None
+        self._turn_count = 0
+        self._interrupting = False
+        self._interrupt_watch: asyncio.Task[None] | None = None
+
+        self._request_count = 0
+        self._pending: dict[str, _Pending] = {}
+        self._approvals: dict[str, _Approval] = {}
+        self._tool_parent: dict[str, str | None] = {}
+        self._bridge_runs: dict[str, dict[str, str | None]] = {}
+        self._task_info: dict[str, _Task] = {}
+
+    # --- the Orchestrator methods -------------------------------------------------------------
+
+    async def start(self, options: SessionOptions) -> None:
+        if self._started:
+            raise OrchestratorError("This session was already started.")
+        self._started = True
+        self._options = options
+        self._requested_model = options.model
+        self._facts.model = options.model
+        self._facts.effort = options.effort
+        self._facts.mode = options.mode
+        session_id = None
+        if options.resume:
+            self._facts.session_id = options.resume
+        elif not options.continue_last:
+            session_id = self._new_session_id()
+            self._facts.session_id = session_id
+
+        from agent_bridge.process_control import spawn_managed_process
+
+        argv: list[str] = list(self._command or [self._claude_bin or "claude"])
+        try:
+            if self._command:
+                base = list(self._command)
+            else:
+                from agent_bridge.backends.claude import resolve_claude_command
+
+                base = resolve_claude_command(self._claude_bin)
+            argv = [*base, *build_args(options, session_id=session_id)]
+            env = host_env(self._base_env, options.env)
+            self._proc, self._managed = await spawn_managed_process(
+                *argv,
+                cwd=options.cwd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+        except Exception as exc:  # a missing binary, a missing folder, a refused process
+            self._ended = True
+            self._queue.put_nowait(SessionEnded("failed_to_start", None,
+                                                f"could not start {argv[0]}: {type(exc).__name__}: {exc}"))
+            return
+
+        self._reader = asyncio.create_task(self._read_stdout())
+        self._tasks += [self._reader, asyncio.create_task(self._read_stderr()), asyncio.create_task(self._supervise())]
+        try:
+            await self._control({"subtype": "initialize", "hooks": None})
+        except OrchestratorError:
+            pass  # the supervisor reports the exit
+
+    async def events(self) -> AsyncIterator[ChatEvent]:
+        while True:
+            event = await self._queue.get()
+            yield event
+            if isinstance(event, SessionEnded):
+                return
+
+    async def send(self, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
+        self._require_running()
+        if self._turn_id is not None:
+            raise Busy("A turn is still running.")
+        content: list[dict[str, Any]] = [_image_block(a) for a in attachments]
+        content.append({"type": "text", "text": text})
+        self._open_turn("user")
+        try:
+            await self._write({"type": "user", "message": {"role": "user", "content": content}})
+        except OrchestratorError:
+            raise  # the supervisor ends the turn when the process is gone
+
+    async def interrupt(self) -> None:
+        if self._turn_id is None or self._proc is None or self._ended:
+            return
+        self._interrupting = True
+        for approval in list(self._approvals.values()):
+            await self._respond(approval.request_id, {
+                "behavior": "deny", "message": "The user interrupted the turn.", "interrupt": True,
+            })
+        self._close_approvals("cancelled")
+        await self._control({"subtype": "interrupt"})
+        turn = self._turn_id
+        if self._interrupt_watch is None or self._interrupt_watch.done():
+            self._interrupt_watch = asyncio.create_task(self._end_interrupt_if_stuck(turn))
+
+    async def answer(
+        self,
+        request_id: str,
+        option_id: str,
+        *,
+        edited_input: dict[str, Any] | str | None = None,
+        message: str | None = None,
+        answers: Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
+        approval = self._approvals.get(request_id)
+        if approval is None:
+            raise OrchestratorError(f"No open approval {request_id}.")
+        option = next((o for o in approval.options if o.id == option_id), None)
+        if option is None:
+            raise OrchestratorError(f"Approval {request_id} has no option {option_id!r}.")
+        if option.kind == "deny":
+            body: dict[str, Any] = {"behavior": "deny", "message": message or "The user refused this."}
+        else:
+            updated = _edited(approval, edited_input)
+            if answers is not None:
+                # Claude Code keys the answers by the question's own text; several choices are one string.
+                updated = {**updated, "answers": {key: ", ".join(value) for key, value in answers.items()}}
+            body = {"behavior": "allow", "updatedInput": updated}
+            if option.kind == "allow_always":
+                body["updatedPermissions"] = approval.suggestions
+        self._approvals.pop(request_id, None)
+        await self._respond(request_id, body)
+        self._emit(ApprovalClosed(request_id, "answered"))
+
+    async def set_model(self, model: str, effort: str | None = None) -> None:
+        self._require_running()
+        if effort is not None:
+            self._check_effort(effort)
+        self._requested_model = model
+        await self._control({"subtype": "set_model", "model": model}, value=model)
+        if effort is not None:
+            await self.set_effort(effort)
+
+    async def set_effort(self, effort: str) -> None:
+        self._require_running()
+        self._check_effort(effort)
+        await self._control({"subtype": "apply_flag_settings", "settings": {"effortLevel": effort}}, value=effort)
+
+    async def set_mode(self, mode: str) -> None:
+        self._require_running()
+        await self._control({"subtype": "set_permission_mode", "mode": mode}, value=mode)
+
+    async def refresh_usage(self) -> None:
+        self._require_running()
+        await self._control({"subtype": "get_context_usage"})
+
+    async def stop_task(self, task_id: str) -> None:
+        self._require_running()
+        await self._control({"subtype": "stop_task", "task_id": task_id}, value=task_id)
+
+    async def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        if self._proc is None:
+            if not self._ended:
+                self._end("closed", None, None)
+            return
+        if self._interrupt_watch is not None:
+            self._interrupt_watch.cancel()
+        proc = self._proc
+        try:
+            if proc.stdin is not None and not proc.stdin.is_closing():
+                proc.stdin.close()
+        except Exception:
+            pass
+        from agent_bridge.process_control import _wait_for_leader_exit
+
+        try:
+            await asyncio.wait_for(_wait_for_leader_exit(proc), timeout=self._close_grace)
+        except (TimeoutError, asyncio.TimeoutError):
+            pass
+        try:
+            await self._managed.terminate()
+        except Exception:
+            self._managed.terminate_sync()
+        for task in self._tasks:
+            if not task.done():
+                task.cancel()
+        for task in self._tasks:
+            try:
+                await task
+            except BaseException:
+                pass
+        self._end("closed", proc.returncode, None)
+
+    # --- writing ------------------------------------------------------------------------------
+
+    def _require_running(self) -> None:
+        if self._proc is None or self._ended or self._closing:
+            raise OrchestratorError("The Claude Code session is not running.")
+
+    def _check_effort(self, effort: str) -> None:
+        if effort not in EFFORT_SETTING_LEVELS:
+            raise Unsupported(
+                f"Effort {effort!r} cannot be set during a session; choose one of {', '.join(EFFORT_SETTING_LEVELS)}."
+            )
+
+    async def _write(self, obj: dict[str, Any]) -> None:
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.stdin.is_closing():
+            raise OrchestratorError("The Claude Code session is not running.")
+        data = (json.dumps(obj) + "\n").encode("utf-8")
+        async with self._write_lock:
+            try:
+                proc.stdin.write(data)
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                raise OrchestratorError(f"Claude Code is not reading its input: {exc}") from exc
+        if self._wire_log:
+            self._wire_log("out", obj)
+
+    async def _control(self, request: dict[str, Any], *, value: Any = None) -> str:
+        self._request_count += 1
+        request_id = f"chat_{self._request_count}"
+        self._pending[request_id] = _Pending(str(request["subtype"]), value)
+        try:
+            await self._write({"type": "control_request", "request_id": request_id, "request": request})
+        except OrchestratorError:
+            self._pending.pop(request_id, None)
+            raise
+        return request_id
+
+    async def _respond(self, request_id: str, response: dict[str, Any]) -> None:
+        await self._write({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": request_id, "response": response},
+        })
+
+    # --- reading ------------------------------------------------------------------------------
+
+    async def _read_stdout(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        stream = self._proc.stdout
+        buf = b""
+        while True:
+            chunk = await stream.read(_READ_CHUNK)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                cut = buf.find(b"\n")
+                if cut < 0:
+                    break
+                line, buf = buf[:cut], buf[cut + 1:]
+                await self._line(line)
+        if buf.strip():
+            await self._line(buf)
+
+    async def _read_stderr(self) -> None:
+        assert self._proc is not None and self._proc.stderr is not None
+        stream = self._proc.stderr
+        while True:
+            chunk = await stream.read(_READ_CHUNK)
+            if not chunk:
+                return
+            for line in chunk.decode("utf-8", "replace").splitlines():
+                if line.strip():
+                    self._stderr.append(line.strip())
+
+    async def _supervise(self) -> None:
+        from agent_bridge.process_control import _wait_for_leader_exit
+
+        assert self._proc is not None
+        code = await _wait_for_leader_exit(self._proc)
+        if self._reader is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(self._reader), timeout=1.0)
+            except BaseException:
+                pass
+        if self._closing:
+            return
+        try:
+            await self._managed.terminate()  # anything the process left running
+        except Exception:
+            self._managed.terminate_sync()
+        crashed = self._turn_id is not None or code != 0
+        tail = " | ".join(self._stderr)
+        error = f"Claude Code exited with code {code}" + (f": {tail}" if tail else "")
+        self._end("crashed" if crashed else "exited", code, error if crashed else None)
+
+    async def _line(self, raw: bytes) -> None:
+        text = raw.decode("utf-8", "replace").strip()
+        if not text:
+            return
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            obj = None
+        try:
+            if not isinstance(obj, dict):
+                self._activity(self._parser.feed(text))
+                return
+            if self._wire_log:
+                self._wire_log("in", obj)
+            await self._dispatch(obj)
+        except Exception as exc:  # a line this adapter cannot handle never stops the reader
+            if self._turn_id is not None:
+                self._emit(Activity(StreamEvent("notice", text=f"unreadable line from Claude Code: {exc}",
+                                                raw_type="adapter")))
+
+    def _is_stale(self, obj: dict[str, Any]) -> bool:
+        """True for output of a turn that was ended here because Claude Code never confirmed its interrupt.
+
+        That turn's late lines must not open a turn of their own. Its `result` ends the stale stretch; so
+        does the `init` line of a turn the user has started since.
+        """
+        if not self._stale:
+            return False
+        etype = obj.get("type")
+        if etype == "result":
+            self._stale = False
+            return True
+        if etype == "system" and obj.get("subtype") == "init" and self._turn_id is not None:
+            self._stale = False
+            return False
+        return etype in {"assistant", "stream_event", "user"} or (etype == "system" and obj.get("subtype") == "init")
+
+    async def _dispatch(self, obj: dict[str, Any]) -> None:
+        if self._is_stale(obj):
+            return
+        etype = obj.get("type")
+        if etype == "control_response":
+            self._on_control_response(obj)
+        elif etype == "control_request":
+            await self._on_control_request(obj)
+        elif etype == "control_cancel_request":
+            request_id = str(obj.get("request_id") or "")
+            if self._approvals.pop(request_id, None) is not None:
+                self._emit(ApprovalClosed(request_id, "cancelled"))
+        elif etype == "system":
+            self._on_system(obj)
+        elif etype == "rate_limit_event":
+            self._on_rate_limit(obj)
+        elif etype == "result":
+            self._on_result(obj)
+        elif etype in {"assistant", "stream_event"} or (etype == "user" and _has_tool_result(obj)):
+            self._ensure_turn()
+            self._track_tools(obj)
+            self._activity(self._parser.feed(json.dumps(obj)))
+        elif etype == "user":
+            # A prompt echoed back, or a local command's output (`set_model` writes one between turns):
+            # not agent work, so it opens no turn.
+            self._activity(self._parser.feed(json.dumps(obj)))
+        elif self._turn_id is not None:
+            self._activity(self._parser.feed(json.dumps(obj)))
+
+    # --- control lines ------------------------------------------------------------------------
+
+    def _on_control_response(self, obj: dict[str, Any]) -> None:
+        resp = obj.get("response")
+        if not isinstance(resp, dict):
+            return
+        pending = self._pending.pop(str(resp.get("request_id")), None)
+        if pending is None:
+            return
+        body = resp.get("response") if isinstance(resp.get("response"), dict) else {}
+        if resp.get("subtype") != "success":
+            if pending.subtype == "initialize":
+                self._send_ready()
+            self._report(pending.subtype, f"Claude Code refused {pending.subtype}: {resp.get('error') or 'no reason given'}")
+            return
+        sub = pending.subtype
+        if sub == "initialize":
+            self._on_initialize(body)
+        elif sub == "set_model":
+            self._change(model=self._alias(_str(body.get("model")) or pending.value))
+        elif sub == "set_permission_mode":
+            self._change(mode=_str(body.get("mode")) or pending.value)
+        elif sub == "apply_flag_settings":
+            self._change(effort=pending.value)
+        elif sub == "get_context_usage":
+            self._emit(UsageUpdated(context_used=_int(body.get("totalTokens")), context_size=_int(body.get("maxTokens"))))
+
+    def _on_initialize(self, body: dict[str, Any]) -> None:
+        facts = self._facts
+        models = body.get("models")
+        facts.models = [m for m in models if isinstance(m, dict) and m.get("value")] if isinstance(models, list) else []
+        commands = body.get("commands")
+        facts.commands = tuple(_slash(c) for c in commands if isinstance(c, dict) and c.get("name")) if isinstance(
+            commands, list) else ()
+        facts.version = _str(body.get("claude_code_version")) or facts.version
+        facts.mode = _str(body.get("current_permission_mode")) or facts.mode
+        if facts.model:
+            facts.model = self._alias(facts.model)
+        self._send_ready()
+
+    async def _on_control_request(self, obj: dict[str, Any]) -> None:
+        request_id = str(obj.get("request_id") or "")
+        req = obj.get("request") if isinstance(obj.get("request"), dict) else {}
+        sub = req.get("subtype")
+        if sub == "can_use_tool":
+            self._ensure_turn()
+            approval, event = self._approval(request_id, req)
+            self._approvals[request_id] = approval
+            self._emit(event)
+            return
+        await self._write({
+            "type": "control_response",
+            "response": {"subtype": "error", "request_id": request_id,
+                         "error": f"This chat host does not handle {sub!r} requests."},
+        })
+
+    def _approval(self, request_id: str, req: dict[str, Any]) -> tuple[_Approval, ApprovalRequested]:
+        tool = str(req.get("tool_name") or "")
+        display = str(req.get("display_name") or tool)
+        tool_input = req.get("input") if isinstance(req.get("input"), dict) else {}
+        suggestions = req.get("permission_suggestions") if isinstance(req.get("permission_suggestions"), list) else []
+        description = _str(req.get("description"))
+        questions: tuple[Question, ...] = ()
+        if tool == _QUESTION_TOOL:
+            questions = _questions(tool_input)
+        if questions:
+            kind, title, detail = "question", "The agent has a question", None
+        elif tool == "ExitPlanMode":
+            kind, title, detail = "plan", "Approve the plan", _str(tool_input.get("plan"))
+        elif tool in _COMMAND_TOOLS:
+            kind, title, detail = "command", description or f"Run a {display} command", _str(tool_input.get("command"))
+        elif tool in _EDIT_TOOLS:
+            path = _str(tool_input.get("file_path") or tool_input.get("notebook_path")) or ""
+            body = tool_input.get("content") or tool_input.get("new_string") or tool_input.get("new_source")
+            kind, title = "edit", f"{display} {path}".strip()
+            detail = path + (f"\n{body}" if isinstance(body, str) else "")
+        elif tool.startswith("mcp__"):
+            server = req.get("mcp_server") if isinstance(req.get("mcp_server"), dict) else {}
+            name = server.get("name") or tool.split("__")[1]
+            kind, title, detail = "mcp", f"{name}: {display}", json.dumps(tool_input, indent=2, ensure_ascii=False)
+        else:
+            kind, title, detail = "tool", description or display, json.dumps(tool_input, indent=2, ensure_ascii=False)
+        allow_label = {"plan": "Approve the plan", "question": "Send the answers"}.get(kind, "Allow")
+        deny_label = {"plan": "Keep planning", "question": "Skip the question"}.get(kind, "Deny")
+        options = [ApprovalOption("allow", allow_label, "allow_once")]
+        if suggestions and kind != "question":
+            options.append(ApprovalOption("allow_always", "Allow always", "allow_always", _describe(suggestions)))
+        options.append(ApprovalOption("deny", deny_label, "deny"))
+        item_id = _str(req.get("tool_use_id"))
+        approval = _Approval(request_id, kind, tool, tool_input, suggestions, tuple(options))
+        event = ApprovalRequested(
+            request_id=request_id,
+            kind=kind,  # type: ignore[arg-type]
+            title=title,
+            options=approval.options,
+            tool=tool,
+            input=tool_input,
+            detail=detail,
+            can_edit_input=kind != "question",
+            # A command and a plan are edited as their own text; any other tool's input as a JSON object.
+            edit_text=detail if kind in {"plan", "command"} else None,
+            questions=questions,
+            can_add_message=True,
+            item_id=item_id,
+            parent_id=self._tool_parent.get(item_id or ""),
+        )
+        return approval, event
+
+    # --- system, usage and result lines -------------------------------------------------------
+
+    def _on_system(self, obj: dict[str, Any]) -> None:
+        sub = obj.get("subtype")
+        if sub == "init":
+            self._ensure_turn()
+            self._on_init(obj)
+        elif sub == "status":
+            mode = _str(obj.get("permissionMode"))
+            if mode:
+                self._change(mode=mode)
+        elif sub in {"task_started", "task_progress", "task_updated", "task_notification"}:
+            self._on_task(obj)
+        elif sub == "background_tasks_changed":
+            for task in obj.get("tasks") if isinstance(obj.get("tasks"), list) else []:
+                if isinstance(task, dict) and task.get("task_id"):
+                    info = self._task_info.setdefault(str(task["task_id"]), _Task())
+                    info.kind = info.kind or _task_kind(task)
+                    info.label = info.label or _str(task.get("description"))
+        elif self._turn_id is not None:
+            self._activity(self._parser.feed(json.dumps(obj)))
+
+    def _on_init(self, obj: dict[str, Any]) -> None:
+        facts = self._facts
+        session_id = _str(obj.get("session_id"))
+        model = self._alias(_str(obj.get("model")))
+        mode = _str(obj.get("permissionMode"))
+        tools = tuple(str(t) for t in obj.get("tools") or () if isinstance(t, str))
+        mcp = tuple(
+            McpServer(str(s.get("name")), str(s.get("status") or ""))
+            for s in obj.get("mcp_servers") or () if isinstance(s, dict) and s.get("name")
+        )
+        names = frozenset(str(n) for n in obj.get("slash_commands") or () if isinstance(n, str))
+        facts.version = _str(obj.get("claude_code_version")) or facts.version
+        first = not self._init_seen
+        self._init_seen = True
+        if first or session_id != facts.session_id:
+            facts.session_id = session_id or facts.session_id
+            facts.model = model or facts.model
+            facts.mode = mode or facts.mode
+            facts.tools, facts.mcp, facts.command_names = tools, mcp, names
+            self._ready_sent = False
+            self._send_ready()
+            return
+        facts.tools, facts.mcp = tools, mcp
+        self._change(model=model, mode=mode)
+        if names and names != facts.command_names:
+            facts.command_names = names
+            self._emit(CommandsChanged(self._commands()))
+
+    def _on_rate_limit(self, obj: dict[str, Any]) -> None:
+        from agent_bridge.backends.claude import claude_quota_from_rate_limit
+
+        info = obj.get("rate_limit_info")
+        reading = claude_quota_from_rate_limit(info)
+        if reading and isinstance(info, dict):
+            unified = info.get("unifiedWindows") if isinstance(info.get("unifiedWindows"), dict) else {}
+            limits = tuple(
+                RateLimit(
+                    name=str(w["id"]),
+                    used_percent=w.get("used_percent"),
+                    resets_at=w.get("reset_time"),
+                    status=_str((unified.get(w["id"]) or {}).get("status")) or _str(info.get("status")),
+                )
+                for w in reading["windows"]
+            )
+            self._emit(UsageUpdated(limits=limits))
+        if self._turn_id is not None:
+            self._activity(self._parser.feed(json.dumps(obj)))
+
+    def _on_result(self, obj: dict[str, Any]) -> None:
+        usage = _counts(obj.get("usage"))
+        cost = obj.get("total_cost_usd")
+        cost_usd = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
+        if self._turn_id is not None:
+            interrupted = self._interrupting
+            events = [e for e in self._parser.feed(json.dumps(obj)) if e.kind not in {"usage", "done"}]
+            if interrupted:
+                events = [e for e in events if e.kind != "error"]
+            self._activity(events)
+            failed = bool(obj.get("is_error")) and not interrupted
+            error = None
+            if failed:
+                errors = obj.get("errors")
+                error = ("; ".join(str(e) for e in errors) if isinstance(errors, list) and errors else None) or _str(
+                    obj.get("result")) or _str(obj.get("subtype"))
+            duration = obj.get("duration_ms")
+            self._close_turn(
+                "interrupted" if interrupted else ("failed" if failed else "completed"),
+                error=error,
+                usage=usage,
+                duration_s=round(duration / 1000, 3) if isinstance(duration, (int, float)) else None,
+            )
+        self._emit(UsageUpdated(tokens=usage, cost_usd=cost_usd))
+
+    def _on_task(self, obj: dict[str, Any]) -> None:
+        sub = obj.get("subtype")
+        task_id = _str(obj.get("task_id"))
+        if not task_id:
+            return
+        info = self._task_info.setdefault(task_id, _Task())
+        info.item_id = _str(obj.get("tool_use_id")) or info.item_id
+        info.kind = _task_kind(obj) or info.kind
+        info.label = info.label or _str(obj.get("description"))
+        if info.item_id and info.item_id in self._bridge_runs:
+            info.kind = "bridge"
+            run = self._bridge_runs[info.item_id]
+            info.backend = info.backend or run.get("backend")
+            info.job_id = info.job_id or run.get("job_id")
+        summary = _str(obj.get("summary"))
+        if info.kind == "bridge" and summary and not info.backend:
+            info.backend = summary.split(" · ", 1)[0].strip() or None
+        detail = summary or _str(obj.get("description"))
+        if sub == "task_started":
+            state = "started"
+        elif sub == "task_progress":
+            state = "progress"
+        elif sub == "task_updated":
+            patch = obj.get("patch") if isinstance(obj.get("patch"), dict) else {}
+            state = _TASK_DONE.get(str(patch.get("status")))
+            if state is None:
+                return
+            detail = None
+        else:
+            state = _TASK_DONE.get(str(obj.get("status")), "finished")
+        if state in {"finished", "failed", "stopped"}:
+            # Claude Code ends a task twice: `task_updated` with the new status, then
+            # `task_notification` with the summary. The second is sent only for its summary.
+            if info.ended == state and not detail:
+                return
+            info.ended = state
+        self._emit(TaskUpdated(
+            task_id=task_id,
+            state=state,  # type: ignore[arg-type]
+            kind=info.kind,
+            label=info.label,
+            detail=detail,
+            job_id=info.job_id,
+            backend=info.backend,
+            usage=_counts(obj.get("usage")),
+            item_id=info.item_id,
+        ))
+
+    def _track_tools(self, obj: dict[str, Any]) -> None:
+        """Remember each tool call's parent, and the backend and job id of every agent-bridge `run`."""
+        message = obj.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            return
+        parent = _str(obj.get("parent_tool_use_id"))
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use" and block.get("id"):
+                use_id = str(block["id"])
+                self._tool_parent[use_id] = parent
+                if _BRIDGE_RUN_TOOL.match(str(block.get("name") or "")):
+                    args = block.get("input") if isinstance(block.get("input"), dict) else {}
+                    self._bridge_runs[use_id] = {"backend": _str(args.get("backend")), "job_id": None}
+            elif block.get("type") == "tool_result" and str(block.get("tool_use_id")) in self._bridge_runs:
+                text = _block_text(block.get("content"))
+                match = _BRIDGE_JOB_STARTED.search(text) or _BRIDGE_JOB_FIELD.search(text)
+                if match:
+                    run = self._bridge_runs[str(block["tool_use_id"])]
+                    run["job_id"] = match.group(1)
+                    for info in self._task_info.values():
+                        if info.item_id == str(block["tool_use_id"]):
+                            info.job_id = info.job_id or run["job_id"]
+
+    # --- turns and state ----------------------------------------------------------------------
+
+    def _open_turn(self, origin: str) -> None:
+        self._turn_count += 1
+        self._turn_id = f"turn-{self._turn_count}"
+        self._interrupting = False
+        self._emit(TurnStarted(self._turn_id, origin))  # type: ignore[arg-type]
+
+    def _ensure_turn(self) -> None:
+        if self._turn_id is None:
+            self._open_turn("agent")
+
+    def _close_turn(self, status: str, *, error: str | None = None, usage: dict[str, int] | None = None,
+                    duration_s: float | None = None) -> None:
+        if self._turn_id is None:
+            return
+        self._close_approvals("cancelled")
+        turn, self._turn_id = self._turn_id, None
+        self._interrupting = False
+        self._emit(TurnEnded(turn, status, error, usage, duration_s))  # type: ignore[arg-type]
+
+    def _close_approvals(self, reason: str) -> None:
+        for request_id in list(self._approvals):
+            self._approvals.pop(request_id)
+            self._emit(ApprovalClosed(request_id, reason))  # type: ignore[arg-type]
+
+    async def _end_interrupt_if_stuck(self, turn: str) -> None:
+        """If Claude Code sends no `result` after an interrupt, end the turn here so the screen is not stuck."""
+        await asyncio.sleep(self._interrupt_grace)
+        if self._turn_id == turn and self._interrupting and not self._ended:
+            self._close_turn("interrupted", error="Claude Code did not confirm the interrupt.")
+            self._stale = True  # what that turn still sends belongs to no turn
+
+    def _change(self, *, model: str | None = None, effort: str | None = None, mode: str | None = None) -> None:
+        facts = self._facts
+        model = model if model and model != facts.model else None
+        effort = effort if effort and effort != facts.effort else None
+        mode = mode if mode and mode != facts.mode else None
+        if not (model or effort or mode):
+            return
+        facts.model, facts.effort, facts.mode = model or facts.model, effort or facts.effort, mode or facts.mode
+        self._emit(StateChanged(model=model, effort=effort, mode=mode))
+
+    def _alias(self, model: str | None) -> str | None:
+        """The id in `Capabilities.models` for a model as Claude Code reports it (`claude-haiku-5-5` -> `haiku`)."""
+        if not model:
+            return model
+        values = [str(m.get("value")) for m in self._facts.models]
+        if model in values:
+            return model
+        matches = [str(m.get("value")) for m in self._facts.models
+                   if m.get("resolvedModel") == model and m.get("value") != "default"]
+        if self._requested_model in matches:
+            return self._requested_model
+        return matches[0] if matches else model
+
+    def _send_ready(self) -> None:
+        if self._ready_sent or self._options is None:
+            return
+        self._ready_sent = True
+        facts = self._facts
+        self._emit(SessionReady(
+            session_id=facts.session_id,
+            model=facts.model,
+            effort=facts.effort,
+            mode=facts.mode,
+            cwd=self._options.cwd,
+            capabilities=self._capabilities(),
+            slash_commands=self._commands(),
+            mcp_servers=facts.mcp,
+            tools=facts.tools,
+            orchestrator=self.name,
+            version=facts.version,
+        ))
+
+    def _capabilities(self) -> Capabilities:
+        facts = self._facts
+        models = tuple(
+            ModelChoice(
+                id=str(m["value"]),
+                label=str(m.get("displayName") or m["value"]),
+                description=str(m.get("description") or ""),
+                efforts=tuple(str(e) for e in m.get("supportedEffortLevels") or () if str(e) in EFFORT_SETTING_LEVELS)
+                if m.get("supportsEffort") else (),
+            )
+            for m in facts.models
+        )
+        allowed = {"default", "acceptEdits", "plan"}
+        if any(m.get("supportsAutoMode") for m in facts.models):
+            allowed.add("auto")
+        options = self._options
+        if (options and options.skip_permissions) or facts.mode == "bypassPermissions":
+            allowed.add("bypassPermissions")
+        modes = [c for c in MODE_CYCLE if c.id in allowed]
+        if facts.mode and facts.mode not in {c.id for c in modes}:
+            modes.append(_OTHER_MODES.get(facts.mode, Choice(facts.mode, facts.mode)))
+        return Capabilities(
+            models=models,
+            modes=tuple(modes),
+            plan_mode_id="plan",
+            switch_model=True,
+            switch_effort=True,
+            switch_mode=True,
+            images=True,
+            interrupt=True,
+            resume=True,
+            context_meter=True,
+            slash_passthrough=True,
+            background_tasks=True,
+            stop_task=True,
+        )
+
+    def _commands(self) -> tuple[SlashCommand, ...]:
+        rich = list(self._facts.commands)
+        known = {c.name for c in rich}
+        rich += [SlashCommand(n) for n in sorted(self._facts.command_names - known)]
+        return tuple(rich)
+
+    # --- events -------------------------------------------------------------------------------
+
+    def _emit(self, event: ChatEvent) -> None:
+        if not self._ended:
+            self._queue.put_nowait(event)
+
+    def _activity(self, events: list[StreamEvent]) -> None:
+        if self._turn_id is None:
+            return
+        for event in events:
+            if event.kind in {"session", "usage", "done"}:
+                continue  # these come as SessionReady, UsageUpdated and TurnEnded
+            self._emit(Activity(event))
+
+    def _report(self, subtype: str, text: str) -> None:
+        """A control request Claude Code turned down: reported in or out of a turn (contract rule 8)."""
+        self._emit(CallFailed(_CALL_OF_REQUEST.get(subtype, subtype), text))
+
+    def _end(self, reason: str, code: int | None, error: str | None) -> None:
+        if self._ended:
+            return
+        if self._turn_id is not None:
+            self._close_turn("interrupted" if reason == "closed" else "failed", error=error)
+        self._close_approvals("cancelled")
+        self._queue.put_nowait(SessionEnded(reason, code, error))
+        self._ended = True
+
+
+# --- helpers ------------------------------------------------------------------------------------
+
+
+def _str(value: Any) -> str | None:
+    if value is None:
+        return None
+    return value if isinstance(value, str) else str(value)
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _counts(raw: Any) -> dict[str, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    out = {str(k): v for k, v in raw.items() if isinstance(v, int) and not isinstance(v, bool)}
+    return out or None
+
+
+def _has_tool_result(obj: dict[str, Any]) -> bool:
+    message = obj.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+
+
+def _block_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(c["text"] for c in content if isinstance(c, dict) and isinstance(c.get("text"), str))
+    return ""
+
+
+def _task_kind(obj: dict[str, Any]) -> str:
+    task_type = str(obj.get("task_type") or "")
+    if task_type == "mcp_task":
+        return "bridge" if str(obj.get("description") or "").startswith("agent-bridge/") else "mcp"
+    return _TASK_KIND.get(task_type, task_type)
+
+
+def _slash(raw: dict[str, Any]) -> SlashCommand:
+    name = str(raw["name"])
+    description = str(raw.get("description") or "")
+    ending = raw.get("descriptionEnding")
+    if isinstance(ending, str) and ending and description.endswith(ending):
+        description = description[: -len(ending)]
+    if raw.get("builtin"):
+        source = "builtin"
+    elif name.startswith("mcp__"):
+        source = "mcp"
+    elif ":" in name:
+        source = "plugin"
+    elif ending:
+        source = "skill"
+    else:
+        source = ""
+    return SlashCommand(name, description.strip(), str(raw.get("argumentHint") or ""), source)
+
+
+def _describe(suggestions: list[Any]) -> str:
+    parts = []
+    for s in suggestions:
+        if not isinstance(s, dict):
+            continue
+        if s.get("type") == "setMode":
+            parts.append(f"switch to {s.get('mode')} for this {s.get('destination') or 'session'}")
+        elif s.get("type") == "addRules":
+            rules = ", ".join(
+                f"{r.get('toolName')}({r.get('ruleContent')})" if r.get("ruleContent") else str(r.get("toolName"))
+                for r in s.get("rules") or () if isinstance(r, dict)
+            )
+            parts.append(f"{s.get('behavior') or 'allow'} {rules} in {s.get('destination')}")
+        else:
+            parts.append(str(s.get("type")))
+    return "; ".join(parts)
+
+
+def _questions(tool_input: dict[str, Any]) -> tuple[Question, ...]:
+    """The questions of an AskUserQuestion call. The id of each is its text, which is how Claude Code keys answers."""
+    found: list[Question] = []
+    raw = tool_input.get("questions")
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict) or not _str(item.get("question")):
+            continue
+        options = tuple(
+            QuestionOption(str(o["label"]), _str(o.get("description")) or "")
+            for o in (item.get("options") if isinstance(item.get("options"), list) else [])
+            if isinstance(o, dict) and o.get("label")
+        )
+        text = str(item["question"])
+        found.append(Question(id=text, text=text, header=_str(item.get("header")) or "", options=options,
+                              multi_select=bool(item.get("multiSelect"))))
+    return tuple(found)
+
+
+def _edited(approval: _Approval, edited: dict[str, Any] | str | None) -> dict[str, Any]:
+    if edited is None:
+        return approval.input
+    if isinstance(edited, dict):
+        return edited
+    if approval.kind == "plan":
+        return {**approval.input, "plan": edited}
+    if approval.kind == "command":
+        return {**approval.input, "command": edited}
+    raise OrchestratorError("Edited input for this tool must be a JSON object.")
+
+
+def _image_block(attachment: ImageAttachment) -> dict[str, Any]:
+    if attachment.data is not None:
+        data = attachment.data
+    elif attachment.path:
+        try:
+            data = Path(attachment.path).read_bytes()
+        except OSError as exc:
+            raise OrchestratorError(f"Could not read the image {attachment.path}: {exc}") from exc
+    else:
+        raise OrchestratorError("An image attachment needs a path or data.")
+    return {
+        "type": "image",
+        "source": {"type": "base64", "media_type": attachment.media_type, "data": base64.b64encode(data).decode("ascii")},
+    }
+
