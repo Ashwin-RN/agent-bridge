@@ -338,6 +338,11 @@ class AssistantRow(Widget, Row):
         yield Static(Content(f"{theme.BULLET} "), classes="gutter")
         yield self.markdown
 
+    def set_text_unmounted(self, text: str) -> None:
+        """Give the row its text before it is on screen (a batch of rows built ahead of mounting)."""
+        self.text = text
+        self.markdown = Markdown(text)
+
     async def add(self, delta: str) -> None:
         if not delta:
             return
@@ -480,6 +485,20 @@ class StepRow(Vertical, Row):
             limit = EXPANDED_LINE_CAP if self.expanded else DIFF_CUT
             self.diff_view.update(DiffRender(self.diff[:limit], max(0, len(self.diff) - limit)))
             self.diff_view.display = True
+
+
+def warm_markdown() -> None:
+    """Parse a few links on this thread before any row parses one on a worker thread.
+
+    Textual parses each Markdown widget on a thread pool. The URL tables under the parser (in
+    `mdurl`) are filled on first use, without a lock, so two rows mounted together as the first
+    Markdown of the process could read a half-built table and raise IndexError, which ends the
+    app. One parse here builds the tables first. A sub-agent opened on a long log mounts many text
+    rows at once, which is how this was met.
+    """
+    from markdown_it import MarkdownIt
+
+    MarkdownIt("gfm-like").parse("[a](http://example.invalid/a%20b) <http://example.invalid/c%20d> www.example.invalid/e")
 
 
 # --- The scroller ----------------------------------------------------------------------------------

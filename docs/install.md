@@ -295,6 +295,14 @@ With pip, install `agent-bridge[chat]`. Without the extra, `abc` prints one line
 
 In the app, Enter sends; Shift+Enter, Ctrl+J or a backslash before Enter adds a line. Esc closes a menu or interrupts the agent, Shift+Tab or Alt+M changes the permission mode, Alt+P picks the model, Ctrl+O expands tool output, Ctrl+End jumps to the newest text, and Ctrl+C copies a selection or, pressed twice, exits. Type `/` for the command menu, and `/help` for the full list. The prompt history is kept in `chat/history.jsonl` under the state folder.
 
+Sub-agents and other background tasks are listed under the footer while they run, each with the name it was given, its backend, how long it has run and what it is doing. An ended task leaves the list after half a minute.
+
+- Ctrl+T, or `/tasks`, puts the keyboard on the list and shows the ended tasks again. Up and Down move, Esc goes back to the prompt.
+- Enter opens the sub-agent: its transcript takes the place of the conversation and grows while the job runs. The prompt, an approval and the footer stay where they are. Esc goes back to the conversation and does not interrupt the agent. Sending a message goes back too.
+- `x` stops the task. For a bridge job this cancels the job.
+
+Only a bridge job has a transcript to open. It is read from the job's stream log under the state folder, so the app and the bridge it talks to must use the same `AGENT_BRIDGE_STATE_DIR`. A log that already holds more than 500 events opens on its newest part; `agent-bridge watch JOB_ID` prints all of it.
+
 The tests of the app need the extra too: run `uv sync --extra chat` before `uv run pytest`.
 
 ## Update and uninstall

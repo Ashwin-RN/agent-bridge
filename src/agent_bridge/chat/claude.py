@@ -203,6 +203,8 @@ class _Task:
     item_id: str | None = None
     job_id: str | None = None
     backend: str | None = None
+    name: str | None = None
+    model: str | None = None
     ended: str | None = None  # the end state already sent, so a repeat of it is sent only with news
 
 
@@ -840,6 +842,8 @@ class ClaudeOrchestrator:
             run = self._bridge_runs[info.item_id]
             info.backend = info.backend or run.get("backend")
             info.job_id = info.job_id or run.get("job_id")
+            info.name = info.name or run.get("name")
+            info.model = info.model or run.get("model")
         summary = _str(obj.get("summary"))
         if info.kind == "bridge" and summary and not info.backend:
             info.backend = summary.split(" · ", 1)[0].strip() or None
@@ -872,6 +876,8 @@ class ClaudeOrchestrator:
             backend=info.backend,
             usage=_counts(obj.get("usage")),
             item_id=info.item_id,
+            name=info.name,
+            model=info.model,
         ))
 
     def _track_tools(self, obj: dict[str, Any]) -> None:
@@ -889,16 +895,25 @@ class ClaudeOrchestrator:
                 self._tool_parent[use_id] = parent
                 if _BRIDGE_RUN_TOOL.match(str(block.get("name") or "")):
                     args = block.get("input") if isinstance(block.get("input"), dict) else {}
-                    self._bridge_runs[use_id] = {"backend": _str(args.get("backend")), "job_id": None}
+                    self._bridge_runs[use_id] = {"backend": _str(args.get("backend")), "job_id": None,
+                                                 "name": _str(args.get("label")), "model": _str(args.get("model"))}
             elif block.get("type") == "tool_result" and str(block.get("tool_use_id")) in self._bridge_runs:
                 text = _block_text(block.get("content"))
                 match = _BRIDGE_JOB_STARTED.search(text) or _BRIDGE_JOB_FIELD.search(text)
                 if match:
                     run = self._bridge_runs[str(block["tool_use_id"])]
                     run["job_id"] = match.group(1)
-                    for info in self._task_info.values():
-                        if info.item_id == str(block["tool_use_id"]):
-                            info.job_id = info.job_id or run["job_id"]
+                    for task_id, info in self._task_info.items():
+                        if info.item_id == str(block["tool_use_id"]) and not info.job_id:
+                            info.job_id = run["job_id"]
+                            if info.ended is None:
+                                # Claude Code starts the task before it reports the job id: say it
+                                # now, so the screen can open the job without waiting for progress.
+                                self._emit(TaskUpdated(
+                                    task_id=task_id, state="progress", kind=info.kind, label=info.label,
+                                    job_id=info.job_id, backend=info.backend, item_id=info.item_id,
+                                    name=info.name, model=info.model,
+                                ))
 
     # --- turns and state ----------------------------------------------------------------------
 

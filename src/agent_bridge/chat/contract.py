@@ -215,7 +215,12 @@ class ApprovalClosed:
 
 @dataclass(frozen=True)
 class TaskUpdated:
-    """A background task of the agent: a bridge job, one of its own sub-agents, a long command."""
+    """A background task of the agent: a bridge job, one of its own sub-agents, a long command.
+
+    A task with a `job_id` is a bridge job: the bridge keeps its stream log, so the screen can open
+    its transcript while it runs and after it ends. `label` is the route's own word for the task;
+    `name` is the name the sub-agent was given, and the screen shows it in place of the label.
+    """
 
     task_id: str
     state: Literal["started", "progress", "finished", "failed", "stopped"]
@@ -226,6 +231,8 @@ class TaskUpdated:
     backend: str | None = None
     usage: dict[str, int] | None = None
     item_id: str | None = None  # the tool call that started it
+    name: str | None = None  # the name the sub-agent was given (a bridge job's label), when known
+    model: str | None = None  # the model asked for, when known
 
 
 @dataclass(frozen=True)

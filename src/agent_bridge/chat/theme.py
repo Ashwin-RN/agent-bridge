@@ -217,6 +217,31 @@ MarkerRow {{
     text-style: italic;
 }}
 
+#transcript.away {{
+    display: none;
+}}
+#subhead {{
+    height: 1;
+    display: none;
+    padding: 0 1 0 0;
+    color: {DIM};
+}}
+#subhead.on {{
+    display: block;
+}}
+#subview {{
+    height: 1fr;
+    display: none;
+    scrollbar-size-vertical: 1;
+    scrollbar-color: {SCROLLBAR};
+    scrollbar-background: ansi_default;
+    background: ansi_default;
+    padding: 0 1 0 0;
+}}
+#subview.on {{
+    display: block;
+}}
+
 #bottom {{
     height: auto;
     dock: bottom;
@@ -351,6 +376,9 @@ TaskRow {{
 }}
 TaskRow:focus {{
     background: {USER_BG};
+}}
+TaskRow.gone {{
+    display: none;
 }}
 
 Screen > .screen--selection {{

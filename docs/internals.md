@@ -80,8 +80,20 @@ Every job writes what its CLI prints to `streams/<job_id>.jsonl` as it arrives, 
 - `send()` queues the turn's `TurnStarted` before it returns, so an interrupt straight after it always ends in `TurnEnded`.
 - `interrupt()` refuses any open approval with `interrupt: true`, closes it as `cancelled` and sends `interrupt`. The `result` that follows ends the turn as `interrupted`.
 - Background tasks come as `task_*` lines. A bridge job is recognised by its `agent-bridge` `run` call, and its job id is read from that call's result. When a task ends after the turn, Claude Code starts a turn by itself, which is reported with `origin="agent"`.
+- A bridge job's task carries `name` and `model`, taken from the `label` and `model` of its `run` call, beside the label Claude Code gives every such task (`agent-bridge/run`). Claude Code starts the task before the call's result names the job, so the adapter sends one more `TaskUpdated` the moment the job id is known.
+- `stop_task` on a bridge job's task makes Claude Code cancel the MCP task, and the bridge then cancels the job and stops its CLI. Checked on a real Codex job: the job ended as `cancelled` and no process was left.
 - The child gets the host's environment without the variables that mark a nested Claude Code session or a bridge job. `CLAUDE_AUTO_BACKGROUND_TASKS=1` and `MCP_PROTOCOL_NEGOTIATION=auto` are added, then `SessionOptions.env`.
 - A binary that cannot start ends the session with `failed_to_start`. A process that dies during a turn ends the turn as `failed` and the session as `crashed`. A line that cannot be read becomes a notice and reading goes on. `close()` ends the whole process tree and can be called twice.
+
+### Sub-agents on the screen
+
+The screen needs nothing from the route but a `TaskUpdated` with a `job_id`. Everything else it reads from the job's stream log, so the Codex and agy routes will get the same view by reporting job ids.
+
+- `chat/subagent.py` holds `JobLog`, which reads `streams/<job_id>.jsonl` a poll at a time through the same reader and parsers as `agent-bridge watch`, and gives back the prompt, the events and a line for the end. It only reads. A job id that could name another path is refused.
+- `chat/activity.py` holds `ActivityPainter`, which turns stream events into rows on one transcript. The conversation has one painter and the open sub-agent has another, so the two share no row and no open step.
+- The open sub-agent is a second transcript shown in place of the first. The conversation is hidden, not removed, and keeps its scroll position. The log is polled four times a second on a worker thread.
+- Many new events in one read are joined (`collapse`) and their rows are mounted together, because laying out one row at a time costs far more than the rows themselves. Opening a log with more than `SUB_TAIL` events draws only the newest ones.
+- Textual parses every Markdown row on a thread pool, and the URL tables under the parser are built on first use without a lock. Several text rows mounted together as the first Markdown of the process could crash the app, so `warm_markdown()` builds the tables once at start-up.
 
 The tests play sanitised captures from `tests/fixtures/chat/` through `tests/chat_standin.py`, which also records every line the adapter writes. `scripts/live-checks/chat_claude_session.py` drives one real session by hand.
 
@@ -150,6 +162,7 @@ The test suite uses stand-ins for the CLIs, a throwaway state folder, and spends
 | `stream_events.py` | Reads a job's stream log and turns the `codex`, `claude` and `agy` stream formats into one event shape |
 | `watch_cmd.py` | `agent-bridge watch`: follows one job's stream log and prints a line per event |
 | `chat/claude.py` | The chat orchestrator for Claude Code: one long-running `claude -p` session behind the chat contract |
+| `chat/subagent.py`, `chat/activity.py` | A sub-agent's transcript read from its stream log, and the painter that draws stream events as rows |
 | `server.py` | The five MCP tools |
 | `dashboard.py` | The usage dashboard: its figures and its text view |
 | `jobs.py` | Requests, queueing, sessions, waiting and cancelling |

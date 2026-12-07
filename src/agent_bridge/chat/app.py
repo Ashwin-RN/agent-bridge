@@ -21,6 +21,7 @@ from textual.widget import Widget
 from textual.widgets import Static
 
 from agent_bridge.chat import theme
+from agent_bridge.chat.activity import ActivityPainter
 from agent_bridge.chat.bottom import (
     ApprovalBox,
     ChoiceBox,
@@ -51,19 +52,20 @@ from agent_bridge.chat.contract import (
     UsageUpdated,
 )
 from agent_bridge.chat.history import History, default_history_path
+from agent_bridge.chat.subagent import JobLog, JobNote, JobPrompt, collapse
 from agent_bridge.chat.transcript import (
     AssistantRow,
     ErrorRow,
     MarkerRow,
     NoticeRow,
     StepRow,
-    ThinkingRow,
     Transcript,
     UserRow,
     WelcomeBox,
-    short_args,
+    warm_markdown,
 )
-from agent_bridge.stream_events import StreamEvent
+from agent_bridge.config import state_dir_from_env
+from agent_bridge.stream_events import StreamEvent, StreamGone
 
 CTRL_C_WINDOW = 2.0
 FLASH_SECONDS = 2.0
@@ -75,6 +77,7 @@ APP_COMMANDS: tuple[MenuItem, ...] = (
     MenuItem("help", "Shortcuts and commands"),
     MenuItem("clear", "Clear the conversation"),
     MenuItem("exit", "Leave abc"),
+    MenuItem("tasks", "Sub-agents and background tasks: open one or stop it"),
 )
 
 HELP_TEXT = """Shortcuts
@@ -84,9 +87,17 @@ HELP_TEXT = """Shortcuts
   shift+tab or alt+m: next permission mode · alt+p: model
   ctrl+o: expand or collapse tool output · ctrl+end: newest text
   pageup/pagedown or the mouse wheel: scroll
+  ctrl+t or /tasks: sub-agents and background tasks · up/down move · enter opens one · x stops it
+  esc: leave the tasks, or close an open sub-agent
   ctrl+c: copy the selection, or twice to exit
 Commands
-  /model /effort /mode /help /clear /exit, and the agent's own commands"""
+  /model /effort /mode /tasks /help /clear /exit, and the agent's own commands"""
+
+TASK_KEEP_SECONDS = 30.0  # an ended task's row stays this long, then shows only under Ctrl+T
+SUB_POLL_SECONDS = 0.25  # how often an open sub-agent's log is read
+SUB_BATCH = 20  # more new items than this in one read are drawn together, not one by one
+SUB_TAIL = 500  # opening a log that already holds more than this draws only its newest part
+TASK_HINT = "↑/↓ move · enter open · x stop · esc back"
 
 
 class ChatApp(App[int]):
@@ -101,6 +112,7 @@ class ChatApp(App[int]):
         Binding("alt+p", "model_picker", show=False, priority=True),
         Binding("ctrl+c", "ctrl_c", show=False, priority=True),
         Binding("ctrl+o", "toggle_expand", show=False, priority=True),
+        Binding("ctrl+t", "tasks", show=False, priority=True),
         Binding("ctrl+end", "jump_end", show=False, priority=True),
         Binding("pageup", "page(-1)", show=False, priority=True),
         Binding("pagedown", "page(1)", show=False, priority=True),
@@ -115,8 +127,10 @@ class ChatApp(App[int]):
         clock: Callable[[], float] = time.monotonic,
         ansi_color: bool = True,
         tick: float = 0.12,
+        state_dir: Path | None = None,
     ) -> None:
         super().__init__(ansi_color=ansi_color)
+        warm_markdown()  # before any text row is on screen (see transcript.warm_markdown)
         self.orchestrator = orchestrator
         self.options = options
         self.clock = clock
@@ -138,11 +152,16 @@ class ChatApp(App[int]):
         self.turn_id: str | None = None
         self.turn_started_at = 0.0
         self.queue: list[str] = []
-        self.items: dict[str, Widget] = {}
-        self.open_steps: list[StepRow] = []
-        self.open_texts: list[AssistantRow] = []
-        self._loose_text: AssistantRow | None = None
-        self._loose_thinking: ThinkingRow | None = None
+        # the conversation's rows are drawn by its painter (see activity.py)
+        self.painter = ActivityPainter(cwd=self._cwd, expanded=lambda: self.expanded)
+        # an open sub-agent: its rows are read from the bridge's stream log (see subagent.py)
+        self.state_dir = Path(state_dir) if state_dir is not None else state_dir_from_env()
+        self.sub_painter = ActivityPainter(cwd=self._cwd, expanded=lambda: self.expanded)
+        self.viewing: str | None = None  # the task whose transcript is open
+        self.sub_log: JobLog | None = None
+        self._sub_worker: Any = None
+        self._sub_wake = asyncio.Event()
+        self._all_tasks = False  # Ctrl+T: ended rows are shown again while the keyboard is on the rows
         self.approvals: list[ApprovalRequested] = []
         self.expanded = False
         self.tasks: dict[str, TaskRow] = {}
@@ -155,10 +174,26 @@ class ChatApp(App[int]):
         self.event_errors = 0
         self._usage_refresh_ok = True
 
+    @property
+    def items(self) -> dict[str, Widget]:
+        return self.painter.items
+
+    @property
+    def open_steps(self) -> list[StepRow]:
+        return self.painter.open_steps
+
+    @property
+    def open_texts(self) -> list[AssistantRow]:
+        return self.painter.open_texts
+
     # --- layout ---
 
     def compose(self) -> ComposeResult:
         self.transcript = Transcript(id="transcript")
+        self.painter.transcript = self.transcript
+        self.sub_head = Static(id="subhead")
+        self.sub_view = Transcript(id="subview")
+        self.sub_painter.transcript = self.sub_view
         self.working = Static(id="working")
         self.queued = Static(id="queued")
         self.menu = SlashMenu(id="menu")
@@ -175,6 +210,8 @@ class ChatApp(App[int]):
         self.footer_right = Static(classes="right")
         self.task_list = Vertical(id="tasks")
         yield self.transcript
+        yield self.sub_head
+        yield self.sub_view
         with Vertical(id="bottom"):
             yield self.working
             yield self.queued
@@ -275,14 +312,7 @@ class ChatApp(App[int]):
         self._draw_working()
 
     async def _ev_turn_ended(self, event: TurnEnded) -> None:
-        for row in self.open_texts:
-            await row.finish()
-        self.open_texts.clear()
-        reason = "Interrupted" if event.status == "interrupted" else "No result"
-        for step in self.open_steps:
-            step.close(reason)
-        self.open_steps.clear()
-        self._loose_text = self._loose_thinking = None
+        await self.painter.close_open("Interrupted" if event.status == "interrupted" else "No result")
         if event.status == "failed":
             await self.add_row(ErrorRow(event.error or "The turn failed."))
         elif event.status == "interrupted":
@@ -335,117 +365,13 @@ class ChatApp(App[int]):
     # --- activity ---
 
     async def _place(self, row: Widget, parent_id: str | None) -> Widget:
-        parent = self.items.get(parent_id) if parent_id else None
-        if isinstance(parent, StepRow):
-            row.add_class("nested")
-            await parent.kids.mount(row)
-            return row
-        return await self.add_row(row)
+        return await self.painter.place(row, parent_id)
 
     async def add_row(self, row: Widget) -> Widget:
         return await self.transcript.add_row(row)
 
     async def _ev_activity(self, ev: StreamEvent) -> None:
-        kind = ev.kind
-        # Contract rule 4: a run of pieces with no item_id is over when anything else arrives.
-        if self._loose_text is not None and kind not in ("message_delta", "message"):
-            row, self._loose_text = self._loose_text, None
-            await row.finish()
-            if row in self.open_texts:
-                self.open_texts.remove(row)
-        if self._loose_thinking is not None and kind not in ("thinking_delta", "thinking"):
-            self._loose_thinking = None
-        if kind in ("message_delta", "message"):
-            row = self._find_text(ev.item_id)
-            if row is None:
-                whole = kind == "message"
-                row = AssistantRow(ev.item_id, text=(ev.text or "") if whole else "")
-                await self._place(row, ev.parent_id)
-                if ev.item_id:
-                    self.items[ev.item_id] = row
-                if whole:
-                    return
-                self.open_texts.append(row)
-            if kind == "message_delta":
-                if ev.item_id is None:
-                    self._loose_text = row
-                await row.add(ev.text or "")
-            else:
-                await row.replace(ev.text or "")
-                if row in self.open_texts:
-                    self.open_texts.remove(row)
-                if ev.item_id is None:
-                    self._loose_text = None
-        elif kind in ("thinking_delta", "thinking"):
-            thinking = self.items.get(ev.item_id) if ev.item_id else self._loose_thinking
-            if not isinstance(thinking, ThinkingRow):
-                thinking = ThinkingRow(ev.item_id, expanded=self.expanded)
-                await self._place(thinking, ev.parent_id)
-                if ev.item_id:
-                    self.items[ev.item_id] = thinking
-            if kind == "thinking_delta":
-                if ev.item_id is None:
-                    self._loose_thinking = thinking
-                thinking.add(ev.text or "")
-            else:
-                thinking.replace(ev.text or "")
-                if ev.item_id is None:
-                    self._loose_thinking = None
-        elif kind in ("tool_call", "command"):
-            name = ev.tool or ("Shell" if kind == "command" else "Tool")
-            args = ev.text if kind == "command" and ev.text else short_args(ev.input, self._cwd())
-            existing = self.items.get(ev.item_id) if ev.item_id else None
-            if isinstance(existing, StepRow):
-                return  # a route may report the same call twice (started, then updated)
-            step = StepRow(ev.item_id, name, short_args(args, self._cwd()) if kind == "command" else args,
-                           call_input=ev.input, expanded=self.expanded)
-            await self._place(step, ev.parent_id)
-            if ev.item_id:
-                self.items[ev.item_id] = step
-            self.open_steps.append(step)
-        elif kind in ("tool_result", "command_result"):
-            step = self._step_for(ev)
-            if step is None:
-                name = ev.tool or ("Shell" if kind == "command_result" else "Tool")
-                step = StepRow(ev.item_id, name, short_args(ev.text or ev.input, self._cwd()),
-                               call_input=ev.input, expanded=self.expanded)
-                await self._place(step, ev.parent_id)
-            status = (ev.status or "").lower()
-            failed = status in ("error", "failed", "declined") or (ev.exit_code not in (None, 0))
-            step.finish(ev.output, failed=failed, exit_code=ev.exit_code)
-            self._settle(step)
-        elif kind == "file_edit":
-            step = self._step_for(ev)
-            if step is None:
-                step = StepRow(ev.item_id, "Update", ev.path or "", call_input=ev.input, expanded=self.expanded)
-                await self._place(step, ev.parent_id)
-                if ev.item_id:
-                    self.items[ev.item_id] = step
-            step.edited(ev.path, ev.text, ev.status, self._cwd())
-            self._settle(step)
-        elif kind == "error":
-            await self._place(ErrorRow(ev.text or "Error"), ev.parent_id)
-        elif kind in ("session", "usage", "done"):
-            return
-        elif kind == "notice":
-            if ev.text:
-                await self._place(NoticeRow(ev.text), ev.parent_id)
-        else:
-            await self._place(NoticeRow(f"{kind}: {ev.text or ''}".rstrip(": ")), ev.parent_id)
-
-    def _find_text(self, item_id: str | None) -> AssistantRow | None:
-        if item_id is None:
-            return self._loose_text
-        row = self.items.get(item_id)
-        return row if isinstance(row, AssistantRow) else None
-
-    def _step_for(self, ev: StreamEvent) -> StepRow | None:
-        row = self.items.get(ev.item_id) if ev.item_id else None
-        return row if isinstance(row, StepRow) else None
-
-    def _settle(self, step: StepRow) -> None:
-        if step in self.open_steps:
-            self.open_steps.remove(step)
+        await self.painter.paint(ev)
 
     def _cwd(self) -> str:
         return (self.ready.cwd if self.ready else "") or self.options.cwd
@@ -493,6 +419,14 @@ class ChatApp(App[int]):
         row.state = event.state
         if event.label:
             row.label = event.label
+        if event.name:
+            row.name_given = event.name
+        if event.kind:
+            row.kind = event.kind
+        if event.job_id:
+            row.job_id = event.job_id
+        if event.model:
+            row.model = event.model
         if event.backend:
             row.backend = event.backend
         if event.detail:
@@ -500,6 +434,226 @@ class ChatApp(App[int]):
         if not row.running and row.ended is None:
             row.ended = now
         row.draw(now)
+        if self.viewing == event.task_id:
+            self._draw_sub_head()
+
+    # --- tasks: the keyboard on the rows, stopping one ---
+
+    def _task_rows(self) -> list[TaskRow]:
+        return list(self.tasks.values())
+
+    def _task_focused(self) -> TaskRow | None:
+        focused = self.focused
+        return focused if isinstance(focused, TaskRow) else None
+
+    def _show_task_rows(self) -> None:
+        now = self.clock()
+        for row in self._task_rows():
+            old = row.ended is not None and now - row.ended > TASK_KEEP_SECONDS
+            keep = self._all_tasks or row.task_id == self.viewing or row.has_focus
+            row.set_class(old and not keep, "gone")
+
+    def action_tasks(self) -> None:
+        """Put the keyboard on the task rows (Ctrl+T, /tasks)."""
+        if self.approval.is_open or self.choice.is_open:
+            return
+        rows = self._task_rows()
+        if not rows:
+            self.flash("No background tasks")
+            return
+        self.menu.close()
+        self._all_tasks = True
+        self._show_task_rows()
+        target = self.tasks.get(self.viewing or "") or next((r for r in rows if r.running), rows[-1])
+        self.call_after_refresh(target.focus)
+
+    def _leave_tasks(self) -> None:
+        self._all_tasks = False
+        self._show_task_rows()
+        for box in (self.approval, self.choice):
+            if box.is_open:
+                box.focus()
+                return
+        self.prompt.focus()
+
+    def on_task_row_action(self, event: TaskRow.Action) -> None:
+        row, action = event.row, event.action
+        if action in ("focus", "blur"):
+            if action == "blur":
+                self.call_after_refresh(self._after_task_blur)
+            self._draw_footer()
+            return
+        if action in ("up", "down"):
+            rows = [r for r in self._task_rows() if not r.has_class("gone")]
+            if row in rows:
+                rows[(rows.index(row) + (1 if action == "down" else -1)) % len(rows)].focus()
+        elif action == "open":
+            self.run_worker(self.open_task(row.task_id), group="calls", exit_on_error=False)
+        elif action == "stop":
+            self.stop_task(row.task_id)
+
+    def _after_task_blur(self) -> None:
+        if self._task_focused() is None and self._all_tasks:
+            self._all_tasks = False
+            self._show_task_rows()
+        for row in self._task_rows():
+            row.draw()  # an ended row is not redrawn by the clock: take its pointer away now
+        self._draw_footer()
+
+    def stop_task(self, task_id: str) -> None:
+        row = self.tasks.get(task_id)
+        if row is None:
+            return
+        if not row.running:
+            self.flash(f"{row.title} has already ended")
+        elif not self.capabilities.stop_task:
+            self.flash("This session cannot stop a task")
+        else:
+            self.flash(f"Stopping {row.title}…")
+            self._call(self.orchestrator.stop_task, task_id)
+
+    # --- an open sub-agent ---
+
+    @property
+    def active_transcript(self) -> Transcript:
+        """The transcript the scrolling keys act on: the open sub-agent's, else the conversation's."""
+        return self.sub_view if self.viewing is not None else self.transcript
+
+    async def open_task(self, task_id: str) -> None:
+        """Show a bridge job's transcript in place of the conversation, and follow it while it runs."""
+        row = self.tasks.get(task_id)
+        if row is None:
+            return
+        if not row.job_id:
+            self.flash(f"No transcript to open for {row.title}: only a bridge job has one")
+            return
+        try:
+            log = JobLog(self.state_dir, row.job_id)
+        except ValueError:
+            self.flash(f"No transcript to open for {row.title}: {row.job_id!r} is not a job id")
+            return
+        self.close_task_view()
+        if self._sub_worker is not None:  # the view before this one is still clearing its rows
+            try:
+                await self._sub_worker.wait()
+            except Exception:  # noqa: BLE001 - it failed or was cancelled; its rows are its own to clear
+                pass
+        self.viewing, self.sub_log = task_id, log
+        self._sub_wake = asyncio.Event()
+        self.transcript.add_class("away")
+        self.sub_head.add_class("on")
+        self.sub_view.add_class("on")
+        self.sub_view.anchor()
+        self._draw_sub_head()
+        self._leave_tasks()
+        self._sub_worker = self.run_worker(self._follow_job(task_id, log), group="subview", exit_on_error=False)
+
+    def close_task_view(self) -> None:
+        """Back to the conversation, at once. The sub-agent's rows are cleared behind the scenes by
+        the worker that drew them; only opening the next sub-agent waits for that."""
+        if self.viewing is not None:
+            self.viewing = self.sub_log = None
+            self.sub_head.remove_class("on")
+            self.sub_view.remove_class("on")
+            self.transcript.remove_class("away")
+            self._show_task_rows()
+        self._sub_wake.set()
+
+    def _draw_sub_head(self) -> None:
+        row = self.tasks.get(self.viewing or "")
+        log = self.sub_log
+        if row is None or log is None:
+            return
+        facts = log.facts
+        state = facts.status or {"started": "running", "progress": "running"}.get(row.state, row.state)
+        parts = [row.title, row.backend or facts.backend, row.model or facts.model, facts.effort,
+                 f"job {facts.job_id}", state]
+        text = " · ".join(part for part in parts if part)
+        self.sub_head.update(Content.assemble((f"{theme.POINTER} ", row.colour), (text, theme.TEXT),
+                                              ("   esc to go back", theme.DIM)))
+
+    async def _follow_job(self, task_id: str, log: JobLog) -> None:
+        view, painter = self.sub_view, self.sub_painter
+        first, waiting, done = True, False, False
+        try:
+            while self.sub_log is log:
+                items: list[Any] = []
+                if not done:
+                    try:
+                        items = await asyncio.to_thread(log.poll)
+                    except FileNotFoundError:
+                        row = self.tasks.get(task_id)
+                        if row is not None and row.running:
+                            if not waiting:
+                                waiting = True
+                                await view.add_row(NoticeRow(f"Waiting for the log of job {log.facts.job_id} in {log.path.parent}"))
+                        else:
+                            done = True
+                            await view.add_row(ErrorRow(f"There is no stream log for job {log.facts.job_id} in {log.path.parent}"))
+                    except StreamGone:
+                        done = True
+                        await view.add_row(ErrorRow("This job's stream log was removed while it was open."))
+                    except OSError as exc:
+                        done = True
+                        await view.add_row(ErrorRow(f"This job's stream log could not be read: {exc}"))
+                if self.sub_log is not log:
+                    break
+                if items:
+                    # Many at once (a log that already holds a lot, a burst): fewer events, and the
+                    # rows go on screen together. A few at a time are drawn as they come.
+                    many = first or len(items) > SUB_BATCH
+                    if many:
+                        items = collapse(items)
+                        if first and len(items) > SUB_TAIL:
+                            # Every row costs time to lay out: a very long log opens on its newest
+                            # part, under what the sub-agent was asked.
+                            asked = [item for item in items[:1] if isinstance(item, JobPrompt)]
+                            left_out = len(items) - SUB_TAIL - len(asked)
+                            note = JobNote(f"The first {left_out} events of this job are not shown here. "
+                                           f"`agent-bridge watch {log.facts.job_id}` prints the whole log.")
+                            items = [*asked, note, *items[-SUB_TAIL:]]
+                        painter.begin_batch()
+                    first = False
+                    try:
+                        for item in items:
+                            if isinstance(item, JobPrompt):
+                                await painter.add_row(UserRow(item.text))
+                            elif isinstance(item, JobNote):
+                                await painter.add_row(ErrorRow(item.text) if item.error else NoticeRow(item.text))
+                            else:
+                                await painter.paint(item)
+                    finally:
+                        if many:
+                            await painter.end_batch()
+                    self._job_facts_to_row(task_id, log)
+                if log.ended and not done:
+                    done = True
+                    await painter.close_open("Job ended")
+                    self._draw_sub_head()
+                try:
+                    await asyncio.wait_for(self._sub_wake.wait(), SUB_POLL_SECONDS)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            painter.items.clear()
+            painter.open_steps.clear()
+            painter.open_texts.clear()
+            painter.loose_text = painter.loose_thinking = None
+            await view.clear_rows(keep=None)
+
+    def _job_facts_to_row(self, task_id: str, log: JobLog) -> None:
+        """The log's header knows the job's name and model even when the route did not say."""
+        row = self.tasks.get(task_id)
+        if row is None:
+            return
+        facts = log.facts
+        if facts.label and not row.name_given:
+            row.name_given = facts.label
+        row.model = row.model or facts.model
+        row.backend = row.backend or (facts.backend or "")
+        row.draw()
+        if self.viewing == task_id:
+            self._draw_sub_head()
 
     def _ev_usage(self, event: UsageUpdated) -> None:
         if event.context_used is not None and event.context_size:
@@ -553,6 +707,9 @@ class ChatApp(App[int]):
     def _draw_footer(self) -> None:
         if self._flash_text and self.clock() < self._flash_until:
             self.footer_left.update(Content.styled(self._flash_text, theme.DIM))
+        elif self._task_focused() is not None:
+            self._flash_text = ""
+            self.footer_left.update(Content.styled(TASK_HINT, theme.DIM))
         else:
             self._flash_text = ""
             self.footer_left.update(self.mode_hint())
@@ -592,6 +749,7 @@ class ChatApp(App[int]):
         for row in self.tasks.values():
             if row.running:
                 row.draw(now)
+        self._show_task_rows()
         if self._flash_text and now >= self._flash_until:
             self._draw_footer()
 
@@ -617,6 +775,9 @@ class ChatApp(App[int]):
             self.queue.append(text)
             self._draw_queue()
             return
+        # A message sent now is answered in the conversation: show it. One that was queued and goes
+        # out later leaves an open sub-agent alone.
+        self.close_task_view()
         await self._send(text)
 
     async def _send(self, text: str) -> None:
@@ -712,6 +873,9 @@ class ChatApp(App[int]):
                 await self._set_mode(arg)
             else:
                 self.open_mode_picker()
+            return True
+        if name == "tasks":
+            self.action_tasks()
             return True
         if name == "help":
             await self.add_row(NoticeRow(HELP_TEXT))
@@ -901,6 +1065,12 @@ class ChatApp(App[int]):
                 self._ev_approval_closed(request.request_id)
                 self._call(self.orchestrator.answer, request.request_id, deny.id, edited_input=None, message=None)
                 return
+        if self._task_focused() is not None:
+            self._leave_tasks()
+            return
+        if self.viewing is not None:
+            self.close_task_view()  # Esc with a sub-agent open only closes it: the turn goes on
+            return
         if self.busy and self.capabilities.interrupt:
             self.run_worker(self._interrupt(), group="calls", exit_on_error=False)
 
@@ -926,19 +1096,20 @@ class ChatApp(App[int]):
 
     def action_toggle_expand(self) -> None:
         self.expanded = not self.expanded
-        for row in self.transcript.query("StepRow, ThinkingRow"):
-            row.set_expanded(self.expanded)  # type: ignore[attr-defined]
-        self.transcript.schedule_freeze()
+        for transcript in (self.transcript, self.sub_view):
+            for row in transcript.query("StepRow, ThinkingRow"):
+                row.set_expanded(self.expanded)  # type: ignore[attr-defined]
+            transcript.schedule_freeze()
 
     def action_jump_end(self) -> None:
-        self.transcript.follow()
-        self.transcript.schedule_freeze()
+        self.active_transcript.follow()
+        self.active_transcript.schedule_freeze()
 
     def action_page(self, direction: int) -> None:
         if direction > 0:
-            self.transcript.scroll_page_down(animate=False)
+            self.active_transcript.scroll_page_down(animate=False)
         else:
-            self.transcript.scroll_page_up(animate=False)
+            self.active_transcript.scroll_page_up(animate=False)
 
     async def action_ctrl_c(self) -> None:
         selected = self.screen.get_selected_text()

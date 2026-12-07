@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -626,8 +627,23 @@ class ApprovalBox(Vertical, can_focus=True):
             self.back_to_options()
 
 
+_TASK_TIMING = re.compile(r"^(?:queued|running|completed|failed|cancelled|timed out|timed_out)(?: \d[\dhms]*)?$")
+
+
 class TaskRow(Static, can_focus=True):
-    """One background task: label, backend, elapsed, latest detail, state. Focusable for later use."""
+    """One background task: its name, backend, elapsed time, state and latest detail.
+
+    With the keyboard on a row (Ctrl+T or /tasks): Up and Down move, Enter opens the task's
+    transcript, x stops it. The row only reports the key; the app decides what happens.
+    """
+
+    class Action(Message):
+        def __init__(self, row: TaskRow, action: str) -> None:
+            super().__init__()
+            self.row = row
+            self.action = action  # "up", "down", "open", "stop", "focus", "blur"
+
+    KEYS = {"up": "up", "down": "down", "enter": "open", "x": "stop"}
 
     def __init__(self, task_id: str, colour: str, started: float) -> None:
         super().__init__()
@@ -637,23 +653,64 @@ class TaskRow(Static, can_focus=True):
         self.ended: float | None = None
         self.state = "started"
         self.label = task_id
+        self.name_given: str | None = None  # the sub-agent's own name, shown in place of the label
+        self.kind = ""
+        self.job_id: str | None = None
+        self.model: str | None = None
         self.backend = ""
         self.detail = ""
+        self._drawn_at = started
 
     @property
     def running(self) -> bool:
         return self.state in ("started", "progress")
 
-    def draw(self, now: float) -> None:
+    @property
+    def title(self) -> str:
+        return self.name_given or self.label
+
+    def shown_detail(self) -> str:
+        """The detail without what the row already says. Only a named sub-agent's detail is tidied:
+        a bridge job's progress line repeats its backend, its name and the time it has run."""
+        detail = " ".join(self.detail.split())
+        if not detail or not self.name_given:
+            return detail
+        if detail.startswith(self.label):  # "<the route's label> completed": the state word says it
+            return ""
+        said = {self.name_given, self.backend}
+        parts = [part for part in detail.split(" · ")
+                 if part not in said and not _TASK_TIMING.match(part)]
+        return " · ".join(parts)
+
+    def draw(self, now: float | None = None) -> None:
+        now = self._drawn_at if now is None else now
+        self._drawn_at = now
         end = self.ended if self.ended is not None else now
         elapsed = max(0, int(end - self.started))
         state_colour = {"finished": theme.SUCCESS, "failed": theme.ERROR, "stopped": theme.DIM}.get(self.state, theme.DIM)
         word = {"started": "running", "progress": "running"}.get(self.state, self.state)
-        parts: list[tuple[str, str] | str] = [(f"{theme.BULLET} ", self.colour), (self.label, theme.TEXT)]
+        mark = theme.POINTER if self.has_focus else theme.BULLET
+        parts: list[tuple[str, str] | str] = [(f"{mark} ", self.colour), (self.title, theme.TEXT)]
         if self.backend:
             parts.append((f" · {self.backend}", theme.DIM))
         parts.append((f" · {elapsed}s · ", theme.DIM))
         parts.append((word, state_colour))
-        if self.detail:
-            parts.append((f" · {' '.join(self.detail.split())}", theme.DIM))
+        detail = self.shown_detail()
+        if detail:
+            parts.append((f" · {detail}", theme.DIM))
         self.update(Content.assemble(*parts))
+
+    async def _on_key(self, event: events.Key) -> None:
+        action = self.KEYS.get(event.key)
+        if action is not None:
+            event.stop()
+            event.prevent_default()
+            self.post_message(TaskRow.Action(self, action))
+
+    def on_focus(self) -> None:
+        self.draw()
+        self.post_message(TaskRow.Action(self, "focus"))
+
+    def on_blur(self) -> None:
+        self.draw()
+        self.post_message(TaskRow.Action(self, "blur"))
