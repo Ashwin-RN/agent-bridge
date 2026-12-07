@@ -22,6 +22,7 @@ import pytest
 
 from agent_bridge import __version__
 from agent_bridge.chat import cli
+from agent_bridge.chat import codex as codex_adapter
 from agent_bridge.chat.codex import (
     BRIDGE_TOOLS,
     DEFAULT_MODE,
@@ -1384,4 +1385,394 @@ async def test_a_permissions_request_is_still_declined_with_a_notice(tmp_path: P
     assert not _of(events, ApprovalRequested)
     notices = [n.text or "" for n in _activity(events, "notice") if n.raw_type == method]
     assert len(notices) == 1 and method in notices[0] and "declined" in notices[0]
+    await s.close()
+
+
+# --- Stop: the commands a stopped turn left running ---------------------------------------------
+
+EXEC = "exec-00000000-0000-7000-8000-000000000005"
+SLEEPER = 'py -c "import time; print(1, flush=True); time.sleep(97.31)"'
+LIST = "thread/backgroundTerminals/list"
+TERMINATE = "thread/backgroundTerminals/terminate"
+# A usage line appended after the lines a test wants handled first: lines are handled in order.
+MARK = {"dir": "in", "msg": {"method": "account/rateLimits/updated", "params": {"rateLimits": {
+    "primary": {"usedPercent": 50, "windowDurationMins": 300, "resetsAt": 1800000000}}}}}
+
+
+def _marked(event: Any) -> bool:
+    return isinstance(event, UsageUpdated) and bool(event.limits) and event.limits[0].used_percent == 50.0
+
+
+def _out(steps: list[dict[str, Any]], method: str, after: int = 0) -> int:
+    """The index of the first client request `method` at or after `after`."""
+    return next(i for i in range(after, len(steps)) if steps[i]["dir"] == "out"
+                and steps[i]["msg"].get("method") == method)
+
+
+def _late_completed(steps: list[dict[str, Any]]) -> int:
+    return _at(steps, lambda m: m.get("method") == "item/completed" and m["params"]["item"]["id"] == EXEC)
+
+
+def _running() -> list[dict[str, Any]]:
+    """`interrupt_running` as the adapter plays it: it lists once after the stopped turn, not a second time."""
+    steps = _steps("interrupt_running")
+    return steps[: _out(steps, LIST, _out(steps, LIST) + 1)]
+
+
+def _another_turn() -> list[dict[str, Any]]:
+    """The second turn of `interrupt_running_two_turns`, from its `turn/start` to its `turn/completed`."""
+    two = _steps("interrupt_running_two_turns")
+    ask = _out(two, "turn/start", _at(two, _method("turn/completed")))
+    end = next(i for i in range(ask, len(two)) if two[i]["msg"].get("method") == "turn/completed")
+    return two[ask: end + 1]
+
+
+def _stopped_then_another_turn(late: bool) -> list[dict[str, Any]]:
+    """Two turns spliced from `interrupt_running_two_turns`: the first is stopped during its command, and the
+    second is sent while `list` is unanswered (the stand-in reads both lines before it replies). Codex answers
+    `terminate` in the middle of the second turn; with `late`, the stopped command's last output and its
+    `item/completed` arrive there too, carrying the first turn's id."""
+    two = _steps("interrupt_running_two_turns")
+    end = _at(two, _method("turn/completed"))
+    listed = _out(two, LIST, end)
+    ask = _out(two, "turn/start", end)
+    second_end = next(i for i in range(ask, len(two)) if two[i]["msg"].get("method") == "turn/completed")
+    terminate = _out(two, TERMINATE, second_end)
+    middle = _at(two, lambda m: m.get("method") == "item/started" and m["params"]["item"]["id"] == "msg_0002")
+    natural = _steps("interrupt_natural")
+    late_output = natural[next(i for i in range(_at(natural, _method("turn/completed")), len(natural))
+                               if natural[i]["msg"].get("method") == "item/commandExecution/outputDelta")]
+    late_lines = [late_output, two[_late_completed(two)]] if late else []
+    return (two[: end + 1] + [two[listed], two[ask], two[listed + 1], two[terminate]] + two[ask + 1: middle + 1]
+            + [two[terminate + 1]] + late_lines + two[middle + 1: second_end + 1])
+
+
+async def _stop_during_command(s: Session, text: str = f"Run this exact command: {SLEEPER}") -> list[Any]:
+    """Sends a turn, stops it once its command row is up, and returns its events up to `TurnEnded`."""
+    await s.orch.send(text)
+    got = await s.until(lambda e: isinstance(e, Activity) and e.event.kind == "command")
+    await s.orch.interrupt()
+    return got + await s.until(lambda e: isinstance(e, TurnEnded))
+
+
+async def test_stop_makes_up_no_result_for_the_running_command(tmp_path: Path) -> None:
+    """The screen closes the rows a turn leaves open itself, as interrupted; a result from here would be drawn
+    as a command that ran to its end."""
+    s = Session(tmp_path, _running())
+    await s.ready()
+    events = await _stop_during_command(s)
+    command, = _activity(events, "command")
+    assert command.item_id == EXEC
+    assert _activity(events, "command_result") == []
+    assert events[-1] == TurnEnded("t1", "interrupted", None, events[-1].usage, events[-1].duration_s)
+    await s.close()
+
+
+async def test_stop_ends_the_command_the_turn_left_running(tmp_path: Path) -> None:
+    s = Session(tmp_path, _running() + [MARK])
+    await s.ready()
+    await _stop_during_command(s)
+    after = await s.until(_marked)
+    assert s.params(LIST) == [{"threadId": THREAD}]
+    assert s.params(TERMINATE) == [{"threadId": THREAD, "processId": "55054"}]
+    assert not _of(after, CallFailed) and s.records("mismatch") == []
+    ended = next(i for i, (d, m) in enumerate(s.wire) if d == "in" and m.get("method") == "turn/completed")
+    asked = next(i for i, (d, m) in enumerate(s.wire) if d == "out" and m.get("method") == LIST)
+    assert ended < asked
+    await s.close()
+
+
+EARLIER = "exec-00000000-0000-7000-8000-000000000071"
+
+
+def _after_a_turn_that_left_a_command_open() -> list[dict[str, Any]]:
+    """`stream`'s turn with a command that starts and never completes, so it outlives a turn that completed,
+    then `_running()`'s turn, its request ids moved so that the two turns share none."""
+    first = _steps("stream")
+    end = _at(first, _method("turn/completed"))
+    started = copy.deepcopy(first[_at(first, _item("item/started", "agentMessage"))])
+    started["msg"]["params"]["item"] = {"type": "commandExecution", "id": EARLIER, "command": "py -m http.server",
+                                        "status": "inProgress", "processId": "61001"}
+    run = _running()
+    second = copy.deepcopy(run[_out(run, "turn/start"):])
+    for st in second:
+        msg = st.get("msg")
+        if isinstance(msg, dict) and "id" in msg and (st["dir"] == "out" or "method" not in msg):
+            msg["id"] += 100
+    return first[:end] + [started, first[end]] + second
+
+
+async def test_stop_terminates_only_the_stopped_turns_commands(tmp_path: Path) -> None:
+    steps = _after_a_turn_that_left_a_command_open()
+    reply = steps[_reply_to(steps, LIST)]["msg"]["result"]
+    ours = reply["data"][0]
+    reply["data"] = [dict(ours, itemId=EARLIER, processId="61001", command="py -m http.server"),
+                     ours,
+                     dict(ours, itemId="exec-00000000-0000-7000-8000-000000000072", processId="61002",
+                          command='py -c "print(1)"'),
+                     dict(ours, itemId=None, processId="61003", command="a terminal of no item")]
+    s = Session(tmp_path, steps + [MARK])
+    await s.ready()
+    first = await s.turn(RIVERS)
+    assert first[-1].status == "completed" and [c.item_id for c in _activity(first, "command")] == [EARLIER]
+    await _stop_during_command(s)
+    after = await s.until(_marked)
+    assert after and _marked(after[-1]) and not _of(after, CallFailed)
+    await s.close()
+    assert s.params(TERMINATE) == [{"threadId": THREAD, "processId": "55054"}]
+    assert s.records("mismatch") == []
+
+
+async def test_stop_ends_a_command_the_user_approved(tmp_path: Path) -> None:
+    steps = _steps("approve_command")
+    output = _at(steps, _method("item/commandExecution/outputDelta"))
+    late = copy.deepcopy(steps[_late_completed(steps)])
+    late["msg"]["params"]["item"].update({"status": "failed", "exitCode": -1})
+    terminal = {"itemId": EXEC, "processId": "71111", "command": 'py -c "print(6*7)"', "cwd": "C:\\work\\project",
+                "osPid": None, "cpuPercent": None, "rssKb": None}
+    tail = [{"dir": "out", "msg": {"id": 50, "method": "turn/interrupt", "params": {}}},
+            {"dir": "in", "msg": {"id": 50, "result": {}}},
+            _interrupted_end(steps),
+            {"dir": "out", "msg": {"id": 51, "method": LIST, "params": {}}},
+            {"dir": "in", "msg": {"id": 51, "result": {"data": [terminal], "nextCursor": None}}},
+            {"dir": "out", "msg": {"id": 52, "method": TERMINATE, "params": {}}},
+            {"dir": "in", "msg": {"id": 52, "result": {"terminated": True}}},
+            late, MARK]
+    s = Session(tmp_path, steps[: output + 1] + tail)
+    await s.ready()
+    await s.orch.send("go")
+    asked = await s.until(lambda e: isinstance(e, ApprovalRequested))
+    await s.orch.answer(asked[-1].request_id, "allow")
+    await s.orch.interrupt()
+    events = asked + await s.until(lambda e: isinstance(e, TurnEnded))
+    after = await s.until(_marked)
+    assert _activity(events, "command_result") == [] and events[-1].status == "interrupted"
+    assert s.params(TERMINATE) == [{"threadId": THREAD, "processId": "71111"}]
+    assert not _of(after, Activity) and not _of(after, CallFailed) and s.records("mismatch") == []
+    await s.close()
+
+
+async def test_stop_with_a_command_still_waiting_for_its_approval_ends_nothing(tmp_path: Path) -> None:
+    steps = _steps("interrupt_pending")
+    resolved = _at(steps, _method("serverRequest/resolved"))
+    s = Session(tmp_path, steps[: resolved + 1] + [MARK])
+    await s.ready()
+    await s.orch.send("go")
+    asked = await s.until(lambda e: isinstance(e, ApprovalRequested))
+    await s.orch.interrupt()
+    events = asked + await s.until(lambda e: isinstance(e, TurnEnded))
+    await s.until(_marked)
+    assert asked[-1].item_id == EXEC and _activity(events, "command_result") == []
+    assert [type(e) for e in events if isinstance(e, (ApprovalClosed, TurnEnded))] == [ApprovalClosed, TurnEnded]
+    await s.close()
+    assert s.params(LIST) == [] and s.params(TERMINATE) == []
+
+
+async def test_late_lines_of_a_terminated_command_are_not_shown_between_turns(tmp_path: Path) -> None:
+    steps = _running()
+    assert _late_completed(steps) > _at(steps, _method("turn/completed"))
+    s = Session(tmp_path, steps + [MARK])
+    await s.ready()
+    await _stop_during_command(s)
+    after = await s.until(_marked)
+    assert after and _marked(after[-1])
+    assert not _of(after, Activity) and not _of(after, TurnStarted)
+    await s.close()
+
+
+def _natural(listed: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`interrupt_natural` (the stopped command ends by itself after the turn: its last output and its
+    `item/completed`), then the adapter's `list` and a reply naming `listed`."""
+    steps = _steps("interrupt_natural")
+    assert [st["msg"].get("method") for st in steps[_at(steps, _method("turn/completed")) + 1:]] == [
+        "item/commandExecution/outputDelta", "item/completed"]
+    return steps + [{"dir": "out", "msg": {"id": 7, "method": LIST, "params": {}}},
+                    {"dir": "in", "msg": {"id": 7, "result": {"data": listed, "nextCursor": None}}}, MARK]
+
+
+async def test_late_lines_of_a_command_that_ends_by_itself_are_not_shown_between_turns(tmp_path: Path) -> None:
+    s = Session(tmp_path, _natural([]))
+    await s.ready()
+    await _stop_during_command(s)
+    after = await s.until(_marked)
+    assert after and _marked(after[-1])
+    assert not _of(after, Activity) and not _of(after, TurnStarted) and not _of(after, CallFailed)
+    await s.close()
+    assert s.params(TERMINATE) == [] and s.records("mismatch") == []
+
+
+async def test_a_command_that_ended_before_the_list_came_back_is_not_terminated(tmp_path: Path) -> None:
+    terminal = _running()[_reply_to(_running(), LIST)]["msg"]["result"]["data"][0]
+    s = Session(tmp_path, _natural([terminal]))  # a list that still names it, as a slow one might
+    await s.ready()
+    await _stop_during_command(s)
+    after = await s.until(_marked)
+    assert after and not _of(after, CallFailed)
+    await s.close()
+    assert s.params(LIST) == [{"threadId": THREAD}] and s.params(TERMINATE) == []
+
+
+async def test_a_command_that_ends_before_terminate_answers_is_no_failure(tmp_path: Path) -> None:
+    steps = _running()
+    at = _reply_to(steps, TERMINATE)
+    natural = _steps("interrupt_natural")
+    ended = natural[_late_completed(natural)]
+    s = Session(tmp_path, steps[:at] + [ended, {"dir": "in", "msg": {"id": steps[at]["msg"]["id"],
+                                                                     "result": {"terminated": False}}}, MARK])
+    await s.ready()
+    await _stop_during_command(s)
+    after = await s.until(_marked)
+    assert after and _marked(after[-1])
+    assert not _of(after, CallFailed) and not _of(after, Activity)
+    assert s.params(TERMINATE) == [{"threadId": THREAD, "processId": "55054"}]
+    await s.close()
+
+
+async def test_late_lines_inside_a_later_turn_are_not_shown_and_leave_it_unchanged(tmp_path: Path) -> None:
+    runs: dict[bool, list[Any]] = {}
+    for late in (False, True):
+        s = Session(tmp_path / str(late), _stopped_then_another_turn(late))
+        await s.ready()
+        await _stop_during_command(s)
+        await s.orch.send(RIVERS)
+        runs[late] = await s.until(lambda e: isinstance(e, TurnEnded))
+        assert s.records("mismatch") == []
+        read = [m for d, m in s.wire if d == "in"]
+        started, ended = [i for i, m in enumerate(read) if m.get("method") in {"turn/started", "turn/completed"}][-2:]
+        played = [m for m in read[started:ended] if EXEC in json.dumps(m)]
+        assert len(played) == (2 if late else 0)  # the late lines were read inside the second turn
+        await s.close()
+    assert runs[False][-1].status == "completed" and _activity(runs[False], "message")
+    assert runs[True] == runs[False]
+    assert not [a for a in _activity(runs[True]) if a.item_id == EXEC]
+
+
+async def test_a_turn_can_start_while_stop_is_still_ending_the_command(tmp_path: Path) -> None:
+    s = Session(tmp_path, _stopped_then_another_turn(late=True))
+    await s.ready()
+    first = await _stop_during_command(s)
+    assert first[-1].status == "interrupted"
+    await s.orch.send(RIVERS)  # `list` is still unanswered: Codex replies only once it has read this turn/start
+    second = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert _of(second, TurnStarted) == [TurnStarted("t2", "user")]
+    assert second[-1].turn_id == "t2" and second[-1].status == "completed"
+    assert s.params(LIST) == [{"threadId": THREAD}]
+    assert s.params(TERMINATE) == [{"threadId": THREAD, "processId": "55054"}]
+    assert s.records("mismatch") == [] and not _of(second, CallFailed)
+    asked = [i for i, (d, m) in enumerate(s.wire) if d == "out" and m.get("method") == "turn/start"][1]
+    list_id = next(m["id"] for d, m in s.wire if d == "out" and m.get("method") == LIST)
+    listed = next(i for i, (d, m) in enumerate(s.wire) if d == "in" and "method" not in m and m.get("id") == list_id)
+    assert asked < listed
+    await s.close()
+
+
+async def test_a_refused_list_is_one_call_failed_and_the_session_goes_on(tmp_path: Path) -> None:
+    steps = _running()
+    at = _reply_to(steps, LIST)
+    refused = {"dir": "in", "msg": {"id": steps[at]["msg"]["id"],
+                                    "error": {"code": -32600, "message": "no such thread"}}}
+    s = Session(tmp_path, steps[:at] + [refused] + _another_turn())
+    await s.ready()
+    await _stop_during_command(s)
+    got = await s.until(lambda e: isinstance(e, CallFailed))
+    failed, = _of(got, CallFailed)
+    assert failed.call == "interrupt"
+    assert "no such thread" in failed.message and "may still be running" in failed.message
+    after = await s.turn(RIVERS)
+    assert after[-1].status == "completed" and not _of(after, CallFailed)
+    assert s.params(TERMINATE) == [] and s.records("mismatch") == []
+    await s.close()
+
+
+async def test_a_listed_command_with_no_process_is_one_call_failed_and_nothing_is_terminated(tmp_path: Path) -> None:
+    steps = _running()
+    at = _reply_to(steps, LIST)
+    steps[at]["msg"]["result"]["data"][0]["processId"] = None
+    s = Session(tmp_path, steps[: at + 1] + _another_turn())
+    await s.ready()
+    await _stop_during_command(s)
+    got = await s.until(lambda e: isinstance(e, CallFailed))
+    failed, = _of(got, CallFailed)
+    assert failed.call == "interrupt" and SLEEPER in failed.message and "may still be running" in failed.message
+    after = await s.turn(RIVERS)
+    assert after[-1].status == "completed" and not _of(after, CallFailed)
+    assert s.params(TERMINATE) == [] and s.records("mismatch") == []
+    await s.close()
+
+
+async def test_a_terminate_that_fails_is_one_call_failed_and_the_session_goes_on(tmp_path: Path) -> None:
+    for name, answer in (("refused", {"error": {"code": -32600, "message": "no such process"}}),
+                         ("not_terminated", {"result": {"terminated": False}})):
+        steps = _running()
+        at = _reply_to(steps, TERMINATE)
+        answered = {"dir": "in", "msg": {"id": steps[at]["msg"]["id"], **answer}}  # and no item/completed follows
+        s = Session(tmp_path / name, steps[:at] + [answered] + _another_turn())
+        await s.ready()
+        await _stop_during_command(s)
+        got = await s.until(lambda e: isinstance(e, CallFailed))
+        failed, = _of(got, CallFailed)
+        assert failed.call == "interrupt" and SLEEPER in failed.message
+        if name == "refused":
+            assert "no such process" in failed.message
+        after = await s.turn(RIVERS)
+        assert after[-1].status == "completed" and not _of(after, CallFailed)
+        assert s.records("mismatch") == []
+        await s.close()
+
+
+async def test_with_stop_ends_commands_off_nothing_is_ended_and_late_lines_still_drop(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(codex_adapter, "STOP_ENDS_COMMANDS", False)
+    steps = _steps("interrupt_running")
+    end = _at(steps, _method("turn/completed"))
+    s = Session(tmp_path, steps[: end + 1] + [steps[_late_completed(steps)], MARK])
+    await s.ready()
+    events = await _stop_during_command(s)
+    after = await s.until(_marked)
+    assert _activity(events, "command_result") == [] and isinstance(events[-1], TurnEnded)
+    assert after and _marked(after[-1]) and not _of(after, Activity)
+    await s.close()
+    assert s.params(LIST) == [] and s.params(TERMINATE) == []
+
+
+async def test_no_activity_and_no_approval_is_shown_with_no_turn_open(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    end = _at(steps, _method("turn/completed"))
+
+    def line(method: str, **params: Any) -> dict[str, Any]:
+        return {"dir": "in", "msg": {"method": method, "params": {"threadId": THREAD, "turnId": CODEX_TURN, **params}}}
+
+    command = {"type": "commandExecution", "id": "exec-late", "command": 'py -c "print(1)"', "status": "inProgress"}
+    late = [
+        line("item/agentMessage/delta", itemId="msg_late", delta="late text"),
+        line("item/reasoning/textDelta", itemId="rs_late", delta="late thought"),
+        line("item/reasoning/summaryTextDelta", itemId="rs_late", delta="late summary"),
+        line("error", error={"message": "Reconnecting... 1/5"}, willRetry=True),
+        line("item/started", item=command),
+        line("item/commandExecution/outputDelta", itemId="exec-late", delta="1\n"),
+        line("item/completed", item=dict(command, status="completed", exitCode=0, aggregatedOutput="1\n")),
+        line("item/started", item={"type": "mcpToolCall", "id": "call_late", "server": "notes", "tool": "search",
+                                   "status": "inProgress", "arguments": {}}),
+        line("item/started", item={"type": "webSearch", "id": "ws_late", "query": "late"}),
+        {"dir": "in", "msg": {"id": 62, "method": "item/tool/requestUserInput",
+                              "params": {"threadId": THREAD, "questions": []}}},
+        {"dir": "out", "msg": {"id": 62, "error": {"code": -32601, "message": "any"}}},
+        {"dir": "in", "msg": {"id": 63, "method": "item/permissions/requestApproval",
+                              "params": {"threadId": THREAD, "turnId": CODEX_TURN}}},
+        {"dir": "out", "msg": {"id": 63, "result": {"decision": "decline"}}},
+        {"dir": "in", "msg": {"id": 64, "method": COMMAND_APPROVAL, "params": {
+            "threadId": THREAD, "turnId": CODEX_TURN, "itemId": "exec-late-2", "command": 'py -c "print(2)"'}}},
+        {"dir": "out", "msg": {"id": 64, "result": {"decision": "decline"}}},
+        MARK,
+    ]
+    s = Session(tmp_path, steps[: end + 1] + late)
+    await s.ready()
+    await s.turn(RIVERS)
+    after = await s.until(_marked)
+    assert after and _marked(after[-1])
+    assert not _of(after, Activity) and not _of(after, ApprovalRequested) and not _of(after, TurnStarted)
+    assert [(a["id"], "error" in a) for a in _answers(s)] == [(62, True), (63, False), (64, False)]
+    assert _answers(s)[1:] == [{"id": 63, "result": {"decision": "decline"}},
+                               {"id": 64, "result": {"decision": "decline"}}]
+    assert s.records("mismatch") == []
     await s.close()

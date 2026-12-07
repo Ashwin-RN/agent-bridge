@@ -65,6 +65,22 @@ changes and web searches. `thread/tokenUsage/updated` and `account/rateLimits/up
 `UsageUpdated`; `turn/completed` ends the turn with its status, error, the last token counts and its
 duration. An `error` that Codex will retry is a notice; a final one is left to `TurnEnded.error`.
 
+Stop. A turn that `turn/completed` ends as `interrupted` gets no `item/completed` for a command that was
+still open. One that was running goes on as a background terminal of the thread (one was seen alive a whole
+turn later); one whose approval was still unanswered never ran and has no terminal. No result is made up
+for such a command: the screen closes the rows a turn leaves open itself, as interrupted. After `TurnEnded`,
+while `STOP_ENDS_COMMANDS` is on (the default), `thread/backgroundTerminals/list` is sent, and on its
+reply `thread/backgroundTerminals/terminate` with the `processId` of each listed terminal whose `itemId` is
+one of the stopped turn's commands that may have run, that is, whose approval was not left unanswered.
+Nothing else the list names is touched, and when no open command may have run nothing is listed. Neither
+call is awaited, so the next turn can start while they are in flight. An error reply, a listed command with
+no process, or a `terminated` that is not true is one `CallFailed("interrupt")`, unless the command has
+ended by itself meanwhile. `nextCursor` is not followed; no capture had a second page.
+A terminated command's `item/completed` (failed, exit code -1) comes right after the `terminate` reply, and
+a command left alone ends with its own; either carries the old turn's id and arrives between turns or in the
+middle of a later turn. Every `item/*` line of a command that outlived its turn, stopped or not, is dropped
+by its item id, whichever turn is open, and the id is forgotten at its `item/completed`.
+
 Not built yet: switching model, effort or mode during a session, resuming a session, slash commands,
 background tasks, and showing the work of Codex's own sub-agents.
 """
@@ -86,6 +102,7 @@ from agent_bridge.chat.contract import (
     ApprovalOption,
     ApprovalRequested,
     Busy,
+    CallFailed,
     Capabilities,
     ChatEvent,
     Choice,
@@ -120,6 +137,10 @@ BRIDGE_CONFIG_KEY = f"mcp_servers.{BRIDGE_SERVER}"  # how a Codex config error n
 DEFAULT_MODE = "workspace"
 FULL_ACCESS = "full-access"
 SUB_AGENT = "Sub-agent: "
+
+# Stop also ends the commands the stopped turn left running. Codex keeps such a command alive as a background
+# terminal of the thread after `turn/interrupt`; with this off it is left to end by itself.
+STOP_ENDS_COMMANDS = True
 
 
 @dataclass(frozen=True)
@@ -189,6 +210,7 @@ class _Request:
     child: bool  # from one of Codex's own sub-agents (another thread)
     options: tuple[ApprovalOption, ...]
     shown: bool = True  # open on the screen: no ApprovalClosed yet
+    item_id: str | None = None  # the command item a command approval is about
 
 
 def child_env(base: Mapping[str, str] | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -333,6 +355,11 @@ class CodexOrchestrator:
         self._file_changes: dict[str, list[dict[str, Any]]] = {}  # `fileChange` items by id, for their diffs
         self._owed: list[tuple[RequestId, Any]] = []  # refusals to write once the handler can await
 
+        # commands, for Stop
+        self._commands: dict[str, dict[str, Any]] = {}  # the turn's started, not completed command items, in order
+        self._unanswered: set[str] = set()  # the turn's command items whose approval the user has not answered
+        self._outlived: set[str] = set()  # command items that outlived their turn: their late lines are dropped
+
     # --- the Orchestrator methods -------------------------------------------------------------
 
     async def start(self, options: SessionOptions) -> None:
@@ -447,6 +474,8 @@ class CodexOrchestrator:
         peer = self._peer
         self._requests.pop(request_id, None)
         request.shown = False
+        if request.item_id is not None:
+            self._unanswered.discard(request.item_id)  # answered: the command may run, so Stop may have to end it
         try:
             if peer is None:
                 raise RpcClosed("Codex is not running.")
@@ -628,6 +657,8 @@ class CodexOrchestrator:
         await self._settle()
 
     def _dispatch(self, method: str, params: dict[str, Any]) -> None:
+        if method.startswith("item/") and self._outlived_line(method, params):
+            return
         if method == "item/agentMessage/delta":
             self._activity(StreamEvent("message_delta", text=_str(params.get("delta")) or "",
                                        item_id=_str(params.get("itemId")), raw_type=method))
@@ -637,6 +668,7 @@ class CodexOrchestrator:
         elif method in {"item/started", "item/completed"}:
             item = params.get("item")
             if isinstance(item, dict):
+                self._track_command(method, item)
                 for event in item_events(method, item):
                     self._activity(event)
         elif method == "turn/started":
@@ -710,7 +742,10 @@ class CodexOrchestrator:
             self._notice(f"could not read a Codex {method} request, so it was refused: {type(exc).__name__}: {exc}",
                          "adapter")
             return
-        self._requests[request_id] = _Request(request_id, wire_id, method, kind, child, event.options)
+        item_id = _str(params.get("itemId")) if kind == "command" and not child else None
+        self._requests[request_id] = _Request(request_id, wire_id, method, kind, child, event.options, item_id=item_id)
+        if item_id is not None:
+            self._unanswered.add(item_id)
         self._emit(event)
 
     def _approval_event(self, request_id: str, kind: str, params: dict[str, Any], child: bool) -> ApprovalRequested:
@@ -788,6 +823,32 @@ class CodexOrchestrator:
             return
         changes = [c for c in item.get("changes") or () if isinstance(c, dict) and c.get("path")]
         self._file_changes[item_id] = changes
+
+    def _track_command(self, method: str, item: dict[str, Any]) -> None:
+        """Keeps the open turn's commands from their start to their completion, for Stop."""
+        if item.get("type") != "commandExecution" or not item.get("id"):
+            return
+        item_id = str(item["id"])
+        if method == "item/completed":
+            self._commands.pop(item_id, None)
+            self._unanswered.discard(item_id)
+        elif self._turn_id is not None:
+            self._commands[item_id] = item
+
+    def _outlived_line(self, method: str, params: dict[str, Any]) -> bool:
+        """Whether an `item/*` line belongs to a command that outlived its turn. Codex sends such a command's
+        output and `item/completed` with the old turn's id, between turns or in the middle of a later turn; it
+        is never shown, since the screen closed its row when its turn ended. The id is forgotten at `item/completed`,
+        the item's last line."""
+        if not self._outlived:
+            return False
+        item = params.get("item")
+        item_id = _str(item.get("id")) if isinstance(item, dict) else _str(params.get("itemId"))
+        if item_id is None or item_id not in self._outlived:
+            return False
+        if method == "item/completed":
+            self._outlived.discard(item_id)
+        return True
 
     def _close_requests(self, *, turn_over: bool = False) -> None:
         """Closes on the screen every request still open, as cancelled. At the turn's end the requests are also
@@ -868,12 +929,80 @@ class CodexOrchestrator:
         message = _str(error.get("message"))
         status = _TURN_STATUS.get(str(turn.get("status")), "failed" if message else "completed")
         duration = turn.get("durationMs")
+        # A stopped turn's commands get no `item/completed` before `turn/completed`: one that ran goes on as a
+        # background terminal, one still waiting for its approval never runs. No result is made up for them:
+        # the screen closes the rows a turn leaves open itself, as interrupted.
+        left_running: dict[str, str] = {}
+        if status == "interrupted":
+            left_running = {item_id: unwrap_shell_command(_str(item.get("command")) or "")
+                            for item_id, item in self._commands.items() if item_id not in self._unanswered}
         self._close_turn(
             status,
             error=message if status == "failed" else None,
             usage=self._turn_tokens,
             duration_s=round(duration / 1000, 3) if isinstance(duration, (int, float)) else None,
         )
+        if left_running and STOP_ENDS_COMMANDS:
+            self._end_commands(left_running)
+
+    def _end_commands(self, commands: dict[str, str]) -> None:
+        """Asks Codex for the thread's background terminals and ends those of `commands` (item id: command
+        line), the stopped turn's commands that may have run. Nothing else the list names is touched. Neither
+        call is awaited, so a turn can start while they are in flight; a failure is one `CallFailed`."""
+        thread, peer = self._thread_id, self._peer
+        if thread is None or peer is None:
+            return
+
+        def listed(reply: Reply) -> None:
+            if self._ended or self._closing:
+                return
+            data = reply.result.get("data") if isinstance(reply.result, dict) else None
+            if reply.error is not None or not isinstance(data, list):
+                why = reply.error.message if reply.error is not None else "its reply had no list"
+                self._stop_failed(f"Codex could not list the commands the stopped turn left running, so they may "
+                                  f"still be running: {why}")
+                return
+            for terminal in data:
+                if not isinstance(terminal, dict):
+                    continue
+                item_id = _str(terminal.get("itemId"))
+                text = commands.pop(item_id, None) if item_id is not None else None
+                if text is None:
+                    continue  # not one of the stopped turn's commands
+                if item_id not in self._outlived:
+                    continue  # it has ended by itself since the turn was stopped
+                process = terminal.get("processId")
+                if process is None:
+                    self._stop_failed(f"Codex listed the command the stopped turn left running with no process to "
+                                      f"stop, so it may still be running: {text}")
+                    continue
+                self._terminate(thread, item_id, process, text)
+
+        try:
+            peer.request("thread/backgroundTerminals/list", {"threadId": thread}, on_reply=listed)
+        except RpcClosed:
+            pass  # the process is gone, and its commands with it
+
+    def _terminate(self, thread: str, item_id: str, process: Any, text: str) -> None:
+        def done(reply: Reply) -> None:
+            if self._ended or self._closing:
+                return
+            if reply.error is None and isinstance(reply.result, dict) and reply.result.get("terminated") is True:
+                return
+            if item_id not in self._outlived:
+                return  # it ended by itself in the meantime, which is what Stop wanted
+            why = reply.error.message if reply.error is not None else "Codex said it was not stopped"
+            self._stop_failed(f"Codex could not stop a command the stopped turn left running ({text}): {why}")
+
+        assert self._peer is not None
+        try:
+            self._peer.request("thread/backgroundTerminals/terminate", {"threadId": thread, "processId": process},
+                               on_reply=done)
+        except RpcClosed:
+            pass
+
+    def _stop_failed(self, message: str) -> None:
+        self._emit(CallFailed("interrupt", message))
 
     def _close_turn(self, status: str, *, error: str | None = None, usage: dict[str, int] | None = None,
                     duration_s: float | None = None) -> None:
@@ -883,6 +1012,9 @@ class CodexOrchestrator:
         turn, self._turn_id = self._turn_id, None
         self._codex_turn = None
         self._interrupt_wanted = self._interrupt_sent = False
+        self._outlived.update(self._commands)  # whatever they still send belongs to no turn
+        self._commands.clear()
+        self._unanswered.clear()
         self._emit(TurnEnded(turn, status, error, usage, duration_s))  # type: ignore[arg-type]
 
     def _image_path(self, attachment: ImageAttachment) -> str:

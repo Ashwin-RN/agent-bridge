@@ -2,6 +2,7 @@
 
 Run from the checkout:  uv run python scripts/live-checks/chat_codex_session.py [--model M] [--effort low]
                         [--cwd <empty folder>] [--mode workspace|ask|full-access] [--no-isolate-bridge]
+                        [--stop]
 
 Not part of the test suite. It starts the real `codex app-server --stdio` once, in a throwaway working
 folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
@@ -11,7 +12,15 @@ folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
    `skip_permissions`, as `abc --dangerously-skip-permissions` does, so Codex runs with no sandbox);
 2. one short turn at the effort given (low by default): a one-word reply. In a mode that never asks, no
    `ApprovalRequested` may arrive; in `ask` mode one that does is answered No;
-3. a usage refresh after the turn (the context meter and the plan's limits).
+3. a usage refresh after the turn (the context meter and the plan's limits);
+4. with `--stop` only (off by default): a turn that runs a long, harmless command (a Python `time.sleep`
+   whose length, `STOP_NUMBER`, is a number found nowhere else), stopped once the command's row has
+   started and its process is seen running. It checks that the turn ends `interrupted`, that no result
+   is shown for the stopped command then or later, that no `CallFailed` arrives, that a following short turn completes,
+   and that a few seconds later no process whose command line holds `STOP_NUMBER` is left. On Windows the
+   processes are listed with a PowerShell `Get-CimInstance Win32_Process` query, whose own command line does
+   not hold the number. If Codex asks before running the command, the request is allowed only when it is
+   that command. Needs the `py` launcher.
 
 `--isolate-bridge` (on by default) gives the bridge server that Codex starts a temp state folder, through the
 adapter's `bridge_env`, so it never opens the real one. When the session lists an `agent-bridge` server, the
@@ -27,9 +36,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
+import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +55,7 @@ from agent_bridge.chat.codex import DEFAULT_MODE, MODES, CodexOrchestrator  # no
 from agent_bridge.chat.contract import (  # noqa: E402
     Activity,
     ApprovalRequested,
+    CallFailed,
     SessionEnded,
     SessionOptions,
     SessionReady,
@@ -51,6 +64,9 @@ from agent_bridge.chat.contract import (  # noqa: E402
 )
 
 T0 = time.monotonic()
+# The --stop command sleeps this many seconds: a number unlikely to be in any other process's command line.
+STOP_NUMBER = "4817.29"
+STOP_COMMAND = f'py -c "import time; time.sleep({STOP_NUMBER})"'
 
 
 def show(event: Any) -> None:
@@ -84,7 +100,7 @@ class Run:
             await self.queue.put(event)
         await self.queue.put(None)
 
-    async def until(self, pred, timeout: float = 120) -> Any:
+    async def until(self, pred, timeout: float = 120, *, quiet: bool = False) -> Any:
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             try:
@@ -99,8 +115,78 @@ class Run:
                 self.deltas += 1
             if pred(event):
                 return event
-        print(f"   (gave up waiting after {timeout:.0f}s)")
+        if not quiet:
+            print(f"   (gave up waiting after {timeout:.0f}s)")
         return None
+
+
+def stop_processes() -> list[str]:
+    """The command lines of the running processes that hold STOP_NUMBER. The query's own does not: it fetches
+    every command line and the filtering is done here."""
+    if os.name == "nt":
+        argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                "Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }"]
+    else:
+        argv = ["ps", "-eo", "args"]
+    out = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout
+    return [line for line in out.splitlines() if STOP_NUMBER in line]
+
+
+async def processes_become(want: Callable[[list[str]], bool], seconds: float) -> bool:
+    """Polls the process list until `want` holds for it, for up to `seconds`."""
+    end = time.monotonic() + seconds
+    while True:
+        if want(await asyncio.to_thread(stop_processes)):
+            return True
+        if time.monotonic() > end:
+            return False
+        await asyncio.sleep(0.5)
+
+
+async def stop_check(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, bool]]) -> None:
+    """--stop: stopping a turn during a long command ends the command too."""
+    first = len(run.events)
+    await orch.send(f"Run this exact command and nothing else, then say done: {STOP_COMMAND}")
+    row = None
+    while row is None:
+        event = await run.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded))
+                                or (isinstance(e, Activity) and e.event.kind == "command"), 150)
+        if isinstance(event, ApprovalRequested):
+            await orch.answer(event.request_id, "allow" if STOP_NUMBER in (event.detail or "") else "deny")
+        elif isinstance(event, Activity):
+            if STOP_NUMBER in (event.event.text or ""):
+                row = event.event
+        else:
+            break  # the turn ended, or the wait gave up, before the command started
+    checks.append(("--stop: the command's row started", row is not None))
+    if row is None:
+        if not any(isinstance(e, TurnEnded) for e in run.events[first:]):
+            await orch.interrupt()
+            await run.until(lambda e: isinstance(e, TurnEnded), 60)
+        return
+    # Codex starts the row before it asks, so a request about the command may still come while it is awaited.
+    seen, deadline = False, time.monotonic() + 30
+    while not seen and time.monotonic() < deadline:
+        event = await run.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded)), 0.5, quiet=True)
+        if isinstance(event, ApprovalRequested):
+            await orch.answer(event.request_id, "allow" if STOP_NUMBER in (event.detail or "") else "deny")
+        elif isinstance(event, TurnEnded):
+            break
+        seen = bool(await asyncio.to_thread(stop_processes))
+    checks.append(("--stop: the command was running before Stop", seen))
+    await orch.interrupt()
+    end = await run.until(lambda e: isinstance(e, TurnEnded), 60)
+    checks.append(("--stop: the turn ended interrupted", bool(end and end.status == "interrupted")))
+    await orch.send("Reply with the single word: ok. Use no tools.")
+    after = await run.until(lambda e: isinstance(e, TurnEnded), 150)
+    checks.append(("--stop: a following short turn completed", bool(after and after.status == "completed")))
+    checks.append(("--stop: no process of the command is left", await processes_become(lambda found: not found, 10)))
+    await run.until(lambda e: False, 2, quiet=True)  # a late CallFailed has a moment to arrive
+    checks.append(("--stop: no CallFailed", not any(isinstance(e, CallFailed) for e in run.events[first:])))
+    # The screen closes the open row as interrupted; the command's own late completion must never be shown.
+    results = [e for e in run.events[first:] if isinstance(e, Activity) and e.event.kind == "command_result"
+               and e.event.item_id == row.item_id]
+    checks.append(("--stop: no result shown for the stopped command", not results))
 
 
 async def main() -> int:
@@ -111,6 +197,8 @@ async def main() -> int:
     ap.add_argument("--mode", default=DEFAULT_MODE, choices=sorted(MODES))
     ap.add_argument("--isolate-bridge", action=argparse.BooleanOptionalAction, default=True,
                     help="give the bridge server Codex starts a temp state folder (default on)")
+    ap.add_argument("--stop", action="store_true",
+                    help="also stop a turn during a long command and check the command ends (default off)")
     args = ap.parse_args()
     cwd = Path(args.cwd) if args.cwd else Path(tempfile.mkdtemp(prefix="chat-codex-live-"))
     cwd.mkdir(parents=True, exist_ok=True)
@@ -156,6 +244,9 @@ async def main() -> int:
         await orch.refresh_usage()
         usage = await run.until(lambda e: isinstance(e, UsageUpdated) and e.context_size is not None, 30)
         checks.append(("context meter after the refresh", bool(usage and usage.context_used)))
+
+        if args.stop:
+            await stop_check(orch, run, checks)
     finally:
         await orch.close()
         tail = await run.until(lambda e: isinstance(e, SessionEnded), 15)

@@ -303,6 +303,8 @@ With pip, install `agent-bridge[chat]`. Without the extra, `abc` prints one line
 
 When Codex asks (a command, a change to files, an MCP tool), you get four answers: **Yes**; **Yes, for this session**, so Codex does not ask again about the same command, the same files or the same tool until the session ends; **No**, and Codex goes on without it; **No, and stop the turn**. Esc answers No. A "for this session" answer lasts for that session only: abc never asks Codex to save a rule for good, so nothing is written to your Codex config. When one of Codex's own sub-agents asks, the question is shown the same way, with its title starting "Sub-agent:".
 
+Stopping a Codex turn also ends the command it was running. A command Codex was still asking you about when you stopped never ran.
+
 In the app, Enter sends; Shift+Enter, Ctrl+J or a backslash before Enter adds a line. Esc closes a menu or interrupts the agent, Shift+Tab or Alt+M changes the permission mode, Alt+P picks the model, Ctrl+O expands tool output, Ctrl+End jumps to the newest text, and Ctrl+C copies a selection or, pressed twice, exits. Type `/` for the command menu, and `/help` for the full list. The prompt history is kept in `chat/history.jsonl` under the state folder.
 
 Sub-agents and other background tasks are listed under the footer while they run, each with the name it was given, its backend, how long it has run and what it is doing. An ended task leaves the list after half a minute.
