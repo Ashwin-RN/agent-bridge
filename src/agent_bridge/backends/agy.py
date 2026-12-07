@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from agent_bridge import stream_log
 from agent_bridge.backends.base import (
     BackendAdapter,
     BackendDefaults,
@@ -503,6 +504,35 @@ def build_agy_args(
     return args
 
 
+def _describe_agy_step(step: dict[str, Any]) -> str:
+    """Activity text for one agy `step_update`: the step type and state, or the tool and its command.
+
+    A tool step names its tool, and a command it runs (`run_command: py -c ...`), cut to fit the status
+    line; any other step reads `<step_type> (<state>)` as before.
+    """
+    from agent_bridge.status_text import ACTIVITY_MAX_CHARS, truncate
+
+    step_type = step.get("step_type")
+    state = step.get("state") or "active"
+    info = step.get("tool_info")
+    info = info if isinstance(info, dict) else {}
+    tool = step.get("tool_name") or info.get("name")
+    if not isinstance(tool, str) or not tool.strip():
+        return f"{step_type} ({state})"
+    tool = tool.strip()
+    params = info.get("parameters")
+    command = None
+    if isinstance(params, dict):
+        for key in ("CommandLine", "command_line", "Command", "command", "cmd"):
+            value = params.get(key)
+            if isinstance(value, str) and value.strip():
+                command = " ".join(value.split())
+                break
+    if command:
+        return truncate(f"{tool}: {command}", ACTIVITY_MAX_CHARS)
+    return truncate(f"{tool} ({state})", ACTIVITY_MAX_CHARS)
+
+
 class NeonRunner:
     """Executes subagent turns via Antigravity CLI (`agy --output-format stream-json --print=...`)."""
 
@@ -733,6 +763,7 @@ class NeonRunner:
 
         stdout_lines: list[str] = []
         stderr_chunks: list[bytes] = []
+        slog = stream_log.current()
         session_id: str | None = request.session_id
         actual_model: str | None = resolved_model
         init_permission_mode: str | None = None
@@ -743,6 +774,7 @@ class NeonRunner:
 
         def _handle_line(line: str) -> None:
             nonlocal session_id, actual_model, init_permission_mode, result_envelope, plain_envelope
+            slog.out(line)
             stdout_lines.append(line)
             stripped = line.strip()
             if not stripped.startswith("{"):
@@ -787,7 +819,7 @@ class NeonRunner:
                     st = su.get("step_type")
                     state = su.get("state")
                     if on_activity and isinstance(st, str):
-                        on_activity(f"{st} ({state or 'active'})")
+                        on_activity(_describe_agy_step(su))
                     if state == "DONE" and isinstance(su.get("usage"), dict):
                         idx = su.get("step_index")
                         key = int(idx) if isinstance(idx, int) else len(step_usages_by_index)
@@ -838,6 +870,7 @@ class NeonRunner:
                 if not chunk:
                     break
                 stderr_chunks.append(chunk)
+                slog.err_chunk(chunk)
 
         cancelled = False
         timed_out_locally = False

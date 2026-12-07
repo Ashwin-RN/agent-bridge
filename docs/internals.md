@@ -29,7 +29,7 @@
 - **Closed windows.** If a window dies, its unfinished jobs are marked `failed` with `owner_exited` the next time another window looks, and the session is held until you confirm that turn is over.
 - **Usage counting.** `agy` runs are read from its JSON event stream and counted per turn, so a resumed session is not counted twice. Codex and Claude Code report their own token counts for each run.
 - **Models.** Shortcuts are resolved against the live `agy models` list each time, so a new model version is picked up without a change here.
-- **CLI subcommands.** With no argument, or with `serve`, `agent-bridge` starts the stdio MCP server. `status`, `install` and `doctor` never start the server or open the job manager; `status` opens `bridge.db` read-only (`mode=ro`) and never writes to it.
+- **CLI subcommands.** With no argument, or with `serve`, `agent-bridge` starts the stdio MCP server. `status`, `watch`, `install` and `doctor` never start the server or open the job manager; `status` opens `bridge.db` read-only (`mode=ro`) and never writes to it, and `watch` reads only the files in `streams/`.
 
 ## What is kept on disk
 
@@ -40,6 +40,7 @@ Bridge state lives under `~/.agent-bridge` (or `AGENT_BRIDGE_STATE_DIR`).
 | `bridge.db` | A SQLite database shared by every window of every host: jobs, sessions, usage and the last quota reading |
 | `agy_models_cache.json` | The last model list from `agy` |
 | `replies/` | Full replies written as `<job_id>.md` when a call passes `response_file=True` |
+| `streams/` | Each job's raw CLI stream as `<job_id>.jsonl`, written while it runs. See [Stream log](#stream-log) |
 | `worktrees/` | Worktrees made for edit jobs on `codex`, `claude` and `nvidia`. They stay until you remove them |
 
 What to know about the database:
@@ -47,7 +48,20 @@ What to know about the database:
 - Each job's full reply is stored in plain text (up to 200,000 characters), with the first 120 characters of its prompt, any error text, the folder paths and the token counts. The full prompt is not stored.
 - The newest 500 jobs are kept; older finished ones are deleted. Usage counts are kept for good.
 - The CLI sends requests to its provider or configured endpoint. CLI histories live in their own folders. The `nvidia` backend uses `~/.codex-nvidia` by default.
-- Do not share `bridge.db` or `replies/` if your replies hold anything private.
+- Do not share `bridge.db`, `replies/` or `streams/` if your prompts or replies hold anything private.
+
+### Stream log
+
+Every job writes what its CLI prints to `streams/<job_id>.jsonl` as it arrives, so another process can watch a running job. The path comes from the job id; nothing about it is stored in the database.
+
+- The file is UTF-8 with one JSON object per line, flushed after each one.
+- The first record is the header: `{"k":"header","v":1,"job_id","backend","cli","model","effort","mode","cwd","label","parent_run","session_id","started_at","prompt"}`. `cli` names the stream format: `codex` for `codex` and `nvidia`, `agy` for `neon` and the `agy-*` shortcuts, `claude` for `claude`. `session_id` is the resumed session, or null. `started_at` is ISO 8601 in UTC. `prompt` is the full prompt.
+- Each stdout line becomes `{"k":"out","t","line"}` and each stderr line `{"k":"err","t","line"}`, where `t` is seconds since the header. A retried attempt within one job writes to the same file.
+- At 50 MB (`stream_log.MAX_BYTES`) one `{"k":"truncated","t","limit_bytes"}` record is written and no more `out` or `err` records follow.
+- The last record is `{"k":"end","t","status","exit_code"}`, written however the job ended. A job that ended before its CLI started gets a header and an end record and nothing between.
+- The `nvidia` key is replaced with `[REDACTED]` in the prompt and in every line, as it is in replies. No environment variables or command line are written.
+- An error while opening or writing the file turns the log off for that job and is otherwise ignored, so the log can never change how a job ends.
+- When a finished job's row is pruned, its stream file is deleted too, along with any stream file whose row is already gone. A file another process holds open (Windows refuses to delete it) is left and tried again at a later prune.
 
 ## Configuration
 
@@ -105,12 +119,14 @@ The test suite uses stand-ins for the CLIs, a throwaway state folder, and spends
 
 | File | What it holds |
 |---|---|
-| `cli.py` | Command-line dispatcher (`serve`, `status`, `install`, `doctor`) |
+| `cli.py` | Command-line dispatcher (`serve`, `status`, `watch`, `install`, `doctor`) |
 | `install_cmd.py` | `agent-bridge install` and `agent-bridge doctor` |
 | `hosts.py` | Host CLI table, config formats, timeout/approval specs and provenance |
 | `host_limits.py` | Host identification and tool-call wait capping |
 | `mcp_tasks.py` | MCP tasks extension (`io.modelcontextprotocol/tasks`) and progress notifications |
 | `status_cmd.py`, `status_text.py` | `agent-bridge status` read-only snapshots and one-line formatting |
+| `stream_events.py` | Reads a job's stream log and turns the `codex`, `claude` and `agy` stream formats into one event shape |
+| `watch_cmd.py` | `agent-bridge watch`: follows one job's stream log and prints a line per event |
 | `server.py` | The five MCP tools |
 | `dashboard.py` | The usage dashboard: its figures and its text view |
 | `jobs.py` | Requests, queueing, sessions, waiting and cancelling |
@@ -123,4 +139,5 @@ The test suite uses stand-ins for the CLIs, a throwaway state folder, and spends
 | `model_resolver.py` | Model shortcuts and the `agy` model list |
 | `quota.py`, `usage.py` | Quota readings, unified quota view, advice and token counts |
 | `storage.py` | The SQLite database |
+| `stream_log.py` | The per-job stream log writer and the clean-up of pruned jobs' stream files |
 | `config.py` | Environment variables and name aliases |

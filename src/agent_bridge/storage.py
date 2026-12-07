@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from agent_bridge import stream_log
 from agent_bridge.backends.registry import get_adapter_optional
 from agent_bridge.config import classify_quota_pool
 from agent_bridge.models import TERMINAL_STATUSES, JobRecord
@@ -1840,6 +1841,7 @@ class BridgeStore:
             pm = dict(record.provider_metrics) if isinstance(record.provider_metrics, dict) else {}
             pm["attempts"] = att_list
             record.provider_metrics = pm
+        pruned_rows = 0
         with self._tx(write=True, lock_timeout=lock_timeout) as cur:
             current = cur.execute(
                 "SELECT status, failure_reason FROM jobs WHERE job_id = ?", (record.job_id,)
@@ -2048,6 +2050,12 @@ class BridgeStore:
                 """,
                 (record.job_id, self.max_stored_jobs),
             )
+            pruned_rows = max(0, cur.rowcount or 0)
+
+        if pruned_rows:
+            # Only after the commit, and never at the cost of the finalize: a pruned job's stream file goes
+            # too, with any file an earlier prune could not delete (one held open on Windows).
+            self.remove_orphan_stream_files()
 
         shared_record.quota_pool = record.quota_pool
         shared_record.provider_invoked = record.provider_invoked
@@ -2060,6 +2068,22 @@ class BridgeStore:
         shared_record.session_id = record.session_id
         shared_record.last_activity = record.last_activity
         return "written"
+
+    def remove_orphan_stream_files(self) -> int:
+        """Delete the stream files of jobs that no longer have a row. Never raises."""
+
+        def _existing(job_ids: set[str]) -> set[str]:
+            found: set[str] = set()
+            ids = sorted(job_ids)
+            with self._tx(write=False) as cur:
+                for start in range(0, len(ids), 500):
+                    chunk = ids[start : start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    rows = cur.execute(f"SELECT job_id FROM jobs WHERE job_id IN ({marks})", chunk).fetchall()
+                    found.update(str(row["job_id"]) for row in rows)
+            return found
+
+        return stream_log.remove_orphan_stream_files(self.state_dir, _existing)
 
     def delete_aborted_queued_job(self, job_id: str, *, lock_timeout: float = 2.0) -> bool:
         """Remove a queued job row whose submission was cancelled before execution started."""

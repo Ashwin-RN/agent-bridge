@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from agent_bridge import stream_log
 from agent_bridge.backends.base import (
     BackendAdapter,
     BackendDefaults,
@@ -727,6 +728,7 @@ class ClaudeRunner:
         prompt_bytes = request.prompt.encode("utf-8")
         stdout_lines: list[str] = []
         stderr_chunks: list[bytes] = []
+        slog = stream_log.current()
 
         async def _write_stdin() -> None:
             if proc.stdin is None:
@@ -744,6 +746,7 @@ class ClaudeRunner:
 
         def _handle_stdout_line(line: str) -> None:
             nonlocal reported_model
+            slog.out(line)
             stdout_lines.append(line)
             stripped = line.strip()
             if not stripped.startswith("{"):
@@ -800,6 +803,7 @@ class ClaudeRunner:
                 if not chunk:
                     break
                 stderr_chunks.append(chunk)
+                slog.err_chunk(chunk)
 
         cancelled = False
         timed_out_locally = False

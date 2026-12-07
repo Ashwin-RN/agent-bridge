@@ -11,6 +11,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from agent_bridge import stream_log
+
 if TYPE_CHECKING:
     from agent_bridge.config import EffortLevel, Settings
     from agent_bridge.models import JobStatus, ProviderState, RunRequest, RunResult
@@ -294,6 +296,11 @@ class BackendAdapter(ABC):
         """Reduce stdout lines into a ParsedStream, marking `terminal_event_seen`."""
 
     def describe_event(self, event: dict[str, Any]) -> str | None:
+        return None
+
+    def stream_log_redactor(self, settings: Settings) -> Callable[[str], str] | None:
+        """The redaction this backend applies to text it stores or returns, for the job's stream log."""
+        _ = settings
         return None
 
     def build_env(self, settings: Settings, request: RunRequest) -> dict[str, str]:
@@ -617,6 +624,7 @@ class AdapterRunner:
         stdin_bytes = spec.stdin_text.encode("utf-8") if spec.stdin_text is not None else None
         stdout_lines: list[str] = []
         stderr_chunks: list[bytes] = []
+        slog = stream_log.current()
 
         async def _write_stdin() -> None:
             if stdin_bytes is None or proc.stdin is None:
@@ -634,6 +642,7 @@ class AdapterRunner:
 
         def _handle_stdout_line(line: str) -> None:
             nonlocal reported_model
+            slog.out(line)
             stdout_lines.append(line)
             stripped = line.strip()
             if not stripped.startswith("{"):
@@ -693,6 +702,7 @@ class AdapterRunner:
                 if not chunk:
                     break
                 stderr_chunks.append(chunk)
+                slog.err_chunk(chunk)
 
         cancelled = False
         timed_out_locally = False

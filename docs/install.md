@@ -250,6 +250,27 @@ Run `agent-bridge status --watch` in a terminal to see jobs across all host wind
 
 For notes on how other hosts draw background work or named wrapper agents, see [docs/hosts-and-backends.md](hosts-and-backends.md).
 
+## Watching a job
+
+`agent-bridge watch` shows what one job's CLI is doing while it runs: the messages it writes, the tools it calls with their input, each command with its exit code and the last lines of its output, the files it edits, errors, and the token usage at the end. It reads the job's stream log in `streams/<job_id>.jsonl` under the state folder, and nothing else. It never opens `bridge.db`.
+
+```
+agent-bridge watch                      # the most recently started job
+agent-bridge watch codex-1a2b3c4d       # one job, by its job_id
+agent-bridge watch codex-1a2b3c4d --raw # the CLI's own output lines, as written
+```
+
+It prints the job's backend, model, label, folder and the first lines of its prompt, then one line per event as it arrives, then the job's final status. It follows the job until it ends or you press Ctrl+C, which stops the watching and leaves the job running.
+
+| Option | What it does |
+|---|---|
+| `--no-follow` | Print what is logged so far and exit |
+| `--prompt` | Print the whole prompt, not only its first lines |
+| `--raw` | Print the CLI's raw output lines on stdout; the header and the final status go to stderr |
+| `--state-dir PATH` | Read another state folder. The default is `AGENT_BRIDGE_STATE_DIR`, else `~/.agent-bridge` |
+
+It exits with 1 when there is no stream log for the job id given, 3 when the state folder has no stream logs yet, and 4 when the log is removed while it is being read. Claude Code does not report a command's exit code in its stream, and `agy` reports 1 for any failing command, so `watch` shows what the CLI reported.
+
 ## Update and uninstall
 
 ### Update an existing install

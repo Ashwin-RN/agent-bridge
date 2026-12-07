@@ -7,7 +7,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +22,7 @@ from agent_bridge.backends.base import (
 )
 from agent_bridge.backends.codex import (
     _describe_codex_event,
+    _redact_text,
     build_codex_args,
     normalize_codex_usage,
     parse_codex_jsonl_events,
@@ -537,6 +538,14 @@ class NvidiaAdapter(BackendAdapter):
 
     def describe_event(self, event: dict[str, Any]) -> str | None:
         return _describe_codex_event(event)
+
+    def stream_log_redactor(self, settings: Settings) -> Callable[[str], str] | None:
+        # The same redaction `run_codex_turn` applies to replies, errors and stderr for this backend.
+        key_value = lookup_nvidia_key(settings)
+        if not key_value:
+            return None
+        secrets = (key_value,)
+        return lambda text: _redact_text(text, secrets)
 
     def normalize_usage(
         self,

@@ -8,6 +8,7 @@ import logging
 import os
 import platform
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -17,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from agent_bridge import stream_log
 from agent_bridge.backends.base import (
     BackendAdapter,
     BackendDefaults,
@@ -246,6 +248,50 @@ def parse_codex_jsonl_events(lines: list[str], *, backend: str = "codex") -> dic
     }
 
 
+_POWERSHELL_NAMES = frozenset({"powershell", "pwsh"})
+_POSIX_SHELL_NAMES = frozenset({"bash", "sh"})
+
+
+def _shell_name(token: str) -> str:
+    name = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _inner_shell_command(command: str) -> str:
+    """The command a shell wrapper runs, for the activity line; any other command comes back as it is.
+
+    Codex reports a command with its shell wrapper, quoted as a POSIX shell would quote it:
+    `"<path to>powershell.exe" -Command 'Get-Content notes.txt'` or `/bin/bash -lc 'ls -la'`. The
+    wrapper path alone fills the status line, so the inner command is shown instead. Lines of a
+    multi-line script are joined with `; `.
+    """
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        return command
+    if len(tokens) < 3:
+        return command
+    shell = _shell_name(tokens[0])
+    inner: list[str] | None = None
+    if shell in _POWERSHELL_NAMES:
+        for idx, token in enumerate(tokens[1:], start=1):
+            if token.lower() in {"-command", "-c"}:
+                inner = tokens[idx + 1 :]
+                break
+    elif shell in _POSIX_SHELL_NAMES:
+        for idx, token in enumerate(tokens[1:], start=1):
+            if not token.startswith("-") or token.startswith("--"):
+                break
+            if "c" in token[1:]:
+                inner = tokens[idx + 1 : idx + 2]
+                break
+    if not inner:
+        return command
+    lines = [line.strip() for line in " ".join(inner).splitlines()]
+    text = "; ".join(line for line in lines if line)
+    return text or command
+
+
 def _describe_codex_event(event: dict[str, Any]) -> str | None:
     etype = event.get("type")
     if etype == "thread.started":
@@ -257,7 +303,7 @@ def _describe_codex_event(event: dict[str, Any]) -> str | None:
         if isinstance(item, dict):
             itype = item.get("type", "step")
             if itype == "command_execution":
-                cmd = str(item.get("command", ""))[:80]
+                cmd = _inner_shell_command(str(item.get("command", "")))[:80]
                 return f"running command: {cmd}" if cmd else "running command"
             return f"working ({itype})"
     if etype == "item.completed":
@@ -731,6 +777,9 @@ async def run_codex_turn(
     prompt_bytes = request.prompt.encode("utf-8") if use_stdin_prompt else None
     stdout_lines: list[str] = []
     stderr_chunks: list[bytes] = []
+    slog = stream_log.current()
+    if redact_values:
+        slog.add_redaction(lambda text: _redact_text(text, redact_values))
 
     async def _write_stdin() -> None:
         if prompt_bytes is None or proc.stdin is None:
@@ -747,6 +796,7 @@ async def run_codex_turn(
                 pass
 
     def _handle_stdout_line(line: str) -> None:
+        slog.out(line)
         stdout_lines.append(line)
         stripped = line.strip()
         if stripped.startswith("{"):
@@ -796,6 +846,7 @@ async def run_codex_turn(
             if not chunk:
                 break
             stderr_chunks.append(chunk)
+            slog.err_chunk(chunk)
 
     cancelled = False
     timed_out_locally = False

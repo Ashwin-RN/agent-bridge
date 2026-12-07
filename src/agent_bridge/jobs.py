@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, get_args
 
+from agent_bridge import stream_log
 from agent_bridge.backends.base import BackendAdapter
 from agent_bridge.backends.registry import BackendRegistry, get_default_registry
 from agent_bridge.config import (
@@ -1153,6 +1154,14 @@ class JobManager:
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._flush_final_writes.wait(), timeout=delay)
 
+    def _new_stream_log(self, adapter: BackendAdapter, record: JobRecord) -> stream_log.StreamLog:
+        try:
+            redact = adapter.stream_log_redactor(self.settings)
+        except Exception as exc:
+            logger.warning("No stream log for job %s: its redaction could not be set up: %s", record.job_id, exc)
+            return stream_log.NULL_STREAM_LOG
+        return stream_log.StreamLog(stream_log.stream_path(self.settings.state_dir, record.job_id), redact=redact)
+
     async def _execute(
         self,
         record: JobRecord,
@@ -1419,6 +1428,26 @@ class JobManager:
         result: RunResult | None = None
         finalized_committed = False
         tracker_token = CURRENT_PROCESS_TRACKER.set(tracker)
+        slog = self._new_stream_log(adapter, record)
+        slog_token = stream_log.CURRENT_STREAM_LOG.set(slog)
+
+        def _start_stream_log() -> None:
+            if slog.started:
+                return
+            slog.start({
+                "job_id": record.job_id,
+                "backend": record.backend,
+                "cli": adapter.cli_name,
+                "model": request.model,
+                "effort": request.effort,
+                "mode": request.mode,
+                "cwd": request.cwd,
+                "label": request.label,
+                "parent_run": request.parent_run,
+                "session_id": request.session_id,
+                "started_at": stream_log.utc_now_iso(),
+                "prompt": request.prompt,
+            })
 
         try:
             # 1. Atomically claim the session in SQLite (works across windows AND same window with no deadlock).
@@ -1500,6 +1529,7 @@ class JobManager:
                 else None
             )
 
+            _start_stream_log()
             active_runner_task = asyncio.create_task(
                 runner.run(
                     request,
@@ -1840,6 +1870,11 @@ class JobManager:
             if finalized_committed:
                 await self._remember_job_quota(adapter, result.provider_metrics)
         finally:
+            # First, with no await before it: a cancel that lands during the cleanup below cannot skip it.
+            # A job that ended before its CLI started still gets a header, so a reader sees it end.
+            _start_stream_log()
+            slog.end(record.status, record.exit_code)
+            stream_log.CURRENT_STREAM_LOG.reset(slog_token)
             CURRENT_PROCESS_TRACKER.reset(tracker_token)
             if tracker.has_alive_processes():
                 tracker.terminate_all_sync()

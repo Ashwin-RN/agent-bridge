@@ -4,6 +4,7 @@ With no argument, or with `serve`, it starts the stdio MCP server, exactly as ev
 registration expects. The other commands never start the server and never open the job manager:
 
 - `status`   what the bridge is running now, read from the database without writing to it
+- `watch`    follow one job's stream log, a line per event, reading files only
 - `install`  write this bridge into a host CLI's configuration
 - `doctor`   check the backends, the registrations and their timeouts
 
@@ -22,6 +23,7 @@ usage: agent-bridge [command] [options]
   (no command)   start the stdio MCP server
   serve          the same
   status         what the bridge is running now (--line, --watch, --json)
+  watch          follow one job as it runs (JOB_ID, --raw, --no-follow, --prompt)
   install        register the bridge in a host CLI (--host NAME, --print)
   doctor         check backends, registrations and timeouts
   --version      print the version
@@ -43,6 +45,12 @@ def _status(argv: Sequence[str]) -> int:
     return run(list(argv))
 
 
+def _watch(argv: Sequence[str]) -> int:
+    from agent_bridge.watch_cmd import run
+
+    return run(list(argv))
+
+
 def _install(argv: Sequence[str]) -> int:
     from agent_bridge.install_cmd import run_install
 
@@ -58,6 +66,7 @@ def _doctor(argv: Sequence[str]) -> int:
 COMMANDS: dict[str, Callable[[Sequence[str]], int]] = {
     "serve": _serve,
     "status": _status,
+    "watch": _watch,
     "install": _install,
     "doctor": _doctor,
 }
