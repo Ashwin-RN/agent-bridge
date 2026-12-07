@@ -14,8 +14,12 @@ Start-up is exactly this, and no other call:
 3. with both replies in: no account while `requiresOpenaiAuth` is true means Codex is not logged in, and
    the session ends as `failed_to_start` with a line saying to run `codex login`. No account with
    `requiresOpenaiAuth` false is a provider with an API key, and goes on;
-4. request `thread/start` with `cwd`, and `model` when one was asked for. No approval policy, sandbox or
-   `ephemeral` is sent: the user's own Codex config decides them;
+4. request `thread/start` with `cwd`, the mode's `approvalPolicy` and `sandbox`, and `model` when one was
+   asked for. In the two modes that never ask, `config` also approves the bridge's own tools in advance
+   (`mcp_servers.agent-bridge.tools.<name>.approval_mode = "approve"`), since Codex refuses an MCP tool it
+   would ask about when it may not ask. A Codex with no `agent-bridge` server refuses that config with an
+   error that names `mcp_servers.agent-bridge`; on that error alone `thread/start` is sent once more
+   without `config`. `ephemeral` is not sent;
 5. its reply gives the thread id (the session id), the model, the effort and the CLI version, and
    `SessionReady` follows. Usage and limits that arrive earlier are held and sent right after it.
    `mcpServer/startupStatus/updated` fills the MCP servers; `SessionReady` is sent again when that set
@@ -23,6 +27,33 @@ Start-up is exactly this, and no other call:
 
 Any failure on the way (an error reply, the process exiting) is the single event
 `SessionEnded("failed_to_start")`, and no process is left.
+
+Modes (`MODES`), chosen at start and held for the whole thread; nothing is repeated on `turn/start`:
+
+- `workspace`, the default (`DEFAULT_MODE`): approval policy `never`, sandbox `workspace-write`. Codex
+  never asks: what its sandbox blocks just fails.
+- `ask` (`--mode ask`): `on-request` with `workspace-write`. Codex asks when it wants to do something the
+  sandbox blocked, and says why.
+- `full-access`: `never` with `danger-full-access`, no sandbox. Only with `--dangerously-skip-permissions`,
+  which picks it whatever `--mode` says; only then is it listed.
+
+Approvals. Three server requests become an `ApprovalRequested` inside the open turn:
+`item/commandExecution/requestApproval`, `item/fileChange/requestApproval` (its diff comes from the
+`fileChange` item's `item/started`, cached by item id until the item completes) and an
+`mcpServer/elicitation/request` whose `_meta.codex_approval_kind` is `mcp_tool_call`. The answers are
+"Yes", "Yes, for this session", "No" and "No, and stop the turn": `accept`, `acceptForSession`, `decline`
+and `cancel` for a command or a file change; for an MCP tool `accept`, `accept` with `_meta.persist =
+"session"` and `decline`, and the last one is `decline` followed by `turn/interrupt`, since a cancelled
+tool call does not stop the turn. Nothing ever asks Codex to save a rule for good. Codex's own id goes
+back as it came; the contract's `request_id` is that id as JSON text.
+
+A request stays open until it is answered or Codex resolves it itself (`serverRequest/resolved`). When
+the turn ends for any reason, what is still open is closed as `cancelled` before `TurnEnded`.
+`interrupt()` closes open requests at once and sends only `turn/interrupt`: Codex resolves the request
+itself after its `turn/completed`. A request of one of Codex's own sub-agents (a child thread) is shown
+the same way with its title marked; one still unanswered when the turn ends is refused on the wire, and
+one that comes with no turn open is refused at once and not shown. Any other server request is answered
+at once as before, and a notice in the turn names it.
 
 A turn is `turn/start` with the thread id, the input (images as `localImage` items, then the text) and
 the effort when one was asked for. Codex's own turn id comes in the reply and in `turn/started`, and
@@ -34,25 +65,30 @@ changes and web searches. `thread/tokenUsage/updated` and `account/rateLimits/up
 `UsageUpdated`; `turn/completed` ends the turn with its status, error, the last token counts and its
 duration. An `error` that Codex will retry is a notice; a final one is left to `TurnEnded.error`.
 
-Not built yet: approvals (every `*/requestApproval` is declined, and a notice says so; any other server
-request gets an error reply), switching model, effort or mode during a session, resuming a session,
-`--dangerously-skip-permissions`, slash commands, background tasks, and Codex's own sub-agents.
+Not built yet: switching model, effort or mode during a session, resuming a session, slash commands,
+background tasks, and showing the work of Codex's own sub-agents.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import tempfile
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat.contract import (
     Activity,
+    ApprovalClosed,
+    ApprovalOption,
+    ApprovalRequested,
     Busy,
     Capabilities,
     ChatEvent,
+    Choice,
     ImageAttachment,
     McpServer,
     ModelChoice,
@@ -73,11 +109,86 @@ from agent_bridge.stream_events import StreamEvent, unwrap_shell_command
 ROUTE_ARGS: tuple[str, ...] = ("app-server", "--stdio")
 CLIENT_NAME = "abc"
 NOT_LOGGED_IN = "Codex is not logged in. Run `codex login` in a terminal, then start abc again."
-DECLINED_NOTICE = "Codex asked for approval ({what}); it was declined, because approvals are not built into abc yet."
+DECLINED_NOTICE = "Codex asked for approval ({what}); it was declined, because abc does not handle {method} yet."
+UNHANDLED_NOTICE = "Codex sent {method}; abc does not handle it yet, so it was refused."
+
+# The bridge's MCP server as Codex names it, and the tools it registers (`agent_bridge.server`).
+BRIDGE_SERVER = "agent-bridge"
+BRIDGE_TOOLS: tuple[str, ...] = ("run", "jobs", "cancel", "usage", "backends")
+BRIDGE_CONFIG_KEY = f"mcp_servers.{BRIDGE_SERVER}"  # how a Codex config error names the bridge's settings
+
+DEFAULT_MODE = "workspace"
+FULL_ACCESS = "full-access"
+SUB_AGENT = "Sub-agent: "
+
+
+@dataclass(frozen=True)
+class Mode:
+    choice: Choice
+    approval_policy: str
+    sandbox: str
+    approve_bridge: bool  # send `config` approving the bridge's tools: only where Codex may never ask
+
+
+MODES: dict[str, Mode] = {
+    "workspace": Mode(Choice("workspace", "Never ask, stay in the project",
+                             "Codex asks nothing; its commands and edits are held to the project folder"),
+                      "never", "workspace-write", True),
+    "ask": Mode(Choice("ask", "Ask before leaving the project",
+                       "Codex asks before it does what its sandbox would block"),
+                "on-request", "workspace-write", False),
+    FULL_ACCESS: Mode(Choice(FULL_ACCESS, "Never ask, no sandbox", "Codex asks nothing and runs with no sandbox"),
+                      "never", "danger-full-access", True),
+}
+
+_COMMAND_APPROVAL = "item/commandExecution/requestApproval"
+_FILE_APPROVAL = "item/fileChange/requestApproval"
+_ELICITATION = "mcpServer/elicitation/request"
+_DECISION = {"allow": "accept", "allow_session": "acceptForSession", "deny": "decline", "stop": "cancel"}
+_SESSION_ONLY = "Lasts until this session ends; nothing is saved."
 
 _IMAGE_SUFFIX = {"image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/gif": ".gif",
                  "image/webp": ".webp"}
 _TURN_STATUS = {"completed": "completed", "interrupted": "interrupted", "failed": "failed"}
+
+
+def mode_problem(mode: str) -> str:
+    """The line a start with an unknown mode, or with `full-access` but no flag, ends with."""
+    others = ", ".join(m for m in MODES if m != FULL_ACCESS)
+    if mode == FULL_ACCESS:
+        return (f"The {FULL_ACCESS} mode needs --dangerously-skip-permissions. "
+                f"Codex's other modes are {others} (the default is {DEFAULT_MODE}).")
+    return (f"Codex has no mode {mode!r}. Its modes are {others} (the default is {DEFAULT_MODE}), "
+            f"and {FULL_ACCESS} with --dangerously-skip-permissions.")
+
+
+def bridge_config(*, approve_tools: bool = True, env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    """The `thread/start` config for the bridge's MCP server: every bridge tool approved in advance, and the
+    environment the server is to get. None when there is nothing to set.
+
+    The environment has to travel here. Codex drops a launch override (`-c mcp_servers.agent-bridge.env...`)
+    for a server that a thread's own config also names, so one given at launch would be lost exactly when the
+    tools are approved.
+    """
+    server: dict[str, Any] = {}
+    if approve_tools:
+        server["tools"] = {name: {"approval_mode": "approve"} for name in BRIDGE_TOOLS}
+    if env:
+        server["env"] = dict(env)
+    return {"mcp_servers": {BRIDGE_SERVER: server}} if server else None
+
+
+@dataclass
+class _Request:
+    """A server request this adapter answers later: an approval shown to the user."""
+
+    request_id: str  # the contract's id: the wire id as JSON text
+    wire_id: RequestId  # the id as Codex sent it, sent back unchanged
+    method: str
+    kind: str  # "command", "edit" or "mcp"
+    child: bool  # from one of Codex's own sub-agents (another thread)
+    options: tuple[ApprovalOption, ...]
+    shown: bool = True  # open on the screen: no ApprovalClosed yet
 
 
 def child_env(base: Mapping[str, str] | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -157,7 +268,9 @@ class CodexOrchestrator:
     `command` is the argv that starts Codex (a test passes a stand-in script); the route's arguments are
     added after it. By default Codex is found the way the bridge finds it, or from `codex_bin`. `base_env`
     replaces this process's environment as the base of the child's. Each of `config_overrides` is passed
-    as `-c <value>`. `wire_log` is called with `("in"|"out", object)` for every JSON line read or written.
+    as `-c <value>`. `bridge_env` is added to the environment of the bridge's MCP server as Codex starts it
+    (a live check points `AGENT_BRIDGE_STATE_DIR` at a temp folder with it); it goes in `thread/start`'s
+    config, in every mode. `wire_log` is called with `("in"|"out", object)` for every JSON line read or written.
     """
 
     name = "codex"
@@ -169,6 +282,7 @@ class CodexOrchestrator:
         codex_bin: str | None = None,
         base_env: Mapping[str, str] | None = None,
         config_overrides: Sequence[str] = (),
+        bridge_env: Mapping[str, str] | None = None,
         wire_log: Callable[[str, Any], None] | None = None,
         close_grace_seconds: float = 3.0,
     ) -> None:
@@ -176,6 +290,7 @@ class CodexOrchestrator:
         self._codex_bin = codex_bin
         self._base_env = base_env
         self._config_overrides = tuple(config_overrides)
+        self._bridge_env = dict(bridge_env) if bridge_env else None
         self._wire_log = wire_log
         self._close_grace = close_grace_seconds
 
@@ -212,6 +327,12 @@ class CodexOrchestrator:
         self._context_size: int | None = None
         self._temp_files: list[Path] = []
 
+        # modes and approvals
+        self._mode = DEFAULT_MODE
+        self._requests: dict[str, _Request] = {}  # answered later: open on the screen, or owed on the wire
+        self._file_changes: dict[str, list[dict[str, Any]]] = {}  # `fileChange` items by id, for their diffs
+        self._owed: list[tuple[RequestId, Any]] = []  # refusals to write once the handler can await
+
     # --- the Orchestrator methods -------------------------------------------------------------
 
     async def start(self, options: SessionOptions) -> None:
@@ -220,11 +341,16 @@ class CodexOrchestrator:
         self._started = True
         self._options = options
         self._effort_asked = options.effort
-        unsupported = [flag for flag, on in (("--resume", bool(options.resume)), ("--continue", options.continue_last),
-                                             ("--dangerously-skip-permissions", options.skip_permissions)) if on]
+        unsupported = [flag for flag, on in (("--resume", bool(options.resume)), ("--continue", options.continue_last))
+                       if on]
         if unsupported:
             self._end("failed_to_start", None, f"{unsupported[0]} is not supported on Codex yet.")
             return
+        mode = FULL_ACCESS if options.skip_permissions else (options.mode or DEFAULT_MODE)
+        if mode not in MODES or (mode == FULL_ACCESS and not options.skip_permissions):
+            self._end("failed_to_start", None, mode_problem(mode))
+            return
+        self._mode = mode
         argv: list[str] = list(self._command or [self._codex_bin or "codex"])
         try:
             if self._command:
@@ -293,7 +419,13 @@ class CodexOrchestrator:
     async def interrupt(self) -> None:
         if self._turn_id is None or self._ended or self._closing:
             return
+        self._interrupt()
+
+    def _interrupt(self) -> None:
+        """Closes what is open on the screen, then asks Codex to stop the turn. Codex resolves an open request
+        itself after its `turn/completed`, so none is answered here; a sub-agent's is refused at the turn's end."""
         self._interrupt_wanted = True
+        self._close_requests()
         self._send_interrupt()
 
     async def answer(
@@ -305,7 +437,26 @@ class CodexOrchestrator:
         message: str | None = None,
         answers: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
-        raise OrchestratorError(f"No open approval {request_id}: approvals are not built for Codex yet.")
+        """Answers an open approval. Codex takes no edited input and no message (the request says so with
+        `can_edit_input` and `can_add_message` False); like the other routes, any given are not sent."""
+        request = self._requests.get(request_id)
+        if request is None or not request.shown:
+            raise OrchestratorError(f"No open approval {request_id}.")
+        if not any(option.id == option_id for option in request.options):
+            raise OrchestratorError(f"Approval {request_id} has no option {option_id!r}.")
+        peer = self._peer
+        self._requests.pop(request_id, None)
+        request.shown = False
+        try:
+            if peer is None:
+                raise RpcClosed("Codex is not running.")
+            await peer.respond(request.wire_id, _answer(request.kind, option_id))
+        except RpcClosed as exc:
+            self._emit(ApprovalClosed(request_id, "cancelled"))
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc
+        self._emit(ApprovalClosed(request_id, "answered"))
+        if option_id == "stop" and request.kind == "mcp" and self._turn_id is not None:
+            self._interrupt()  # a refused MCP tool call does not stop the turn by itself
 
     async def set_model(self, model: str, effort: str | None = None) -> None:
         raise Unsupported("Switching the model during a Codex session is not built yet.")
@@ -314,7 +465,7 @@ class CodexOrchestrator:
         raise Unsupported("Switching the effort during a Codex session is not built yet.")
 
     async def set_mode(self, mode: str) -> None:
-        raise Unsupported("Codex sessions have no permission modes to switch yet.")
+        raise Unsupported("Switching the mode during a Codex session is not built yet.")
 
     async def refresh_usage(self) -> None:
         peer = self._require_running()
@@ -333,12 +484,17 @@ class CodexOrchestrator:
 
     # --- start-up -----------------------------------------------------------------------------
 
-    def _call(self, method: str, params: Any, on_reply: Callable[[Reply], Any]) -> None:
-        """A start-up request. A failure of any kind (an error reply, a dead process) ends the start."""
+    def _call(self, method: str, params: Any, on_reply: Callable[[Reply], Any],
+              on_error: Callable[[Reply], Any] | None = None) -> None:
+        """A start-up request. A failure of any kind (an error reply, a dead process) ends the start, unless
+        `on_error` is given: an error reply then goes to it instead."""
         assert self._peer is not None
 
         async def handle(reply: Reply) -> None:
             if self._ended or self._closing:
+                return
+            if reply.error is not None and on_error is not None:
+                on_error(reply)
                 return
             if reply.error is not None:
                 self._fail_start(f"Codex refused {method}: {reply.error.message}")
@@ -380,10 +536,30 @@ class CodexOrchestrator:
         self._models = tuple(_model_choice(m) for m in data if isinstance(m, dict) and m.get("id") and not m.get(
             "hidden")) if isinstance(data, list) else ()
         assert self._options is not None
-        params: dict[str, Any] = {"cwd": self._options.cwd}
+        mode = MODES[self._mode]
+        params: dict[str, Any] = {"cwd": self._options.cwd, "approvalPolicy": mode.approval_policy,
+                                  "sandbox": mode.sandbox}
         if self._options.model:
             params["model"] = self._options.model
-        self._call("thread/start", params, self._on_thread_started)
+        config = bridge_config(approve_tools=mode.approve_bridge, env=self._bridge_env)
+        if config is None:
+            self._call("thread/start", params, self._on_thread_started)
+            return
+        # A Codex with no `agent-bridge` server refuses this config, and its error names the setting
+        # ("failed to load configuration: invalid transport in `mcp_servers.agent-bridge`"). Only that
+        # error is answered by starting again without the config: the bridge's tools are then refused
+        # like any MCP tool Codex would ask about. Any other error ends the start and is shown.
+        without = dict(params)
+        params["config"] = config
+
+        def refused(reply: Reply) -> None:
+            message = reply.error.message if reply.error is not None else ""
+            if BRIDGE_CONFIG_KEY in message:
+                self._call("thread/start", without, self._on_thread_started)
+            else:
+                self._fail_start(f"Codex refused thread/start: {message}")
+
+        self._call("thread/start", params, self._on_thread_started, on_error=refused)
 
     def _on_thread_started(self, reply: Reply) -> None:
         result = reply.result if isinstance(reply.result, dict) else {}
@@ -414,9 +590,10 @@ class CodexOrchestrator:
             session_id=self._thread_id,
             model=self._model,
             effort=self._effort,
-            mode=None,
+            mode=self._mode,
             cwd=self._options.cwd,
-            capabilities=Capabilities(models=self._models, images=True, interrupt=True, context_meter=True),
+            capabilities=Capabilities(models=self._models, modes=self._modes(), images=True, interrupt=True,
+                                      context_meter=True),
             mcp_servers=self._mcp_sent,
             orchestrator=self.name,
             version=self._version,
@@ -425,19 +602,30 @@ class CodexOrchestrator:
     def _mcp_servers(self) -> tuple[McpServer, ...]:
         return tuple(McpServer(name, status) for name, status in self._mcp.items())
 
+    def _modes(self) -> tuple[Choice, ...]:
+        """The modes, `full-access` only when the session was started with the flag that allows it."""
+        allowed = self._options is not None and self._options.skip_permissions
+        return tuple(m.choice for name, m in MODES.items() if name != FULL_ACCESS or allowed)
+
     # --- what Codex sends ---------------------------------------------------------------------
 
     async def _on_notification(self, method: str, params: Any) -> None:
         if self._ended or self._closing:
             return
         params = params if isinstance(params, dict) else {}
-        thread = params.get("threadId")
-        if thread is not None and self._thread_id is not None and thread != self._thread_id:
-            return  # a child thread: one of Codex's own sub-agents
         try:
-            self._dispatch(method, params)
+            # These two count from any thread: a sub-agent's request is shown, and so is its diff.
+            if method == "serverRequest/resolved":
+                self._on_resolved(params)
+            elif method in {"item/started", "item/completed"}:
+                self._track_file_change(method, params.get("item"))
+            thread = params.get("threadId")
+            if thread is None or self._thread_id is None or thread == self._thread_id:
+                self._dispatch(method, params)
+            # else a child thread: one of Codex's own sub-agents, whose work is not shown
         except Exception as exc:  # one line this adapter cannot handle never stops the session
             self._notice(f"could not read a Codex {method} line: {type(exc).__name__}: {exc}", "adapter")
+        await self._settle()
 
     def _dispatch(self, method: str, params: dict[str, Any]) -> None:
         if method == "item/agentMessage/delta":
@@ -477,6 +665,10 @@ class CodexOrchestrator:
     async def _on_request(self, request_id: RequestId, method: str, params: Any) -> None:
         assert self._peer is not None
         params = params if isinstance(params, dict) else {}
+        kind = _approval_kind(method, params)
+        if kind is not None:
+            await self._on_approval(request_id, method, kind, params)
+            return
         approval = method.endswith("/requestApproval")
         try:
             if approval:
@@ -487,11 +679,141 @@ class CodexOrchestrator:
             return
         try:
             mine = params.get("threadId") == self._thread_id and self._thread_id is not None
-            if approval and mine and not (self._ended or self._closing):
-                what = _str(params.get("command")) or method.removesuffix("/requestApproval").rsplit("/", 1)[-1]
-                self._notice(DECLINED_NOTICE.format(what=unwrap_shell_command(what)), method)
+            if mine and not (self._ended or self._closing):
+                if approval:
+                    what = _str(params.get("command")) or method.removesuffix("/requestApproval").rsplit("/", 1)[-1]
+                    self._notice(DECLINED_NOTICE.format(what=unwrap_shell_command(what), method=method), method)
+                else:
+                    self._notice(UNHANDLED_NOTICE.format(method=method), method)
         except Exception:
             pass  # answered already: raising here would make the peer answer a second time
+
+    async def _on_approval(self, wire_id: RequestId, method: str, kind: str, params: dict[str, Any]) -> None:
+        """One of the three approvals: shown inside the open turn, or refused at once when no turn is open."""
+        assert self._peer is not None
+        thread = params.get("threadId")
+        child = thread is not None and thread != self._thread_id
+        if self._turn_id is None or self._thread_id is None or self._ended or self._closing:
+            try:
+                await self._peer.respond(wire_id, _refusal(kind))
+            except RpcClosed:
+                pass
+            return
+        request_id = json.dumps(wire_id)
+        try:
+            event = self._approval_event(request_id, kind, params, child)
+        except Exception as exc:  # a request this adapter cannot read is refused, never left waiting
+            try:
+                await self._peer.respond(wire_id, _refusal(kind))
+            except RpcClosed:
+                return
+            self._notice(f"could not read a Codex {method} request, so it was refused: {type(exc).__name__}: {exc}",
+                         "adapter")
+            return
+        self._requests[request_id] = _Request(request_id, wire_id, method, kind, child, event.options)
+        self._emit(event)
+
+    def _approval_event(self, request_id: str, kind: str, params: dict[str, Any], child: bool) -> ApprovalRequested:
+        reason = _str(params.get("reason"))
+        tool: str | None = None
+        session_offered = True
+        if kind == "command":
+            command = _str(params.get("command")) or ""
+            title = reason or "Run this command?"
+            detail: str | None = unwrap_shell_command(command)
+            tool_input: dict[str, Any] = {"command": command, "cwd": _str(params.get("cwd"))}
+            session_text = "Do not ask again about this command."
+        elif kind == "edit":
+            changes = self._file_changes.get(_str(params.get("itemId")) or "", [])
+            paths = [str(c["path"]) for c in changes]
+            grant_root = _str(params.get("grantRoot"))
+            title = reason or (f"Change {paths[0]}?" if len(paths) == 1 else f"Change {len(paths)} files?" if paths
+                               else f"Allow writing under {grant_root}?" if grant_root else "Change files?")
+            if len(changes) == 1:
+                detail = _str(changes[0].get("diff"))
+            else:
+                detail = "\n\n".join(f"{c['path']}\n{_str(c.get('diff')) or ''}".rstrip() for c in changes) or None
+            tool_input = {"changes": changes}
+            if grant_root:
+                tool_input["grantRoot"] = grant_root
+            session_text = "Do not ask again about changes to these files."
+        else:
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            server = _str(params.get("serverName")) or ""
+            name = _str(meta.get("tool_name")) or ""
+            tool = f"{server}.{name}" if server else name
+            tool_params = meta.get("tool_params")
+            tool_input = tool_params if isinstance(tool_params, dict) else {}
+            title = reason or _str(params.get("message")) or f"Allow the {server} MCP server to run tool {name!r}?"
+            detail = json.dumps(tool_input, indent=2, ensure_ascii=False)
+            persist = meta.get("persist")
+            session_offered = "session" in persist if isinstance(persist, (list, str)) else False
+            session_text = "Do not ask again about this tool."
+        options = [ApprovalOption("allow", "Yes", "allow_once")]
+        if session_offered:
+            options.append(ApprovalOption("allow_session", "Yes, for this session", "allow_always",
+                                          f"{session_text} {_SESSION_ONLY}"))
+        options.append(ApprovalOption("deny", "No", "deny"))
+        options.append(ApprovalOption("stop", "No, and stop the turn", "other"))
+        return ApprovalRequested(
+            request_id=request_id,
+            kind=kind,  # type: ignore[arg-type]
+            title=(SUB_AGENT if child else "") + title,
+            options=tuple(options),
+            tool=tool,
+            input=tool_input,
+            detail=detail,
+            can_edit_input=False,
+            can_add_message=False,
+            item_id=_str(params.get("itemId")),
+        )
+
+    def _on_resolved(self, params: dict[str, Any]) -> None:
+        """Codex closed a request itself. One still open on the screen is closed as cancelled; one already
+        answered, or closed when its turn ended, is no longer known and the line is ignored."""
+        wire_id = params.get("requestId")
+        if wire_id is None:
+            return
+        request = self._requests.pop(json.dumps(wire_id), None)
+        if request is not None and request.shown:
+            request.shown = False
+            self._emit(ApprovalClosed(request.request_id, "cancelled"))
+
+    def _track_file_change(self, method: str, item: Any) -> None:
+        if not isinstance(item, dict) or item.get("type") != "fileChange" or not item.get("id"):
+            return
+        item_id = str(item["id"])
+        if method == "item/completed":
+            self._file_changes.pop(item_id, None)
+            return
+        changes = [c for c in item.get("changes") or () if isinstance(c, dict) and c.get("path")]
+        self._file_changes[item_id] = changes
+
+    def _close_requests(self, *, turn_over: bool = False) -> None:
+        """Closes on the screen every request still open, as cancelled. At the turn's end the requests are also
+        forgotten, and a sub-agent's that nobody answered is refused on the wire: its thread may still wait."""
+        for request in list(self._requests.values()):
+            if request.shown:
+                request.shown = False
+                self._emit(ApprovalClosed(request.request_id, "cancelled"))
+        if not turn_over:
+            return
+        for request in self._requests.values():
+            if request.child:
+                self._owed.append((request.wire_id, _refusal(request.kind)))
+        self._requests.clear()
+        self._file_changes.clear()
+
+    async def _settle(self) -> None:
+        """Writes the refusals owed since the last line, now that a handler can await."""
+        owed, self._owed = self._owed, []
+        for wire_id, result in owed:
+            if self._peer is None or self._ended or self._closing:
+                return
+            try:
+                await self._peer.respond(wire_id, result)
+            except RpcClosed:
+                return
 
     def _on_unreadable(self, text: str, why: str) -> None:
         if not (self._ended or self._closing):
@@ -510,11 +832,12 @@ class CodexOrchestrator:
 
     # --- turns --------------------------------------------------------------------------------
 
-    def _on_turn_started(self, turn: str, reply: Reply) -> None:
+    async def _on_turn_started(self, turn: str, reply: Reply) -> None:
         if self._turn_id != turn:
             return
         if reply.error is not None:
             self._close_turn("failed", error=reply.error.message or "Codex refused the turn.")
+            await self._settle()
             return
         result = reply.result if isinstance(reply.result, dict) else {}
         codex_turn = result.get("turn") if isinstance(result.get("turn"), dict) else {}
@@ -556,6 +879,7 @@ class CodexOrchestrator:
                     duration_s: float | None = None) -> None:
         if self._turn_id is None:
             return
+        self._close_requests(turn_over=True)  # contract rule 6: ApprovalClosed before TurnEnded
         turn, self._turn_id = self._turn_id, None
         self._codex_turn = None
         self._interrupt_wanted = self._interrupt_sent = False
@@ -626,6 +950,8 @@ class CodexOrchestrator:
             return
         if self._turn_id is not None:
             self._close_turn("interrupted" if reason == "closed" else "failed", error=error)
+        self._close_requests(turn_over=True)
+        self._owed.clear()  # the process is gone or going: nothing more is written
         self._held.clear()
         self._queue.put_nowait(SessionEnded(reason, code, error))
         self._ended = True
@@ -663,6 +989,35 @@ class CodexOrchestrator:
 
 
 # --- helpers ------------------------------------------------------------------------------------
+
+
+def _approval_kind(method: str, params: dict[str, Any]) -> str | None:
+    """The kind of one of the three approvals that are shown (`command`, `edit`, `mcp`); None for any other."""
+    if method == _COMMAND_APPROVAL:
+        return "command"
+    if method == _FILE_APPROVAL:
+        return "edit"
+    if method == _ELICITATION:
+        meta = params.get("_meta")
+        if isinstance(meta, dict) and meta.get("codex_approval_kind") == "mcp_tool_call":
+            return "mcp"
+    return None
+
+
+def _answer(kind: str, option_id: str) -> dict[str, Any]:
+    """What one option sends. Never a rule Codex would save for good: no exec-policy or network amendment,
+    no `persist: "always"`."""
+    if kind != "mcp":
+        return {"decision": _DECISION[option_id]}
+    if option_id == "allow":
+        return {"action": "accept", "content": {}}
+    if option_id == "allow_session":
+        return {"action": "accept", "content": {}, "_meta": {"persist": "session"}}
+    return {"action": "decline"}  # "deny", and "stop" before the turn is interrupted
+
+
+def _refusal(kind: str) -> dict[str, Any]:
+    return _answer(kind, "deny")
 
 
 async def _maybe(value: Any) -> None:

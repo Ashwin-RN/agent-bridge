@@ -86,3 +86,14 @@ How a bridge knows:
 See the [verification log](verification-log.md#nesting-detection-checks) for what has been tested on Windows versus macOS and Linux.
 
 What it does not cover: the database owner check needs both bridges to use the same state folder, which they do unless you set `AGENT_BRIDGE_STATE_DIR` differently per host. A parent process whose start time cannot be read is not counted as a bridge owner, so that a process id left over from a dead bridge can never lock an ordinary host out; the price is that such a parent is missed. On macOS and Linux the check reads `/proc` or `ps`; those paths have unit tests for their parsing but were not run on a real machine here.
+
+## abc with Codex
+
+The chat app (`abc --orchestrator codex`) sets Codex's approval policy and sandbox when the session starts. See [Chat app](install.md#chat-app) for the modes.
+
+- **By default Codex is never asked.** Its own commands and edits run in Codex's `workspace-write` sandbox: they may change the project folder and the temp folder, and Codex reports the network as off for them. What the sandbox blocks just fails; nobody is asked to allow it.
+- **The bridge's tools are approved in advance** in the two modes that never ask (the default and `full-access`), so Codex can start sub-agents through the bridge without asking. A sub-agent started that way is not held by Codex's sandbox: `run` accepts any folder as `cwd` and an `edit` mode, and the sub-agent then works under the rules in [What a subagent can touch](#what-a-subagent-can-touch).
+- **An MCP tool of any other server** that Codex would ask about is refused in those two modes, and the transcript shows the failed call with Codex's message.
+- **`--mode ask`** asks instead: Codex asks before it does something its sandbox would block, and abc approves nothing in advance. A "for this session" answer lasts until the session ends; abc never makes Codex save a rule for good.
+- **`--dangerously-skip-permissions`** starts `full-access`: Codex never asks and has no sandbox, so its commands run with your rights, network included.
+- On Windows, Codex's `unelevated` sandbox let a direct connection out in testing (see [What a subagent can touch](#what-a-subagent-can-touch)), so "network off" is what Codex reports, not a promise.

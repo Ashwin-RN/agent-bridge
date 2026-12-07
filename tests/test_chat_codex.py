@@ -22,9 +22,19 @@ import pytest
 
 from agent_bridge import __version__
 from agent_bridge.chat import cli
-from agent_bridge.chat.codex import NOT_LOGGED_IN, CodexOrchestrator, item_events
+from agent_bridge.chat.codex import (
+    BRIDGE_TOOLS,
+    DEFAULT_MODE,
+    NOT_LOGGED_IN,
+    UNHANDLED_NOTICE,
+    CodexOrchestrator,
+    item_events,
+    mode_problem,
+)
 from agent_bridge.chat.contract import (
     Activity,
+    ApprovalClosed,
+    ApprovalRequested,
     Busy,
     CallFailed,
     ImageAttachment,
@@ -49,6 +59,10 @@ THREAD = "00000000-0000-7000-8000-000000000002"
 CODEX_TURN = "00000000-0000-7000-8000-000000000003"
 CHILD = "00000000-0000-7000-8000-000000000099"
 RIVERS = "Write about 70 words on why rivers bend. Use no tools."
+BRIDGE_CONFIG = {"mcp_servers": {"agent-bridge": {"tools": {
+    name: {"approval_mode": "approve"} for name in ("run", "jobs", "cancel", "usage", "backends")}}}}
+# What `thread/start` carries in the default mode, besides `cwd` and `model`.
+DEFAULT_THREAD = {"approvalPolicy": "never", "sandbox": "workspace-write", "config": BRIDGE_CONFIG}
 
 
 def _steps(name: str) -> list[dict[str, Any]]:
@@ -203,13 +217,14 @@ async def test_start_up_writes_exactly_the_handshake_and_session_ready_comes_fir
                                     "capabilities": {"experimentalApi": True}}
     assert written[1] == {"method": "initialized"}
     assert written[2]["params"] == {} and written[3]["params"] == {}
-    assert written[4]["params"] == {"cwd": str(tmp_path)}
+    assert written[4]["params"] == {"cwd": str(tmp_path), **DEFAULT_THREAD}
     assert s.records("mismatch") == []
     assert s.records("start")[0]["argv"] == ["app-server", "--stdio"]
 
     assert (ready.orchestrator, ready.version, ready.session_id) == ("codex", "0.172.0", THREAD)
-    assert (ready.model, ready.effort, ready.mode, ready.cwd) == ("gpt-6.2-sol", "xhigh", None, str(tmp_path))
+    assert (ready.model, ready.effort, ready.mode, ready.cwd) == ("gpt-6.2-sol", "xhigh", "workspace", str(tmp_path))
     caps = ready.capabilities
+    assert [m.id for m in caps.modes] == ["workspace", "ask"]
     assert [m.id for m in caps.models] == ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"]
     sol = caps.models[0]
     assert sol.label == "GPT-6.2-Sol" and sol.description == "Fast, go-to model for coding and everyday work."
@@ -233,7 +248,7 @@ async def test_hidden_models_are_not_offered(tmp_path: Path) -> None:
 async def test_a_model_and_effort_asked_for_go_to_thread_start_and_every_turn_start(tmp_path: Path) -> None:
     s = Session(tmp_path, "stream")
     ready = await s.ready(model="gpt-6.2-astra", effort="medium")
-    assert s.params("thread/start") == [{"cwd": str(tmp_path), "model": "gpt-6.2-astra"}]
+    assert s.params("thread/start") == [{"cwd": str(tmp_path), "model": "gpt-6.2-astra", **DEFAULT_THREAD}]
     assert ready.effort == "medium"
     await s.turn(RIVERS)
     assert s.params("turn/start") == [{"threadId": THREAD, "input": [{"type": "text", "text": RIVERS}],
@@ -262,8 +277,7 @@ async def test_the_child_environment_drops_the_bridge_markers_and_adds_the_sessi
 
 
 async def test_unsupported_options_end_the_session_before_any_process_starts(tmp_path: Path) -> None:
-    cases = {"resume": ({"resume": "x"}, "--resume"), "continue": ({"continue_last": True}, "--continue"),
-             "skip": ({"skip_permissions": True}, "--dangerously-skip-permissions")}
+    cases = {"resume": ({"resume": "x"}, "--resume"), "continue": ({"continue_last": True}, "--continue")}
     for name, (options, flag) in cases.items():
         s = Session(tmp_path / name, "stream")
         await s.start(**options)
@@ -347,7 +361,7 @@ async def test_mcp_servers_send_session_ready_again_once_they_have_settled(tmp_p
     s = Session(tmp_path, "decline_command")
     first = await s.ready()
     assert first.mcp_servers == ()
-    await s.turn("Run this exact command and tell me what happened: py -c \"print(7*7)\"")
+    await _turn_answering(s, "Run this exact command and tell me what happened: py -c \"print(7*7)\"", lambda _: "deny")
     await s.close()
     readies = _of(s.events, SessionReady)
     assert len(readies) == 2  # starting, ready and ready again: six lines per server set, one repeat
@@ -539,22 +553,6 @@ async def test_an_error_reply_to_turn_start_fails_the_turn(tmp_path: Path) -> No
     await s.close()
 
 
-async def test_an_approval_request_is_declined_and_noticed_and_the_turn_goes_on(tmp_path: Path) -> None:
-    s = Session(tmp_path, "decline_command")
-    await s.ready()
-    events = await s.turn('Run this exact command and tell me what happened: py -c "print(7*7)"')
-    answers = [m for m in s.written() if "method" not in m]
-    assert answers == [{"id": 1, "result": {"decision": "decline"}}] and type(answers[0]["id"]) is int
-    assert s.records("mismatch") == []
-    notices = [n for n in _activity(events, "notice") if n.raw_type == "item/commandExecution/requestApproval"]
-    assert len(notices) == 1 and "declined" in (notices[0].text or "") and 'py -c "print(7*7)"' in notices[0].text
-    result, = _activity(events, "command_result")
-    assert result.status == "declined"
-    assert events[-1].status == "completed"
-    assert _activity(events, "message")[-1].text.startswith("The approval prompt was declined")
-    await s.close()
-
-
 async def test_a_server_request_that_is_not_an_approval_gets_an_error_reply(tmp_path: Path) -> None:
     steps = _steps("stream")
     end = _at(steps, _method("turn/completed"))
@@ -588,11 +586,8 @@ async def test_another_threads_lines_are_ignored(tmp_path: Path) -> None:
              _at(steps, _item("item/completed", "agentMessage")),
              _at(steps, _method("thread/tokenUsage/updated")),
              _at(steps, _method("turn/completed"))]
-    ask = [{"dir": "in", "msg": {"id": 77, "method": "item/commandExecution/requestApproval",
-                                 "params": {"threadId": CHILD, "turnId": "child-turn", "command": "rm -rf build"}}},
-           {"dir": "out", "msg": {"id": 77, "result": {"decision": "decline"}}}]
     first_delta = picks[2]
-    mixed = steps[:first_delta] + [child(i) for i in picks] + ask + steps[first_delta:]
+    mixed = steps[:first_delta] + [child(i) for i in picks] + steps[first_delta:]
     s = Session(tmp_path / "mixed", mixed)
     await s.ready()
     events = await s.turn(RIVERS)
@@ -600,7 +595,6 @@ async def test_another_threads_lines_are_ignored(tmp_path: Path) -> None:
     assert [type(e) for e in events if not isinstance(e, Activity)] == [
         type(e) for e in baseline if not isinstance(e, Activity)]
     assert len(_of(events, TurnEnded)) == 1 and events[-1] == baseline[-1]
-    assert {"id": 77, "result": {"decision": "decline"}} in s.written()
     assert not await s.until(lambda e: True, timeout=0.3)
     await s.close()
 
@@ -821,3 +815,573 @@ def test_abc_orchestrator_codex_loads_this_adapter() -> None:
     assert cli.build_parser().parse_args(["--orchestrator", "codex"]).orchestrator == "codex"
     made, problem = cli.load_orchestrator("codex")
     assert problem is None and isinstance(made, CodexOrchestrator) and made.name == "codex"
+
+
+# --- Modes --------------------------------------------------------------------------------------
+
+REFUSED_CONFIG = "failed to load configuration: invalid transport\nin `mcp_servers.agent-bridge`\n"
+COMMAND_APPROVAL = "item/commandExecution/requestApproval"
+FILE_APPROVAL = "item/fileChange/requestApproval"
+ELICITATION = "mcpServer/elicitation/request"
+OPTION_IDS = ["allow", "allow_session", "deny", "stop"]
+
+
+async def test_the_default_mode_never_asks_stays_in_the_workspace_and_approves_the_bridge_tools(tmp_path: Path) -> None:
+    s = Session(tmp_path, "stream")
+    ready = await s.ready()
+    assert DEFAULT_MODE == "workspace"
+    assert s.params("thread/start") == [{"cwd": str(tmp_path), "approvalPolicy": "never", "sandbox": "workspace-write",
+                                         "config": BRIDGE_CONFIG}]
+    assert ready.mode == "workspace"
+    assert [(m.id, m.label) for m in ready.capabilities.modes] == [("workspace", "Never ask, stay in the project"),
+                                                                    ("ask", "Ask before leaving the project")]
+    await s.turn(RIVERS)
+    assert s.params("turn/start") == [{"threadId": THREAD, "input": [{"type": "text", "text": RIVERS}]}]
+    await s.close()
+
+
+async def test_ask_mode_asks_on_request_inside_the_workspace_and_sends_no_config(tmp_path: Path) -> None:
+    s = Session(tmp_path, "stream")
+    ready = await s.ready(mode="ask")
+    assert s.params("thread/start") == [{"cwd": str(tmp_path), "approvalPolicy": "on-request",
+                                         "sandbox": "workspace-write"}]
+    assert ready.mode == "ask" and [m.id for m in ready.capabilities.modes] == ["workspace", "ask"]
+    await s.close()
+
+
+async def test_skip_permissions_starts_full_access_with_no_sandbox_whatever_the_mode(tmp_path: Path) -> None:
+    s = Session(tmp_path, "stream")
+    ready = await s.ready(mode="ask", skip_permissions=True)
+    assert s.params("thread/start") == [{"cwd": str(tmp_path), "approvalPolicy": "never",
+                                         "sandbox": "danger-full-access", "config": BRIDGE_CONFIG}]
+    assert ready.mode == "full-access"
+    assert [(m.id, m.label) for m in ready.capabilities.modes] == [
+        ("workspace", "Never ask, stay in the project"), ("ask", "Ask before leaving the project"),
+        ("full-access", "Never ask, no sandbox")]
+    assert not ready.capabilities.switch_mode
+    await s.close()
+
+
+async def test_full_access_without_the_flag_or_an_unknown_mode_is_one_failed_start_with_no_process(
+        tmp_path: Path) -> None:
+    for mode in ("full-access", "yolo"):
+        s = Session(tmp_path / mode, "stream")
+        await s.start(mode=mode)
+        got = await s.until(lambda e: isinstance(e, SessionEnded))
+        assert got == [SessionEnded("failed_to_start", None, mode_problem(mode))]
+        line = got[0].error or ""
+        assert "workspace" in line and "ask" in line and "--dangerously-skip-permissions" in line and "\n" not in line
+        assert s.records("start") == [] and not s.log.exists()
+        await asyncio.wait_for(s._pump, WAIT)  # type: ignore[arg-type]
+        await s.orch.close()
+
+
+def _refused_thread_start(second: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """`stream` with its `thread/start` refused for the config, a second `thread/start`, and `second` as its
+    reply (the captured reply when None)."""
+    steps = _steps("stream")
+    ask = _at(steps, lambda m: m.get("method") == "thread/start")
+    reply = _reply_to(steps, "thread/start")
+    first_id = steps[ask]["msg"]["id"]
+    refused = {"dir": "in", "msg": {"id": first_id, "error": {"code": -32600, "message": REFUSED_CONFIG}}}
+    again = copy.deepcopy(steps[ask])
+    again["msg"]["id"] = 7001
+    answered = copy.deepcopy(steps[reply])
+    answered["msg"]["id"] = 7001
+    if second is not None:
+        return steps[: ask + 1] + [refused, again, {"dir": "in", "msg": {"id": 7001, **second}}]
+    return steps[: ask + 1] + [refused, again] + steps[ask + 1: reply] + [answered] + steps[reply + 1:]
+
+
+async def test_the_bridge_env_goes_in_the_thread_config_in_every_mode(tmp_path: Path) -> None:
+    """Codex drops a launch override for a server the thread's own config names, so the environment for the
+    bridge's server has to be in that config: beside the approved tools, and alone in the mode that asks."""
+    env = {"AGENT_BRIDGE_STATE_DIR": "C:\\work\\state"}
+    s = Session(tmp_path / "default", "stream", bridge_env=env)
+    await s.ready()
+    server = s.params("thread/start")[0]["config"]["mcp_servers"]["agent-bridge"]
+    assert server == {**BRIDGE_CONFIG["mcp_servers"]["agent-bridge"], "env": env}
+    assert s.records("start")[0]["argv"] == ["app-server", "--stdio"]  # nothing about it at launch
+    await s.close()
+
+    s = Session(tmp_path / "ask", "stream", bridge_env=env)
+    await s.ready(mode="ask")
+    assert s.params("thread/start")[0]["config"] == {"mcp_servers": {"agent-bridge": {"env": env}}}
+    await s.close()
+
+
+async def test_a_thread_start_refused_with_the_config_is_sent_again_without_it(tmp_path: Path) -> None:
+    s = Session(tmp_path, _refused_thread_start(None))
+    ready = await s.ready()
+    plain = {"cwd": str(tmp_path), "approvalPolicy": "never", "sandbox": "workspace-write"}
+    assert s.params("thread/start") == [{**plain, "config": BRIDGE_CONFIG}, plain]
+    assert ready.session_id == THREAD and ready.mode == "workspace"
+    assert s.records("mismatch") == []
+    await s.close()
+
+
+async def test_a_thread_start_refused_twice_is_one_failed_start(tmp_path: Path) -> None:
+    s = Session(tmp_path, _refused_thread_start({"error": {"code": -32600, "message": "no such folder"}}))
+    await s.start()
+    got = await s.until(lambda e: isinstance(e, SessionEnded))
+    assert got == [SessionEnded("failed_to_start", None, "Codex refused thread/start: no such folder")]
+    assert len(s.params("thread/start")) == 2
+    pid = s.records("start")[0]["pid"]
+    await until(lambda: not is_pid_alive(pid))
+    await s.orch.close()
+
+
+async def test_the_bridge_tools_are_the_tools_the_bridge_server_registers(tmp_path: Path) -> None:
+    from agent_bridge.nesting import NOT_NESTED
+    from agent_bridge.server import create_server
+
+    from test_surface import _settings
+
+    mcp, manager = create_server(settings=_settings(tmp_path), nesting=NOT_NESTED)
+    try:
+        names = [tool.name for tool in await mcp.list_tools()]
+    finally:
+        await manager.shutdown()
+    assert sorted(BRIDGE_TOOLS) == sorted(names) and len(BRIDGE_TOOLS) == len(names)
+
+
+# --- Approvals ----------------------------------------------------------------------------------
+
+
+def _answers(s: Session) -> list[dict[str, Any]]:
+    """The responses the adapter wrote, in order."""
+    return [m for m in s.written() if "method" not in m]
+
+
+def _choose(*option_ids: str) -> Callable[[ApprovalRequested], str]:
+    """Answers each approval with the next of `option_ids`."""
+    left = list(option_ids)
+    return lambda request: left.pop(0)
+
+
+async def _turn_answering(s: Session, text: str, choose: Callable[[ApprovalRequested], str | None]) -> list[Any]:
+    """One turn, answering each approval as it arrives with `choose`'s option (None: leave it open)."""
+    await s.orch.send(text)
+    got: list[Any] = []
+    while True:
+        part = await s.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded)))
+        got += part
+        if not part or not isinstance(part[-1], ApprovalRequested):
+            return got
+        option = choose(part[-1])
+        if option is not None:
+            await s.orch.answer(part[-1].request_id, option)
+
+
+def _request_params(steps: list[dict[str, Any]], method: str, n: int = 0) -> dict[str, Any]:
+    found = [st["msg"]["params"] for st in steps
+             if isinstance(st.get("msg"), dict) and st["msg"].get("method") == method and st["msg"].get("id") is not None]
+    return found[n]
+
+
+def _first_turn(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return steps[: _at(steps, _method("turn/completed")) + 1]
+
+
+async def test_a_command_approval_shows_the_command_and_allow_accepts_it(tmp_path: Path) -> None:
+    steps = _steps("approve_command")
+    asked = _request_params(steps, COMMAND_APPROVAL)
+    s = Session(tmp_path, steps)
+    await s.ready()
+    events = await _turn_answering(s, "go", _choose("allow"))
+    request, = _of(events, ApprovalRequested)
+    assert request.request_id == "0" and request.kind == "command"
+    assert request.title == "Run this command?" and request.detail == 'py -c "print(6*7)"'
+    assert request.input == {"command": asked["command"], "cwd": "C:\\work\\project"}
+    assert request.item_id == asked["itemId"] and request.tool is None
+    assert not request.can_edit_input and not request.can_add_message and not request.questions
+    assert [(o.id, o.label, o.kind) for o in request.options] == [
+        ("allow", "Yes", "allow_once"), ("allow_session", "Yes, for this session", "allow_always"),
+        ("deny", "No", "deny"), ("stop", "No, and stop the turn", "other")]
+    session = request.options[1].description
+    assert "this command" in session and "session" in session
+    at = events.index(request)
+    assert events[at + 1] == ApprovalClosed("0", "answered")
+    assert _answers(s) == [{"id": 0, "result": {"decision": "accept"}}] and type(_answers(s)[0]["id"]) is int
+    assert s.records("mismatch") == []
+    result, = _activity(events, "command_result")
+    assert (result.status, result.output) == ("completed", "42\r\n")
+    assert events[-1].status == "completed"
+    await s.close()
+
+
+async def test_allow_for_the_session_sends_accept_for_session(tmp_path: Path) -> None:
+    s = Session(tmp_path, "session_accept")
+    await s.ready()
+    first = await _turn_answering(s, "go", _choose("allow_session"))
+    second = await _turn_answering(s, "again", _choose())
+    assert len(_of(first, ApprovalRequested)) == 1 and not _of(second, ApprovalRequested)
+    assert _answers(s) == [{"id": 0, "result": {"decision": "acceptForSession"}}]
+    assert s.records("mismatch") == []
+    assert first[-1].status == second[-1].status == "completed"
+    await s.close()
+
+
+async def test_deny_declines_the_command_and_the_turn_goes_on(tmp_path: Path) -> None:
+    s = Session(tmp_path, "decline_command")
+    await s.ready()
+    events = await _turn_answering(s, "go", _choose("deny"))
+    assert _answers(s) == [{"id": 1, "result": {"decision": "decline"}}] and type(_answers(s)[0]["id"]) is int
+    assert s.records("mismatch") == []
+    result, = _activity(events, "command_result")
+    assert result.status == "declined"
+    assert not [n for n in _activity(events, "notice") if n.raw_type == COMMAND_APPROVAL]
+    assert events[-1].status == "completed"
+    assert _activity(events, "message")[-1].text.startswith("The approval prompt was declined")
+    await s.close()
+
+
+async def test_stop_on_a_command_cancels_it_and_the_turn_ends_interrupted(tmp_path: Path) -> None:
+    s = Session(tmp_path, "cancel_command")
+    await s.ready()
+    events = await _turn_answering(s, "go", _choose("stop"))
+    assert _answers(s) == [{"id": 0, "result": {"decision": "cancel"}}]
+    assert s.records("mismatch") == [] and s.params("turn/interrupt") == []
+    assert events[-1] == TurnEnded("t1", "interrupted", None, events[-1].usage, 5.664)
+    await s.close()
+
+
+async def test_a_request_with_a_reason_shows_the_reason_as_its_title(tmp_path: Path) -> None:
+    s = Session(tmp_path, "escalate_accept")
+    await s.ready(mode="ask")
+    events = await _turn_answering(s, "go", _choose("allow"))
+    request, = _of(events, ApprovalRequested)
+    assert request.title == "May I write the single letter y to x.txt outside the workspace?"
+    assert _answers(s) == [{"id": 0, "result": {"decision": "accept"}}]
+    assert events[-1].status == "completed" and _activity(events, "message")[-1].text == "done"
+    await s.close()
+
+
+async def test_a_file_change_shows_the_diff_of_its_item_and_allow_and_deny_answer_it(tmp_path: Path) -> None:
+    s = Session(tmp_path, "patch")
+    await s.ready()
+    first = await _turn_answering(s, "go", _choose("allow", "allow", "allow"))
+    second = await _turn_answering(s, "again", _choose("deny"))
+    edit = [r for r in _of(first, ApprovalRequested) if r.kind == "edit"]
+    assert len(edit) == 1
+    path = "C:\\work\\project\\notes.txt"
+    assert edit[0].detail == "@@ -1 +1,2 @@\n walnut\r\n+done\r\n"
+    assert edit[0].title == f"Change {path}?" and edit[0].request_id == "1"
+    assert edit[0].input == {"changes": [{"path": path, "kind": {"type": "update", "move_path": None},
+                                          "diff": "@@ -1 +1,2 @@\n walnut\r\n+done\r\n"}]}
+    assert edit[0].item_id == "exec-00000000-0000-7000-8000-000000000006"
+    assert [o.id for o in edit[0].options] == OPTION_IDS and "these files" in edit[0].options[1].description
+    refused, = _of(second, ApprovalRequested)
+    assert refused.kind == "edit" and refused.detail == "@@ -2 +2,2 @@\n done\r\n+more\r\n"
+    assert _answers(s) == [{"id": n, "result": {"decision": d}} for n, d in
+                           ((0, "accept"), (1, "accept"), (2, "accept"), (3, "decline"))]
+    assert s.records("mismatch") == []
+    assert [e.status for e in _activity(second, "file_edit")] == ["declined"]
+    await s.close()
+
+
+async def test_a_change_to_several_files_shows_each_diff_under_its_path(tmp_path: Path) -> None:
+    steps = _first_turn(_steps("patch"))
+    started = steps[_at(steps, _item("item/started", "fileChange"))]["msg"]["params"]["item"]
+    started["changes"].append({"path": "C:\\work\\project\\more.txt", "kind": {"type": "add"},
+                               "diff": "@@ -0,0 +1 @@\n+new\n"})
+    s = Session(tmp_path, steps)
+    await s.ready()
+    events = await _turn_answering(s, "go", _choose("allow", "allow", "allow"))
+    edit, = [r for r in _of(events, ApprovalRequested) if r.kind == "edit"]
+    assert edit.title == "Change 2 files?"
+    assert edit.detail == ("C:\\work\\project\\notes.txt\n@@ -1 +1,2 @@\n walnut\r\n+done\n\n"
+                           "C:\\work\\project\\more.txt\n@@ -0,0 +1 @@\n+new")
+    await s.close()
+
+
+async def test_allow_for_the_session_on_a_file_change_sends_accept_for_session(tmp_path: Path) -> None:
+    s = Session(tmp_path, "patch_session")
+    await s.ready()
+    first = await _turn_answering(s, "go", _choose("allow", "allow_session", "allow"))
+    second = await _turn_answering(s, "again", _choose("allow"))
+    assert [r.kind for r in _of(first, ApprovalRequested)] == ["command", "edit", "command"]
+    assert [r.kind for r in _of(second, ApprovalRequested)] == ["command"]
+    assert _answers(s) == [{"id": n, "result": {"decision": d}} for n, d in
+                           ((0, "accept"), (1, "acceptForSession"), (2, "accept"), (3, "accept"))]
+    assert s.records("mismatch") == []
+    await s.close()
+
+
+async def test_an_mcp_tool_approval_shows_the_tool_and_its_parameters_and_allow_accepts_it(tmp_path: Path) -> None:
+    steps = _steps("bridge_run")
+    asked = _request_params(steps, ELICITATION)
+    s = Session(tmp_path, steps)
+    await s.ready()
+    events = await _turn_answering(s, "go", _choose("allow", "allow"))
+    command, tool = _of(events, ApprovalRequested)
+    assert command.kind == "command" and tool.kind == "mcp" and tool.request_id == "1"
+    params = asked["_meta"]["tool_params"]
+    assert tool.tool == "agent-bridge.run" and tool.title == 'Allow the agent-bridge MCP server to run tool "run"?'
+    assert tool.input == params and tool.detail == json.dumps(params, indent=2, ensure_ascii=False)
+    assert tool.item_id is None and not tool.can_edit_input and not tool.can_add_message
+    assert [o.id for o in tool.options] == OPTION_IDS and "this tool" in tool.options[1].description
+    assert _answers(s) == [{"id": 0, "result": {"decision": "accept"}},
+                           {"id": 1, "result": {"action": "accept", "content": {}}}]
+    assert s.records("mismatch") == []
+    result, = _activity(events, "tool_result")
+    assert result.tool == "agent-bridge.run" and result.status == "completed"
+    assert events[-1].status == "completed"
+    await s.close()
+
+
+async def test_allow_for_the_session_on_an_mcp_tool_persists_it_for_the_session_only(tmp_path: Path) -> None:
+    s = Session(tmp_path, "mcp_session")
+    await s.ready()
+    first = await _turn_answering(s, "go", _choose("allow_session"))
+    second = await _turn_answering(s, "again", _choose())
+    assert len(_of(first, ApprovalRequested)) == 1 and not _of(second, ApprovalRequested)
+    assert _answers(s) == [{"id": 0, "result": {"action": "accept", "content": {}, "_meta": {"persist": "session"}}}]
+    assert s.records("mismatch") == []
+    assert [r.status for r in _activity(second, "tool_result")] == ["completed"]
+    await s.close()
+
+
+async def test_deny_on_an_mcp_tool_declines_it_and_the_turn_goes_on(tmp_path: Path) -> None:
+    s = Session(tmp_path, _first_turn(_steps("mcp_decline")))
+    await s.ready()
+    events = await _turn_answering(s, "go", _choose("allow", "deny"))
+    assert _answers(s) == [{"id": 0, "result": {"decision": "accept"}}, {"id": 1, "result": {"action": "decline"}}]
+    assert s.records("mismatch") == [] and s.params("turn/interrupt") == []
+    result, = _activity(events, "tool_result")
+    assert (result.status, result.output) == ("failed", "user rejected MCP tool call")
+    assert events[-1].status == "completed"
+    await s.close()
+
+
+async def test_stop_on_an_mcp_tool_declines_it_then_interrupts_the_turn(tmp_path: Path) -> None:
+    steps = _first_turn(_steps("mcp_decline"))
+    answer = _at(steps, lambda m: "method" not in m and m.get("result") == {"action": "decline"})
+    tail = steps[answer + 1:]
+    tail[-1] = _interrupted_end(steps)
+    s = Session(tmp_path, steps[:answer + 1] + [
+        {"dir": "out", "msg": {"id": 8000, "method": "turn/interrupt", "params": {}}},
+        {"dir": "in", "msg": {"id": 8000, "result": {}}}] + tail)
+    await s.ready()
+    events = await _turn_answering(s, "go", _choose("allow", "stop"))
+    written = s.written()
+    decline = written.index({"id": 1, "result": {"action": "decline"}})
+    interrupt = next(i for i, m in enumerate(written) if m.get("method") == "turn/interrupt")
+    assert decline < interrupt
+    assert s.params("turn/interrupt") == [{"threadId": THREAD, "turnId": CODEX_TURN}]
+    assert _of(events, ApprovalClosed)[-1] == ApprovalClosed("1", "answered")
+    assert events[-1].status == "interrupted"
+    await s.close()
+
+
+async def test_no_session_answer_is_offered_for_an_mcp_tool_when_codex_offers_none(tmp_path: Path) -> None:
+    steps = _steps("mcp_session")
+    _request_params(steps, ELICITATION)["_meta"]["persist"] = ["always"]
+    s = Session(tmp_path, _first_turn(steps))
+    await s.ready()
+    events = await _turn_answering(s, "go", _choose("allow"))
+    request, = _of(events, ApprovalRequested)
+    assert [o.id for o in request.options] == ["allow", "deny", "stop"]
+    assert _answers(s) == [{"id": 0, "result": {"action": "accept", "content": {}}}]
+    await s.close()
+
+
+async def test_answer_refuses_an_unknown_request_a_closed_one_and_an_option_not_offered(tmp_path: Path) -> None:
+    steps = _steps("mcp_session")
+    _request_params(steps, ELICITATION)["_meta"]["persist"] = ["always"]
+    s = Session(tmp_path, _first_turn(steps))
+    await s.ready()
+    await s.orch.send("go")
+    got = await s.until(lambda e: isinstance(e, ApprovalRequested))
+    request = got[-1]
+    for request_id, option in (("99", "allow"), (request.request_id, "nope"), (request.request_id, "allow_session")):
+        with pytest.raises(OrchestratorError):
+            await s.orch.answer(request_id, option)
+    await s.orch.answer(request.request_id, "allow")
+    with pytest.raises(OrchestratorError):
+        await s.orch.answer(request.request_id, "allow")
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert _answers(s) == [{"id": 0, "result": {"action": "accept", "content": {}}}]
+    assert _of(events, ApprovalClosed) == [ApprovalClosed(request.request_id, "answered")]
+    await s.close()
+
+
+async def test_codex_resolving_an_open_request_closes_it_as_cancelled(tmp_path: Path) -> None:
+    steps = _steps("approve_command")
+    answer = _at(steps, lambda m: "method" not in m and m.get("result") == {"decision": "accept"})
+    s = Session(tmp_path, steps[:answer] + steps[answer + 1:])
+    await s.ready()
+    events = await _turn_answering(s, "go", lambda request: None)
+    request, = _of(events, ApprovalRequested)
+    closed, = _of(events, ApprovalClosed)
+    assert closed == ApprovalClosed(request.request_id, "cancelled")
+    result = next(i for i, e in enumerate(events) if isinstance(e, Activity) and e.event.kind == "command_result")
+    assert events.index(request) < events.index(closed) < result
+    assert _answers(s) == []
+    with pytest.raises(OrchestratorError):
+        await s.orch.answer(request.request_id, "allow")
+    await s.close()
+
+
+async def test_a_resolved_line_for_an_answered_request_adds_nothing(tmp_path: Path) -> None:
+    s = Session(tmp_path, "approve_command")
+    await s.ready()
+    events = await _turn_answering(s, "go", _choose("allow"))
+    rest = await s.close()
+    assert _of(events + rest, ApprovalClosed) == [ApprovalClosed("0", "answered")]
+    assert _answers(s) == [{"id": 0, "result": {"decision": "accept"}}]
+
+
+async def test_interrupt_with_an_approval_open_closes_it_before_the_turn_ends(tmp_path: Path) -> None:
+    steps = _steps("interrupt_pending")
+    end = _at(steps, _method("turn/completed"))
+    s = Session(tmp_path, steps[:end] + [{"dir": "sleep", "s": 1.5}] + steps[end:])  # Codex is slow to stop
+    await s.ready()
+    await s.orch.send("go")
+    got = await s.until(lambda e: isinstance(e, ApprovalRequested))
+    request = got[-1]
+    await s.orch.interrupt()
+    closed = await s.until(lambda e: isinstance(e, ApprovalClosed), timeout=0.75)
+    assert closed and closed[-1] == ApprovalClosed(request.request_id, "cancelled")  # at once, not at Codex's end
+    assert not _of(closed, TurnEnded)
+    events = closed + await s.until(lambda e: isinstance(e, TurnEnded))
+    assert [e for e in events if isinstance(e, (ApprovalClosed, TurnEnded))] == [
+        ApprovalClosed(request.request_id, "cancelled"), TurnEnded("t1", "interrupted", None, events[-1].usage, 6.692)]
+    after = await s.turn("again")
+    assert not _of(after, ApprovalClosed) and after[-1].status == "completed"
+    assert _answers(s) == [] and s.records("mismatch") == []
+    assert s.params("turn/interrupt") == [{"threadId": THREAD, "turnId": CODEX_TURN}]
+    await s.close()
+
+
+async def test_the_process_dying_with_an_approval_open_closes_it_before_the_turn_ends(tmp_path: Path) -> None:
+    steps = _steps("approve_command")
+    asked = _at(steps, _method(COMMAND_APPROVAL))
+    s = Session(tmp_path, steps[: asked + 1] + [{"dir": "sleep", "s": 0.3}, {"dir": "exit", "code": 3}])
+    await s.ready()
+    await s.orch.send("go")
+    events = await s.until(lambda e: isinstance(e, SessionEnded))
+    kinds = [type(e) for e in events if isinstance(e, (ApprovalRequested, ApprovalClosed, TurnEnded, SessionEnded))]
+    assert kinds == [ApprovalRequested, ApprovalClosed, TurnEnded, SessionEnded]
+    assert _of(events, ApprovalClosed) == [ApprovalClosed("0", "cancelled")]
+    assert _of(events, TurnEnded)[0].status == "failed" and events[-1].reason == "crashed"
+    await s.orch.close()
+
+
+async def test_close_with_an_approval_open_closes_it_before_the_turn_ends(tmp_path: Path) -> None:
+    steps = _steps("approve_command")
+    s = Session(tmp_path, steps[: _at(steps, _method(COMMAND_APPROVAL)) + 1])
+    await s.ready()
+    await s.orch.send("go")
+    await s.until(lambda e: isinstance(e, ApprovalRequested))
+    rest = await s.close()
+    assert rest == [ApprovalClosed("0", "cancelled"), TurnEnded("t1", "interrupted"), rest[-1]]
+    assert isinstance(rest[-1], SessionEnded) and rest[-1].reason == "closed"
+    assert _answers(s) == []
+
+
+async def test_a_sub_agents_request_is_shown_marked_and_answered_with_its_id(tmp_path: Path) -> None:
+    s = Session(tmp_path, "child")
+    await s.ready()
+    events = await _turn_answering(s, "go", _choose("allow"))
+    request, = _of(events, ApprovalRequested)
+    assert request.title == "Sub-agent: Run this command?" and request.kind == "command"
+    assert request.detail == "Get-Content -LiteralPath 'notes.txt' -TotalCount 1"
+    assert _answers(s) == [{"id": 0, "result": {"decision": "accept"}}] and s.records("mismatch") == []
+    assert _of(events, ApprovalClosed) == [ApprovalClosed("0", "answered")]
+    assert events[-1].status == "completed" and _activity(events, "message")[-1].text == "walnut"
+    assert not [c for c in _activity(events, "command_result")]  # the sub-agent's own work is not shown
+    await s.close()
+
+
+async def test_a_sub_agents_request_still_open_when_the_turn_ends_is_refused_and_closed(tmp_path: Path) -> None:
+    steps = _steps("child")
+    asked = _at(steps, _method(COMMAND_APPROVAL))
+    ends = [st for st in steps if isinstance(st.get("msg"), dict) and st["msg"].get("method") == "turn/completed"
+            and st["msg"]["params"]["threadId"] == THREAD]
+    s = Session(tmp_path, steps[: asked + 1] + [{"dir": "sleep", "s": 0.2}] + ends)
+    await s.ready()
+    events = await _turn_answering(s, "go", lambda request: None)
+    request, = _of(events, ApprovalRequested)
+    assert [e for e in events if isinstance(e, (ApprovalClosed, TurnEnded))][0] == ApprovalClosed("0", "cancelled")
+    assert events[-1].status == "completed"
+    await until(lambda: bool(_answers(s)))
+    assert _answers(s) == [{"id": 0, "result": {"decision": "decline"}}] and type(_answers(s)[0]["id"]) is int
+    await s.close()
+
+
+async def test_a_sub_agents_request_with_no_turn_open_is_refused_at_once_and_not_shown(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    end = _at(steps, _method("turn/completed"))
+    late = [{"dir": "sleep", "s": 0.2},
+            {"dir": "in", "msg": {"id": 0, "method": ELICITATION, "params": {
+                "threadId": CHILD, "turnId": "child-turn", "serverName": "agent-bridge", "mode": "form",
+                "message": "Allow?", "_meta": {"codex_approval_kind": "mcp_tool_call", "persist": ["session"],
+                                               "tool_name": "usage", "tool_params": {}}}}}]
+    s = Session(tmp_path, steps[: end + 1] + late)
+    await s.ready()
+    events = await s.turn(RIVERS)
+    await until(lambda: bool(_answers(s)))
+    assert _answers(s) == [{"id": 0, "result": {"action": "decline"}}]
+    assert not await s.until(lambda e: True, timeout=0.3)
+    assert not _of(events + s.events, ApprovalRequested)
+    await s.close()
+
+
+async def test_never_ask_shows_no_approval_and_a_refused_mcp_call_is_a_failed_tool_result(tmp_path: Path) -> None:
+    s = Session(tmp_path, "never_ask")
+    await s.ready()
+    events = await s.turn("go")
+    assert not _of(events, ApprovalRequested) and _answers(s) == []
+    result, = _activity(events, "tool_result")
+    assert (result.tool, result.status) == ("agent-bridge.usage", "failed")
+    assert result.output == "MCP tool call requires approval, but approval policy is never"
+    assert [r.status for r in _activity(events, "command_result")] == ["completed"] * 3
+    assert events[-1].status == "completed"
+    await s.close()
+
+
+async def test_never_ask_with_the_bridge_tools_approved_runs_them_without_asking(tmp_path: Path) -> None:
+    s = Session(tmp_path, "never_ask_bridge")
+    await s.ready()
+    events = await s.turn("go")
+    assert s.params("thread/start")[0]["config"] == BRIDGE_CONFIG
+    assert not _of(events, ApprovalRequested) and _answers(s) == []
+    result, = _activity(events, "tool_result")
+    assert (result.tool, result.status) == ("agent-bridge.usage", "completed")
+    assert events[-1].status == "completed"
+    await s.close()
+
+
+async def test_an_elicitation_that_is_not_a_tool_approval_is_refused_with_a_notice(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    end = _at(steps, _method("turn/completed"))
+    ask = [{"dir": "in", "msg": {"id": 60, "method": ELICITATION, "params": {
+               "threadId": THREAD, "turnId": CODEX_TURN, "serverName": "notes", "mode": "form",
+               "message": "Your name?", "requestedSchema": {"type": "object", "properties": {}}}}},
+           {"dir": "out", "msg": {"id": 60, "error": {"code": -32601, "message": "any"}}}]
+    s = Session(tmp_path, steps[:end] + ask + steps[end:])
+    await s.ready()
+    events = await s.turn(RIVERS)
+    answer, = _answers(s)
+    assert answer["id"] == 60 and answer["error"]["code"] == -32601 and "result" not in answer
+    assert not _of(events, ApprovalRequested)
+    notices = [n.text for n in _activity(events, "notice") if n.raw_type == ELICITATION]
+    assert notices == [UNHANDLED_NOTICE.format(method=ELICITATION)] and ELICITATION in notices[0]
+    await s.close()
+
+
+async def test_a_permissions_request_is_still_declined_with_a_notice(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    end = _at(steps, _method("turn/completed"))
+    method = "item/permissions/requestApproval"
+    ask = [{"dir": "in", "msg": {"id": 61, "method": method, "params": {"threadId": THREAD, "turnId": CODEX_TURN}}},
+           {"dir": "out", "msg": {"id": 61, "result": {"decision": "decline"}}}]
+    s = Session(tmp_path, steps[:end] + ask + steps[end:])
+    await s.ready()
+    events = await s.turn(RIVERS)
+    assert _answers(s) == [{"id": 61, "result": {"decision": "decline"}}]
+    assert not _of(events, ApprovalRequested)
+    notices = [n.text or "" for n in _activity(events, "notice") if n.raw_type == method]
+    assert len(notices) == 1 and method in notices[0] and "declined" in notices[0]
+    await s.close()

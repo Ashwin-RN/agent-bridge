@@ -293,7 +293,15 @@ With pip, install `agent-bridge[chat]`. Without the extra, `abc` prints one line
 | `--chrome` | Let the agent use the browser extension |
 | `--demo` | Play the built-in script |
 
-`--orchestrator codex` talks to `codex app-server` and needs Codex logged in (`codex login`) or set up with an API-key provider. It does not take `--continue`, `--resume` or `--dangerously-skip-permissions` yet, and cannot switch the model, effort or mode during a session. Approvals are not built for it yet: a command or edit Codex asks to approve is declined, and the transcript says so. Your own Codex config decides the approval policy and the sandbox.
+`--orchestrator codex` talks to `codex app-server` and needs Codex logged in (`codex login`) or set up with an API-key provider. It does not take `--continue` or `--resume` yet, and cannot switch the model, effort or mode during a session. abc sets Codex's approval policy and sandbox from the mode it starts in:
+
+| Mode | What it means for you |
+|---|---|
+| `workspace` (the default) | Codex never asks. Its own commands and edits are held to the project folder and the temp folder by its sandbox; what the sandbox blocks just fails. The bridge's tools are approved in advance, so Codex can start sub-agents without asking. An MCP tool of another server that Codex would ask about is refused. |
+| `ask` (`--mode ask`) | Codex asks before it does something its sandbox would block, such as writing outside the project, and says why. abc approves nothing in advance in this mode. |
+| `full-access` (`--dangerously-skip-permissions`) | Codex never asks and runs with no sandbox. Only this flag starts it, whatever `--mode` says; `--mode full-access` alone is refused. |
+
+When Codex asks (a command, a change to files, an MCP tool), you get four answers: **Yes**; **Yes, for this session**, so Codex does not ask again about the same command, the same files or the same tool until the session ends; **No**, and Codex goes on without it; **No, and stop the turn**. Esc answers No. A "for this session" answer lasts for that session only: abc never asks Codex to save a rule for good, so nothing is written to your Codex config. When one of Codex's own sub-agents asks, the question is shown the same way, with its title starting "Sub-agent:".
 
 In the app, Enter sends; Shift+Enter, Ctrl+J or a backslash before Enter adds a line. Esc closes a menu or interrupts the agent, Shift+Tab or Alt+M changes the permission mode, Alt+P picks the model, Ctrl+O expands tool output, Ctrl+End jumps to the newest text, and Ctrl+C copies a selection or, pressed twice, exits. Type `/` for the command menu, and `/help` for the full list. The prompt history is kept in `chat/history.jsonl` under the state folder.
 
