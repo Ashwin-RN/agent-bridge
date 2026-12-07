@@ -400,6 +400,7 @@ async def test_8a_approval_dialog_numbers_arrows_and_esc() -> None:
         await started(pilot, app)
         await pilot.press(*"go", "enter")
         await wait_until(pilot, lambda: app.approval.is_open)
+        await wait_until(pilot, lambda: "Esc to cancel" in screen_text(app))
         shown = screen_text(app)
         for text in ("Bash command", "rm -rf build", "Do you want to proceed?", "❯ 1. Yes", "2. Yes, and don't ask again",
                      "3. No", "Esc to cancel"):
@@ -438,6 +439,7 @@ async def test_8b_approval_refusal_message_and_edited_input() -> None:
         await started(pilot, app)
         await pilot.press(*"go", "enter")
         await wait_until(pilot, lambda: app.approval.is_open)
+        await wait_until(pilot, lambda: "m to refuse with a message" in screen_text(app))
         assert "m to refuse with a message" in screen_text(app)
         await pilot.press("m", *"use make clean", "enter")
         await wait_until(pilot, lambda: len(orch.called("answer")) == 1)
@@ -447,6 +449,7 @@ async def test_8b_approval_refusal_message_and_edited_input() -> None:
 
         await pilot.press(*"go", "enter")
         await wait_until(pilot, lambda: app.approval.is_open)
+        await wait_until(pilot, lambda: "e to edit before allowing" in screen_text(app))
         assert "e to edit before allowing" in screen_text(app)
         await pilot.press("e")
         await wait_until(pilot, lambda: app.approval.editor.display and app.approval.editor.text == "rm -rf build")
@@ -469,6 +472,7 @@ async def test_8c_plan_approval_markdown_and_closed_by_the_agent() -> None:
         await pilot.press(*"plan it", "enter")
         await wait_until(pilot, lambda: app.approval.is_open)
         assert app.approval.detail_md.display and app.approval.detail_md.source == plan
+        await wait_until(pilot, lambda: "The plan" in screen_text(app))
         shown = screen_text(app)
         assert "Ready to code?" in shown and "The plan" in shown and "# The plan" not in shown  # drawn as Markdown
         orch.push(ApprovalClosed("p1", "cancelled"))  # closed elsewhere: the dialog goes away
@@ -525,6 +529,7 @@ async def test_10_model_and_effort_pickers() -> None:
         await started(pilot, app)
         await pilot.press("alt+p")
         await wait_until(pilot, lambda: app.choice.is_open)
+        await wait_until(pilot, lambda: "Select model" in screen_text(app))
         shown = screen_text(app)
         assert "Select model" in shown and "1. Large ✔" in shown and "3. Small" in shown
         await pilot.press("down", "enter")
