@@ -85,6 +85,24 @@ Every job writes what its CLI prints to `streams/<job_id>.jsonl` as it arrives, 
 - The child gets the host's environment without the variables that mark a nested Claude Code session or a bridge job. `CLAUDE_AUTO_BACKGROUND_TASKS=1` and `MCP_PROTOCOL_NEGOTIATION=auto` are added, then `SessionOptions.env`.
 - A binary that cannot start ends the session with `failed_to_start`. A process that dies during a turn ends the turn as `failed` and the session as `crashed`. A line that cannot be read becomes a notice and reading goes on. `close()` ends the whole process tree and can be called twice.
 
+### The Codex route
+
+`chat/codex.py` is the Codex orchestrator. It keeps one `codex app-server --stdio` process running for the whole session and talks JSON-RPC to it through `chat/rpc.py`, one object per line, with no `jsonrpc` field. It was built against Codex 0.172.0.
+
+- Start-up is exactly `initialize` (client `abc`, `experimentalApi`), then the `initialized` notification with `account/read` and `model/list` written together, then `thread/start` with the folder and, when one was asked for, the model. No approval policy, sandbox or `ephemeral` is sent, so the user's own Codex config decides them. The thread id is the session id. `config_overrides` become `-c` arguments.
+- No account while `requiresOpenaiAuth` is true means Codex is not logged in: the session ends as `failed_to_start` with a line saying to run `codex login`. No account with `requiresOpenaiAuth` false is a provider with an API key, and starts normally. Any other failure before `SessionReady` is also one `failed_to_start`, and no process is left. Usage that arrives before `SessionReady` is held and sent after it.
+- `mcpServer/startupStatus/updated` fills the MCP servers. `SessionReady` is sent again when that set has changed and no server is still starting.
+- A turn is `turn/start` with the thread id, the images as `localImage` items (a pasted image is written to a temp file, removed when the session ends), then the text, and the effort when one was asked for. `turn/completed` ends it with Codex's status, its error, the last token counts and its duration.
+- Only lines for the session's thread count. Codex runs its own sub-agents as child threads on the same connection; their lines are ignored, and an approval they ask for is declined without a notice.
+- Agent messages stream as `message_delta` and end with the whole `message`. Reasoning streams as `thinking_delta` and ends with the summary, or the raw text when there is no summary. A command is a `command` row and its `command_result`, with the command taken out of Codex's shell wrapper. MCP tool calls and web searches are tool calls. A file change is one `file_edit` per file; when one change touches several files each row gets its own id (`<item id>:<n>`), so no row is drawn over another.
+- An `error` that Codex will retry is a notice. A final one is left to `TurnEnded.error`, which the screen draws once. A `warning` is a notice in a turn and is dropped between turns.
+- `thread/tokenUsage/updated` gives the context meter and the turn's token counts. `account/rateLimits/updated` and `refresh_usage` (`account/rateLimits/read`) give the plan's windows, named `5h` and `weekly`. A provider with an API key has no windows, and its refused read sends only the context numbers.
+- `interrupt()` sends `turn/interrupt` with Codex's own turn id, as soon as it is known.
+- Not built yet: approvals (every `*/requestApproval` is declined and a notice says so; any other request Codex sends gets an error reply), switching the model, effort or mode during a session, `--resume`, `--continue` and `--dangerously-skip-permissions` (each ends the start with a line saying so), slash commands, background tasks and Codex's sub-agents on the screen.
+- The child gets the host's environment without the two variables that mark a bridge job, then `SessionOptions.env`.
+
+`tests/test_chat_codex.py` plays sanitised captures from `tests/fixtures/chat/codex/` through `tests/rpc_standin.py`, which logs every line the adapter writes. `scripts/live-checks/chat_codex_session.py` drives one real session by hand.
+
 ### Sub-agents on the screen
 
 The screen needs nothing from the route but a `TaskUpdated` with a `job_id`. Everything else it reads from the job's stream log, so the Codex and agy routes will get the same view by reporting job ids.

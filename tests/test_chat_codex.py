@@ -1,0 +1,823 @@
+"""The Codex chat adapter, played against captured `codex app-server` sessions. No test starts the real CLI.
+
+`tests/rpc_standin.py` stands in for `codex app-server --stdio`: it plays one fixture from
+`tests/fixtures/chat/codex/`, matching what the adapter writes by method only, and logs every line it
+reads, so each test checks both the events the screen gets and the params the adapter wrote. The
+fixtures are sanitised captures of Codex 0.172.0. A variant of a fixture is built in memory: an
+inserted `exit` step, a line copied with another thread id, a reply swapped for an error.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import os
+import sys
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_bridge import __version__
+from agent_bridge.chat import cli
+from agent_bridge.chat.codex import NOT_LOGGED_IN, CodexOrchestrator, item_events
+from agent_bridge.chat.contract import (
+    Activity,
+    Busy,
+    CallFailed,
+    ImageAttachment,
+    McpServer,
+    Orchestrator,
+    OrchestratorError,
+    RateLimit,
+    SessionEnded,
+    SessionOptions,
+    SessionReady,
+    TurnEnded,
+    TurnStarted,
+    Unsupported,
+    UsageUpdated,
+)
+from agent_bridge.process_control import is_pid_alive
+
+FIXTURES = Path(__file__).parent / "fixtures" / "chat" / "codex"
+STANDIN = Path(__file__).parent / "rpc_standin.py"
+WAIT = 15.0
+THREAD = "00000000-0000-7000-8000-000000000002"
+CODEX_TURN = "00000000-0000-7000-8000-000000000003"
+CHILD = "00000000-0000-7000-8000-000000000099"
+RIVERS = "Write about 70 words on why rivers bend. Use no tools."
+
+
+def _steps(name: str) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in (FIXTURES / f"{name}.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+
+
+def _at(steps: list[dict[str, Any]], pred: Callable[[dict[str, Any]], bool]) -> int:
+    """The index of the first step whose message matches."""
+    return next(i for i, st in enumerate(steps) if isinstance(st.get("msg"), dict) and pred(st["msg"]))
+
+
+def _method(name: str) -> Callable[[dict[str, Any]], bool]:
+    return lambda msg: msg.get("method") == name
+
+
+def _item(method: str, item_type: str) -> Callable[[dict[str, Any]], bool]:
+    return lambda msg: msg.get("method") == method and msg["params"]["item"]["type"] == item_type
+
+
+def _reply_to(steps: list[dict[str, Any]], method: str) -> int:
+    """The index of the `in` reply to the client request `method`."""
+    ask = steps[_at(steps, lambda m: m.get("method") == method and m.get("id") is not None)]["msg"]["id"]
+    return _at(steps, lambda m: "method" not in m and m.get("id") == ask)
+
+
+def _interrupted_end(steps: list[dict[str, Any]]) -> dict[str, Any]:
+    end = copy.deepcopy(steps[_at(steps, _method("turn/completed"))])
+    end["msg"]["params"]["turn"].update({"status": "interrupted", "items": [], "error": None, "durationMs": 900})
+    return end
+
+
+async def until(pred: Callable[[], bool], timeout: float = WAIT) -> None:
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while not pred():
+        if loop.time() > end:
+            raise AssertionError("the condition did not hold in time")
+        await asyncio.sleep(0.01)
+
+
+class Session:
+    """One adapter driving the stand-in through a fixture, with every event kept in order."""
+
+    def __init__(self, tmp_path: Path, fixture: str | list[dict[str, Any]], **kwargs: Any) -> None:
+        steps = _steps(fixture) if isinstance(fixture, str) else fixture
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        path = tmp_path / "fixture.jsonl"
+        path.write_text("".join(json.dumps(s, ensure_ascii=False) + "\n" for s in steps), encoding="utf-8")
+        self.tmp_path = tmp_path
+        self.log = tmp_path / "standin.log"
+        self.wire: list[tuple[str, dict[str, Any]]] = []
+        kwargs.setdefault("command", [sys.executable, str(STANDIN), str(path), str(self.log)])
+        kwargs.setdefault("wire_log", lambda direction, obj: self.wire.append((direction, obj)))
+        self.orch = CodexOrchestrator(**kwargs)
+        self.events: list[Any] = []
+        self._queue: asyncio.Queue[Any] = asyncio.Queue()
+        self._pump: asyncio.Task[None] | None = None
+
+    async def start(self, **options: Any) -> None:
+        options.setdefault("cwd", str(self.tmp_path))
+        self._pump = asyncio.create_task(self._run_pump())
+        await self.orch.start(SessionOptions(**options))
+
+    async def _run_pump(self) -> None:
+        async for event in self.orch.events():
+            await self._queue.put(event)
+
+    async def until(self, pred: Callable[[Any], bool], timeout: float = WAIT) -> list[Any]:
+        """Events up to and including the first that matches; on a timeout, what came (the caller's assert fails)."""
+        got: list[Any] = []
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        while loop.time() < end:
+            try:
+                event = await asyncio.wait_for(self._queue.get(), end - loop.time())
+            except (TimeoutError, asyncio.TimeoutError):
+                break
+            got.append(event)
+            self.events.append(event)
+            if pred(event):
+                break
+        return got
+
+    async def ready(self, **options: Any) -> SessionReady:
+        await self.start(**options)
+        got = await self.until(lambda e: isinstance(e, (SessionReady, SessionEnded)))
+        assert got and isinstance(got[-1], SessionReady), got
+        return got[-1]
+
+    async def turn(self, text: str, **kw: Any) -> list[Any]:
+        await self.orch.send(text, **kw)
+        return await self.until(lambda e: isinstance(e, TurnEnded))
+
+    async def close(self) -> list[Any]:
+        await asyncio.wait_for(self.orch.close(), WAIT)
+        rest = await self.until(lambda e: isinstance(e, SessionEnded))
+        if self._pump is not None:
+            await asyncio.wait_for(self._pump, WAIT)
+        return rest
+
+    def records(self, kind: str) -> list[dict[str, Any]]:
+        if not self.log.exists():
+            return []
+        rows = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [r for r in rows if r["k"] == kind]
+
+    def written(self) -> list[dict[str, Any]]:
+        return [r["msg"] for r in self.records("recv")]
+
+    def params(self, method: str) -> list[Any]:
+        return [m.get("params") for m in self.written() if m.get("method") == method]
+
+
+def _of(events: list[Any], cls: type) -> list[Any]:
+    return [e for e in events if isinstance(e, cls)]
+
+
+def _activity(events: list[Any], kind: str | None = None) -> list[Any]:
+    return [e.event for e in events if isinstance(e, Activity) and (kind is None or e.event.kind == kind)]
+
+
+def _next_if_queued(gen: AsyncIterator[Any]) -> Any:
+    """The next event when it is already queued, else None. No other task runs in between."""
+    step = gen.__anext__()
+    try:
+        step.send(None)  # type: ignore[attr-defined]
+    except StopIteration as stop:
+        return stop.value
+    step.close()  # type: ignore[attr-defined]
+    return None
+
+
+# --- Start-up -----------------------------------------------------------------------------------
+
+
+async def test_it_is_an_orchestrator() -> None:
+    assert isinstance(CodexOrchestrator(), Orchestrator)
+
+
+async def test_start_up_writes_exactly_the_handshake_and_session_ready_comes_first(tmp_path: Path) -> None:
+    s = Session(tmp_path, "stream")
+    await s.start()
+    first = await s.until(lambda e: True)
+    ready = first[0]
+    assert isinstance(ready, SessionReady), first
+    written = s.written()
+    assert [m.get("method") for m in written] == ["initialize", "initialized", "account/read", "model/list",
+                                                   "thread/start"]
+    assert all("jsonrpc" not in m for m in written)
+    assert written[0]["params"] == {"clientInfo": {"name": "abc", "title": "abc", "version": __version__},
+                                    "capabilities": {"experimentalApi": True}}
+    assert written[1] == {"method": "initialized"}
+    assert written[2]["params"] == {} and written[3]["params"] == {}
+    assert written[4]["params"] == {"cwd": str(tmp_path)}
+    assert s.records("mismatch") == []
+    assert s.records("start")[0]["argv"] == ["app-server", "--stdio"]
+
+    assert (ready.orchestrator, ready.version, ready.session_id) == ("codex", "0.172.0", THREAD)
+    assert (ready.model, ready.effort, ready.mode, ready.cwd) == ("gpt-6.2-sol", "xhigh", None, str(tmp_path))
+    caps = ready.capabilities
+    assert [m.id for m in caps.models] == ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"]
+    sol = caps.models[0]
+    assert sol.label == "GPT-6.2-Sol" and sol.description == "Fast, go-to model for coding and everyday work."
+    assert sol.efforts == ("low", "medium", "high", "xhigh", "max", "ultra") and sol.default_effort == "low"
+    assert caps.images and caps.interrupt and caps.context_meter
+    assert not (caps.switch_model or caps.switch_effort or caps.switch_mode or caps.resume or caps.slash_passthrough
+                or caps.background_tasks or caps.stop_task)
+    await s.close()
+
+
+async def test_hidden_models_are_not_offered(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    models = steps[_reply_to(steps, "model/list")]["msg"]["result"]["data"]
+    models[1]["hidden"] = True
+    s = Session(tmp_path, steps)
+    ready = await s.ready()
+    assert [m.id for m in ready.capabilities.models] == ["gpt-6.2-sol", "gpt-6.1-terra"]
+    await s.close()
+
+
+async def test_a_model_and_effort_asked_for_go_to_thread_start_and_every_turn_start(tmp_path: Path) -> None:
+    s = Session(tmp_path, "stream")
+    ready = await s.ready(model="gpt-6.2-astra", effort="medium")
+    assert s.params("thread/start") == [{"cwd": str(tmp_path), "model": "gpt-6.2-astra"}]
+    assert ready.effort == "medium"
+    await s.turn(RIVERS)
+    assert s.params("turn/start") == [{"threadId": THREAD, "input": [{"type": "text", "text": RIVERS}],
+                                       "effort": "medium"}]
+    await s.close()
+
+
+async def test_config_overrides_and_extra_args_follow_the_route_arguments(tmp_path: Path) -> None:
+    s = Session(tmp_path, "stream", config_overrides=['model_provider="nvidia"', "model_reasoning_effort=low"])
+    await s.ready(extra_args=("--some-flag",))
+    assert s.records("start")[0]["argv"] == ["app-server", "--stdio", "-c", 'model_provider="nvidia"',
+                                             "-c", "model_reasoning_effort=low", "--some-flag"]
+    await s.close()
+
+
+async def test_the_child_environment_drops_the_bridge_markers_and_adds_the_session_env(tmp_path: Path) -> None:
+    base = dict(os.environ)
+    base.update({"AGENT_BRIDGE_PARENT_JOB": "codex-1", "AGENT_BRIDGE_PARENT_OWNER": "owner",
+                 "CHAT_TEST_KEEP": "kept", "CLAUDECODE": "1"})
+    s = Session(tmp_path, "stream", base_env=base)
+    await s.ready(env={"CHAT_TEST_EXTRA": "added"})
+    await s.close()
+    names = {n.upper() for n in s.records("start")[0]["env_names"]}
+    expected = {k.upper() for k in base} - {"AGENT_BRIDGE_PARENT_JOB", "AGENT_BRIDGE_PARENT_OWNER"}
+    assert names == expected | {"CHAT_TEST_EXTRA"}
+
+
+async def test_unsupported_options_end_the_session_before_any_process_starts(tmp_path: Path) -> None:
+    cases = {"resume": ({"resume": "x"}, "--resume"), "continue": ({"continue_last": True}, "--continue"),
+             "skip": ({"skip_permissions": True}, "--dangerously-skip-permissions")}
+    for name, (options, flag) in cases.items():
+        s = Session(tmp_path / name, "stream")
+        await s.start(**options)
+        got = await s.until(lambda e: isinstance(e, SessionEnded))
+        assert got == [SessionEnded("failed_to_start", None, f"{flag} is not supported on Codex yet.")]
+        assert s.records("start") == [] and not s.log.exists()
+        await asyncio.wait_for(s._pump, WAIT)  # type: ignore[arg-type]
+        await s.orch.close()
+
+
+async def test_not_logged_in_is_one_failed_start_and_leaves_no_process(tmp_path: Path) -> None:
+    s = Session(tmp_path, "logged_out")
+    await s.start()
+    got = await s.until(lambda e: isinstance(e, SessionEnded))
+    assert got == [SessionEnded("failed_to_start", None, NOT_LOGGED_IN)]
+    assert NOT_LOGGED_IN == "Codex is not logged in. Run `codex login` in a terminal, then start abc again."
+    await asyncio.wait_for(s._pump, WAIT)  # type: ignore[arg-type]
+    pid = s.records("start")[0]["pid"]
+    await until(lambda: not is_pid_alive(pid))
+    assert "thread/start" not in [m.get("method") for m in s.written()]
+    await s.orch.close()
+    assert not await s.until(lambda e: True, timeout=0.3)
+
+
+async def test_an_api_key_account_starts_normally(tmp_path: Path) -> None:
+    s = Session(tmp_path, "reasoning")
+    ready = await s.ready()
+    assert ready.session_id == THREAD and ready.model == "nvidia/nemotron-3-ultra-550b-a55b"
+    await s.close()
+
+
+async def test_an_error_reply_during_start_up_is_one_failed_start(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    at = _reply_to(steps, "thread/start")
+    steps[at]["msg"] = {"id": steps[at]["msg"]["id"], "error": {"code": -32600, "message": "no such folder"}}
+    s = Session(tmp_path, steps[: at + 1])
+    await s.start()
+    got = await s.until(lambda e: isinstance(e, SessionEnded))
+    assert got == [SessionEnded("failed_to_start", None, "Codex refused thread/start: no such folder")]
+    pid = s.records("start")[0]["pid"]
+    await until(lambda: not is_pid_alive(pid))
+    await s.orch.close()
+
+
+async def test_a_process_that_exits_during_start_up_is_one_failed_start(tmp_path: Path) -> None:
+    steps = _steps("stream")[:2] + [{"dir": "stderr", "line": "bad config"}, {"dir": "exit", "code": 2}]
+    s = Session(tmp_path, steps)
+    await s.start()
+    got = await s.until(lambda e: isinstance(e, SessionEnded))
+    assert len(got) == 1 and got[0].reason == "failed_to_start" and got[0].exit_code == 2
+    assert "Codex exited with code 2" in (got[0].error or "") and "bad config" in (got[0].error or "")
+    await s.orch.close()
+
+
+async def test_a_missing_binary_is_a_failed_start(tmp_path: Path) -> None:
+    missing = str(tmp_path / "no-such-codex.exe")
+    s = Session(tmp_path, "stream", command=[missing])
+    await s.start()
+    got = await s.until(lambda e: isinstance(e, SessionEnded))
+    assert len(got) == 1 and got[0].reason == "failed_to_start" and missing in (got[0].error or "")
+    await s.orch.close()
+
+
+async def test_usage_and_servers_that_come_before_session_ready_are_sent_after_it(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    early = [copy.deepcopy(steps[_at(steps, _method("account/rateLimits/updated"))]),
+             copy.deepcopy(steps[_at(steps, _method("mcpServer/startupStatus/updated"))])]
+    early[1]["msg"]["params"]["status"] = "ready"
+    ask = _at(steps, lambda m: m.get("method") == "thread/start")
+    s = Session(tmp_path, steps[:ask] + early + steps[ask: _reply_to(steps, "thread/start") + 1])
+    await s.start()
+    got = await s.until(lambda e: isinstance(e, UsageUpdated))
+    assert [type(e) for e in got] == [SessionReady, UsageUpdated]
+    assert got[0].mcp_servers == (McpServer("server-b", "ready"),)
+    assert got[1] == UsageUpdated(limits=(RateLimit("5h", 12.0, "2027-01-15T08:00:00+00:00"),
+                                          RateLimit("weekly", 34.0, "2027-01-21T02:53:20+00:00")))
+    await s.close()
+
+
+async def test_mcp_servers_send_session_ready_again_once_they_have_settled(tmp_path: Path) -> None:
+    s = Session(tmp_path, "decline_command")
+    first = await s.ready()
+    assert first.mcp_servers == ()
+    await s.turn("Run this exact command and tell me what happened: py -c \"print(7*7)\"")
+    await s.close()
+    readies = _of(s.events, SessionReady)
+    assert len(readies) == 2  # starting, ready and ready again: six lines per server set, one repeat
+    assert readies[1].mcp_servers == (McpServer("server-b", "ready"), McpServer("server-c", "ready"),
+                                      McpServer("agent-bridge", "ready"))
+    assert readies[1].session_id == first.session_id
+
+
+# --- A turn -------------------------------------------------------------------------------------
+
+
+async def test_turn_started_is_queued_before_send_returns(tmp_path: Path) -> None:
+    s = Session(tmp_path, "stream")
+    gen = s.orch.events()
+    await s.orch.start(SessionOptions(cwd=str(tmp_path)))
+    assert isinstance(await asyncio.wait_for(gen.__anext__(), WAIT), SessionReady)
+    await s.orch.send(RIVERS)
+    started = _next_if_queued(gen)
+    assert started == TurnStarted("t1", "user")
+    rest: list[Any] = []
+    while not rest or not isinstance(rest[-1], TurnEnded):
+        rest.append(await asyncio.wait_for(gen.__anext__(), WAIT))
+    assert rest[-1].turn_id == "t1"
+    await s.orch.close()
+    while not isinstance(rest[-1], SessionEnded):
+        rest.append(await asyncio.wait_for(gen.__anext__(), WAIT))
+
+
+async def test_a_streamed_reply_is_pieces_then_the_whole_message_and_the_turn_ends_completed(tmp_path: Path) -> None:
+    s = Session(tmp_path, "stream")
+    await s.ready()
+    events = await s.turn(RIVERS)
+    assert s.params("turn/start") == [{"threadId": THREAD, "input": [{"type": "text", "text": RIVERS}]}]
+    pieces = _activity(events, "message_delta")
+    messages = _activity(events, "message")
+    assert len(pieces) == 86 and len(messages) == 1
+    assert {p.item_id for p in pieces} == {messages[0].item_id} == {"msg_0001"}
+    assert "".join(p.text for p in pieces) == messages[0].text and messages[0].text.startswith("Rivers bend")
+    assert messages[0].raw_type == "item/completed:agentMessage" and pieces[0].raw_type == "item/agentMessage/delta"
+    end = events[-1]
+    assert isinstance(end, TurnEnded) and (end.turn_id, end.status, end.error) == ("t1", "completed", None)
+    assert end.usage == {"totalTokens": 17229, "inputTokens": 17139, "cachedInputTokens": 13952,
+                         "cacheWriteInputTokens": 0, "outputTokens": 90, "reasoningOutputTokens": 0}
+    assert end.duration_s == 5.875
+    await s.close()
+
+
+async def test_token_usage_and_rate_limits_become_usage_updated(tmp_path: Path) -> None:
+    s = Session(tmp_path, "stream")
+    await s.ready()
+    events = await s.turn(RIVERS)
+    usage = _of(events, UsageUpdated)
+    context = [u for u in usage if u.context_used is not None]
+    assert len(context) == 1
+    assert (context[0].context_used, context[0].context_size) == (17229, 475000)
+    assert context[0].tokens == {"totalTokens": 17229, "inputTokens": 17139, "cachedInputTokens": 13952,
+                                 "cacheWriteInputTokens": 0, "outputTokens": 90, "reasoningOutputTokens": 0}
+    limits = [u.limits for u in usage if u.limits]
+    assert limits == [(RateLimit("5h", 12.0, "2027-01-15T08:00:00+00:00"),
+                       RateLimit("weekly", 34.0, "2027-01-21T02:53:20+00:00"))]
+    await s.close()
+
+
+async def test_refresh_usage_asks_for_rate_limits_and_reports_them_with_the_context(tmp_path: Path) -> None:
+    s = Session(tmp_path, "usage")
+    await s.ready()
+    await s.turn(RIVERS)
+    await s.orch.refresh_usage()
+    got = await s.until(lambda e: isinstance(e, UsageUpdated))
+    assert s.params("account/rateLimits/read") == [{}]
+    assert got[-1] == UsageUpdated(context_used=17229, context_size=475000,
+                                   limits=(RateLimit("5h", 12.0, "2027-01-15T08:00:00+00:00"),
+                                           RateLimit("weekly", 34.0, "2027-01-21T02:53:20+00:00")))
+    await s.close()
+
+
+async def test_a_refused_rate_limit_read_reports_only_the_context(tmp_path: Path) -> None:
+    steps = _steps("usage")
+    at = _reply_to(steps, "account/rateLimits/read")
+    steps[at]["msg"] = {"id": steps[at]["msg"]["id"], "error": {
+        "code": -32600, "message": "codex account authentication required to read rate limits"}}
+    s = Session(tmp_path, steps)
+    await s.ready()
+    await s.turn(RIVERS)
+    await s.orch.refresh_usage()
+    got = await s.until(lambda e: isinstance(e, UsageUpdated))
+    assert got[-1] == UsageUpdated(context_used=17229, context_size=475000)
+    rest = await s.close()
+    assert not _of(got + rest, CallFailed)
+
+
+async def test_a_command_is_a_command_row_then_its_result(tmp_path: Path) -> None:
+    steps = _steps("command")
+    started = steps[_at(steps, lambda m: m.get("method") == "item/started"
+                        and m["params"]["item"]["type"] == "commandExecution")]["msg"]["params"]["item"]
+    s = Session(tmp_path, steps)
+    await s.ready()
+    events = await s.turn('Run this exact command and tell me what it printed: py -c "print(6*7)"')
+    command, = _activity(events, "command")
+    result, = _activity(events, "command_result")
+    assert command.text == started["commandActions"][0]["command"] == 'py -c "print(6*7)"'
+    assert command.input == started["command"] and command.item_id == started["id"]
+    assert command.status == "inProgress" and command.raw_type == "item/started:commandExecution"
+    assert (result.output, result.exit_code, result.status) == ("42\r\n", 0, "completed")
+    assert result.item_id == command.item_id and result.text == command.text
+    assert result.raw_type == "item/completed:commandExecution"
+    assert events[-1].status == "completed"
+    await s.close()
+
+
+async def test_reasoning_streams_as_thinking_pieces_then_the_whole_text(tmp_path: Path) -> None:
+    s = Session(tmp_path, "reasoning")
+    await s.ready()
+    events = await s.turn("Reply with the single word: ok")
+    pieces = _activity(events, "thinking_delta")
+    thinking, = _activity(events, "thinking")
+    assert len(pieces) == 5 and {p.item_id for p in pieces} == {thinking.item_id} == {"rs_0001"}
+    assert thinking.text == 'The user is asking me to reply with the single word "ok". This is a simple request.'
+    assert "".join(p.text for p in pieces) == thinking.text
+    assert [m.text for m in _activity(events, "message")] == ["ok"]
+    await s.close()
+
+
+async def test_a_warning_inside_a_turn_is_a_notice(tmp_path: Path) -> None:
+    s = Session(tmp_path, "reasoning")
+    await s.ready()
+    events = await s.turn("Reply with the single word: ok")
+    warnings = [n for n in _activity(events, "notice") if n.raw_type == "warning"]
+    assert [w.text for w in warnings] == ["Model metadata for `nvidia/nemotron-3-ultra-550b-a55b` not found. "
+                                          "Defaulting to fallback metadata; this can degrade performance and cause "
+                                          "issues."]
+    assert not [u for u in _of(events, UsageUpdated) if u.limits]  # an API-key provider has no windows
+    await s.close()
+
+
+async def test_lines_with_no_turn_open_are_dropped(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    end = _at(steps, _method("turn/completed"))
+    item = copy.deepcopy(steps[_at(steps, lambda m: m.get("method") == "item/completed"
+                                   and m["params"]["item"]["type"] == "agentMessage")])
+    late = [
+        {"dir": "in", "msg": {"method": "warning", "params": {"threadId": THREAD, "message": "late warning"}}},
+        item,
+        {"dir": "raw", "line": "not json between turns"},
+        {"dir": "in", "msg": {"method": "account/rateLimits/updated", "params": {"rateLimits": {
+            "primary": {"usedPercent": 50, "windowDurationMins": 300, "resetsAt": 1800000000}}}}},
+    ]
+    s = Session(tmp_path, steps[: end + 1] + late)
+    await s.ready()
+    await s.turn(RIVERS)
+    after = await s.until(lambda e: isinstance(e, UsageUpdated) and e.limits and e.limits[0].used_percent == 50.0)
+    assert after and not _of(after, Activity) and not _of(after, TurnStarted)
+    await s.close()
+
+
+async def test_a_failed_turn_carries_its_message_on_turn_ended_only(tmp_path: Path) -> None:
+    s = Session(tmp_path, "failed_turn")
+    await s.ready()
+    events = await s.turn("Say ok.")
+    message = "The 'no-such-model-zz' model is not supported when using Codex with a ChatGPT account."
+    ends = _of(events, TurnEnded)
+    assert len(ends) == 1 and (ends[0].status, ends[0].error, ends[0].duration_s) == ("failed", message, 2.33)
+    assert not _activity(events, "error")
+    assert all(message not in (a.text or "") for a in _activity(events))
+    await s.close()
+
+
+async def test_retries_are_notices_and_the_final_failure_is_on_turn_ended_only(tmp_path: Path) -> None:
+    s = Session(tmp_path, "unauthorized_turn")
+    await s.ready()
+    events = await s.turn("Say ok.")
+    retries = [n.text for n in _activity(events, "notice") if n.raw_type == "error"]
+    assert retries == [f"Reconnecting... {n}/5" for n in (2, 3, 4, 5, 1, 2, 3, 4, 5)]
+    assert len([n for n in _activity(events, "notice") if n.raw_type == "warning"]) == 1
+    end = events[-1]
+    assert end.status == "failed" and (end.error or "").startswith("unexpected status 401 Unauthorized")
+    assert all(end.error not in (a.text or "") for a in _activity(events))
+    await s.close()
+
+
+async def test_an_error_reply_to_turn_start_fails_the_turn(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    at = _reply_to(steps, "turn/start")
+    steps[at]["msg"] = {"id": steps[at]["msg"]["id"], "error": {"code": -32600, "message": "input too large"}}
+    s = Session(tmp_path, steps[: at + 1])
+    await s.ready()
+    events = await s.turn(RIVERS)
+    assert events[-1] == TurnEnded("t1", "failed", "input too large")
+    await s.close()
+
+
+async def test_an_approval_request_is_declined_and_noticed_and_the_turn_goes_on(tmp_path: Path) -> None:
+    s = Session(tmp_path, "decline_command")
+    await s.ready()
+    events = await s.turn('Run this exact command and tell me what happened: py -c "print(7*7)"')
+    answers = [m for m in s.written() if "method" not in m]
+    assert answers == [{"id": 1, "result": {"decision": "decline"}}] and type(answers[0]["id"]) is int
+    assert s.records("mismatch") == []
+    notices = [n for n in _activity(events, "notice") if n.raw_type == "item/commandExecution/requestApproval"]
+    assert len(notices) == 1 and "declined" in (notices[0].text or "") and 'py -c "print(7*7)"' in notices[0].text
+    result, = _activity(events, "command_result")
+    assert result.status == "declined"
+    assert events[-1].status == "completed"
+    assert _activity(events, "message")[-1].text.startswith("The approval prompt was declined")
+    await s.close()
+
+
+async def test_a_server_request_that_is_not_an_approval_gets_an_error_reply(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    end = _at(steps, _method("turn/completed"))
+    ask = [{"dir": "in", "msg": {"id": 50, "method": "item/tool/requestUserInput",
+                                 "params": {"threadId": THREAD, "questions": []}}},
+           {"dir": "out", "msg": {"id": 50, "error": {"code": -32601, "message": "any"}}}]
+    s = Session(tmp_path, steps[:end] + ask + steps[end:])
+    await s.ready()
+    await s.turn(RIVERS)
+    answers = [m for m in s.written() if "method" not in m]
+    assert len(answers) == 1 and answers[0]["id"] == 50 and answers[0]["error"]["code"] == -32601
+    assert "result" not in answers[0]
+    await s.close()
+
+
+async def test_another_threads_lines_are_ignored(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    plain = Session(tmp_path / "plain", steps)
+    await plain.ready()
+    baseline = await plain.turn(RIVERS)
+    await plain.close()
+
+    def child(index: int) -> dict[str, Any]:
+        line = copy.deepcopy(steps[index])
+        line["msg"]["params"]["threadId"] = CHILD
+        return line
+
+    picks = [_at(steps, _method("turn/started")),
+             _at(steps, _item("item/started", "agentMessage")),
+             _at(steps, _method("item/agentMessage/delta")),
+             _at(steps, _item("item/completed", "agentMessage")),
+             _at(steps, _method("thread/tokenUsage/updated")),
+             _at(steps, _method("turn/completed"))]
+    ask = [{"dir": "in", "msg": {"id": 77, "method": "item/commandExecution/requestApproval",
+                                 "params": {"threadId": CHILD, "turnId": "child-turn", "command": "rm -rf build"}}},
+           {"dir": "out", "msg": {"id": 77, "result": {"decision": "decline"}}}]
+    first_delta = picks[2]
+    mixed = steps[:first_delta] + [child(i) for i in picks] + ask + steps[first_delta:]
+    s = Session(tmp_path / "mixed", mixed)
+    await s.ready()
+    events = await s.turn(RIVERS)
+    assert _activity(events) == _activity(baseline)
+    assert [type(e) for e in events if not isinstance(e, Activity)] == [
+        type(e) for e in baseline if not isinstance(e, Activity)]
+    assert len(_of(events, TurnEnded)) == 1 and events[-1] == baseline[-1]
+    assert {"id": 77, "result": {"decision": "decline"}} in s.written()
+    assert not await s.until(lambda e: True, timeout=0.3)
+    await s.close()
+
+
+async def test_send_while_a_turn_runs_raises_busy(tmp_path: Path) -> None:
+    s = Session(tmp_path, "stream")
+    await s.ready()
+    await s.orch.send(RIVERS)
+    with pytest.raises(Busy):
+        await s.orch.send("again")
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert len(_of(events, TurnStarted)) == 1 and len(s.params("turn/start")) == 1
+    await s.close()
+
+
+async def test_interrupt_writes_turn_interrupt_with_codex_turn_id(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    first_delta = _at(steps, _method("item/agentMessage/delta"))
+    tail = [{"dir": "out", "msg": {"id": 50, "method": "turn/interrupt", "params": {}}},
+            {"dir": "in", "msg": {"id": 50, "result": {}}},
+            _interrupted_end(steps)]
+    s = Session(tmp_path, steps[: first_delta + 1] + tail)
+    await s.ready()
+    await s.orch.send(RIVERS)
+    await s.until(lambda e: isinstance(e, Activity) and e.event.kind == "message_delta")
+    await s.orch.interrupt()
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert events[-1] == TurnEnded("t1", "interrupted", None, None, 0.9)
+    await s.close()
+    assert s.params("turn/interrupt") == [{"threadId": THREAD, "turnId": CODEX_TURN}]
+
+
+async def test_an_interrupt_before_the_turn_start_reply_is_sent_once_the_id_is_known(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    ask = _at(steps, lambda m: m.get("method") == "turn/start")
+    started = _at(steps, _method("turn/started"))
+    tail = [{"dir": "out", "msg": {"id": 50, "method": "turn/interrupt", "params": {}}},
+            {"dir": "in", "msg": {"id": 50, "result": {}}},
+            _interrupted_end(steps)]
+    s = Session(tmp_path, steps[: ask + 1] + [{"dir": "sleep", "s": 0.4}] + steps[ask + 1: started + 1] + tail)
+    await s.ready()
+    await s.orch.send(RIVERS)
+    await s.orch.interrupt()
+    assert not [m for d, m in s.wire if d == "out" and m.get("method") == "turn/interrupt"]
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert events[-1].status == "interrupted"
+    await s.close()
+    assert s.params("turn/interrupt") == [{"threadId": THREAD, "turnId": CODEX_TURN}]
+    reply = next(i for i, (d, m) in enumerate(s.wire) if d == "in" and isinstance(m.get("result"), dict)
+                 and "turn" in m["result"])
+    asked = next(i for i, (d, m) in enumerate(s.wire) if d == "out" and m.get("method") == "turn/interrupt")
+    assert reply < asked
+
+
+async def test_interrupt_between_turns_does_nothing(tmp_path: Path) -> None:
+    s = Session(tmp_path, "stream")
+    await s.ready()
+    await s.orch.interrupt()
+    await s.turn(RIVERS)
+    await s.orch.interrupt()
+    await s.close()
+    assert s.params("turn/interrupt") == []
+
+
+async def test_images_go_in_as_local_image_items_before_the_text(tmp_path: Path) -> None:
+    picture = tmp_path / "picture.png"
+    picture.write_bytes(b"\x89PNG on disk")
+    pasted = b"\x89PNG pasted"
+    s = Session(tmp_path, "stream")
+    await s.ready()
+    await s.orch.send(RIVERS, [ImageAttachment(path=str(picture)), ImageAttachment(data=pasted)])
+    await until(lambda: len(s.params("turn/start")) == 1)
+    items = s.params("turn/start")[0]["input"]
+    assert items[0] == {"type": "localImage", "path": str(picture)}
+    assert items[1]["type"] == "localImage" and items[2] == {"type": "text", "text": RIVERS} and len(items) == 3
+    written = Path(items[1]["path"])
+    assert written.read_bytes() == pasted and written.suffix == ".png"
+    await s.until(lambda e: isinstance(e, TurnEnded))
+    assert written.exists()
+    await s.close()
+    assert not written.exists() and picture.exists()
+
+
+async def test_the_methods_not_built_yet_say_so(tmp_path: Path) -> None:
+    s = Session(tmp_path, "stream")
+    await s.ready()
+    for call in (s.orch.set_model("gpt-6.2-astra"), s.orch.set_effort("low"), s.orch.set_mode("default"),
+                 s.orch.stop_task("x")):
+        with pytest.raises(Unsupported):
+            await call
+    with pytest.raises(OrchestratorError):
+        await s.orch.answer("1", "allow")
+    await s.close()
+
+
+# --- The end ------------------------------------------------------------------------------------
+
+
+async def test_a_process_that_dies_mid_turn_fails_the_turn_then_crashes_the_session(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    first_delta = _at(steps, _method("item/agentMessage/delta"))
+    s = Session(tmp_path, steps[: first_delta + 1] + [{"dir": "stderr", "line": "boom"}, {"dir": "exit", "code": 3}])
+    await s.ready()
+    await s.orch.send(RIVERS)
+    events = await s.until(lambda e: isinstance(e, SessionEnded))
+    end, ended = events[-2], events[-1]
+    assert isinstance(end, TurnEnded) and end.status == "failed" and "code 3" in (end.error or "")
+    assert (ended.reason, ended.exit_code) == ("crashed", 3)
+    assert (ended.error or "").startswith("Codex exited with code 3: ") and "boom" in ended.error
+    await asyncio.wait_for(s._pump, WAIT)  # type: ignore[arg-type]
+    await s.orch.close()
+    assert not await s.until(lambda e: True, timeout=0.3)
+
+
+async def test_a_process_that_exits_between_turns_with_code_0_ends_the_session_as_exited(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    end = _at(steps, _method("turn/completed"))
+    s = Session(tmp_path, steps[: end + 1] + [{"dir": "sleep", "s": 0.3}, {"dir": "exit", "code": 0}])
+    await s.ready()
+    await s.turn(RIVERS)
+    events = await s.until(lambda e: isinstance(e, SessionEnded))
+    assert events[-1] == SessionEnded("exited", 0, None)
+    await s.orch.close()
+
+
+async def test_an_unreadable_line_in_a_turn_is_a_notice_and_reading_goes_on(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    first_delta = _at(steps, _method("item/agentMessage/delta"))
+    s = Session(tmp_path, steps[:first_delta] + [{"dir": "raw", "line": "this is not json"}] + steps[first_delta:])
+    await s.ready()
+    events = await s.turn(RIVERS)
+    notices = [n.text for n in _activity(events, "notice")]
+    assert any("this is not json" in (n or "") for n in notices)
+    assert events[-1].status == "completed" and len(_activity(events, "message_delta")) == 86
+    await s.close()
+
+
+async def test_close_during_a_turn_ends_it_first_and_leaves_no_process(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    first_delta = _at(steps, _method("item/agentMessage/delta"))
+    s = Session(tmp_path, steps[: first_delta + 5] + [{"dir": "child"}, {"dir": "hang"}], close_grace_seconds=0.5)
+    await s.ready()
+    await s.orch.send(RIVERS)
+    got = await s.until(lambda e: isinstance(e, Activity) and e.event.text == " small")
+    assert len(_activity(got, "message_delta")) == 5  # every line before the hang is in
+    await until(lambda: bool(s.records("hang")))
+    child = s.records("child")[0]["pid"]
+    leader = s.records("start")[0]["pid"]
+    assert is_pid_alive(child) and is_pid_alive(leader)
+    rest = await s.close()
+    assert [type(e) for e in rest] == [TurnEnded, SessionEnded]
+    assert rest[0] == TurnEnded("t1", "interrupted") and rest[1].reason == "closed" and rest[1].error is None
+    await until(lambda: not is_pid_alive(leader) and not is_pid_alive(child))
+    await s.orch.close()
+    assert not await s.until(lambda e: True, timeout=0.3)
+    with pytest.raises(OrchestratorError):
+        await s.orch.send("after close")
+
+
+# --- Items no capture has -----------------------------------------------------------------------
+
+
+def test_an_mcp_tool_call_is_a_tool_call_then_its_result() -> None:
+    item = {"type": "mcpToolCall", "id": "call_1", "server": "notes", "tool": "search", "status": "inProgress",
+            "arguments": {"q": "rivers"}}
+    call, = item_events("item/started", item)
+    done = dict(item, status="completed", result={"content": [{"type": "text", "text": "two notes"}]})
+    result, = item_events("item/completed", done)
+    assert (call.kind, call.tool, call.input, call.item_id) == ("tool_call", "notes.search", {"q": "rivers"}, "call_1")
+    assert (result.kind, result.output, result.status) == ("tool_result", "two notes", "completed")
+    failed, = item_events("item/completed", dict(item, status="failed", error={"message": "server gone"}))
+    assert failed.output == "server gone" and failed.raw_type == "item/completed:mcpToolCall"
+
+
+def test_a_file_change_is_one_file_edit_row_per_file() -> None:
+    item = {"type": "fileChange", "id": "patch_1", "status": "completed", "changes": [
+        {"path": "a.txt", "kind": {"type": "add"}, "diff": "@@ -0,0 +1 @@\n+ok\n"},
+        {"path": "b.txt", "kind": {"type": "update"}, "diff": "@@ -1 +1 @@\n-old\n+new\n"}]}
+    assert item_events("item/started", item) == []
+    edits = item_events("item/completed", item)
+    assert [(e.kind, e.path, e.text, e.item_id) for e in edits] == [
+        ("file_edit", "a.txt", "@@ -0,0 +1 @@\n+ok\n", "patch_1:1"),
+        ("file_edit", "b.txt", "@@ -1 +1 @@\n-old\n+new\n", "patch_1:2")]
+    one, = item_events("item/completed", dict(item, changes=item["changes"][:1]))
+    assert one.item_id == "patch_1" and one.status == "completed"
+
+
+def test_a_web_search_is_a_web_search_tool_call() -> None:
+    item = {"type": "webSearch", "id": "ws_1", "query": "why rivers bend"}
+    call, = item_events("item/started", item)
+    result, = item_events("item/completed", item)
+    assert (call.kind, call.tool, call.input) == ("tool_call", "web_search", "why rivers bend")
+    assert (result.kind, result.tool, result.item_id) == ("tool_result", "web_search", "ws_1")
+
+
+def test_reasoning_prefers_its_summary_and_an_empty_one_gives_nothing() -> None:
+    item = {"type": "reasoning", "id": "rs_1", "summary": ["First part.", "Second part."], "content": ["raw"]}
+    thinking, = item_events("item/completed", item)
+    assert thinking.text == "First part.\n\nSecond part."
+    assert item_events("item/completed", dict(item, summary=[], content=[])) == []
+    assert item_events("item/started", item) == []
+
+
+def test_compaction_and_unknown_items_are_one_notice_at_completion() -> None:
+    assert item_events("item/started", {"type": "contextCompaction", "id": "c1"}) == []
+    compacted, = item_events("item/completed", {"type": "contextCompaction", "id": "c1"})
+    assert compacted.kind == "notice" and compacted.text
+    unknown, = item_events("item/completed", {"type": "imageView", "id": "i1"})
+    assert unknown.kind == "notice" and "imageView" in (unknown.text or "")
+    assert item_events("item/started", {"type": "imageView", "id": "i1"}) == []
+    assert item_events("item/completed", {"type": "userMessage", "id": "u1"}) == []
+
+
+# --- abc ----------------------------------------------------------------------------------------
+
+
+def test_abc_orchestrator_codex_loads_this_adapter() -> None:
+    assert cli.build_parser().parse_args(["--orchestrator", "codex"]).orchestrator == "codex"
+    made, problem = cli.load_orchestrator("codex")
+    assert problem is None and isinstance(made, CodexOrchestrator) and made.name == "codex"

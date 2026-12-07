@@ -1,0 +1,742 @@
+"""Codex as a chat orchestrator: one `codex app-server --stdio` process kept running for the whole session.
+
+The route, as tested against Codex 0.172.0:
+
+    codex app-server --stdio [-c key=value ...] [extra args]
+
+JSON-RPC goes both ways, one object per line, without a `"jsonrpc"` field (`rpc.RpcPeer`).
+
+Start-up is exactly this, and no other call:
+
+1. request `initialize` with the client's name and version and `capabilities.experimentalApi`;
+2. on its reply, notification `initialized`, then requests `account/read` and `model/list`, both written
+   before either reply comes;
+3. with both replies in: no account while `requiresOpenaiAuth` is true means Codex is not logged in, and
+   the session ends as `failed_to_start` with a line saying to run `codex login`. No account with
+   `requiresOpenaiAuth` false is a provider with an API key, and goes on;
+4. request `thread/start` with `cwd`, and `model` when one was asked for. No approval policy, sandbox or
+   `ephemeral` is sent: the user's own Codex config decides them;
+5. its reply gives the thread id (the session id), the model, the effort and the CLI version, and
+   `SessionReady` follows. Usage and limits that arrive earlier are held and sent right after it.
+   `mcpServer/startupStatus/updated` fills the MCP servers; `SessionReady` is sent again when that set
+   has changed and no server is still starting.
+
+Any failure on the way (an error reply, the process exiting) is the single event
+`SessionEnded("failed_to_start")`, and no process is left.
+
+A turn is `turn/start` with the thread id, the input (images as `localImage` items, then the text) and
+the effort when one was asked for. Codex's own turn id comes in the reply and in `turn/started`, and
+`turn/interrupt` uses it. Only lines whose `threadId` is the session's thread count: Codex runs its own
+sub-agents as child threads on the same connection, and their lines are ignored here. Items become the
+same `StreamEvent` shapes `stream_events` gives `codex exec --json`: agent messages (streamed as
+`message_delta`), reasoning (`thinking_delta`, then the whole `thinking`), commands, MCP tool calls, file
+changes and web searches. `thread/tokenUsage/updated` and `account/rateLimits/updated` become
+`UsageUpdated`; `turn/completed` ends the turn with its status, error, the last token counts and its
+duration. An `error` that Codex will retry is a notice; a final one is left to `TurnEnded.error`.
+
+Not built yet: approvals (every `*/requestApproval` is declined, and a notice says so; any other server
+request gets an error reply), switching model, effort or mode during a session, resuming a session,
+`--dangerously-skip-permissions`, slash commands, background tasks, and Codex's own sub-agents.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import tempfile
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from agent_bridge.chat.contract import (
+    Activity,
+    Busy,
+    Capabilities,
+    ChatEvent,
+    ImageAttachment,
+    McpServer,
+    ModelChoice,
+    OrchestratorError,
+    RateLimit,
+    SessionEnded,
+    SessionOptions,
+    SessionReady,
+    TurnEnded,
+    TurnStarted,
+    Unsupported,
+    UsageUpdated,
+)
+from agent_bridge.chat.rpc import METHOD_NOT_FOUND, Reply, RequestId, RpcClosed, RpcPeer, RpcStartError
+from agent_bridge.nesting import ENV_PARENT_JOB, ENV_PARENT_OWNER
+from agent_bridge.stream_events import StreamEvent, unwrap_shell_command
+
+ROUTE_ARGS: tuple[str, ...] = ("app-server", "--stdio")
+CLIENT_NAME = "abc"
+NOT_LOGGED_IN = "Codex is not logged in. Run `codex login` in a terminal, then start abc again."
+DECLINED_NOTICE = "Codex asked for approval ({what}); it was declined, because approvals are not built into abc yet."
+
+_IMAGE_SUFFIX = {"image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/gif": ".gif",
+                 "image/webp": ".webp"}
+_TURN_STATUS = {"completed": "completed", "interrupted": "interrupted", "failed": "failed"}
+
+
+def child_env(base: Mapping[str, str] | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The child's environment: `base` (this process's own by default) without the two bridge-job markers,
+    then `extra`. Nothing else is dropped or added."""
+    env = dict(os.environ if base is None else base)
+    drop = {ENV_PARENT_JOB, ENV_PARENT_OWNER}
+    for key in list(env):
+        if key.upper() in drop:
+            env.pop(key)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def item_events(method: str, item: dict[str, Any]) -> list[StreamEvent]:
+    """The stream events of one `item/started` or `item/completed` line, in the shapes `stream_events` gives
+    `codex exec --json` for the same things."""
+    completed = method == "item/completed"
+    itype = item.get("type")
+    item_id = _str(item.get("id"))
+    status = _str(item.get("status"))
+    raw = f"{method}:{itype}"
+    if itype == "userMessage":
+        return []
+    if itype == "agentMessage":
+        if not completed:
+            return []
+        return [StreamEvent("message", text=_str(item.get("text")) or "", item_id=item_id, raw_type=raw)]
+    if itype == "reasoning":
+        if not completed:
+            return []
+        text = _joined(item.get("summary")) or _joined(item.get("content"))
+        return [StreamEvent("thinking", text=text, item_id=item_id, raw_type=raw)] if text else []
+    if itype == "commandExecution":
+        full = _str(item.get("command")) or ""
+        common: dict[str, Any] = dict(text=unwrap_shell_command(full), input=full, item_id=item_id, status=status,
+                                      raw_type=raw)
+        if not completed:
+            return [StreamEvent("command", **common)]
+        return [StreamEvent("command_result", output=_str(item.get("aggregatedOutput")),
+                            exit_code=_int(item.get("exitCode")), **common)]
+    if itype == "mcpToolCall":
+        server, tool = item.get("server"), item.get("tool")
+        name = f"{server}.{tool}" if server else _str(tool)
+        args = item.get("arguments")
+        args = args if isinstance(args, (dict, str)) else None
+        if not completed:
+            return [StreamEvent("tool_call", tool=name, input=args, item_id=item_id, status=status, raw_type=raw)]
+        return [StreamEvent("tool_result", tool=name, input=args, output=_mcp_output(item), item_id=item_id,
+                            status=status, raw_type=raw)]
+    if itype == "fileChange":
+        if not completed:
+            return []
+        changes = [c for c in item.get("changes") or () if isinstance(c, dict) and c.get("path")]
+        # One row per file: two edits with one item id would draw into the same row, the second over the first.
+        return [
+            StreamEvent("file_edit", path=str(change["path"]), text=_str(change.get("diff")),
+                        item_id=item_id if len(changes) == 1 or item_id is None else f"{item_id}:{n}",
+                        status=status, raw_type=raw)
+            for n, change in enumerate(changes, start=1)
+        ]
+    if itype == "webSearch":
+        query = _str(item.get("query")) or ""
+        kind = "tool_result" if completed else "tool_call"
+        return [StreamEvent(kind, tool="web_search", input=query, item_id=item_id, status=status, raw_type=raw)]
+    if not completed:
+        return []
+    if itype == "contextCompaction":
+        return [StreamEvent("notice", text="Codex compacted the conversation.", item_id=item_id, raw_type=raw)]
+    return [StreamEvent("notice", text=f"codex item {itype}", item_id=item_id, raw_type=raw)]
+
+
+class CodexOrchestrator:
+    """`Orchestrator` for Codex over `codex app-server --stdio`. See the module docstring.
+
+    `command` is the argv that starts Codex (a test passes a stand-in script); the route's arguments are
+    added after it. By default Codex is found the way the bridge finds it, or from `codex_bin`. `base_env`
+    replaces this process's environment as the base of the child's. Each of `config_overrides` is passed
+    as `-c <value>`. `wire_log` is called with `("in"|"out", object)` for every JSON line read or written.
+    """
+
+    name = "codex"
+
+    def __init__(
+        self,
+        *,
+        command: Sequence[str] | None = None,
+        codex_bin: str | None = None,
+        base_env: Mapping[str, str] | None = None,
+        config_overrides: Sequence[str] = (),
+        wire_log: Callable[[str, Any], None] | None = None,
+        close_grace_seconds: float = 3.0,
+    ) -> None:
+        self._command = list(command) if command else None
+        self._codex_bin = codex_bin
+        self._base_env = base_env
+        self._config_overrides = tuple(config_overrides)
+        self._wire_log = wire_log
+        self._close_grace = close_grace_seconds
+
+        self._queue: asyncio.Queue[ChatEvent] = asyncio.Queue()
+        self._peer: RpcPeer | None = None
+        self._options: SessionOptions | None = None
+        self._started = False
+        self._closing = False
+        self._ended = False
+        self._shutdown_task: asyncio.Task[None] | None = None
+
+        # start-up
+        self._account: dict[str, Any] | None = None
+        self._model_list: dict[str, Any] | None = None
+        self._ready = False
+        self._held: list[ChatEvent] = []
+        self._thread_id: str | None = None
+        self._model: str | None = None
+        self._effort: str | None = None
+        self._effort_asked: str | None = None
+        self._version: str | None = None
+        self._models: tuple[ModelChoice, ...] = ()
+        self._mcp: dict[str, str] = {}
+        self._mcp_sent: tuple[McpServer, ...] = ()
+
+        # the turn
+        self._turn_id: str | None = None
+        self._turn_count = 0
+        self._codex_turn: str | None = None
+        self._interrupt_wanted = False
+        self._interrupt_sent = False
+        self._turn_tokens: dict[str, int] | None = None
+        self._context_used: int | None = None
+        self._context_size: int | None = None
+        self._temp_files: list[Path] = []
+
+    # --- the Orchestrator methods -------------------------------------------------------------
+
+    async def start(self, options: SessionOptions) -> None:
+        if self._started:
+            raise OrchestratorError("This session was already started.")
+        self._started = True
+        self._options = options
+        self._effort_asked = options.effort
+        unsupported = [flag for flag, on in (("--resume", bool(options.resume)), ("--continue", options.continue_last),
+                                             ("--dangerously-skip-permissions", options.skip_permissions)) if on]
+        if unsupported:
+            self._end("failed_to_start", None, f"{unsupported[0]} is not supported on Codex yet.")
+            return
+        argv: list[str] = list(self._command or [self._codex_bin or "codex"])
+        try:
+            if self._command:
+                base = list(self._command)
+            else:
+                from agent_bridge.backends.codex import resolve_codex_command
+
+                base = resolve_codex_command(self._codex_bin)
+            overrides = [part for value in self._config_overrides for part in ("-c", value)]
+            argv = [*base, *ROUTE_ARGS, *overrides, *options.extra_args]
+            env = child_env(self._base_env, options.env)
+        except Exception as exc:  # no codex on PATH, a configured binary that does not exist
+            self._end("failed_to_start", None, f"could not start {argv[0]}: {type(exc).__name__}: {exc}")
+            return
+        self._peer = RpcPeer(
+            name="Codex",
+            on_notification=self._on_notification,
+            on_request=self._on_request,
+            on_unreadable=self._on_unreadable,
+            on_exit=self._on_exit,
+            wire_log=self._wire_log,
+            close_grace_seconds=self._close_grace,
+        )
+        try:
+            await self._peer.start(argv, cwd=options.cwd, env=env)
+        except RpcStartError as exc:
+            self._end("failed_to_start", None, str(exc))
+            return
+        from agent_bridge import __version__
+
+        self._call("initialize", {
+            "clientInfo": {"name": CLIENT_NAME, "title": CLIENT_NAME, "version": __version__},
+            "capabilities": {"experimentalApi": True},
+        }, self._on_initialized)
+
+    async def events(self) -> AsyncIterator[ChatEvent]:
+        while True:
+            event = await self._queue.get()
+            yield event
+            if isinstance(event, SessionEnded):
+                return
+
+    async def send(self, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
+        peer = self._require_running()
+        if not self._ready or self._thread_id is None:
+            raise OrchestratorError("The Codex session is still starting.")
+        if self._turn_id is not None:
+            raise Busy("A turn is still running.")
+        items = [{"type": "localImage", "path": self._image_path(a)} for a in attachments]
+        items.append({"type": "text", "text": text})
+        params: dict[str, Any] = {"threadId": self._thread_id, "input": items}
+        if self._effort_asked:
+            params["effort"] = self._effort_asked
+        self._turn_count += 1
+        turn = f"t{self._turn_count}"
+        self._turn_id = turn
+        self._codex_turn = None
+        self._interrupt_wanted = self._interrupt_sent = False
+        self._turn_tokens = None
+        self._emit(TurnStarted(turn, "user"))
+        try:
+            peer.request("turn/start", params, on_reply=lambda reply: self._on_turn_started(turn, reply))
+        except RpcClosed as exc:
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
+
+    async def interrupt(self) -> None:
+        if self._turn_id is None or self._ended or self._closing:
+            return
+        self._interrupt_wanted = True
+        self._send_interrupt()
+
+    async def answer(
+        self,
+        request_id: str,
+        option_id: str,
+        *,
+        edited_input: dict[str, Any] | str | None = None,
+        message: str | None = None,
+        answers: Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
+        raise OrchestratorError(f"No open approval {request_id}: approvals are not built for Codex yet.")
+
+    async def set_model(self, model: str, effort: str | None = None) -> None:
+        raise Unsupported("Switching the model during a Codex session is not built yet.")
+
+    async def set_effort(self, effort: str) -> None:
+        raise Unsupported("Switching the effort during a Codex session is not built yet.")
+
+    async def set_mode(self, mode: str) -> None:
+        raise Unsupported("Codex sessions have no permission modes to switch yet.")
+
+    async def refresh_usage(self) -> None:
+        peer = self._require_running()
+        try:
+            peer.request("account/rateLimits/read", {}, on_reply=self._on_rate_limits_read)
+        except RpcClosed as exc:
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc
+
+    async def stop_task(self, task_id: str) -> None:
+        raise Unsupported("Codex background tasks are not built yet.")
+
+    async def close(self) -> None:
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.ensure_future(self._shutdown("closed", None))
+        await asyncio.shield(self._shutdown_task)
+
+    # --- start-up -----------------------------------------------------------------------------
+
+    def _call(self, method: str, params: Any, on_reply: Callable[[Reply], Any]) -> None:
+        """A start-up request. A failure of any kind (an error reply, a dead process) ends the start."""
+        assert self._peer is not None
+
+        async def handle(reply: Reply) -> None:
+            if self._ended or self._closing:
+                return
+            if reply.error is not None:
+                self._fail_start(f"Codex refused {method}: {reply.error.message}")
+                return
+            try:
+                await _maybe(on_reply(reply))
+            except Exception as exc:  # the peer would swallow it and leave the start hanging
+                self._fail_start(f"Codex start-up failed at {method}: {type(exc).__name__}: {exc}")
+
+        try:
+            self._peer.request(method, params, on_reply=handle)
+        except RpcClosed:
+            pass  # the process is gone; `on_exit` reports it as a failed start
+
+    async def _on_initialized(self, reply: Reply) -> None:
+        assert self._peer is not None
+        try:
+            await self._peer.notify("initialized")
+        except RpcClosed:
+            return  # `on_exit` reports it
+        self._call("account/read", {}, self._on_account)
+        self._call("model/list", {}, self._on_model_list)
+
+    def _on_account(self, reply: Reply) -> None:
+        self._account = reply.result if isinstance(reply.result, dict) else {}
+        self._after_account_and_models()
+
+    def _on_model_list(self, reply: Reply) -> None:
+        self._model_list = reply.result if isinstance(reply.result, dict) else {}
+        self._after_account_and_models()
+
+    def _after_account_and_models(self) -> None:
+        if self._account is None or self._model_list is None:
+            return
+        if self._account.get("account") is None and self._account.get("requiresOpenaiAuth") is True:
+            self._fail_start(NOT_LOGGED_IN)
+            return
+        data = self._model_list.get("data")
+        self._models = tuple(_model_choice(m) for m in data if isinstance(m, dict) and m.get("id") and not m.get(
+            "hidden")) if isinstance(data, list) else ()
+        assert self._options is not None
+        params: dict[str, Any] = {"cwd": self._options.cwd}
+        if self._options.model:
+            params["model"] = self._options.model
+        self._call("thread/start", params, self._on_thread_started)
+
+    def _on_thread_started(self, reply: Reply) -> None:
+        result = reply.result if isinstance(reply.result, dict) else {}
+        thread = result.get("thread") if isinstance(result.get("thread"), dict) else {}
+        thread_id = _str(thread.get("id"))
+        if not thread_id:
+            self._fail_start("Codex started no thread: its thread/start reply has no thread id.")
+            return
+        self._thread_id = thread_id
+        self._model = _str(result.get("model")) or _str(thread.get("model")) or (self._options and self._options.model)
+        self._effort = self._effort_asked or _str(result.get("reasoningEffort")) or _str(thread.get("reasoningEffort"))
+        self._version = _str(thread.get("cliVersion"))
+        self._ready = True
+        self._send_ready()
+        held, self._held = self._held, []
+        for event in held:
+            self._emit(event)
+
+    def _fail_start(self, message: str) -> None:
+        if self._shutdown_task is None and not self._ended:
+            self._closing = True  # nothing more is handled; the task closes the process, then ends the session
+            self._shutdown_task = asyncio.ensure_future(self._shutdown("failed_to_start", message))
+
+    def _send_ready(self) -> None:
+        assert self._options is not None
+        self._mcp_sent = self._mcp_servers()
+        self._emit(SessionReady(
+            session_id=self._thread_id,
+            model=self._model,
+            effort=self._effort,
+            mode=None,
+            cwd=self._options.cwd,
+            capabilities=Capabilities(models=self._models, images=True, interrupt=True, context_meter=True),
+            mcp_servers=self._mcp_sent,
+            orchestrator=self.name,
+            version=self._version,
+        ))
+
+    def _mcp_servers(self) -> tuple[McpServer, ...]:
+        return tuple(McpServer(name, status) for name, status in self._mcp.items())
+
+    # --- what Codex sends ---------------------------------------------------------------------
+
+    async def _on_notification(self, method: str, params: Any) -> None:
+        if self._ended or self._closing:
+            return
+        params = params if isinstance(params, dict) else {}
+        thread = params.get("threadId")
+        if thread is not None and self._thread_id is not None and thread != self._thread_id:
+            return  # a child thread: one of Codex's own sub-agents
+        try:
+            self._dispatch(method, params)
+        except Exception as exc:  # one line this adapter cannot handle never stops the session
+            self._notice(f"could not read a Codex {method} line: {type(exc).__name__}: {exc}", "adapter")
+
+    def _dispatch(self, method: str, params: dict[str, Any]) -> None:
+        if method == "item/agentMessage/delta":
+            self._activity(StreamEvent("message_delta", text=_str(params.get("delta")) or "",
+                                       item_id=_str(params.get("itemId")), raw_type=method))
+        elif method in {"item/reasoning/textDelta", "item/reasoning/summaryTextDelta"}:
+            self._activity(StreamEvent("thinking_delta", text=_str(params.get("delta")) or "",
+                                       item_id=_str(params.get("itemId")), raw_type=method))
+        elif method in {"item/started", "item/completed"}:
+            item = params.get("item")
+            if isinstance(item, dict):
+                for event in item_events(method, item):
+                    self._activity(event)
+        elif method == "turn/started":
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            self._learn_codex_turn(_str(turn.get("id")))
+        elif method == "turn/completed":
+            self._on_turn_completed(params)
+        elif method == "error":
+            error = params.get("error") if isinstance(params.get("error"), dict) else {}
+            if params.get("willRetry") is True:
+                self._notice(_str(error.get("message")) or "Codex hit an error and is retrying.", method)
+            # A final error is said again by the `turn/completed` that follows, and drawn from TurnEnded.error.
+        elif method == "warning":
+            message = _str(params.get("message"))
+            if message:
+                self._notice(message, method)
+        elif method == "thread/tokenUsage/updated":
+            self._on_token_usage(params)
+        elif method == "account/rateLimits/updated":
+            limits = _limits(params)
+            if limits:
+                self._emit_usage(UsageUpdated(limits=limits))
+        elif method == "mcpServer/startupStatus/updated":
+            self._on_mcp_status(params)
+
+    async def _on_request(self, request_id: RequestId, method: str, params: Any) -> None:
+        assert self._peer is not None
+        params = params if isinstance(params, dict) else {}
+        approval = method.endswith("/requestApproval")
+        try:
+            if approval:
+                await self._peer.respond(request_id, {"decision": "decline"})
+            else:
+                await self._peer.respond_error(request_id, METHOD_NOT_FOUND, f"abc does not handle {method} yet.")
+        except RpcClosed:
+            return
+        try:
+            mine = params.get("threadId") == self._thread_id and self._thread_id is not None
+            if approval and mine and not (self._ended or self._closing):
+                what = _str(params.get("command")) or method.removesuffix("/requestApproval").rsplit("/", 1)[-1]
+                self._notice(DECLINED_NOTICE.format(what=unwrap_shell_command(what)), method)
+        except Exception:
+            pass  # answered already: raising here would make the peer answer a second time
+
+    def _on_unreadable(self, text: str, why: str) -> None:
+        if not (self._ended or self._closing):
+            self._notice(f"unreadable line from Codex ({why}): {text[:300]}", "adapter")
+
+    async def _on_exit(self, code: int | None, stderr_tail: str) -> None:
+        if self._ended or self._closing:
+            return
+        error = f"Codex exited with code {code}" + (f": {stderr_tail}" if stderr_tail else "")
+        if not self._ready:
+            self._end("failed_to_start", code, error)
+        elif self._turn_id is not None or code != 0:
+            self._end("crashed", code, error)
+        else:
+            self._end("exited", code, None)
+
+    # --- turns --------------------------------------------------------------------------------
+
+    def _on_turn_started(self, turn: str, reply: Reply) -> None:
+        if self._turn_id != turn:
+            return
+        if reply.error is not None:
+            self._close_turn("failed", error=reply.error.message or "Codex refused the turn.")
+            return
+        result = reply.result if isinstance(reply.result, dict) else {}
+        codex_turn = result.get("turn") if isinstance(result.get("turn"), dict) else {}
+        self._learn_codex_turn(_str(codex_turn.get("id")))
+
+    def _learn_codex_turn(self, codex_turn: str | None) -> None:
+        if self._turn_id is None or not codex_turn or self._codex_turn is not None:
+            return
+        self._codex_turn = codex_turn
+        self._send_interrupt()
+
+    def _send_interrupt(self) -> None:
+        """Sends `turn/interrupt` once, as soon as it is wanted and Codex's turn id is known."""
+        if not self._interrupt_wanted or self._interrupt_sent or self._codex_turn is None or self._peer is None:
+            return
+        self._interrupt_sent = True
+        try:
+            self._peer.request("turn/interrupt", {"threadId": self._thread_id, "turnId": self._codex_turn},
+                               on_reply=lambda reply: None)
+        except RpcClosed:
+            pass  # `on_exit` ends the turn
+
+    def _on_turn_completed(self, params: dict[str, Any]) -> None:
+        if self._turn_id is None:
+            return
+        turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+        error = turn.get("error") if isinstance(turn.get("error"), dict) else {}
+        message = _str(error.get("message"))
+        status = _TURN_STATUS.get(str(turn.get("status")), "failed" if message else "completed")
+        duration = turn.get("durationMs")
+        self._close_turn(
+            status,
+            error=message if status == "failed" else None,
+            usage=self._turn_tokens,
+            duration_s=round(duration / 1000, 3) if isinstance(duration, (int, float)) else None,
+        )
+
+    def _close_turn(self, status: str, *, error: str | None = None, usage: dict[str, int] | None = None,
+                    duration_s: float | None = None) -> None:
+        if self._turn_id is None:
+            return
+        turn, self._turn_id = self._turn_id, None
+        self._codex_turn = None
+        self._interrupt_wanted = self._interrupt_sent = False
+        self._emit(TurnEnded(turn, status, error, usage, duration_s))  # type: ignore[arg-type]
+
+    def _image_path(self, attachment: ImageAttachment) -> str:
+        if attachment.path:
+            return attachment.path
+        if attachment.data is None:
+            raise OrchestratorError("An image attachment needs a path or data.")
+        suffix = _IMAGE_SUFFIX.get(attachment.media_type.lower(), ".png")
+        fd, name = tempfile.mkstemp(prefix="abc-image-", suffix=suffix)
+        path = Path(name)
+        self._temp_files.append(path)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(attachment.data)
+        return str(path)
+
+    # --- usage and servers --------------------------------------------------------------------
+
+    def _on_token_usage(self, params: dict[str, Any]) -> None:
+        usage = params.get("tokenUsage") if isinstance(params.get("tokenUsage"), dict) else {}
+        last = _counts(usage.get("last"))
+        if last is None:
+            return
+        self._context_used = last.get("totalTokens", self._context_used)
+        self._context_size = _int(usage.get("modelContextWindow")) or self._context_size
+        if self._turn_id is not None:
+            self._turn_tokens = last
+        self._emit_usage(UsageUpdated(context_used=self._context_used, context_size=self._context_size, tokens=last))
+
+    def _on_rate_limits_read(self, reply: Reply) -> None:
+        if self._ended or self._closing:
+            return
+        limits = _limits(reply.result) if reply.error is None else ()
+        if not limits and self._context_used is None and self._context_size is None:
+            return
+        self._emit_usage(UsageUpdated(context_used=self._context_used, context_size=self._context_size, limits=limits))
+
+    def _on_mcp_status(self, params: dict[str, Any]) -> None:
+        name = _str(params.get("name"))
+        if not name:
+            return
+        self._mcp[name] = _str(params.get("status")) or ""
+        if not self._ready:
+            return  # the first SessionReady carries what is known by then
+        servers = self._mcp_servers()
+        if servers != self._mcp_sent and not any(s.status == "starting" for s in servers):
+            self._send_ready()
+
+    # --- the end ------------------------------------------------------------------------------
+
+    async def _shutdown(self, reason: str, error: str | None) -> None:
+        if self._ended:
+            if self._peer is not None:
+                await self._peer.close()
+            return
+        self._closing = True
+        if reason == "closed":
+            self._close_turn("interrupted")
+        if self._peer is not None:
+            await self._peer.close()
+        code = self._peer.returncode if self._peer is not None and reason == "closed" else None
+        self._end(reason, code, error)
+
+    def _end(self, reason: str, code: int | None, error: str | None) -> None:
+        if self._ended:
+            return
+        if self._turn_id is not None:
+            self._close_turn("interrupted" if reason == "closed" else "failed", error=error)
+        self._held.clear()
+        self._queue.put_nowait(SessionEnded(reason, code, error))
+        self._ended = True
+        for path in self._temp_files:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._temp_files.clear()
+
+    # --- events -------------------------------------------------------------------------------
+
+    def _require_running(self) -> RpcPeer:
+        if self._peer is None or self._ended or self._closing or not self._peer.running:
+            raise OrchestratorError("The Codex session is not running.")
+        return self._peer
+
+    def _emit(self, event: ChatEvent) -> None:
+        if not self._ended:
+            self._queue.put_nowait(event)
+
+    def _emit_usage(self, event: UsageUpdated) -> None:
+        """Usage may come at any time, but never before `SessionReady`: until then it is held."""
+        if self._ready:
+            self._emit(event)
+        else:
+            self._held.append(event)
+
+    def _activity(self, event: StreamEvent) -> None:
+        if self._turn_id is not None:
+            self._emit(Activity(event))
+
+    def _notice(self, text: str, raw_type: str) -> None:
+        self._activity(StreamEvent("notice", text=text, raw_type=raw_type))
+
+
+# --- helpers ------------------------------------------------------------------------------------
+
+
+async def _maybe(value: Any) -> None:
+    if asyncio.iscoroutine(value) or isinstance(value, asyncio.Future):
+        await value
+
+
+def _str(value: Any) -> str | None:
+    if value is None:
+        return None
+    return value if isinstance(value, str) else str(value)
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _counts(raw: Any) -> dict[str, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    out = {str(k): v for k, v in raw.items() if isinstance(v, int) and not isinstance(v, bool)}
+    return out or None
+
+
+def _joined(parts: Any) -> str:
+    """The text of a reasoning item's `summary` or `content`: its pieces, separated by blank lines."""
+    if isinstance(parts, str):
+        return parts.strip()
+    texts = []
+    for part in parts if isinstance(parts, list) else []:
+        text = part if isinstance(part, str) else part.get("text") if isinstance(part, dict) else None
+        if isinstance(text, str) and text.strip():
+            texts.append(text.strip())
+    return "\n\n".join(texts)
+
+
+def _mcp_output(item: dict[str, Any]) -> str | None:
+    error = item.get("error")
+    if isinstance(error, dict) and error.get("message"):
+        return str(error["message"])
+    if isinstance(error, str) and error:
+        return error
+    result = item.get("result")
+    content = result.get("content") if isinstance(result, dict) else None
+    if isinstance(content, list):
+        texts = [c["text"] for c in content if isinstance(c, dict) and isinstance(c.get("text"), str)]
+        if texts:
+            return "\n".join(texts)
+    return None
+
+
+def _model_choice(raw: dict[str, Any]) -> ModelChoice:
+    efforts = tuple(
+        str(e["reasoningEffort"]) for e in raw.get("supportedReasoningEfforts") or ()
+        if isinstance(e, dict) and e.get("reasoningEffort")
+    )
+    return ModelChoice(
+        id=str(raw["id"]),
+        label=str(raw.get("displayName") or raw["id"]),
+        description=str(raw.get("description") or ""),
+        efforts=efforts,
+        default_effort=_str(raw.get("defaultReasoningEffort")),
+    )
+
+
+def _limits(result: Any) -> tuple[RateLimit, ...]:
+    """The rate-limit windows of an `account/rateLimits/*` payload; none for a provider with an API key."""
+    if not isinstance(result, dict):
+        return ()
+    from agent_bridge.backends.codex import parse_codex_rate_limits
+
+    reading = parse_codex_rate_limits(result)
+    windows = reading.get("windows") if reading.get("status") == "ok" else None
+    return tuple(
+        RateLimit(name=str(w.get("window")), used_percent=w.get("used_percent"), resets_at=_str(w.get("reset_time")))
+        for w in windows or () if isinstance(w, dict)
+    )

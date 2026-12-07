@@ -14,6 +14,7 @@ INSTALL_HINT = "abc needs the chat extra: run `uv sync --extra chat` in the agen
 # Orchestrators by name, loaded only when asked for.
 ORCHESTRATORS = {
     "claude": "agent_bridge.chat.claude:ClaudeOrchestrator",
+    "codex": "agent_bridge.chat.codex:CodexOrchestrator",
 }
 
 

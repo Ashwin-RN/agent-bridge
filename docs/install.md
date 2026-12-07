@@ -286,12 +286,14 @@ With pip, install `agent-bridge[chat]`. Without the extra, `abc` prints one line
 
 | Option | What it does |
 |---|---|
-| `--orchestrator NAME` | The agent to talk to (default `claude`) |
+| `--orchestrator NAME` | The agent to talk to: `claude` (the default) or `codex` |
 | `--model M`, `--effort E`, `--mode MODE` | The model, reasoning effort and permission mode to start with |
 | `--continue`, `--resume ID` | Reopen the last session, or the session with this id |
 | `--dangerously-skip-permissions` | Let the agent act without asking |
 | `--chrome` | Let the agent use the browser extension |
 | `--demo` | Play the built-in script |
+
+`--orchestrator codex` talks to `codex app-server` and needs Codex logged in (`codex login`) or set up with an API-key provider. It does not take `--continue`, `--resume` or `--dangerously-skip-permissions` yet, and cannot switch the model, effort or mode during a session. Approvals are not built for it yet: a command or edit Codex asks to approve is declined, and the transcript says so. Your own Codex config decides the approval policy and the sandbox.
 
 In the app, Enter sends; Shift+Enter, Ctrl+J or a backslash before Enter adds a line. Esc closes a menu or interrupts the agent, Shift+Tab or Alt+M changes the permission mode, Alt+P picks the model, Ctrl+O expands tool output, Ctrl+End jumps to the newest text, and Ctrl+C copies a selection or, pressed twice, exits. Type `/` for the command menu, and `/help` for the full list. The prompt history is kept in `chat/history.jsonl` under the state folder.
 
