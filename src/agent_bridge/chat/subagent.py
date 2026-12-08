@@ -132,6 +132,41 @@ class JobLog:
         return []  # a record kind from a newer writer
 
 
+@dataclass(frozen=True)
+class RunEnded:
+    """In a task's transcript: one run of it ended (contract rule 14). What its run left open is closed here."""
+
+    text: str
+
+
+FeedItem = StreamEvent | JobNote | RunEnded
+FEED_KEEP = 2000  # a task's kept events, joined, beyond which the oldest are let go
+
+
+class TaskFeed:
+    """The work of a task whose route sends it as events (contract rule 14), kept for its transcript while its row
+    lives, so a transcript opened late shows what came before and then follows. It is bounded: once it holds twice
+    `keep` items the pieces of each text are joined (`collapse`), and if that is still more than `keep` the oldest
+    are let go and counted in `left_out`."""
+
+    def __init__(self, keep: int = FEED_KEEP) -> None:
+        self.keep = keep
+        self.items: list[FeedItem] = []
+        self.left_out = 0
+
+    def add(self, item: FeedItem) -> None:
+        self.items.append(item)
+        if len(self.items) > 2 * self.keep:
+            joined = collapse(self.items)  # type: ignore[arg-type]
+            cut = max(0, len(joined) - self.keep)
+            self.left_out += cut
+            self.items = joined[cut:]  # type: ignore[assignment]
+
+    def snapshot(self) -> list[FeedItem]:
+        """What is kept, its texts joined: drawn as each event in turn would be."""
+        return collapse(list(self.items))  # type: ignore[arg-type,return-value]
+
+
 _PIECES = {"message_delta": "message", "thinking_delta": "thinking"}
 
 

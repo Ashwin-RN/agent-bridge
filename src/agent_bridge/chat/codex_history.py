@@ -70,9 +70,11 @@ REVIEW_RAN = "You ran /review ({label})."
 REVIEW_RAN_BARE = "You ran /review."
 _REVIEW_ITEMS = frozenset({"enteredReviewMode", "exitedReviewMode", "agentMessage"})
 
-# The item types shown, each as `item_events` shapes it live. Any other type is skipped.
+# The item types shown, each as `item_events` shapes it live. Any other type is skipped. A `subAgentActivity` that
+# started one of Codex's own sub-agents is one step line with its label and model; the sub-agent's own work is in
+# its own thread, and is not read.
 _SHOWN = frozenset({"agentMessage", "reasoning", "plan", "commandExecution", "mcpToolCall", "fileChange",
-                    "webSearch", "contextCompaction"})
+                    "webSearch", "contextCompaction", "subAgentActivity"})
 # Steps that have a start and a result: one still in progress is shown as started, and the screen closes it
 # with its turn, as it closes a step a live turn left open.
 _OPEN_WHILE_IN_PROGRESS = frozenset({"commandExecution", "mcpToolCall", "webSearch"})

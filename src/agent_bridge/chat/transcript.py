@@ -333,6 +333,21 @@ class DimRow(Static, Row):
         self.text = text
 
 
+class TaskAnswerRow(Static, Row):
+    """The answer a run of a sub-agent ended with (contract rule 14), in the conversation: a line naming whose it
+    is, in its row's colour, then its text under a bar, so it is never read as the agent's own message."""
+
+    def __init__(self, who: str, text: str, colour: str) -> None:
+        super().__init__(classes="row")
+        self.who = who
+        self.text = text
+        lines = text.splitlines() or [""]
+        parts: list[tuple[str, str] | str] = [(f"{theme.BULLET} ", colour), (f"{who} answered", theme.TEXT)]
+        for line in lines:
+            parts += ["\n", ("  │ ", colour), line]
+        self.update(Content.assemble(*parts))
+
+
 class ErrorRow(Static, Row):
     def __init__(self, text: str, nested: bool = False) -> None:
         lines = (text or "").splitlines() or [""]

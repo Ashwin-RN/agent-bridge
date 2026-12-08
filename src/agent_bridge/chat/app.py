@@ -54,6 +54,8 @@ from agent_bridge.chat.contract import (
     StateChanged,
     SteerDelivered,
     SteerReturned,
+    TaskActivity,
+    TaskAnswer,
     TaskUpdated,
     TurnEnded,
     TurnStarted,
@@ -62,7 +64,7 @@ from agent_bridge.chat.contract import (
     UserMessage,
 )
 from agent_bridge.chat.history import History, default_history_path
-from agent_bridge.chat.subagent import JobLog, JobNote, JobPrompt, collapse
+from agent_bridge.chat.subagent import FeedItem, JobLog, JobNote, JobPrompt, RunEnded, TaskFeed, collapse
 from agent_bridge.chat.transcript import (
     AssistantRow,
     DimRow,
@@ -70,6 +72,7 @@ from agent_bridge.chat.transcript import (
     MarkerRow,
     NoticeRow,
     StepRow,
+    TaskAnswerRow,
     Transcript,
     UserRow,
     WelcomeBox,
@@ -129,6 +132,11 @@ SUB_POLL_SECONDS = 0.25  # how often an open sub-agent's log is read
 SUB_BATCH = 20  # more new items than this in one read are drawn together, not one by one
 SUB_TAIL = 500  # opening a log that already holds more than this draws only its newest part
 TASK_HINT = "↑/↓ move · enter open · x stop · esc back"
+# A task whose route sends its work as events (contract rule 14): the lines its transcript puts between runs, and
+# the one at its top when the oldest of what it kept were let go.
+RUN_AGAIN = "It was given more work and runs again."
+RUN_ENDED = {"finished": "Finished.", "failed": "Failed.", "stopped": "Stopped."}
+FEED_LEFT_OUT = "The first {count} events of this sub-agent are not shown here."
 STEERING_MARK = " · going into this turn"  # after a message sent into the running turn, until the agent has it
 # A reopened session's earlier conversation: the line above it when older turns are left out, the mark on a turn
 # that was stopped, and the line that sets it apart from what follows.
@@ -240,6 +248,10 @@ class ChatApp(App[int]):
         self.sub_painter = ActivityPainter(cwd=self._cwd, expanded=lambda: self.expanded)
         self.viewing: str | None = None  # the task whose transcript is open
         self.sub_log: JobLog | None = None
+        # a task whose work comes as events (contract rule 14): what came, kept per task while its row lives, and
+        # for the one open the queue of what comes next
+        self.task_feeds: dict[str, TaskFeed] = {}
+        self._sub_events: asyncio.Queue[FeedItem | None] | None = None
         self._sub_worker: Any = None
         self._sub_wake = asyncio.Event()
         self._all_tasks = False  # Ctrl+T: ended rows are shown again while the keyboard is on the rows
@@ -364,6 +376,10 @@ class ChatApp(App[int]):
             self._ev_approval_closed(event.request_id)
         elif isinstance(event, TaskUpdated):
             await self._ev_task(event)
+        elif isinstance(event, TaskActivity):
+            self._feed(event.task_id, event.event)
+        elif isinstance(event, TaskAnswer):
+            await self._ev_task_answer(event)
         elif isinstance(event, UsageUpdated):
             self._ev_usage(event)
         elif isinstance(event, StateChanged):
@@ -456,6 +472,7 @@ class ChatApp(App[int]):
         for row in list(self.tasks.values()):
             await row.remove()
         self.tasks.clear()
+        self.task_feeds.clear()
         await self._clear_rows()
         self.context_left = self.context_used = self.context_size = None
         self._reopenable = call == "open_session"  # a fresh session cannot be reopened until it has had a turn
@@ -722,7 +739,21 @@ class ChatApp(App[int]):
             row = TaskRow(event.task_id, colour, now)
             self.tasks[event.task_id] = row
             await self.task_list.mount(row)
+            was_running: bool | None = None
+        else:
+            was_running = row.running
+        if event.activity:
+            row.activity = True
         row.state = event.state
+        if row.activity and was_running is not None and row.running != was_running:
+            # A task whose work comes as events runs once or more (contract rule 14): its row counts the run's
+            # time and stays while it runs, and its transcript marks where a run ended and the next began.
+            if row.running:
+                row.started, row.ended, row.detail = now, None, ""
+                self._feed(event.task_id, JobNote(RUN_AGAIN))
+            else:
+                row.detail = ""  # what it was doing: the run's end says what became of it (its error, if any)
+                self._feed(event.task_id, RunEnded(RUN_ENDED.get(event.state, event.state)))
         if event.label:
             row.label = event.label
         if event.name:
@@ -838,6 +869,74 @@ class ChatApp(App[int]):
             row.draw()  # an ended row is not redrawn by the clock: take its pointer away now
         self._draw_footer()
 
+    # --- a task whose work comes as events (contract rule 14) ---
+
+    def _feed(self, task_id: str, item: FeedItem) -> None:
+        """Keeps one item of a task's own work for its transcript, and hands it to the transcript if it is open.
+        Work of a task with no row is kept too: the rule puts its row first, and a row may still come."""
+        feed = self.task_feeds.get(task_id)
+        if feed is None:
+            feed = self.task_feeds[task_id] = TaskFeed()
+        feed.add(item)
+        if self.viewing == task_id and self._sub_events is not None:
+            self._sub_events.put_nowait(item)
+
+    async def _ev_task_answer(self, event: TaskAnswer) -> None:
+        """A sub-agent's answer, in the conversation, with or without a turn open: marked with whose it is."""
+        row = self.tasks.get(event.task_id)
+        name = event.name or (row.name_given if row is not None else None)
+        label = event.label or (row.label if row is not None else event.task_id)
+        who = f"{name} ({label})" if name and label and name != label else (name or label)
+        kind = row.kind_word if row is not None else "Sub-agent"
+        colour = row.colour if row is not None else theme.TASK_COLOURS[0]
+        await self.add_row(TaskAnswerRow(f"{kind} {who}", event.text, colour))
+
+    async def _follow_events(self, task_id: str, first: list[FeedItem], queue: asyncio.Queue[FeedItem | None]) -> None:
+        """An open transcript of a task whose work comes as events: what was kept, then each item as it comes,
+        until the view closes or another opens. Its rows are cleared behind the scenes, as a job's are."""
+        view, painter = self.sub_view, self.sub_painter
+        try:
+            if first:
+                painter.begin_batch()
+                try:
+                    for item in first:
+                        await self._paint_feed_item(painter, item)
+                finally:
+                    await painter.end_batch()
+            while self.viewing == task_id and self._sub_events is queue:
+                item = await queue.get()
+                items = [item]
+                while not queue.empty():
+                    items.append(queue.get_nowait())
+                if any(i is None for i in items) or self._sub_events is not queue:
+                    break
+                many = len(items) > SUB_BATCH
+                if many:
+                    items = collapse(items)  # type: ignore[arg-type]
+                    painter.begin_batch()
+                try:
+                    for one in items:
+                        await self._paint_feed_item(painter, one)  # type: ignore[arg-type]
+                finally:
+                    if many:
+                        await painter.end_batch()
+        finally:
+            painter.items.clear()
+            painter.open_steps.clear()
+            painter.open_texts.clear()
+            painter.loose_text = painter.loose_thinking = None
+            await view.clear_rows(keep=None)
+
+    async def _paint_feed_item(self, painter: ActivityPainter, item: FeedItem) -> None:
+        if isinstance(item, RunEnded):
+            await painter.close_open(item.text.rstrip("."))
+            painter.items.clear()  # the next run's items are drawn as new rows
+            await painter.add_row(NoticeRow(item.text))
+        elif isinstance(item, JobNote):
+            await painter.add_row(ErrorRow(item.text) if item.error else NoticeRow(item.text))
+        else:
+            await painter.paint(item)
+
     def stop_task(self, task_id: str) -> None:
         row = self.tasks.get(task_id)
         if row is None:
@@ -861,6 +960,9 @@ class ChatApp(App[int]):
         """Show a bridge job's transcript in place of the conversation, and follow it while it runs."""
         row = self.tasks.get(task_id)
         if row is None:
+            return
+        if not row.job_id and row.activity:
+            await self._open_events(row)
             return
         if not row.job_id:
             self.flash(f"No transcript to open for {row.title}: only a bridge job has one")
@@ -886,9 +988,43 @@ class ChatApp(App[int]):
         self._leave_tasks()
         self._sub_worker = self.run_worker(self._follow_job(task_id, log), group="subview", exit_on_error=False)
 
+    async def _open_events(self, row: TaskRow) -> None:
+        """Show the transcript of a task whose work comes as events in place of the conversation: what was kept of
+        it, then what comes while it is open (contract rule 14)."""
+        self.close_task_view()
+        if self._sub_worker is not None:  # the view before this one is still clearing its rows
+            try:
+                await self._sub_worker.wait()
+            except Exception:  # noqa: BLE001 - it failed or was cancelled; its rows are its own to clear
+                pass
+        # What was kept and the queue for what comes next are taken together, with no wait between them, so no
+        # event is drawn twice or left out.
+        feed = self.task_feeds.get(row.task_id)
+        first: list[FeedItem] = feed.snapshot() if feed is not None else []
+        left_out = feed.left_out if feed is not None else 0
+        if len(first) > SUB_TAIL:
+            left_out += len(first) - SUB_TAIL
+            first = first[-SUB_TAIL:]
+        if left_out:
+            first.insert(0, JobNote(FEED_LEFT_OUT.format(count=left_out)))
+        queue: asyncio.Queue[FeedItem | None] = asyncio.Queue()
+        self.viewing, self.sub_log, self._sub_events = row.task_id, None, queue
+        self._sub_wake = asyncio.Event()
+        self.transcript.add_class("away")
+        self.sub_head.add_class("on")
+        self.sub_view.add_class("on")
+        self.sub_view.anchor()
+        self._draw_sub_head()
+        self._leave_tasks()
+        self._sub_worker = self.run_worker(self._follow_events(row.task_id, first, queue), group="subview",
+                                           exit_on_error=False)
+
     def close_task_view(self) -> None:
         """Back to the conversation, at once. The sub-agent's rows are cleared behind the scenes by
         the worker that drew them; only opening the next sub-agent waits for that."""
+        if self._sub_events is not None:
+            self._sub_events.put_nowait(None)  # the worker following a task's events stops and clears its rows
+            self._sub_events = None
         if self.viewing is not None:
             self.viewing = self.sub_log = None
             self.sub_head.remove_class("on")
@@ -900,6 +1036,14 @@ class ChatApp(App[int]):
     def _draw_sub_head(self) -> None:
         row = self.tasks.get(self.viewing or "")
         log = self.sub_log
+        if row is not None and log is None and row.activity and not row.job_id:
+            state = {"started": "running", "progress": "running"}.get(row.state, row.state)
+            label = row.label if row.name_given and row.label != row.name_given else ""
+            parts = [row.name_given or row.label, label, row.kind_word, row.model, state]
+            text = " · ".join(part for part in parts if part)
+            self.sub_head.update(Content.assemble((f"{theme.POINTER} ", row.colour), (text, theme.TEXT),
+                                                  ("   esc to go back", theme.DIM)))
+            return
         if row is None or log is None:
             return
         facts = log.facts

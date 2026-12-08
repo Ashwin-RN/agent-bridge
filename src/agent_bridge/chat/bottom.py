@@ -677,6 +677,7 @@ class TaskRow(Static, can_focus=True):
         self.model: str | None = None
         self.backend = ""
         self.detail = ""
+        self.activity = False  # the route sends this task's own work as events (one of the agent's own sub-agents)
         self._drawn_at = started
 
     @property
@@ -685,7 +686,15 @@ class TaskRow(Static, can_focus=True):
 
     @property
     def title(self) -> str:
+        if self.activity and self.name_given and self.label and self.label != self.name_given:
+            return f"{self.name_given} ({self.label})"
         return self.name_given or self.label
+
+    @property
+    def kind_word(self) -> str:
+        """What a sub-agent whose work comes as events is, as its row says: "Codex sub-agent"."""
+        backend = self.backend.strip()
+        return f"{backend[:1].upper()}{backend[1:]} sub-agent" if backend else "Sub-agent"
 
     def shown_detail(self) -> str:
         """The detail without what the row already says. Only a named sub-agent's detail is tidied:
@@ -708,6 +717,9 @@ class TaskRow(Static, can_focus=True):
         state_colour = {"finished": theme.SUCCESS, "failed": theme.ERROR, "stopped": theme.DIM}.get(self.state, theme.DIM)
         word = {"started": "running", "progress": "running"}.get(self.state, self.state)
         mark = theme.POINTER if self.has_focus else theme.BULLET
+        if self.activity:
+            self.update(Content.assemble(*self._agent_parts(mark, elapsed, word, state_colour)))
+            return
         parts: list[tuple[str, str] | str] = [(f"{mark} ", self.colour), (self.title, theme.TEXT)]
         if self.backend:
             parts.append((f" · {self.backend}", theme.DIM))
@@ -717,6 +729,22 @@ class TaskRow(Static, can_focus=True):
         if detail:
             parts.append((f" · {detail}", theme.DIM))
         self.update(Content.assemble(*parts))
+
+    def _agent_parts(self, mark: str, elapsed: int, word: str, state_colour: str) -> list[tuple[str, str]]:
+        """A sub-agent whose work comes as events: its name when it has one, its task label, what it is, its model,
+        the time its run has taken, its state and what it does now, as the route says it."""
+        parts = [(f"{mark} ", self.colour), (self.name_given or self.label, theme.TEXT)]
+        if self.name_given and self.label and self.label != self.name_given:
+            parts.append((f" · {self.label}", theme.DIM))
+        parts.append((f" · {self.kind_word}", theme.DIM))
+        if self.model:
+            parts.append((f" · {self.model}", theme.DIM))
+        parts.append((f" · {elapsed}s · ", theme.DIM))
+        parts.append((word, state_colour))
+        detail = " ".join(self.detail.split())
+        if detail:
+            parts.append((f" · {detail}", theme.DIM))
+        return parts
 
     async def _on_key(self, event: events.Key) -> None:
         action = self.KEYS.get(event.key)

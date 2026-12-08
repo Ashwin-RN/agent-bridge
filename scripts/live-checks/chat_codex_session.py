@@ -3,7 +3,7 @@
 Run from the checkout:  uv run python scripts/live-checks/chat_codex_session.py [--model M] [--effort low]
                         [--cwd <empty folder>] [--mode workspace|ask|plan|full-access] [--no-isolate-bridge]
                         [--switch] [--plan] [--job] [--stop] [--steer] [--commands] [--review] [--reopen]
-                        [--sessions]
+                        [--sessions] [--sub-agents]
 
 Not part of the test suite. It starts the real `codex app-server --stdio` once, in a throwaway working
 folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
@@ -97,6 +97,30 @@ folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
    state folder (counted from the wire log, never printed). Then `open_session()` with an id no session has must
    end in one `CallFailed("open_session")` with the line for no such session, and a turn after it must still
    recall the word, with no `SessionReady` of another id. No other `CallFailed` may come in the step.
+13. with `--sub-agents` only (off by default; five more turns, each starting one or two of Codex's own
+   sub-agents): a turn asks Codex to start one sub-agent that runs a short, harmless command (`SUB_COMMAND`) and replies with
+   the single word `SUB_WORD`, and to wait for it. It checks that a task row with `activity` set started for
+   it (`kind` `agent`, `backend` `codex`, a label and a model), that its work came as `TaskActivity` events
+   (its command among them), that no plain `Activity` of its command reached the conversation, that one
+   `TaskAnswer` holding the word came for it, that its row ended `finished` and then got the sub-agent's
+   nickname, and that the turn completed. Then a turn asks for one sub-agent that runs a long, harmless command
+   (`SUB_SLEEP`, a Python one-liner sleeping `SUB_NUMBER` seconds, a number found nowhere else); once its
+   command has started and its process is seen, Stop is sent: the turn must end `interrupted`, the row must
+   end `stopped`, and a few seconds later no process whose command line holds `SUB_NUMBER` may be left (the
+   processes are counted as for `--stop`, never printed). Then a turn asks for two sub-agents at once, one
+   running a long command (`SUB_SLEEP_X`) and one a short one; once the long one's process is seen, that
+   sub-agent is stopped with `stop_task` (x on its row): its row must end `stopped`, no process of its command
+   may be left, the turn must show the one line that told Codex, the stopped sub-agent must not be given work
+   again, the other must run to its end, and the main turn must then complete by itself (untold, Codex was
+   recorded waiting for the stopped one and sending it the task again before its turn could end). Then a turn
+   asks for one sub-agent that the main agent does not wait for (`SUB_ASK_NOWAIT`): the turn must complete with
+   the sub-agent still running, `new_session()` must then raise `Busy` with the line that counts one sub-agent,
+   the sub-agent's `TaskAnswer` and its row's end must come with no turn open and no `Activity`, and after
+   that `list_sessions()` must bring a `SessionList`. No `CallFailed` may come in the step. Last of all, and
+   only without `--reopen` (whose session must end with a whole turn): a turn starts a sub-agent with a long
+   command (`SUB_NUMBER_EXIT`), and once its process is seen the session is closed with the turn open; no
+   process of that command may be left after the close. An approval in the step is allowed only for one of
+   its own commands. Needs the `py` launcher.
 
 `--isolate-bridge` (on by default) gives the bridge server that Codex starts a temp state folder, through the
 adapter's `bridge_env`, so it never opens the real one. When the session lists an `agent-bridge` server, the
@@ -137,9 +161,11 @@ from agent_bridge.chat.codex import (  # noqa: E402
     MODES,
     NAMED,
     PLAN,
+    TOLD,
     RESUME_REFUSALS,
     SANDBOX_POLICY,
     CodexOrchestrator,
+    jobs_running,
     mode_after_plan,
 )
 from agent_bridge.chat.codex_review import NO_BRANCH, REVIEW, REVIEWING  # noqa: E402
@@ -157,6 +183,8 @@ from agent_bridge.chat.contract import (  # noqa: E402
     StateChanged,
     SteerDelivered,
     SteerReturned,
+    TaskActivity,
+    TaskAnswer,
     TaskUpdated,
     TurnEnded,
     TurnStarted,
@@ -178,6 +206,36 @@ JOB_PROMPT = "Write the numbers from 1 to 3000 in English words, one per line. U
 JOB_WAIT_LABEL = "live-wait"
 JOB_IDLE_LABEL = "live-idle"
 JOB_STOP_LABEL = "live-stop"
+# The --sub-agents step: the short command a sub-agent runs and the word it replies, then the long one it is
+# stopped in, which sleeps a number of seconds unlikely to be in any other process's command line.
+SUB_COMMAND = 'py -c "print(6 * 7)"'
+SUB_WORD = "pebble"
+SUB_NUMBER = "3907.41"
+SUB_SLEEP = f'py -c "import time; time.sleep({SUB_NUMBER})"'
+SUB_ASK = (f"Spawn exactly one sub-agent and give it this task: run the shell command `{SUB_COMMAND}` and then "
+           f"reply with the single word {SUB_WORD}. Wait for it, then reply with the single word done.")
+SUB_ASK_LONG = (f"Spawn exactly one sub-agent and give it this task: run the shell command `{SUB_SLEEP}` and "
+                "then reply with the single word late. Wait for it, then reply with the single word done.")
+# One of two stopped with x on its row: the long command of the one stopped, the short one of the other.
+SUB_NUMBER_X = "3911.53"
+SUB_SLEEP_X = f'py -c "import time; time.sleep({SUB_NUMBER_X})"'
+SUB_SHORT_X = 'py -c "import time; time.sleep(25.25)"'
+SUB_ASK_TWO = ("Spawn exactly two sub-agents at the same time. Give the first this task: run the shell command "
+               f"`{SUB_SLEEP_X}` and then reply with the single word alpha. Give the second this task: run the shell "
+               f"command `{SUB_SHORT_X}` and then reply with the single word beta. Wait for both, then tell me what "
+               "each one replied. Do nothing else yourself and do not start any other sub-agent.")
+# One the main agent does not wait for, so it outlives its turn, and the word it replies.
+SUB_OUTLIVES = 'py -c "import time; time.sleep(31.25)"'
+SUB_WORD_LATE = "delta"
+SUB_ASK_NOWAIT = (f"Spawn exactly one sub-agent and give it this task: run the shell command `{SUB_OUTLIVES}` and "
+                  f"then reply with the single word {SUB_WORD_LATE}. Do NOT wait for it and do not call any wait "
+                  "tool. As soon as it is started, reply to me with the single word started and end your turn.")
+# One left running when the session is closed.
+SUB_NUMBER_EXIT = "3923.77"
+SUB_ASK_EXIT = ("Spawn exactly one sub-agent and give it this task: run the shell command "
+                f'`py -c "import time; time.sleep({SUB_NUMBER_EXIT})"` and then reply with the single word late. '
+                "Wait for it, then reply with the single word done.")
+SUB_ALLOWED = ("6 * 7", SUB_NUMBER, SUB_NUMBER_X, "25.25", "31.25", SUB_NUMBER_EXIT)
 # The --steer step: a reply long enough to be still streaming when the steer is sent, and the words the
 # steer and the refusal's message ask for, found nowhere else in the step.
 LONG_LIST = "Write a numbered list of 40 short facts about rivers, one per line. Use no tools."
@@ -201,12 +259,13 @@ REVIEW_NO_BRANCH = "no-such-branch-xyz"
 
 def show(event: Any) -> None:
     stamp = f"[{time.monotonic() - T0:6.1f}]"
-    if isinstance(event, Activity):
+    if isinstance(event, (Activity, TaskActivity)):
         e = event.event
         if e.kind in {"message_delta", "thinking_delta", "command_output"}:
             return  # pieces: the whole text or the result follows
         text = e.text or e.output or ""
-        print(f"{stamp} activity {e.kind} {e.tool or ''} {str(text)[:160]!r}")
+        who = f"task {event.task_id[-6:]} " if isinstance(event, TaskActivity) else ""
+        print(f"{stamp} {who}activity {e.kind} {e.tool or ''} {str(text)[:160]!r}")
     elif isinstance(event, SessionReady):
         caps = event.capabilities
         print(f"{stamp} SessionReady session={event.session_id} name={event.name} model={event.model} "
@@ -250,23 +309,23 @@ class Run:
         return None
 
 
-def stop_processes() -> list[str]:
-    """The command lines of the running processes that hold STOP_NUMBER. The query's own does not: it fetches
-    every command line and the filtering is done here."""
+def stop_processes(number: str = STOP_NUMBER) -> list[str]:
+    """The command lines of the running processes that hold `number`. The query's own does not: it fetches
+    every command line and the filtering is done here. They are counted, never printed."""
     if os.name == "nt":
         argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
                 "Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }"]
     else:
         argv = ["ps", "-eo", "args"]
     out = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout
-    return [line for line in out.splitlines() if STOP_NUMBER in line]
+    return [line for line in out.splitlines() if number in line]
 
 
-async def processes_become(want: Callable[[list[str]], bool], seconds: float) -> bool:
+async def processes_become(want: Callable[[list[str]], bool], seconds: float, number: str = STOP_NUMBER) -> bool:
     """Polls the process list until `want` holds for it, for up to `seconds`."""
     end = time.monotonic() + seconds
     while True:
-        if want(await asyncio.to_thread(stop_processes)):
+        if want(await asyncio.to_thread(stop_processes, number)):
             return True
         if time.monotonic() > end:
             return False
@@ -323,6 +382,193 @@ async def stop_check(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, 
     results = [e for e in run.events[first:] if isinstance(e, Activity) and e.event.kind == "command_result"
                and e.event.item_id == row.item_id]
     checks.append(("--stop: no result shown for the stopped command", not results))
+
+
+def _sub_agent(event: Any) -> bool:
+    return isinstance(event, TaskUpdated) and event.activity
+
+
+async def _answer_sub_agents(orch: CodexOrchestrator, event: ApprovalRequested) -> None:
+    """An approval in the --sub-agents step: allowed only for one of its own commands."""
+    detail = event.detail or ""
+    await orch.answer(event.request_id, "allow" if any(part in detail for part in SUB_ALLOWED) else "deny")
+
+
+async def _sub_command_started(orch: CodexOrchestrator, run: Run, number: str, seconds: float = 300) -> Any:
+    """Waits for a sub-agent's command whose line holds `number`, answering the step's approvals. The
+    `TaskActivity` of that command, or None when the turn ended or the wait gave up first."""
+    while True:
+        event = await run.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded)) or (
+            isinstance(e, TaskActivity) and e.event.kind == "command" and number in (e.event.text or "")), seconds)
+        if isinstance(event, ApprovalRequested):
+            await _answer_sub_agents(orch, event)
+        else:
+            return event if isinstance(event, TaskActivity) else None
+
+
+async def _sub_turn_end(orch: CodexOrchestrator, run: Run, seconds: float = 300) -> Any:
+    """Waits for the turn's end, answering the step's approvals."""
+    while True:
+        event = await run.until(lambda e: isinstance(e, (TurnEnded, ApprovalRequested)), seconds)
+        if not isinstance(event, ApprovalRequested):
+            return event
+        await _answer_sub_agents(orch, event)
+
+
+async def sub_agent_x_check(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, bool]]) -> None:
+    """--sub-agents: one of two sub-agents stopped with x on its row (`stop_task`). Its command must end, the main
+    agent must be told, and the main turn must end by itself without the stopped one being given work again:
+    untold, Codex was recorded waiting for it and sending it the task again, and its turn did not end before."""
+    first = len(run.events)
+    await orch.send(SUB_ASK_TWO)
+    started = await _sub_command_started(orch, run, SUB_NUMBER_X)
+    checks.append(("--sub-agents x: the long command of one of two sub-agents started", started is not None))
+    seen = started is not None and await processes_become(lambda found: bool(found), 30, SUB_NUMBER_X)
+    checks.append(("--sub-agents x: its process was running before x", seen))
+    if started is None:
+        if not any(isinstance(e, TurnEnded) for e in run.events[first:]):
+            await orch.interrupt()
+            await run.until(lambda e: isinstance(e, TurnEnded), 60)
+        return
+    task = started.task_id
+    await orch.stop_task(task)
+
+    def ended_stopped(e: Any) -> bool:
+        return _sub_agent(e) and e.task_id == task and e.state == "stopped"
+
+    stopped = next((e for e in run.events[first:] if ended_stopped(e)), None) or await run.until(
+        lambda e: ended_stopped(e) or isinstance(e, TurnEnded), 60)
+    checks.append(("--sub-agents x: its row ended stopped", stopped is not None and ended_stopped(stopped)))
+    checks.append(("--sub-agents x: no process of its command is left",
+                   await processes_become(lambda found: not found, 15, SUB_NUMBER_X)))
+    end = next((e for e in run.events[first:] if isinstance(e, TurnEnded)), None) or await _sub_turn_end(orch, run)
+    checks.append(("--sub-agents x: the main turn then completed by itself", bool(end and end.status == "completed")))
+    told = [e for e in run.events[first:] if isinstance(e, Activity) and e.event.kind == "notice"
+            and (e.event.text or "").startswith(TOLD.split("{")[0])]
+    checks.append(("--sub-agents x: the turn shows the line that told Codex", len(told) == 1))
+    states = [e.state for e in run.events[first:] if _sub_agent(e) and e.task_id == task]
+    after = states[states.index("stopped"):] if "stopped" in states else ["started"]
+    checks.append(("--sub-agents x: the stopped sub-agent was not given work again",
+                   not any(state in ("started", "progress") for state in after)))
+    # Only the ones this turn started: a late update of an earlier part's sub-agent (its nickname) may come here.
+    others = {e.task_id for e in run.events[first:] if _sub_agent(e) and e.task_id != task and e.state == "started"}
+    finished = {e.task_id for e in run.events[first:] if _sub_agent(e) and e.state == "finished"}
+    checks.append(("--sub-agents x: the other sub-agent ran to its end", bool(others) and others <= finished))
+
+
+async def sub_agent_outlives_check(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, bool]]) -> None:
+    """--sub-agents: a sub-agent the main agent does not wait for outlives its turn. While it runs a fresh session
+    is refused with the count; its answer and its row's end come with no turn open; then the list is allowed."""
+    first = len(run.events)
+    await orch.send(SUB_ASK_NOWAIT)
+    end = await _sub_turn_end(orch, run)
+    rows = [e for e in run.events[first:] if _sub_agent(e)]
+    task = rows[0].task_id if rows else None
+    ended = [e for e in rows if e.state in ("finished", "failed", "stopped")]
+    checks.append(("--sub-agents outlives: the turn completed with its sub-agent still running",
+                   bool(end and end.status == "completed" and rows and not ended)))
+    if task is None or ended:
+        return
+    turn_over = len(run.events)
+    try:
+        await orch.new_session()
+        refused: str | None = None
+    except Busy as exc:
+        refused = str(exc)
+    checks.append(("--sub-agents outlives: a fresh session is refused with the count while it runs",
+                   refused == jobs_running(0, 1)))
+
+    def its_end(e: Any) -> bool:
+        return _sub_agent(e) and e.task_id == task and e.state in ("finished", "failed", "stopped")
+
+    last = await run.until(its_end, 120)
+    answers = [e for e in run.events[turn_over:] if isinstance(e, TaskAnswer) and e.task_id == task]
+    checks.append(("--sub-agents outlives: its answer came with no turn open",
+                   len(answers) == 1 and SUB_WORD_LATE in answers[0].text.lower()
+                   and not any(isinstance(e, (TurnStarted, TurnEnded, Activity)) for e in run.events[turn_over:])))
+    checks.append(("--sub-agents outlives: its row ended finished", bool(last and last.state == "finished")))
+    try:
+        await orch.list_sessions()
+        listed = await run.until(lambda e: isinstance(e, (SessionList, CallFailed)), 30)
+    except Busy:
+        listed = None
+    checks.append(("--sub-agents outlives: the sessions are listed once it has ended", isinstance(listed, SessionList)))
+
+
+async def sub_agent_exit_start(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, bool]]) -> bool:
+    """--sub-agents, last: a sub-agent's long command is left running for the close. True when it was seen."""
+    await orch.send(SUB_ASK_EXIT)
+    started = await _sub_command_started(orch, run, SUB_NUMBER_EXIT)
+    seen = started is not None and await processes_become(lambda found: bool(found), 30, SUB_NUMBER_EXIT)
+    checks.append(("--sub-agents exit: a sub-agent's command was running at the close", seen))
+    return seen
+
+
+async def sub_agents_check(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, bool]]) -> None:
+    """--sub-agents: one of Codex's own sub-agents on its task row, its work and its answer; then one stopped."""
+    first = len(run.events)
+    await orch.send(SUB_ASK)
+    while True:
+        end = await run.until(lambda e: isinstance(e, (TurnEnded, ApprovalRequested)), 300)
+        if not isinstance(end, ApprovalRequested):
+            break
+        await _answer_sub_agents(orch, end)
+    rows = [e for e in run.events[first:] if _sub_agent(e)]
+    task = rows[0].task_id if rows else None
+    begun = rows[0] if rows else None
+    checks.append(("--sub-agents: a task row started for the sub-agent",
+                   bool(begun and begun.state == "started" and begun.kind == "agent" and begun.backend == "codex"
+                        and begun.label and begun.model)))
+    work = [e.event for e in run.events[first:] if isinstance(e, TaskActivity) and e.task_id == task]
+    commands = {e.item_id for e in work if e.kind in ("command", "command_result") and e.item_id}
+    checks.append(("--sub-agents: its work came as task events, its command among them", bool(commands)))
+    plain = [e for e in run.events[first:] if isinstance(e, Activity) and e.event.item_id in commands]
+    checks.append(("--sub-agents: no plain Activity of its command reached the conversation", not plain))
+    answers = [e for e in run.events[first:] if isinstance(e, TaskAnswer) and e.task_id == task]
+    checks.append(("--sub-agents: its answer reached the conversation, marked as the sub-agent's",
+                   len(answers) == 1 and SUB_WORD in answers[0].text.lower() and bool(answers[0].label)))
+    checks.append(("--sub-agents: the turn completed", bool(end and end.status == "completed")))
+    def has_name(e: Any) -> bool:
+        return _sub_agent(e) and e.task_id == task and bool(e.name)
+
+    # The nickname is asked for when the sub-agent's run ends, so its update may have come before the turn ended.
+    named = next((e for e in run.events[first:] if has_name(e)), None) or await run.until(has_name, 30)
+    states = [e.state for e in run.events[first:] if _sub_agent(e) and e.task_id == task]
+    checks.append(("--sub-agents: its row ended finished", "finished" in states and states[-1] == "finished"))
+    checks.append(("--sub-agents: its row got the sub-agent's nickname", named is not None))
+
+    second = len(run.events)
+    await orch.send(SUB_ASK_LONG)
+    started = None
+    while started is None:
+        event = await run.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded)) or (
+            isinstance(e, TaskActivity) and e.event.kind == "command" and SUB_NUMBER in (e.event.text or "")), 300)
+        if isinstance(event, ApprovalRequested):
+            await _answer_sub_agents(orch, event)
+        elif isinstance(event, TaskActivity):
+            started = event
+        else:
+            break  # the turn ended, or the wait gave up, before the command started
+    checks.append(("--sub-agents: the long command of a second sub-agent started", started is not None))
+    seen = started is not None and await processes_become(lambda found: bool(found), 30, SUB_NUMBER)
+    checks.append(("--sub-agents: its process was running before Stop", seen))
+    if not any(isinstance(e, TurnEnded) for e in run.events[second:]):
+        await orch.interrupt()
+        end = await run.until(lambda e: isinstance(e, TurnEnded), 60)
+        checks.append(("--sub-agents: the turn ended interrupted", bool(end and end.status == "interrupted")))
+    if started is not None:
+        def ended_stopped(e: Any) -> bool:
+            return _sub_agent(e) and e.task_id == started.task_id and e.state == "stopped"
+
+        stopped = (next((e for e in run.events[second:] if ended_stopped(e)), None)
+                   or await run.until(ended_stopped, 60))
+        checks.append(("--sub-agents: its row ended stopped", stopped is not None))
+    checks.append(("--sub-agents: no process of its command is left",
+                   await processes_become(lambda found: not found, 15, SUB_NUMBER)))
+    await sub_agent_x_check(orch, run, checks)
+    await sub_agent_outlives_check(orch, run, checks)
+    await run.until(lambda e: False, 2, quiet=True)  # a late CallFailed has a moment to arrive
+    checks.append(("--sub-agents: no CallFailed", not any(isinstance(e, CallFailed) for e in run.events[first:])))
 
 
 def _reply(run: Run, first: int) -> str:
@@ -1006,6 +1252,9 @@ async def main() -> int:
     ap.add_argument("--sessions", action="store_true",
                     help="also start a fresh session in the same window, list the sessions, open the first again by "
                          "id and try an id with no session; four more turns (default off)")
+    ap.add_argument("--sub-agents", action="store_true",
+                    help="also have Codex start one of its own sub-agents and wait for it, then stop a turn while "
+                         "another runs a long command; two more turns (default off)")
     args = ap.parse_args()
     if args.review and args.cwd:
         print("--review makes its own Git folder in a new temp folder: drop --cwd.", file=sys.stderr)
@@ -1034,6 +1283,7 @@ async def main() -> int:
             print(problem, file=sys.stderr)
             return 1
     codex_settings = CodexSettings()
+    sub_left = False
     compacts = CompactCalls()
     reviews = ReviewCalls()
     threads = ThreadCalls(bridge_state)
@@ -1105,17 +1355,24 @@ async def main() -> int:
             await commands_check(orch, run, compacts, checks)
         if args.review:
             await review_check(orch, run, reviews, checks)
+        if args.sub_agents:
+            await sub_agents_check(orch, run, checks)
         if args.sessions and session_id and bridge_state is not None:
             await sessions_check(orch, run, session_id, bridge_state, threads, checks)
         if args.reopen:
             await orch.send(REMEMBER)
             end, _ = await answer_turn(orch, run)
             checks.append(("--reopen: the turn to remember completed", bool(end and end.status == "completed")))
+        if args.sub_agents and not args.reopen:  # last of all: a turn and a sub-agent's command run at the close
+            sub_left = await sub_agent_exit_start(orch, run, checks)
     finally:
         closing = len(run.events)
         await orch.close()
         tail = await run.until(lambda e: isinstance(e, SessionEnded), 15)
         checks.append(("SessionEnded after close", isinstance(tail, SessionEnded)))
+        if sub_left:
+            checks.append(("--sub-agents exit: no process of its command is left after the close",
+                           await processes_become(lambda found: not found, 15, SUB_NUMBER_EXIT)))
         if args.job and bridge_state is not None:
             checks.append(("--job: close sent no CallFailed",
                            not any(isinstance(e, CallFailed) for e in run.events[closing:])))

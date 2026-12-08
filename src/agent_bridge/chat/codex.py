@@ -66,8 +66,9 @@ at once as before, and a notice in the turn names it.
 
 A turn is `turn/start` with the thread id, the input (images as `localImage` items, then the text) and,
 in a session started with an effort, the effort last asked for (see Switching). Codex's own turn id comes in the reply and in `turn/started`, and
-`turn/interrupt` uses it. Only lines whose `threadId` is the session's thread count: Codex runs its own
-sub-agents as child threads on the same connection, and their lines are ignored here. Items become the
+`turn/interrupt` uses it. Only lines whose `threadId` is the session's thread go into the conversation: Codex
+runs its own sub-agents as child threads on the same connection, and their lines go to their tasks (see
+Sub-agents). Items become the
 same `StreamEvent` shapes `stream_events` gives `codex exec --json`: agent messages (streamed as
 `message_delta`), reasoning (`thinking_delta`, then the whole `thinking`), commands, MCP tool calls, file
 changes and web searches. `thread/tokenUsage/updated` and `account/rateLimits/updated` become
@@ -408,9 +409,37 @@ do is recorded in the Codex section of `docs/internals.md`; what is built on it:
   `recencyAt` (else `updatedAt`) as when it was used, `originator` as the app that made it, and `current` when
   its id is the window's thread. A session open in another process is listed like any other; opening it is
   refused. A thread that never had a turn is not listed and cannot be opened.
+- The session's own sub-agents are counted with its bridge jobs in the refusal of a switch, and at the switch
+  every thread of them is added to `_left` (see Sub-agents).
+
+Sub-agents (`codex_children.py`; contract rule 14). Codex starts sub-agents of its own as child threads of the
+same connection. What Codex 0.172.0 was seen to do (`child`, `child_two`, `child_stop`, `child_stop_all`,
+`child_stop_one`, `child_stop_told`, `child_outlives`; facts 1 to 11 in `docs/internals.md`): the main thread's
+`subAgentActivity` items say when the main agent starts one (`started`, with its thread id, its `agentPath` and
+its model), gives one more work (`interacted`) or sees one end (`completed`); the sub-agent's own thread has its
+turns and items, and no `thread/started`; its nickname is only in `thread/read`; `turn/interrupt` of the main turn
+leaves it running, and of its own turn leaves its command running until `thread/backgroundTerminals/terminate`;
+one not waited for outlives the turn and starts no main turn when it ends; told with a steer that the user stopped
+one, the main agent did not start it again, and not told, it did. What is built:
+- Each sub-agent is one task, its thread id the task id, its rows and work as `codex_children.py` says: a
+  `TaskUpdated` with `activity`, the label, the model and `kind` `agent`; its work as `TaskActivity`, never
+  `Activity`; one `TaskAnswer` for a run that ends with a final answer; with or without a turn open. Its usage
+  never reaches the context meter. The main turn shows one step line per sub-agent started, and nothing for a
+  `wait` or the other two kinds.
+- Its nickname is asked for once, when its first run ends. Codex gives it at once when asked as the sub-agent is
+  named (read by hand), but that call would fall inside the recorded `child` run older tests replay, which
+  changes only on the owner's yes.
+- Stop ends the abc turn as before, then each sub-agent the turn started or last gave work to that still runs:
+  `turn/interrupt` of its turn, then at its end `thread/backgroundTerminals/list` and `terminate` of the commands
+  its run left open. `stop_task` on one does the same and then tells the main agent in one line (`TELL_STOPPED`),
+  a steer of the adapter's own whose outcome is shown as a line in the turn (`TOLD`) or a `Notice`; with no turn
+  open, or in a compaction or a review, nothing is sent and a `Notice` says so.
+- Not recorded, so nothing is built on them: a sub-agent of a sub-agent, a sub-agent whose turn fails, other
+  collaboration tools than `wait`, a steer while the main agent is not waiting, a switch or `/review` with one
+  running (refused), and reading a sub-agent's history in a reopened session (not done).
 
 Not built yet: loading turns older than the newest `HISTORY_TURNS`, a `/review` of a commit or with instructions
-of the user's own, searching the saved sessions, and showing the work of Codex's own sub-agents.
+of the user's own, and searching the saved sessions.
 """
 
 from __future__ import annotations
@@ -425,6 +454,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat.bridge_tasks import BridgeTasks
+from agent_bridge.chat.codex_children import Child, Children, label_of
 from agent_bridge.chat.codex_history import HISTORY_TURNS, history_event
 from agent_bridge.chat.codex_review import CHECK_SECONDS, REVIEW, REVIEW_REFUSED, REVIEW_WAIT, ReviewText
 from agent_bridge.chat.codex_review import check as review_check
@@ -524,12 +554,38 @@ LIST_REFUSED = "Codex did not list the sessions: {message}"
 HELD_LINES = 200  # at most this many lines of the session being switched to are held until the switch is done
 
 
-def jobs_running(count: int) -> str:
-    """The line a switch is refused with while sub-agent jobs of the session still run (the owner's decision 2):
-    how many, and that they can be stopped or waited for. Nothing is cancelled by itself."""
-    one = count == 1
+DELTAS = frozenset({"item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta",
+                    "item/plan/delta", "item/commandExecution/outputDelta"})
+
+
+def delta_event(method: str, params: dict[str, Any]) -> StreamEvent | None:
+    """A piece of an item (one of `DELTAS`) as a stream event: the same for the session's own thread and for a
+    sub-agent's, so a sub-agent's transcript is drawn as the conversation is."""
+    item_id = _str(params.get("itemId"))
+    if method == "item/agentMessage/delta":
+        return StreamEvent("message_delta", text=_str(params.get("delta")) or "", item_id=item_id, raw_type=method)
+    if method in {"item/reasoning/textDelta", "item/reasoning/summaryTextDelta"}:
+        return StreamEvent("thinking_delta", text=_str(params.get("delta")) or "", item_id=item_id, raw_type=method)
+    if method == "item/plan/delta":
+        # The plan streams like a message, so its row is built as it is written (see `item_events`).
+        return StreamEvent("message_delta", text=_str(params.get("delta")) or "", item_id=item_id, raw_type=method)
+    if method == "item/commandExecution/outputDelta":
+        # Passed on piece by piece, as it came: the pieces do not follow lines and are lossy under load, so the
+        # screen joins them into a preview and the item's `aggregatedOutput` stays the real output.
+        delta = _str(params.get("delta"))
+        return StreamEvent("command_output", text=delta, item_id=item_id, raw_type=method) if delta else None
+    return None
+
+
+def jobs_running(count: int, agents: int = 0) -> str:
+    """The line a switch is refused with while sub-agent jobs of the session (`count`) or Codex's own sub-agents
+    (`agents`) still run: how many in all, and that they can be stopped or waited for. Nothing is cancelled by
+    itself. With bridge jobs alone it is the line it was before Codex's own sub-agents were shown."""
+    total = count + agents
+    one = total == 1
     them = "it" if one else "them"
-    return (f"{count} sub-agent job{'' if one else 's'} of this conversation {'is' if one else 'are'} still running. "
+    what = f"sub-agent job{'' if one else 's'}" if not agents else f"sub-agent{'' if one else 's'}"
+    return (f"{total} {what} of this conversation {'is' if one else 'are'} still running. "
             f"Stop {them} (Ctrl+T, then x) or wait for {them} to end, then try again.")
 
 # The bridge's MCP server as Codex names it, and the tools it registers (`agent_bridge.server`).
@@ -545,6 +601,16 @@ DEFAULT_MODE = "workspace"
 FULL_ACCESS = "full-access"
 PLAN = "plan"
 SUB_AGENT = "Sub-agent: "
+
+# Codex's own sub-agents (see Sub-agents). The step line a `subAgentActivity` that started one is, live and in a
+# reopened session's history alike; the line written into the running turn when the user stops one with x on its
+# row (the words a recording showed Codex follow), and the lines that say what became of it.
+SUB_AGENT_STARTED = "Started the sub-agent {label}"
+TELL_STOPPED = "The user stopped the sub-agent at {path}. Do not start it again or send it anything more."
+TOLD = "abc told Codex: {text}"
+NOT_TOLD_NO_TURN = "Stopped {title}. No turn was open, so nothing was sent to Codex."
+NOT_TOLD_TAKES_NONE = "Stopped {title}. The running turn takes no message, so nothing was sent to Codex."
+NOT_TOLD = "Stopped {title}, but Codex was not told: {why}"
 
 # Stop also ends the commands the stopped turn left running. Codex keeps such a command alive as a background
 # terminal of the thread after `turn/interrupt`; with this off it is left to end by itself.
@@ -758,6 +824,16 @@ def item_events(method: str, item: dict[str, Any]) -> list[StreamEvent]:
         query = _str(item.get("query")) or ""
         kind = "tool_result" if completed else "tool_call"
         return [StreamEvent(kind, tool="web_search", input=query, item_id=item_id, status=status, raw_type=raw)]
+    if itype == "subAgentActivity":
+        # One step line for each sub-agent started, with its label and model; its work is its task's (see
+        # Sub-agents). `interacted` and `completed` say nothing here: the task's row does.
+        if not completed or item.get("kind") != "started":
+            return []
+        model = _str(item.get("model"))
+        text = SUB_AGENT_STARTED.format(label=label_of(item.get("agentPath"))) + (f" ({model})" if model else "")
+        return [StreamEvent("notice", text=text, item_id=item_id, raw_type=raw)]
+    if itype == "collabAgentToolCall" and item.get("tool") == "wait":
+        return []  # the main agent waiting for its sub-agents: their rows show that they run
     if not completed:
         return []
     if itype == "contextCompaction":
@@ -813,6 +889,7 @@ class CodexOrchestrator:
         self._bridge = BridgeTasks(self._emit, lambda call, message: self._emit(CallFailed(call, message)),
                                    self._cancel_job, self._bridge_state_dir)
         self._steers = Steers(self._emit, lambda text: self._notice(text, STEER), self._write_steer)
+        self._children = self._new_children()
 
         self._queue: asyncio.Queue[ChatEvent] = asyncio.Queue()
         self._peer: RpcPeer | None = None
@@ -1030,6 +1107,7 @@ class CodexOrchestrator:
             self._close_turn("interrupted", usage=self._turn_tokens, duration_s=self._duration())
             await self._settle()  # a sub-agent's refusals owed by the turn's end: no line from Codex may come
             self._bridge.stop_turn(turn)  # the bridge jobs the turn started (see Bridge jobs)
+            self._children.stop_turn(turn)  # and Codex's own sub-agents it started (see Sub-agents)
             return
         self._interrupt()
 
@@ -1161,10 +1239,49 @@ class CodexOrchestrator:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc
 
     async def stop_task(self, task_id: str) -> None:
-        """Stops a bridge job Codex started: writes the bridge's `cancel` and returns at once (see Bridge jobs).
-        An unknown task, one that has ended, and one whose job id cannot be known yet raise `OrchestratorError`."""
+        """Stops a bridge job Codex started (writes the bridge's `cancel`, see Bridge jobs), or one of Codex's own
+        sub-agents (its turn, then its commands, then a line to the main agent, see Sub-agents), and returns at
+        once. An unknown task, one that has ended, and a job whose id cannot be known yet raise
+        `OrchestratorError`."""
         self._require_switchable()
+        if task_id in self._children.children:
+            self._children.stop(task_id)
+            return
         self._bridge.stop(task_id)
+
+    def _new_children(self) -> Children:
+        return Children(self._emit, lambda call, message: self._emit(CallFailed(call, message)), self._write_child,
+                        self._tell_stopped)
+
+    def _write_child(self, method: str, params: dict[str, Any], on_reply: Callable[[Reply], None]) -> None:
+        if self._peer is None or self._ended or self._closing:
+            raise RpcClosed("Codex is not running.")
+        self._peer.request(method, params, on_reply=on_reply)
+
+    def _tell_stopped(self, child: Child) -> None:
+        """x stopped a sub-agent and its commands: the main agent is told in one line, written as a steer of the
+        adapter's own into the running turn, and the line is shown once Codex has it. With no turn open, or one
+        that takes no message (a compaction, a review), nothing is sent, and one line says so."""
+        if self._ended or self._closing:
+            return
+        title = child.title
+        if self._turn_id is None:
+            self._emit(Notice(NOT_TOLD_NO_TURN.format(title=title)))
+            return
+        if self._compacting or self._review is not None:
+            self._emit(Notice(NOT_TOLD_TAKES_NONE.format(title=title)))
+            return
+        text = TELL_STOPPED.format(path=child.path or child.label)
+
+        def lost(why: str) -> None:
+            self._emit(Notice(NOT_TOLD.format(title=title, why=why)))
+
+        steer = Steer(None, text, [{"type": "text", "text": text}], self._turn_id,
+                      delivered=lambda: self._notice(TOLD.format(text=text), "abc:sub-agent"), lost=lost)
+        try:
+            self._add_steer(steer)
+        except OrchestratorError as exc:
+            lost(str(exc))
 
     async def run_command(self, name: str, argument: str = "") -> None:
         """Runs one of abc's own Codex commands (`COMMANDS`) and returns at once (see Commands). `/compact` with
@@ -1288,9 +1405,9 @@ class CodexOrchestrator:
         if self._turn_id is not None:
             raise Busy(SWITCH_TURN)
         if switch:
-            running = self._bridge.running()
-            if running:
-                raise Busy(jobs_running(running))
+            running, agents = self._bridge.running(), self._children.running()
+            if running or agents:
+                raise Busy(jobs_running(running, agents))
         return peer
 
     async def new_session(self) -> None:
@@ -1451,6 +1568,11 @@ class CodexOrchestrator:
         self._old_bridges.append(self._bridge)
         self._bridge = BridgeTasks(self._emit, lambda call, message: self._emit(CallFailed(call, message)),
                                    self._cancel_job, self._bridge_state_dir)
+        # Its sub-agents have all ended too (a switch is refused while one runs): their threads are left with it,
+        # so nothing more of them is read and a request of theirs is refused quietly.
+        self._left.update(self._children.threads())
+        self._children.shut()
+        self._children = self._new_children()
         held = [(method, params) for method, params in switch.lines if params.get("threadId") == facts.thread_id]
         # MCP servers start per thread (switch.jsonl: each thread reports its own). The new thread's own lines
         # replace the map; with none yet, the window's servers are the ones it had, as the config is the same.
@@ -1904,7 +2026,10 @@ class CodexOrchestrator:
         thread = params.get("threadId")
         if thread is None or self._thread_id is None or thread == self._thread_id:
             self._dispatch(method, params)
-        # else a child thread: one of Codex's own sub-agents, whose work is not shown
+        else:
+            # A child thread: one of Codex's own sub-agents, whose work is its task's and never the conversation's
+            # (see Sub-agents). Its usage never reaches the context meter.
+            self._children.on_line(method, params)
 
     def _bridge_line_while_closing(self, method: str, params: Any) -> None:
         """While `close()` waits for the bridge to confirm its cancels, a bridge tool call's item line of the
@@ -1925,23 +2050,10 @@ class CodexOrchestrator:
     def _dispatch(self, method: str, params: dict[str, Any]) -> None:
         if method.startswith("item/") and self._outlived_line(method, params):
             return
-        if method == "item/agentMessage/delta":
-            self._activity(StreamEvent("message_delta", text=_str(params.get("delta")) or "",
-                                       item_id=_str(params.get("itemId")), raw_type=method))
-        elif method in {"item/reasoning/textDelta", "item/reasoning/summaryTextDelta"}:
-            self._activity(StreamEvent("thinking_delta", text=_str(params.get("delta")) or "",
-                                       item_id=_str(params.get("itemId")), raw_type=method))
-        elif method == "item/plan/delta":
-            # The plan streams like a message, so its row is built as it is written (see `item_events`).
-            self._activity(StreamEvent("message_delta", text=_str(params.get("delta")) or "",
-                                       item_id=_str(params.get("itemId")), raw_type=method))
-        elif method == "item/commandExecution/outputDelta":
-            # Passed on piece by piece, as it came: the pieces do not follow lines and are lossy under load, so
-            # the screen joins them into a preview and the item's `aggregatedOutput` stays the real output.
-            delta = _str(params.get("delta"))
-            if delta:
-                self._activity(StreamEvent("command_output", text=delta, item_id=_str(params.get("itemId")),
-                                           raw_type=method))
+        if method in DELTAS:
+            event = delta_event(method, params)
+            if event is not None:
+                self._activity(event)
         elif method in {"item/started", "item/completed"}:
             item = params.get("item")
             if isinstance(item, dict):
@@ -1953,6 +2065,11 @@ class CodexOrchestrator:
                     self._review_item(item)
                 self._track_command(method, item)
                 self._track_plan(method, item)
+                if item.get("type") == "subAgentActivity":
+                    # With or without a turn open: a sub-agent can outlive the turn that started it.
+                    named = self._children.on_main_item(method, item, self._turn_id)
+                    if named is not None:
+                        self._left.discard(named)  # one of a session left and opened again, given work again
                 for event in item_events(method, item):
                     self._activity(event)
                 if item.get("type") == "mcpToolCall" and item.get("server") == BRIDGE_SERVER:
@@ -2353,8 +2470,10 @@ class CodexOrchestrator:
         )
         if status == "interrupted":
             # Stop cancels the bridge jobs the turn started; one Stop came too late for (the turn completed by
-            # itself) cancels nothing, as it ends no command (see Bridge jobs).
+            # itself) cancels nothing, as it ends no command (see Bridge jobs). The same for Codex's own sub-agents the
+            # turn started: each is stopped after the turn, in the order recorded (see Sub-agents).
             self._bridge.stop_turn(abc_turn)
+            self._children.stop_turn(abc_turn)
         if left_running and STOP_ENDS_COMMANDS:
             self._end_commands(left_running)
 
@@ -2622,8 +2741,9 @@ class CodexOrchestrator:
         self._steers.session_over()  # nothing waits past SessionEnded (none should be left by now)
         self._close_requests(turn_over=True)
         # A task still running is left as it is, as the Claude route leaves its tasks when its process dies; its
-        # log is no longer followed.
+        # log is no longer followed. So is a sub-agent's row: closing Codex ends its work (see Sub-agents).
         self._bridge.shut()
+        self._children.shut()
         self._owed.clear()  # the process is gone or going: nothing more is written
         self._held.clear()
         self._after_ready.clear()

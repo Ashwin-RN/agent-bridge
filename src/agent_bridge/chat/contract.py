@@ -20,8 +20,9 @@ Rules every orchestrator keeps:
    `TurnEnded`. A `turn_id` is the orchestrator's own name for the turn; a route's id for it may come
    later or not at all.
 3. `Activity` and `ApprovalRequested` arrive only inside a turn. A repeated `SessionReady`,
-   `ApprovalClosed`, `TaskUpdated`, `UsageUpdated`, `StateChanged`, `CommandsChanged`,
-   `CallFailed`, `SteerDelivered`, `SteerReturned`, `Notice` and `SessionList` may arrive at any time.
+   `ApprovalClosed`, `TaskUpdated`, `TaskActivity`, `TaskAnswer`, `UsageUpdated`, `StateChanged`,
+   `CommandsChanged`, `CallFailed`, `SteerDelivered`, `SteerReturned`, `Notice` and `SessionList` may
+   arrive at any time.
 4. Streamed text: `Activity` events of kind `message_delta` (and `thinking_delta`) carry the next
    piece of text for one `item_id`; the `message` (or `thinking`) event with the same `item_id`
    carries the whole text and replaces what the pieces built. A route that does not stream sends
@@ -99,6 +100,22 @@ Rules every orchestrator keeps:
      session is the one it was, and nothing about it changed.
    `list_sessions()` ends in exactly one `SessionList` with the `cursor` it was called with, or
    `CallFailed(call="list_sessions")`. A route without the flag raises `Unsupported` for all three.
+14. A task's own work. A route may give the work of a task as events, for a task whose work no bridge
+   stream log holds (a sub-agent the agent runs itself). Its `TaskUpdated` says so with `activity`, and
+   `TaskActivity(task_id, event)` carries each step, in the shapes `Activity` carries. A task's work is
+   never an `Activity`: the conversation's own events hold none of it. Rules 4 and 5 hold within each task
+   (its item ids are its own, and a piece of one task never joins a text of another or of the
+   conversation). A task runs one or more times: its first `TaskUpdated` opens the first run, one with
+   state `finished`, `failed` or `stopped` ends the run, and a `started` or `progress` after an end opens
+   the next (the agent gave the same sub-agent more work). Every `TaskActivity` of a task comes after its
+   first `TaskUpdated` and before the `TaskUpdated` that ends the run it belongs to; a step still open at
+   that end is over. A run that ends with an answer has exactly one `TaskAnswer` with its text, after the
+   run's `TaskActivity` and before the `TaskUpdated` that ends it; a run with no answer has none. A
+   `TaskAnswer` is the task's, never the agent's own message, and says whose it is. Both may arrive at
+   any time (rule 3), with no turn open too, since a task can outlive the turn that started it. After the
+   `SessionReady` of a switch (rule 13) none of the old session's arrives. A route that gives no task's
+   work this way sends neither event and sets `activity` on no task: a task's transcript is then a bridge
+   job's stream log, or there is none.
 """
 
 from __future__ import annotations
@@ -279,8 +296,10 @@ class TaskUpdated:
     """A background task of the agent: a bridge job, one of its own sub-agents, a long command.
 
     A task with a `job_id` is a bridge job: the bridge keeps its stream log, so the screen can open
-    its transcript while it runs and after it ends. `label` is the route's own word for the task;
-    `name` is the name the sub-agent was given, and the screen shows it in place of the label.
+    its transcript while it runs and after it ends. A task with `activity` has its work sent as
+    `TaskActivity` events instead (rule 14), and may run again after it ended. `label` is the route's
+    own word for the task; `name` is the name the sub-agent was given, and the screen shows it in place
+    of the label.
     """
 
     task_id: str
@@ -294,6 +313,27 @@ class TaskUpdated:
     item_id: str | None = None  # the tool call that started it
     name: str | None = None  # the name the sub-agent was given (a bridge job's label), when known
     model: str | None = None  # the model asked for, when known
+    activity: bool = False  # the route sends this task's own work as `TaskActivity` events (rule 14)
+
+
+@dataclass(frozen=True)
+class TaskActivity:
+    """One step of a task's own work (rule 14), in the shape `Activity` carries. Never part of the
+    conversation: the screen keeps it for the task and shows it in the task's transcript."""
+
+    task_id: str
+    event: StreamEvent
+
+
+@dataclass(frozen=True)
+class TaskAnswer:
+    """The answer a run of a task ended with (rule 14), for the conversation. It is the task's, not the
+    agent's own message: `name` and `label` say whose it is, as the task's row names it."""
+
+    task_id: str
+    text: str
+    name: str | None = None  # the sub-agent's own name, when known
+    label: str | None = None  # the task's label
 
 
 @dataclass(frozen=True)
@@ -437,6 +477,8 @@ ChatEvent = (
     | ApprovalRequested
     | ApprovalClosed
     | TaskUpdated
+    | TaskActivity
+    | TaskAnswer
     | UsageUpdated
     | StateChanged
     | CommandsChanged

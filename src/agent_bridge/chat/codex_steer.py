@@ -40,12 +40,16 @@ NOTE_LOST = "The refusal was sent, but its note did not reach Codex: {why}"
 class Steer:
     """One message sent into a running turn."""
 
-    message_id: str | None  # the caller's own id; None for the adapter's own (the note of a refusal)
+    message_id: str | None  # the caller's own id; None for the adapter's own (the note of a refusal, a line)
     text: str
     items: list[dict[str, Any]]  # Codex's input items, as `send()` builds them
     abc_turn: str  # the abc turn it was sent into
     codex_turn: str | None = None  # the Codex turn it was written into (`expectedTurnId`); None while held
     accepted: bool = False
+    # The adapter's own steer that is not the note of a refusal (the line that a sub-agent was stopped) says
+    # its outcome itself: `delivered()` once Codex has it, `lost(why)` when it can no longer reach Codex.
+    delivered: Callable[[], None] | None = None
+    lost: Callable[[str], None] | None = None
 
 
 def returned_for(status: str, accepted: bool = False) -> tuple[str, str | None]:
@@ -167,6 +171,8 @@ class Steers:
         self.waiting.remove(steer)
         if steer.message_id is not None:
             self._emit(SteerDelivered(steer.message_id))
+        elif steer.delivered is not None:
+            steer.delivered()
         else:
             self._notice(NOTE_SHOWN.format(text=steer.text))  # shown once, now that Codex has it
 
@@ -176,4 +182,7 @@ class Steers:
             self._emit(SteerReturned(steer.message_id, reason, error))  # type: ignore[arg-type]
             return
         why = {"no_turn": "the turn had ended.", "stopped": "the turn was stopped."}.get(reason, error or "")
+        if steer.lost is not None:
+            steer.lost(why)
+            return
         self._emit(CallFailed("answer", NOTE_LOST.format(why=why)))

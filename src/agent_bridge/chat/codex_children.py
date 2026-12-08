@@ -1,0 +1,399 @@
+"""Codex's own sub-agents on the Codex route: the child threads Codex starts by itself inside a turn.
+
+`CodexOrchestrator` owns one `Children` per session. It gives it the `subAgentActivity` items of the session's own
+thread and every line of a thread that is neither the session's nor one the window has left, and it sends what
+comes back. What Codex 0.172.0 was seen to do is in the "Sub-agents" part of `codex.py`'s docstring and in the
+Codex section of `docs/internals.md`; what is built here:
+
+- A sub-agent is known by its thread id, which is also its task id. The main thread's `subAgentActivity` item
+  (`started`, or `interacted` for one not known yet) makes it known: one `TaskUpdated` with `activity` set, the
+  label (the last part of `agentPath`), the model, `kind` `agent` and `backend` `codex`. A thread whose lines come
+  before any item names it is held, a few lines at most, and read once one does; one no item ever names is never
+  shown.
+- Each run of it is one turn of its thread: its `turn/started` opens a run (a sub-agent that had ended runs again,
+  as does one the main agent `interacted` with) and its `turn/completed` ends it, `finished`, `stopped` or `failed`.
+  Its items and their pieces become `TaskActivity` events in the shapes `item_events` gives the session's own,
+  never `Activity`. The row's `detail` follows the command it runs and the message it writes. A run that completes
+  with a message of phase `final_answer` has that text sent as one `TaskAnswer` before its end. Lines that come for
+  a run that has ended are dropped, and so are the late lines of a command a run left open, whichever run is open.
+- Its usage, status and servers are not read: they never move the conversation's context meter.
+- Its nickname exists only in `thread/read` (`thread.agentNickname`). It is asked for once, at the end of its first
+  run, and added to the row when the reply comes. Codex gives it at once (read by hand the moment the main thread
+  named a sub-agent, before its turn started), but asked then the call falls inside the recorded `child` run that
+  older tests replay step by step, between the sub-agent's request and its answer; that recording changes only on
+  the owner's yes.
+- Stop (`stop_turn`): each sub-agent the stopped turn started or last gave work to that still runs is sent
+  `turn/interrupt` with its own thread and turn ids (held until its turn id is known). At the end of its run,
+  `thread/backgroundTerminals/list` of its thread, and `terminate` of each listed terminal whose item is one of the
+  commands the run left open. `stop(task_id)` (x on its row) does the same for one sub-agent, then, when its run
+  ended `stopped`, calls `tell`, so the adapter can tell the main agent; one that ended by itself first is told
+  nothing about. A failure is one `CallFailed` (`interrupt` or `stop_task`).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from agent_bridge.chat.contract import ChatEvent, OrchestratorError, TaskActivity, TaskAnswer, TaskUpdated
+from agent_bridge.chat.rpc import Reply, RpcClosed
+from agent_bridge.stream_events import StreamEvent, unwrap_shell_command
+
+KIND = "agent"  # TaskUpdated.kind: one of the agent's own sub-agents
+BACKEND = "codex"
+PENDING_THREADS = 8  # at most this many threads no item has named yet are held, the oldest dropped first
+PENDING_LINES = 200  # and at most this many lines of each
+DETAIL_CHARS = 120
+STOPPED = {"interrupted": "stopped", "completed": "finished", "failed": "failed"}
+
+Emit = Callable[[ChatEvent], None]
+Failed = Callable[[str, str], None]  # (call, message): one CallFailed
+Write = Callable[[str, dict[str, Any], Callable[[Reply], None]], None]  # writes a request; raises RpcClosed
+
+
+def label_of(path: Any) -> str:
+    """The task label of a sub-agent: the last part of its `agentPath` ("/root/alpha" is "alpha")."""
+    text = path if isinstance(path, str) else ""
+    parts = [part for part in text.split("/") if part]
+    return parts[-1] if parts else (text or "sub-agent")
+
+
+@dataclass
+class Child:
+    """One sub-agent of the session."""
+
+    thread_id: str
+    path: str  # its `agentPath`, as the main agent names it
+    label: str
+    model: str | None = None
+    nickname: str | None = None
+    abc_turn: str | None = None  # the abc turn that started it or last gave it work
+    codex_turn: str | None = None  # its running turn's id, once known
+    running: bool = False
+    state: str = "started"  # the state last sent
+    answer: str | None = None  # the run's last `final_answer` message
+    detail: str | None = None  # the activity line last sent
+    commands: dict[str, str] = field(default_factory=dict)  # the run's open command items: id to command line
+    outlived: set[str] = field(default_factory=set)  # command items a run left open: their late lines are dropped
+    stopping: str | None = None  # "interrupt" (Stop) or "stop_task" (x on its row): a stop asked for this run
+    interrupt_sent: bool = False
+    nickname_asked: bool = False
+
+    @property
+    def title(self) -> str:
+        return f"{self.nickname} ({self.label})" if self.nickname else f"the sub-agent {self.label}"
+
+
+class Children:
+    """The sub-agents of one Codex session. `tell(child)` is called once a sub-agent stopped with `stop` has ended
+    and its commands have been dealt with."""
+
+    def __init__(self, emit: Emit, failed: Failed, write: Write, tell: Callable[[Child], None]) -> None:
+        self._emit = emit
+        self._failed = failed
+        self._write = write
+        self._tell = tell
+        self.children: dict[str, Child] = {}
+        self._pending: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        self._items: set[str] = set()  # the main thread's `subAgentActivity` items already read (two lines each)
+        self._shut = False
+
+    def running(self) -> int:
+        return sum(1 for child in self.children.values() if child.running)
+
+    def threads(self) -> set[str]:
+        return set(self.children)
+
+    def shut(self) -> None:
+        """Nothing more is read or sent: the session ended or the window left it. Rows are left as they are."""
+        self._shut = True
+        self._pending.clear()
+
+    # --- what Codex sends -------------------------------------------------------------------------
+
+    def on_main_item(self, method: str, item: dict[str, Any], abc_turn: str | None) -> str | None:
+        """A `subAgentActivity` item of the session's own thread. Returns the thread it names, if any."""
+        thread = _str(item.get("agentThreadId"))
+        if self._shut or not thread:
+            return thread
+        kind = item.get("kind")
+        # The item's two lines are read once. Its id alone is not enough to know it by: an id seen in one turn may
+        # come again in another (the recordings' ids are numbered per process).
+        key = f"{item.get('id')}|{kind}|{thread}"
+        if key in self._items:
+            return thread  # the item's other line
+        self._items.add(key)
+        if kind not in ("started", "interacted"):
+            return thread  # `completed`: the end comes with the sub-agent's own `turn/completed`
+        child = self.children.get(thread)
+        if child is None:
+            path = _str(item.get("agentPath")) or ""
+            child = Child(thread, path, label_of(path), model=_str(item.get("model")))
+            self.children[thread] = child
+            child.abc_turn = abc_turn
+            self._run(child, "started")
+            for line in self._pending.pop(thread, []):
+                self._line(child, *line)
+            return thread
+        if abc_turn is not None:
+            child.abc_turn = abc_turn
+        if not child.running:
+            self._run(child, "progress")
+        return thread
+
+    def on_line(self, method: str, params: dict[str, Any]) -> None:
+        """A line of another thread than the session's, not one the window left."""
+        thread = _str(params.get("threadId"))
+        if self._shut or not thread:
+            return
+        child = self.children.get(thread)
+        if child is not None:
+            self._line(child, method, params)
+            return
+        held = self._pending.get(thread)
+        if held is None:
+            if len(self._pending) >= PENDING_THREADS:
+                self._pending.pop(next(iter(self._pending)))
+            held = self._pending[thread] = []
+        if len(held) < PENDING_LINES:
+            held.append((method, params))
+
+    def _line(self, child: Child, method: str, params: dict[str, Any]) -> None:
+        if method == "turn/started":
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            if not child.running:
+                self._run(child, "progress")  # it runs again: its turn came before the main thread's item
+            child.codex_turn = _str(turn.get("id")) or child.codex_turn
+            if child.stopping is not None and not child.interrupt_sent:
+                self._send_interrupt(child)
+            return
+        if method == "turn/completed":
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            turn_id = _str(turn.get("id"))
+            if not child.running or (child.codex_turn and turn_id and turn_id != child.codex_turn):
+                return
+            error = turn.get("error") if isinstance(turn.get("error"), dict) else {}
+            self._end_run(child, str(turn.get("status")), _str(error.get("message")))
+            return
+        if not method.startswith("item/"):
+            return  # its status, usage and servers are its own
+        item = params.get("item") if isinstance(params.get("item"), dict) else None
+        item_id = _str(item.get("id")) if item is not None else _str(params.get("itemId"))
+        if item_id is not None and item_id in child.outlived:
+            if method == "item/completed":
+                child.outlived.discard(item_id)
+            return
+        if not child.running:
+            return
+        from agent_bridge.chat.codex import DELTAS, delta_event  # codex.py imports this module
+
+        if method in DELTAS:
+            event = delta_event(method, params)
+            if event is not None:
+                self._step(child, event)
+        elif method in ("item/started", "item/completed") and item is not None:
+            self._item(child, method, item)
+
+    def _item(self, child: Child, method: str, item: dict[str, Any]) -> None:
+        from agent_bridge.chat.codex import item_events  # codex.py imports this module
+
+        itype = item.get("type")
+        item_id = _str(item.get("id"))
+        completed = method == "item/completed"
+        detail: str | None = None
+        if itype == "commandExecution" and item_id:
+            line = unwrap_shell_command(_str(item.get("command")) or "")
+            if completed:
+                child.commands.pop(item_id, None)
+            else:
+                child.commands[item_id] = line
+                detail = line
+        elif itype == "agentMessage" and completed:
+            text = _str(item.get("text")) or ""
+            if item.get("phase") == "final_answer" and text.strip():
+                child.answer = text
+            detail = _first_line(text)
+        for event in item_events(method, item):
+            self._step(child, event)
+        if detail and detail != child.detail:
+            child.detail = detail
+            self._update(child, "progress", detail)
+
+    def _step(self, child: Child, event: StreamEvent) -> None:
+        self._emit(TaskActivity(child.thread_id, event))
+
+    # --- runs ---------------------------------------------------------------------------------------
+
+    def _run(self, child: Child, state: str) -> None:
+        child.running = True
+        child.codex_turn = None
+        child.answer = None
+        child.stopping = None
+        child.interrupt_sent = False
+        self._update(child, state)
+
+    def _end_run(self, child: Child, status: str, error: str | None) -> None:
+        state = STOPPED.get(status, "failed" if error else "finished")
+        left = dict(child.commands)
+        child.outlived.update(left)
+        child.commands.clear()
+        child.running = False
+        stopping, child.stopping = child.stopping, None
+        if state == "finished" and child.answer:
+            self._emit(TaskAnswer(child.thread_id, child.answer, child.nickname, child.label))
+        self._update(child, state, error if state == "failed" else None)
+        if stopping is not None and state == "stopped":
+            self._end_commands(child, left, stopping)  # first, as recorded: its commands are still running
+        # A run that ended by itself before the stop reached it was not stopped: the main agent is told nothing.
+        self._ask_nickname(child)
+
+    def _update(self, child: Child, state: str, detail: str | None = None) -> None:
+        child.state = state
+        self._emit(TaskUpdated(child.thread_id, state, kind=KIND, label=child.label,  # type: ignore[arg-type]
+                               detail=detail, backend=BACKEND, name=child.nickname, model=child.model,
+                               activity=True))
+
+    def _ask_nickname(self, child: Child) -> None:
+        if child.nickname_asked:
+            return
+        child.nickname_asked = True
+
+        def replied(reply: Reply) -> None:
+            if self._shut or reply.error is not None or not isinstance(reply.result, dict):
+                return
+            thread = reply.result.get("thread")
+            nickname = _str(thread.get("agentNickname")) if isinstance(thread, dict) else None
+            if nickname and nickname != child.nickname:
+                child.nickname = nickname
+                self._update(child, "progress" if child.running else child.state)
+
+        try:
+            self._write("thread/read", {"threadId": child.thread_id, "includeTurns": False}, replied)
+        except RpcClosed:
+            pass  # the process is gone
+
+    # --- stop ---------------------------------------------------------------------------------------
+
+    def stop_turn(self, abc_turn: str | None) -> None:
+        """Stop ended the abc turn `abc_turn`: every sub-agent it started or last gave work to that still runs is
+        stopped, with the commands its run left open. Nothing is told to the main agent: its turn has ended."""
+        if abc_turn is None or self._shut:
+            return
+        for child in self.children.values():
+            if child.running and child.abc_turn == abc_turn and child.stopping is None:
+                self._stop(child, "interrupt")
+
+    def stop(self, task_id: str) -> None:
+        """stop_task: stops one sub-agent and the commands its run left open, then `tell`. Returns at once; an
+        unknown task or one that has ended raises `OrchestratorError`."""
+        child = self.children.get(task_id)
+        if child is None or self._shut:
+            raise OrchestratorError(f"There is no task {task_id}.")
+        if not child.running:
+            raise OrchestratorError(f"{_capital(child.title)} has already ended.")
+        if child.stopping == "stop_task":
+            return
+        self._stop(child, "stop_task")
+
+    def _stop(self, child: Child, call: str) -> None:
+        child.stopping = call
+        if child.codex_turn is not None and not child.interrupt_sent:
+            self._send_interrupt(child)
+
+    def _send_interrupt(self, child: Child) -> None:
+        child.interrupt_sent = True
+        turn = child.codex_turn
+
+        def replied(reply: Reply) -> None:
+            if self._shut or reply.error is None:
+                return
+            if child.running and child.codex_turn == turn and child.stopping is not None:
+                call, child.stopping = child.stopping, None
+                child.interrupt_sent = False
+                self._failed(call, f"Codex did not stop {child.title}: {reply.error.message or 'no reason given'}")
+
+        try:
+            self._write("turn/interrupt", {"threadId": child.thread_id, "turnId": turn}, replied)
+        except RpcClosed:
+            pass
+
+    def _end_commands(self, child: Child, commands: dict[str, str], call: str) -> None:
+        """The stopped run's open commands: `thread/backgroundTerminals/list` of its thread, then `terminate` of each
+        listed one of them, none awaited. Then, for x on its row, `tell`."""
+        thread = child.thread_id
+        if not commands:
+            self._stopped(child, call)
+            return
+
+        def listed(reply: Reply) -> None:
+            if self._shut:
+                return
+            data = reply.result.get("data") if isinstance(reply.result, dict) else None
+            if reply.error is not None or not isinstance(data, list):
+                why = reply.error.message if reply.error is not None else "its reply had no list"
+                self._failed(call, f"Codex could not list the commands {child.title} left running, so they may "
+                                   f"still be running: {why}")
+                self._stopped(child, call)
+                return
+            targets: list[tuple[str, Any, str]] = []
+            for terminal in data:
+                item_id = _str(terminal.get("itemId")) if isinstance(terminal, dict) else None
+                if item_id is None or item_id not in commands or item_id not in child.outlived:
+                    continue  # not one of the stopped run's commands, or it has ended by itself since
+                process = terminal.get("processId")
+                if process is None:
+                    self._failed(call, f"Codex listed a command {child.title} left running with no process to "
+                                       f"stop, so it may still be running: {commands[item_id]}")
+                    continue
+                targets.append((item_id, process, commands[item_id]))
+            left = [len(targets)]
+            if not targets:
+                self._stopped(child, call)
+                return
+            for item_id, process, text in targets:
+                self._terminate(child, item_id, process, text, call, left)
+
+        try:
+            self._write("thread/backgroundTerminals/list", {"threadId": thread}, listed)
+        except RpcClosed:
+            pass
+
+    def _terminate(self, child: Child, item_id: str, process: Any, text: str, call: str, left: list[int]) -> None:
+        def done(reply: Reply) -> None:
+            if self._shut:
+                return
+            ok = reply.error is None and isinstance(reply.result, dict) and reply.result.get("terminated") is True
+            if not ok and item_id in child.outlived:
+                why = reply.error.message if reply.error is not None else "Codex said it was not stopped"
+                self._failed(call, f"Codex could not stop a command {child.title} left running ({text}): {why}")
+            left[0] -= 1
+            if left[0] == 0:
+                self._stopped(child, call)
+
+        try:
+            self._write("thread/backgroundTerminals/terminate", {"threadId": child.thread_id, "processId": process},
+                        done)
+        except RpcClosed:
+            pass
+
+    def _stopped(self, child: Child, call: str) -> None:
+        if call == "stop_task" and not self._shut:
+            self._tell(child)
+
+
+def _first_line(text: str) -> str | None:
+    line = next((part.strip() for part in text.splitlines() if part.strip()), "")
+    if not line:
+        return None
+    return line if len(line) <= DETAIL_CHARS else line[: DETAIL_CHARS - 1] + "…"
+
+
+def _capital(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def _str(value: Any) -> str | None:
+    if value is None:
+        return None
+    return value if isinstance(value, str) else str(value)
