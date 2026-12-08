@@ -414,10 +414,11 @@ do is recorded in the Codex section of `docs/internals.md`; what is built on it:
 
 Sub-agents (`codex_children.py`; contract rule 14). Codex starts sub-agents of its own as child threads of the
 same connection. What Codex 0.172.0 was seen to do (`child`, `child_two`, `child_stop`, `child_stop_all`,
-`child_stop_one`, `child_stop_told`, `child_outlives`; facts 1 to 11 in `docs/internals.md`): the main thread's
+`child_stop_one`, `child_stop_told`, `child_outlives`; facts 1 to 12 in `docs/internals.md`): the main thread's
 `subAgentActivity` items say when the main agent starts one (`started`, with its thread id, its `agentPath` and
 its model), gives one more work (`interacted`) or sees one end (`completed`); the sub-agent's own thread has its
-turns and items, and no `thread/started`; its nickname is only in `thread/read`; `turn/interrupt` of the main turn
+turns and items, and no `thread/started`; its nickname is only in `thread/read`, which gives it at once, before
+the sub-agent's turn has started; `turn/interrupt` of the main turn
 leaves it running, and of its own turn leaves its command running until `thread/backgroundTerminals/terminate`;
 one not waited for outlives the turn and starts no main turn when it ends; told with a steer that the user stopped
 one, the main agent did not start it again, and not told, it did. What is built:
@@ -426,9 +427,9 @@ one, the main agent did not start it again, and not told, it did. What is built:
   `Activity`; one `TaskAnswer` for a run that ends with a final answer; with or without a turn open. Its usage
   never reaches the context meter. The main turn shows one step line per sub-agent started, and nothing for a
   `wait` or the other two kinds.
-- Its nickname is asked for once, when its first run ends. Codex gives it at once when asked as the sub-agent is
-  named (read by hand), but that call would fall inside the recorded `child` run older tests replay, which
-  changes only on the owner's yes.
+- Its nickname is asked for once, with `thread/read`, as soon as the main thread's item makes it known; the reply
+  puts the name on its row while it runs, and on the answers and stop lines that follow. A failed or missing
+  reply leaves the label and is not asked again.
 - Stop ends the abc turn as before, then each sub-agent the turn started or last gave work to that still runs:
   `turn/interrupt` of its turn, then at its end `thread/backgroundTerminals/list` and `terminate` of the commands
   its run left open. `stop_task` on one does the same and then tells the main agent in one line (`TELL_STOPPED`),

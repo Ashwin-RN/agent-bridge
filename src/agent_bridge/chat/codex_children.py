@@ -17,11 +17,12 @@ Codex section of `docs/internals.md`; what is built here:
   with a message of phase `final_answer` has that text sent as one `TaskAnswer` before its end. Lines that come for
   a run that has ended are dropped, and so are the late lines of a command a run left open, whichever run is open.
 - Its usage, status and servers are not read: they never move the conversation's context meter.
-- Its nickname exists only in `thread/read` (`thread.agentNickname`). It is asked for once, at the end of its first
-  run, and added to the row when the reply comes. Codex gives it at once (read by hand the moment the main thread
-  named a sub-agent, before its turn started), but asked then the call falls inside the recorded `child` run that
-  older tests replay step by step, between the sub-agent's request and its answer; that recording changes only on
-  the owner's yes.
+- Its nickname exists only in `thread/read` (`thread.agentNickname`). It is asked for once, as soon as the item
+  makes the sub-agent known: Codex gives it then, before the sub-agent's turn has started (read by hand; `child`
+  holds the call and a reply cut from that later capture).
+  When the reply comes the row gets the name with one `TaskUpdated` in the state it is in then; a `TaskAnswer`
+  sent after the reply carries the name, one sent before it the label alone, and `Child.title` (the stop lines)
+  uses the name once known. A failed or missing reply changes nothing else and is not asked again.
 - Stop (`stop_turn`): each sub-agent the stopped turn started or last gave work to that still runs is sent
   `turn/interrupt` with its own thread and turn ids (held until its turn id is known). At the end of its run,
   `thread/backgroundTerminals/list` of its thread, and `terminate` of each listed terminal whose item is one of the
@@ -133,6 +134,7 @@ class Children:
             self.children[thread] = child
             child.abc_turn = abc_turn
             self._run(child, "started")
+            self._ask_nickname(child)  # at once: Codex has given it one by the time the item names it
             for line in self._pending.pop(thread, []):
                 self._line(child, *line)
             return thread
@@ -246,7 +248,6 @@ class Children:
         if stopping is not None and state == "stopped":
             self._end_commands(child, left, stopping)  # first, as recorded: its commands are still running
         # A run that ended by itself before the stop reached it was not stopped: the main agent is told nothing.
-        self._ask_nickname(child)
 
     def _update(self, child: Child, state: str, detail: str | None = None) -> None:
         child.state = state

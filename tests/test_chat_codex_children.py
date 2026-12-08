@@ -3,9 +3,11 @@
 Every test plays recordings of Codex 0.172.0 (`child_two`, `child_outlives`, `child_stop_all`, `child_stop_one`,
 `child_stop_told`) through `tests/rpc_standin.py`; none starts the real CLI. The recordings end with the probe's
 own calls (`thread/turns/list`, `thread/read`, `thread/list`), which abc does not make: each test cuts them. abc
-asks for a sub-agent's nickname with `thread/read` once, when its first run ends; where a test needs the reply, the
-probe's own `thread/read` of that sub-agent and its recorded reply are moved to that point, and where the
-recording has none, only the call is expected, with no reply. Any other composition is said in the test.
+asks for a sub-agent's nickname with `thread/read` once, as soon as the main thread's item names it, as `child`
+recorded; where a test needs the reply, the probe's own `thread/read` of that sub-agent and its recorded reply are
+moved to that point (`_at_naming`), and where the recording has none, only the call is expected there, with no
+reply. `_two` still puts the call at the end of each run, as abc once did: the tests that use it do not look at the
+name, and the stand-in reads the early call at that step. Any other composition is said in the test.
 """
 
 from __future__ import annotations
@@ -17,11 +19,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_codex import CODEX_TURN, THREAD, Session, _activity, _of, _steps, until
+from test_chat_app import FakeClock, plain, rows, screen_text, started, wait_until
+from test_chat_codex import CODEX_TURN, THREAD, Session, _activity, _choose, _of, _steps, _turn_answering, until
 from test_chat_codex_resume import _read_piece
 from test_chat_codex_review import _repo
 from test_chat_codex_sessions import Picker, Switch, _is_ready, _usage
 
+from agent_bridge.chat.app import ChatApp
 from agent_bridge.chat.codex import (
     NOT_TOLD,
     NOT_TOLD_NO_TURN,
@@ -39,6 +43,7 @@ from agent_bridge.chat.contract import (
     CallFailed,
     Notice,
     OrchestratorError,
+    SessionOptions,
     SteerReturned,
     TaskActivity,
     TaskAnswer,
@@ -47,6 +52,7 @@ from agent_bridge.chat.contract import (
     TurnStarted,
     UsageUpdated,
 )
+from agent_bridge.chat.transcript import AssistantRow, TaskAnswerRow
 
 FIRST = "00000000-0000-7000-8000-000000000005"  # the first sub-agent of each recording
 SECOND = "00000000-0000-7000-8000-000000000007"  # the second, where there is one
@@ -104,6 +110,25 @@ def _two() -> list[dict[str, Any]]:
     return steps
 
 
+def _at_naming(steps: list[dict[str, Any]], thread: str, piece: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`steps` with `piece` (abc's `thread/read` of `thread`, and its reply where there is one) put just after the
+    main thread's first `item/started` line that names `thread`: where abc asks for the nickname."""
+    named = next(i for i, st in enumerate(steps) if st["dir"] == "in" and _msg(st).get("method") == "item/started"
+                 and _thread(st) == THREAD and _msg(st)["params"]["item"]["type"] == "subAgentActivity"
+                 and _msg(st)["params"]["item"].get("agentThreadId") == thread)
+    return _after(steps, named, piece)
+
+
+def _two_early() -> list[dict[str, Any]]:
+    """`child_two` with each sub-agent's recorded `thread/read` call and reply moved to just after the main thread's
+    item that names it, where abc asks."""
+    rec = _steps("child_two")
+    steps = _without_probe(rec)
+    for child in (FIRST, SECOND):
+        steps = _at_naming(steps, child, _call(rec, "thread/read", child))
+    return steps
+
+
 def _renumbered(steps: list[dict[str, Any]], digit: str = "1") -> list[dict[str, Any]]:
     """`steps` with every recorded id ending in ...00000000000N made ...0000000000{digit}N, except the main thread's:
     the sub-agents, turns and items of one recording kept apart from another's. Ids alone change."""
@@ -133,15 +158,16 @@ async def _ready_and_turn(s: Session, text: str = "go") -> list[Any]:
 
 
 async def test_a_sub_agent_is_a_task_row_with_its_label_and_model_and_its_nickname_once_known(tmp_path: Path) -> None:
-    s = Session(tmp_path, _two())
+    s = Session(tmp_path, _two_early())
     events = await _ready_and_turn(s)
     first = _tasks(events, FIRST)
     assert first[0] == TaskUpdated(FIRST, "started", kind="agent", label="alpha", backend="codex", model=MODEL,
                                    activity=True)
     assert all(t.activity and t.label == "alpha" and t.model == MODEL for t in first)
-    ended = next(i for i, t in enumerate(first) if t.state == "finished")
-    assert all(t.name is None for t in first[: ended + 1])  # the nickname is asked for when its first run ends
-    assert first[-1].name == "Einstein" and first[-1].state == "finished"  # and given once the reply comes
+    named = next(i for i, t in enumerate(first) if t.name is not None)
+    assert first[0].name is None  # the nickname is asked for once the row is there
+    assert first[named].name == "Einstein" and first[named].state == "progress"  # and given while it runs
+    assert all(t.name == "Einstein" for t in first[named:]) and first[-1].state == "finished"
     assert _tasks(events, SECOND)[-1].name == "Ramanujan"
     assert _written(s, "thread/read") == [("thread/read", {"threadId": FIRST, "includeTurns": False}),
                                           ("thread/read", {"threadId": SECOND, "includeTurns": False})]
@@ -183,9 +209,10 @@ async def test_two_sub_agents_at_once_are_kept_apart(tmp_path: Path) -> None:
 
 
 async def test_a_sub_agents_final_answer_comes_once_marked_as_its_own_before_its_row_ends(tmp_path: Path) -> None:
-    s = Session(tmp_path, _two())
+    s = Session(tmp_path, _two_early())
     events = await _ready_and_turn(s)
-    assert _of(events, TaskAnswer) == [TaskAnswer(FIRST, "alpha", None, "alpha"), TaskAnswer(SECOND, "beta", None, "beta")]
+    assert _of(events, TaskAnswer) == [TaskAnswer(FIRST, "alpha", "Einstein", "alpha"),
+                                       TaskAnswer(SECOND, "beta", "Ramanujan", "beta")]
     for task in (FIRST, SECOND):
         answer = next(i for i, e in enumerate(events) if isinstance(e, TaskAnswer) and e.task_id == task)
         ended = next(i for i, e in enumerate(events) if isinstance(e, TaskUpdated) and e.task_id == task
@@ -241,13 +268,10 @@ async def test_a_sub_agent_that_outlives_its_turn_ends_its_row_and_answers_with_
 
 def _stop_all() -> list[dict[str, Any]]:
     """`child_stop_all` up to the end of the command that was stopped; the probe's last list is cut. abc's
-    `thread/read` of the stopped sub-agent goes out with its list; the recording has no reply to it."""
+    `thread/read` of the sub-agent goes out just after the main thread names it; the recording has no reply to it."""
     rec = _steps("child_stop_all")
     end = _where(rec, "thread/backgroundTerminals/list", n=1, direction="out")
-    steps = copy.deepcopy(rec[:end])
-    listed = _where(steps, "thread/backgroundTerminals/list", direction="out")
-    return _after(steps, listed, [{"dir": "out", "msg": {"id": 9100, "method": "thread/read",
-                                                         "params": {"threadId": FIRST, "includeTurns": False}}}])
+    return _at_naming(copy.deepcopy(rec[:end]), FIRST, [_read_call(FIRST)])
 
 
 async def _when_running(s: Session, task: str, command: bool = True) -> list[Any]:
@@ -280,11 +304,12 @@ async def test_stop_leaves_a_sub_agent_an_earlier_turn_started_running(tmp_path:
     `child_stop_all` renumbered (`_renumbered`, so its sub-agent is another thread), stopped as recorded, then
     the rest of delta's lines from `child_outlives`."""
     outl = _steps("child_outlives")
-    first_turn = copy.deepcopy(outl[: _where(outl, "turn/completed", THREAD) + 1])
+    first_turn = _at_naming(copy.deepcopy(outl[: _where(outl, "turn/completed", THREAD) + 1]), FIRST,
+                            _call(outl, "thread/read", FIRST))
     rest = copy.deepcopy(outl[_where(outl, "thread/read", direction="out") + 2: _where(outl, "turn/completed", FIRST) + 1])
     stop = _renumbered(_stop_all()[_where(_stop_all(), "turn/start", direction="out"):])
     other = _renumbered([FIRST])[0]
-    s = Session(tmp_path, first_turn + stop + rest + _call(outl, "thread/read", FIRST))
+    s = Session(tmp_path, first_turn + stop + rest)
     await s.ready()
     await s.turn("first")
     await s.orch.send("second")
@@ -302,12 +327,10 @@ async def test_stop_leaves_a_sub_agent_an_earlier_turn_started_running(tmp_path:
 
 def _stop_told() -> list[dict[str, Any]]:
     """`child_stop_told`, in which the probe stopped the sub-agent first and then wrote the line abc writes. abc's
-    `thread/read` goes out with the stopped one's list and after the other one's end; neither has a reply."""
+    `thread/read` of each sub-agent goes out just after the main thread names it; neither has a reply."""
     steps = _without_probe(_steps("child_stop_told"))
-    steps = _after(steps, _where(steps, "turn/completed", SECOND), [
-        {"dir": "out", "msg": {"id": 9101, "method": "thread/read", "params": {"threadId": SECOND, "includeTurns": False}}}])
-    return _after(steps, _where(steps, "thread/backgroundTerminals/list", direction="out"), [
-        {"dir": "out", "msg": {"id": 9100, "method": "thread/read", "params": {"threadId": FIRST, "includeTurns": False}}}])
+    steps = _at_naming(steps, FIRST, [_read_call(FIRST)])
+    return _at_naming(steps, SECOND, [_read_call(SECOND, 9101)])
 
 
 async def test_x_on_a_sub_agent_stops_it_and_its_command_then_tells_the_main_agent(tmp_path: Path) -> None:
@@ -343,8 +366,8 @@ async def test_x_with_no_turn_open_stops_the_sub_agent_and_says_nothing_was_sent
     turn = copy.deepcopy(outl[: _where(outl, "turn/completed", THREAD) + 1])
     interrupt = _call(stop, "turn/interrupt", FIRST)
     end = copy.deepcopy(stop[_where(stop, "turn/completed", FIRST) - 1: _where(stop, "turn/completed", FIRST) + 1])
-    read = [{"dir": "out", "msg": {"id": 9100, "method": "thread/read", "params": {"threadId": FIRST, "includeTurns": False}}}]
-    s = Session(tmp_path, turn + interrupt + end + read)
+    turn = _at_naming(turn, FIRST, [_read_call(FIRST)])  # abc's `thread/read`, with no reply
+    s = Session(tmp_path, turn + interrupt + end)
     events = await _ready_and_turn(s)
     assert events[-1].status == "completed"
     await s.orch.stop_task(FIRST)
@@ -375,14 +398,11 @@ async def test_a_sub_agent_given_work_again_runs_again(tmp_path: Path) -> None:
     to play (told, it did not start the sub-agent again); it shows only that a row runs again."""
     rec, told = _steps("child_stop_one"), _steps("child_stop_told")
     steps = _without_probe(rec)
-    steps = _after(steps, _where(steps, "turn/completed", SECOND), [
-        {"dir": "out", "msg": {"id": 9101, "method": "thread/read", "params": {"threadId": SECOND, "includeTurns": False}}}])
+    steps = _at_naming(steps, SECOND, [_read_call(SECOND, 9101)])
     tell = _call(told, "turn/steer") + copy.deepcopy([st for st in told if _msg(st).get("method") in (
         "item/started", "item/completed") and _msg(st)["params"]["item"]["type"] == "userMessage"][2:])
     steps = _after(steps, _where(steps, "thread/backgroundTerminals/terminate", direction="out") + 1, tell)
-    read = _call(rec, "thread/read", FIRST)
-    listed = _where(steps, "thread/backgroundTerminals/list", direction="out")
-    steps = steps[:listed + 1] + [read[0]] + steps[listed + 1: listed + 2] + [read[1]] + steps[listed + 2:]
+    steps = _at_naming(steps, FIRST, _call(rec, "thread/read", FIRST))
     s = Session(tmp_path, steps)
     await s.ready()
     await s.orch.send("go")
@@ -496,21 +516,22 @@ def _read_call(thread: str, ask: int = 9100) -> dict[str, Any]:
 
 
 def _outlived() -> list[dict[str, Any]]:
-    """`child_outlives` up to the end of its turn: delta runs on, its turn id known, no command yet."""
+    """`child_outlives` up to the end of its turn: delta runs on, its turn id known, no command yet. abc's
+    `thread/read` of delta goes out just after the main thread names it, with no reply."""
     outl = _steps("child_outlives")
-    return copy.deepcopy(outl[: _where(outl, "turn/completed", THREAD) + 1])
+    return _at_naming(copy.deepcopy(outl[: _where(outl, "turn/completed", THREAD) + 1]), FIRST, [_read_call(FIRST)])
 
 
 def _stop_of_delta(refused: bool = False) -> list[dict[str, Any]]:
-    """The interrupt of delta's turn and its end, as recorded in `child_stop_all` (same thread and turn ids), with
-    abc's `thread/read`; with `refused`, the first interrupt gets an error reply written by hand and a second one is
+    """The interrupt of delta's turn and its end, as recorded in `child_stop_all` (same thread and turn ids); with
+    `refused`, the first interrupt gets an error reply written by hand and a second one is
     answered as recorded."""
     stop = _steps("child_stop_all")
     at = _where(stop, "turn/interrupt", FIRST, direction="out")
     end = _where(stop, "turn/completed", FIRST)
     calls = [copy.deepcopy(stop[at]), _error(stop[at]["msg"]["id"])] + _again(stop, at, 9200) if refused else \
         copy.deepcopy(stop[at: _reply_at(stop, at) + 1])
-    return calls + copy.deepcopy(stop[end - 1: end + 1]) + [_read_call(FIRST)]
+    return calls + copy.deepcopy(stop[end - 1: end + 1])
 
 
 def _failed(events: list[Any]) -> list[CallFailed]:
@@ -541,10 +562,16 @@ async def test_stop_asked_before_the_sub_agents_turn_is_known_is_held_until_its_
 
 async def test_x_asked_before_the_sub_agents_turn_is_known_is_held_until_its_turn_starts(tmp_path: Path) -> None:
     """Composed: `child_stop_told` with the usage read recorded in `usage` put just after the main thread named
-    the first sub-agent, as a point the test knows the stand-in has reached."""
+    the first sub-agent, as a point the test knows the stand-in has reached. abc writes the held interrupt as soon
+    as the sub-agent's `turn/started` comes, before the main thread names the second one, so its `thread/read` of
+    the second one follows the interrupt on the wire: that read step is put just after the recorded interrupt, the
+    two read by the stand-in as one group."""
     steps = _stop_told()
     named = _where(steps, "item/completed", THREAD, n=_count_before(steps, "subAgentActivity"))
     steps = steps[: named + 1] + _usage() + steps[named + 1:]
+    read = _where(steps, "thread/read", SECOND, direction="out")
+    second = steps.pop(read)
+    steps = _after(steps, _where(steps, "turn/interrupt", FIRST, direction="out"), [second])
     s = Session(tmp_path, steps)
     await s.ready()
     await s.orch.send("go")
@@ -815,7 +842,7 @@ async def test_a_run_that_completes_after_x_was_asked_is_finished_with_its_answe
     turn have the same ids) put just after alpha's command started; alpha then completes as recorded. Codex was not
     seen to do this: a sub-agent that ran to its end after the interrupt was answered."""
     stop = _steps("child_stop_all")
-    steps = _two()
+    steps = _two_early()
     started = next(i for i, st in enumerate(steps) if _thread(st) == FIRST and _msg(st).get("method") == "item/started"
                    and _msg(st)["params"]["item"]["type"] == "commandExecution")
     steps = _after(steps, started, _call(stop, "turn/interrupt", FIRST))
@@ -827,7 +854,7 @@ async def test_a_run_that_completes_after_x_was_asked_is_finished_with_its_answe
     await s.until(lambda e: isinstance(e, TurnEnded))
     assert s.params("turn/interrupt") == [{"threadId": FIRST, "turnId": FIRST_TURN}]
     assert [t.state for t in _tasks(s.events, FIRST)][-1] == "finished"
-    assert TaskAnswer(FIRST, "alpha", None, "alpha") in _of(s.events, TaskAnswer)
+    assert TaskAnswer(FIRST, "alpha", "Einstein", "alpha") in _of(s.events, TaskAnswer)
     assert not s.params("thread/backgroundTerminals/list") and not s.params("turn/steer")
     assert not _of(s.events, Notice) and not _failed(s.events)
     assert not [e for e in _activity(s.events, "notice") if e.text.startswith("abc told Codex")]
@@ -863,8 +890,8 @@ async def test_lines_of_a_sub_agent_that_come_before_the_item_naming_it_are_read
     named = next(i for i, st in enumerate(steps) if _msg(st).get("method") == "item/started" and _thread(st) == THREAD
                  and _msg(st)["params"]["item"]["type"] == "subAgentActivity")
     turn = _where(steps, "turn/started", FIRST)
-    early = [st for st in steps[named: turn + 1] if _thread(st) == FIRST]
-    rest = [st for st in steps[named: turn + 1] if _thread(st) != FIRST]
+    early = [st for st in steps[named: turn + 1] if _thread(st) == FIRST and st["dir"] == "in"]
+    rest = [st for st in steps[named: turn + 1] if st not in early]
     steps = steps[:named] + early + rest + steps[turn + 1:]
     s = Session(tmp_path, steps)
     await s.ready()
@@ -937,3 +964,91 @@ async def test_a_sub_agent_of_a_session_opened_again_is_read_again_when_it_is_gi
     assert [e.text for e in _work(s.events, alpha) if e.kind == "message"][-1] == "alpha"
     assert s.records("mismatch") == []
     await s.close()
+
+
+
+# --- the nickname -------------------------------------------------------------------------------------------------
+
+
+async def _child(s: Session) -> list[Any]:
+    """`child` as recorded: the sub-agent's one command is allowed."""
+    await s.ready()
+    return await _turn_answering(s, "go", _choose("allow"))
+
+
+async def test_the_nickname_is_asked_for_as_soon_as_the_main_thread_names_the_sub_agent(tmp_path: Path) -> None:
+    s = Session(tmp_path, "child")
+    await _child(s)
+    assert s.params("thread/read") == [{"threadId": FIRST, "includeTurns": False}]
+    assert _wire_after(s, ("out", "thread/read", FIRST), ("in", "item/started", THREAD))  # the item naming it
+    assert _wire_after(s, ("in", "turn/started", FIRST), ("out", "thread/read", FIRST))  # before its own turn
+    assert s.records("mismatch") == []
+    await s.close()
+
+
+async def test_the_row_has_the_nickname_while_the_sub_agent_still_runs(tmp_path: Path) -> None:
+    s = Session(tmp_path, "child")
+    events = await _child(s)
+    tasks = _tasks(events, FIRST)
+    named = next(i for i, e in enumerate(events) if isinstance(e, TaskUpdated) and e.task_id == FIRST and e.name)
+    assert events[named].name == "Kuhn" and events[named].state == "progress"
+    first_work = next(i for i, e in enumerate(events) if isinstance(e, TaskActivity) and e.task_id == FIRST)
+    assert named < first_work  # with the reply, before anything of its run
+    assert tasks[0].name is None and tasks[-1].name == "Kuhn" and tasks[-1].state == "finished"
+    await s.close()
+
+
+async def test_the_first_runs_answer_carries_the_nickname(tmp_path: Path) -> None:
+    s = Session(tmp_path, "child")
+    events = await _child(s)
+    answer, = _of(events, TaskAnswer)
+    assert (answer.task_id, answer.text, answer.name) == (FIRST, "walnut", "Kuhn")
+    await s.close()
+
+
+async def test_a_nickname_reply_that_fails_or_never_comes_leaves_the_label_and_is_not_asked_again(
+        tmp_path: Path) -> None:
+    """Composed: `child_two` with abc's `thread/read` of each sub-agent where abc makes it; alpha's reply is an
+    error written by hand and beta's is cut, so it never comes. Neither was recorded."""
+    steps = _two_early()
+    alpha = _where(steps, "thread/read", FIRST, direction="out")
+    steps[alpha + 1] = _error(steps[alpha]["msg"]["id"])
+    beta = _where(steps, "thread/read", SECOND, direction="out")
+    del steps[beta + 1]
+    s = Session(tmp_path, steps)
+    events = await _ready_and_turn(s)
+    for task, label in ((FIRST, "alpha"), (SECOND, "beta")):
+        assert [t.state for t in _tasks(events, task)][-1] == "finished"
+        assert all(t.name is None and t.label == label for t in _tasks(events, task))
+    assert [(a.name, a.label) for a in _of(events, TaskAnswer)] == [(None, "alpha"), (None, "beta")]
+    reads = [m["params"]["threadId"] for d, m in s.wire if d == "out" and m.get("method") == "thread/read"]
+    assert reads == [FIRST, SECOND]  # once each, at the start
+    assert not _failed(events) and s.records("mismatch") == []
+    await s.close()
+
+
+# --- on the screen ------------------------------------------------------------------------------------------------
+
+
+async def test_two_sub_agents_on_the_screen_over_the_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`child_two` with abc's `thread/read` of each sub-agent where abc makes it (`_two_early`), played through the
+    adapter and the stand-in and drawn by the chat screen itself, not by the scripted stand-in."""
+    monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path / "state"))
+    s = Session(tmp_path, _two_early())
+    app = ChatApp(s.orch, SessionOptions(cwd=str(tmp_path)), clock=FakeClock(), tick=0.02)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await started(pilot, app)
+        await pilot.press(*"go", "enter")
+        await wait_until(pilot, lambda: app.turns_started == 1 and not app.busy and len(rows(app, TaskAnswerRow)) == 2
+                         and all(not row.running for row in app.tasks.values()), timeout=30.0)
+        assert [plain(row) for row in app.tasks.values()] == [
+            f"● Einstein · alpha · Codex sub-agent · {MODEL} · 0s · finished",
+            f"● Ramanujan · beta · Codex sub-agent · {MODEL} · 0s · finished"]
+        assert [(row.who, row.text) for row in rows(app, TaskAnswerRow)] == [
+            ("Codex sub-agent Einstein (alpha)", "alpha"), ("Codex sub-agent Ramanujan (beta)", "beta")]
+        shown = screen_text(app)
+        assert "Codex sub-agent Einstein (alpha) answered" in shown and "Codex sub-agent Ramanujan (beta) answered" in shown
+        assert f"Started the sub-agent alpha ({MODEL})" in shown and f"Started the sub-agent beta ({MODEL})" in shown
+        assert "Start-Sleep" not in shown  # no row of a sub-agent's command in the conversation
+        assert [row.text for row in rows(app, AssistantRow)][-1] == "alpha beta"
+    assert s.records("mismatch") == []

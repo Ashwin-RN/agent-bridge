@@ -102,8 +102,9 @@ folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
    the single word `SUB_WORD`, and to wait for it. It checks that a task row with `activity` set started for
    it (`kind` `agent`, `backend` `codex`, a label and a model), that its work came as `TaskActivity` events
    (its command among them), that no plain `Activity` of its command reached the conversation, that one
-   `TaskAnswer` holding the word came for it, that its row ended `finished` and then got the sub-agent's
-   nickname, and that the turn completed. Then a turn asks for one sub-agent that runs a long, harmless command
+   `TaskAnswer` holding the word came for it, carrying the sub-agent's nickname, that its row had that nickname
+   before it ended (an update with the name while it was `started` or `progress`) and ended `finished`, and that
+   the turn completed. Then a turn asks for one sub-agent that runs a long, harmless command
    (`SUB_SLEEP`, a Python one-liner sleeping `SUB_NUMBER` seconds, a number found nowhere else); once its
    command has started and its process is seen, Stop is sent: the turn must end `interrupted`, the row must
    end `stopped`, and a few seconds later no process whose command line holds `SUB_NUMBER` may be left (the
@@ -528,14 +529,13 @@ async def sub_agents_check(orch: CodexOrchestrator, run: Run, checks: list[tuple
     checks.append(("--sub-agents: its answer reached the conversation, marked as the sub-agent's",
                    len(answers) == 1 and SUB_WORD in answers[0].text.lower() and bool(answers[0].label)))
     checks.append(("--sub-agents: the turn completed", bool(end and end.status == "completed")))
-    def has_name(e: Any) -> bool:
-        return _sub_agent(e) and e.task_id == task and bool(e.name)
-
-    # The nickname is asked for when the sub-agent's run ends, so its update may have come before the turn ended.
-    named = next((e for e in run.events[first:] if has_name(e)), None) or await run.until(has_name, 30)
+    # The nickname is asked for as soon as the sub-agent is known, so the row has it while the sub-agent runs.
+    named = next((e for e in run.events[first:] if _sub_agent(e) and e.task_id == task and e.name
+                  and e.state in ("started", "progress")), None)
     states = [e.state for e in run.events[first:] if _sub_agent(e) and e.task_id == task]
     checks.append(("--sub-agents: its row ended finished", "finished" in states and states[-1] == "finished"))
-    checks.append(("--sub-agents: its row got the sub-agent's nickname", named is not None))
+    checks.append(("--sub-agents: its row had the sub-agent's nickname before it ended", named is not None))
+    checks.append(("--sub-agents: its answer carries the nickname", len(answers) == 1 and bool(answers[0].name)))
 
     second = len(run.events)
     await orch.send(SUB_ASK_LONG)
