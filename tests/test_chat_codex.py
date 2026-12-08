@@ -46,6 +46,7 @@ from agent_bridge.chat.contract import (
     SessionEnded,
     SessionOptions,
     SessionReady,
+    StateChanged,
     TurnEnded,
     TurnStarted,
     Unsupported,
@@ -231,8 +232,7 @@ async def test_start_up_writes_exactly_the_handshake_and_session_ready_comes_fir
     assert sol.label == "GPT-6.2-Sol" and sol.description == "Fast, go-to model for coding and everyday work."
     assert sol.efforts == ("low", "medium", "high", "xhigh", "max", "ultra") and sol.default_effort == "low"
     assert caps.images and caps.interrupt and caps.context_meter
-    assert not (caps.switch_model or caps.switch_effort or caps.switch_mode or caps.resume or caps.slash_passthrough
-                or caps.background_tasks or caps.stop_task)
+    assert not (caps.resume or caps.slash_passthrough or caps.background_tasks or caps.stop_task)
     await s.close()
 
 
@@ -682,10 +682,8 @@ async def test_images_go_in_as_local_image_items_before_the_text(tmp_path: Path)
 async def test_the_methods_not_built_yet_say_so(tmp_path: Path) -> None:
     s = Session(tmp_path, "stream")
     await s.ready()
-    for call in (s.orch.set_model("gpt-6.2-astra"), s.orch.set_effort("low"), s.orch.set_mode("default"),
-                 s.orch.stop_task("x")):
-        with pytest.raises(Unsupported):
-            await call
+    with pytest.raises(Unsupported):
+        await s.orch.stop_task("x")
     with pytest.raises(OrchestratorError):
         await s.orch.answer("1", "allow")
     await s.close()
@@ -841,11 +839,11 @@ async def test_the_default_mode_never_asks_stays_in_the_workspace_and_approves_t
     await s.close()
 
 
-async def test_ask_mode_asks_on_request_inside_the_workspace_and_sends_no_config(tmp_path: Path) -> None:
+async def test_ask_mode_asks_on_request_inside_the_workspace_with_the_bridge_tools_approved(tmp_path: Path) -> None:
     s = Session(tmp_path, "stream")
     ready = await s.ready(mode="ask")
     assert s.params("thread/start") == [{"cwd": str(tmp_path), "approvalPolicy": "on-request",
-                                         "sandbox": "workspace-write"}]
+                                         "sandbox": "workspace-write", "config": BRIDGE_CONFIG}]
     assert ready.mode == "ask" and [m.id for m in ready.capabilities.modes] == ["workspace", "ask"]
     await s.close()
 
@@ -859,7 +857,6 @@ async def test_skip_permissions_starts_full_access_with_no_sandbox_whatever_the_
     assert [(m.id, m.label) for m in ready.capabilities.modes] == [
         ("workspace", "Never ask, stay in the project"), ("ask", "Ask before leaving the project"),
         ("full-access", "Never ask, no sandbox")]
-    assert not ready.capabilities.switch_mode
     await s.close()
 
 
@@ -896,7 +893,7 @@ def _refused_thread_start(second: dict[str, Any] | None) -> list[dict[str, Any]]
 
 async def test_the_bridge_env_goes_in_the_thread_config_in_every_mode(tmp_path: Path) -> None:
     """Codex drops a launch override for a server the thread's own config names, so the environment for the
-    bridge's server has to be in that config: beside the approved tools, and alone in the mode that asks."""
+    bridge's server has to be in that config, beside the approved tools, in the mode that asks too."""
     env = {"AGENT_BRIDGE_STATE_DIR": "C:\\work\\state"}
     s = Session(tmp_path / "default", "stream", bridge_env=env)
     await s.ready()
@@ -907,7 +904,8 @@ async def test_the_bridge_env_goes_in_the_thread_config_in_every_mode(tmp_path: 
 
     s = Session(tmp_path / "ask", "stream", bridge_env=env)
     await s.ready(mode="ask")
-    assert s.params("thread/start")[0]["config"] == {"mcp_servers": {"agent-bridge": {"env": env}}}
+    server = s.params("thread/start")[0]["config"]["mcp_servers"]["agent-bridge"]
+    assert server == {**BRIDGE_CONFIG["mcp_servers"]["agent-bridge"], "env": env}
     await s.close()
 
 
@@ -1775,4 +1773,359 @@ async def test_no_activity_and_no_approval_is_shown_with_no_turn_open(tmp_path: 
     assert _answers(s)[1:] == [{"id": 63, "result": {"decision": "decline"}},
                                {"id": 64, "result": {"decision": "decline"}}]
     assert s.records("mismatch") == []
+    await s.close()
+
+
+# --- Switching the model, effort and mode -------------------------------------------------------
+#
+# `settings_switch` is one session with eight `thread/settings/update` calls and three turns. The tests cut it
+# into the start-up, single updates (the call, its reply and Codex's `thread/settings/updated`) and turns, and
+# splice those in the order each test makes the adapter call. Its thread starts on gpt-6.2-sol at effort xhigh,
+# in the default mode; every listed model offers low, medium, high, xhigh, max and ultra.
+
+SETTINGS = "thread/settings/update"
+SOL, ASTRA = "gpt-6.2-sol", "gpt-6.2-astra"
+
+
+def _switching_start(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The handshake, `thread/start` and the MCP servers starting: everything before the first update."""
+    return steps[: _out(steps, SETTINGS)]
+
+
+def _update(steps: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
+    """The `n`th settings update (from 0): the call, its reply `{}` and Codex's `thread/settings/updated`."""
+    at = [i for i, st in enumerate(steps) if st["dir"] == "out" and st["msg"].get("method") == SETTINGS][n]
+    return steps[at: at + 3]
+
+
+def _refused(update: list[dict[str, Any]], message: str) -> list[dict[str, Any]]:
+    """An update answered with an error and no notification. No capture has one: Codex accepted everything sent."""
+    return [update[0], {"dir": "in", "msg": {"id": update[0]["msg"]["id"],
+                                             "error": {"code": -32600, "message": message}}}]
+
+
+def _switching_turn(steps: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
+    """The `n`th turn (from 0), from its `turn/start` to its `turn/completed`."""
+    asks = [i for i, st in enumerate(steps) if st["dir"] == "out" and st["msg"].get("method") == "turn/start"]
+    ends = [i for i, st in enumerate(steps) if st["dir"] == "in" and st["msg"].get("method") == "turn/completed"]
+    return steps[asks[n]: ends[n] + 1]
+
+
+def _settled(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The MCP servers' `ready` lines before the first turn: once they are all in, `SessionReady` is sent again."""
+    return [st for st in steps[: _out(steps, "turn/start")] if st["dir"] == "in"
+            and st["msg"].get("method") == "mcpServer/startupStatus/updated" and st["msg"]["params"]["status"] == "ready"]
+
+
+def _with_astra_efforts(steps: list[dict[str, Any]], efforts: list[str], default: str) -> list[dict[str, Any]]:
+    """`steps` with gpt-6.2-astra offering only `efforts`, `default` first, in the model list."""
+    models = steps[_reply_to(steps, "model/list")]["msg"]["result"]["data"]
+    astra = next(m for m in models if m["id"] == ASTRA)
+    astra["supportedReasoningEfforts"] = [{"reasoningEffort": e, "description": e} for e in efforts]
+    astra["defaultReasoningEffort"] = default
+    return steps
+
+
+def _switch_events(events: list[Any]) -> list[Any]:
+    return [e for e in events if isinstance(e, (StateChanged, CallFailed))]
+
+
+async def test_switching_the_model_effort_and_mode_is_offered(tmp_path: Path) -> None:
+    s = Session(tmp_path, "stream")
+    caps = (await s.ready()).capabilities
+    assert caps.switch_model and caps.switch_effort and caps.switch_mode
+    await s.close()
+
+
+async def test_set_effort_writes_a_settings_update_and_its_reply_changes_the_effort(tmp_path: Path) -> None:
+    steps = _steps("settings_switch")
+    s = Session(tmp_path, _switching_start(steps) + _update(steps, 0) + [MARK])
+    ready = await s.ready()
+    assert ready.effort == "xhigh"
+    await s.orch.set_effort("low")
+    got = await s.until(lambda e: isinstance(e, StateChanged))
+    assert got == [StateChanged(effort="low")]
+    assert s.params(SETTINGS) == [{"threadId": THREAD, "effort": "low"}]
+    after = await s.until(_marked)  # Codex's own thread/settings/updated, read before the mark, adds nothing
+    assert len(after) == 1 and _marked(after[0])
+    assert s.records("mismatch") == []
+    await s.close()
+
+
+async def test_an_effort_the_model_does_not_offer_is_refused_before_anything_is_written(tmp_path: Path) -> None:
+    steps = _steps("settings_switch")
+    s = Session(tmp_path, _switching_start(steps))
+    await s.ready()
+    with pytest.raises(Unsupported) as refused:
+        await s.orch.set_effort("enormous")
+    assert str(refused.value) == ("Effort 'enormous' is not offered by gpt-6.2-sol; "
+                                  "choose one of low, medium, high, xhigh, max, ultra.")
+    with pytest.raises(Unsupported):
+        await s.orch.set_model(ASTRA, "enormous")
+    await s.close()
+    assert s.params(SETTINGS) == [] and not _switch_events(s.events)
+
+
+async def test_any_effort_is_sent_for_a_model_the_list_does_not_have(tmp_path: Path) -> None:
+    """A provider with an API key serves a model the list does not name, so nothing is known to check against."""
+    steps = _steps("reasoning")
+    update = [{"dir": "out", "msg": {"id": 801, "method": SETTINGS, "params": {}}},
+              {"dir": "in", "msg": {"id": 801, "result": {}}}]
+    s = Session(tmp_path, steps[: _reply_to(steps, "thread/start") + 1] + update)
+    ready = await s.ready()
+    assert ready.model not in {m.id for m in ready.capabilities.models}
+    await s.orch.set_effort("enormous")
+    got = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert got[-1] == StateChanged(effort="enormous")
+    assert s.params(SETTINGS) == [{"threadId": THREAD, "effort": "enormous"}]
+    await s.close()
+
+
+async def test_set_model_sends_a_model_the_list_does_not_have(tmp_path: Path) -> None:
+    steps = _steps("settings_switch")
+    s = Session(tmp_path, _switching_start(steps) + _update(steps, 7))
+    await s.ready()
+    await s.orch.set_model("my-own-model")
+    got = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert got[-1] == StateChanged(model="my-own-model")
+    assert s.params(SETTINGS) == [{"threadId": THREAD, "model": "my-own-model"}]
+    await s.close()
+
+
+async def test_set_model_sends_only_the_model_when_the_effort_in_force_is_offered(tmp_path: Path) -> None:
+    steps = _steps("settings_switch")
+    s = Session(tmp_path, _switching_start(steps) + _update(steps, 3))
+    await s.ready()
+    await s.orch.set_model(ASTRA)
+    got = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert got[-1] == StateChanged(model=ASTRA)
+    assert s.params(SETTINGS) == [{"threadId": THREAD, "model": ASTRA}]
+    await s.close()
+
+
+async def test_set_model_brings_the_new_models_default_effort_when_the_effort_in_force_is_not_offered(
+        tmp_path: Path) -> None:
+    steps = _with_astra_efforts(_steps("settings_switch"), ["low", "medium", "high"], "medium")
+    s = Session(tmp_path, _switching_start(steps) + _update(steps, 3))
+    ready = await s.ready()
+    assert ready.effort == "xhigh"
+    await s.orch.set_model(ASTRA)
+    got = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert got[-1] == StateChanged(model=ASTRA, effort="medium")
+    assert s.params(SETTINGS) == [{"threadId": THREAD, "model": ASTRA, "effort": "medium"}]
+    await s.close()
+
+
+async def test_an_effort_given_with_a_model_is_checked_against_that_model(tmp_path: Path) -> None:
+    steps = _with_astra_efforts(_steps("settings_switch"), ["low", "medium", "high"], "medium")
+    s = Session(tmp_path, _switching_start(steps) + _update(steps, 3))
+    await s.ready()
+    with pytest.raises(Unsupported) as refused:
+        await s.orch.set_model(ASTRA, "xhigh")  # offered by the model in force, not by the new one
+    assert ASTRA in str(refused.value) and "low, medium, high" in str(refused.value)
+    assert s.params(SETTINGS) == []
+    await s.orch.set_model(ASTRA, "high")
+    got = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert got[-1] == StateChanged(model=ASTRA, effort="high")
+    assert s.params(SETTINGS) == [{"threadId": THREAD, "model": ASTRA, "effort": "high"}]
+    await s.close()
+
+
+async def test_set_mode_writes_the_approval_policy_and_the_sandbox_policy_together(tmp_path: Path) -> None:
+    steps = _steps("settings_switch")
+    s = Session(tmp_path, _switching_start(steps) + _update(steps, 1) + _update(steps, 2))
+    ready = await s.ready()
+    assert ready.mode == "workspace"
+    await s.orch.set_mode("ask")
+    first = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    await s.orch.set_mode("workspace")
+    second = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert [first[-1], second[-1]] == [StateChanged(mode="ask"), StateChanged(mode="workspace")]
+    assert s.params(SETTINGS) == [
+        {"threadId": THREAD, "approvalPolicy": "on-request", "sandboxPolicy": {"type": "workspaceWrite"}},
+        {"threadId": THREAD, "approvalPolicy": "never", "sandboxPolicy": {"type": "workspaceWrite"}}]
+    await s.close()
+
+
+async def test_an_unknown_mode_or_full_access_without_the_flag_is_refused_before_anything_is_written(
+        tmp_path: Path) -> None:
+    steps = _steps("settings_switch")
+    s = Session(tmp_path, _switching_start(steps))
+    await s.ready()
+    for mode in ("yolo", "full-access"):
+        with pytest.raises(Unsupported) as refused:
+            await s.orch.set_mode(mode)
+        assert str(refused.value) == mode_problem(mode)
+    await s.close()
+    assert s.params(SETTINGS) == [] and not _switch_events(s.events)
+
+
+async def test_a_session_started_with_skip_permissions_switches_among_all_three_modes(tmp_path: Path) -> None:
+    steps = _steps("settings_switch")
+    s = Session(tmp_path, _switching_start(steps) + _update(steps, 5) + _update(steps, 1) + _update(steps, 4))
+    ready = await s.ready(skip_permissions=True)
+    assert ready.mode == "full-access"
+    got = []
+    for mode in ("workspace", "ask", "full-access"):
+        await s.orch.set_mode(mode)
+        got += _switch_events(await s.until(lambda e: isinstance(e, (StateChanged, CallFailed))))
+    assert got == [StateChanged(mode="workspace"), StateChanged(mode="ask"), StateChanged(mode="full-access")]
+    assert s.params(SETTINGS) == [
+        {"threadId": THREAD, "approvalPolicy": "never", "sandboxPolicy": {"type": "workspaceWrite"}},
+        {"threadId": THREAD, "approvalPolicy": "on-request", "sandboxPolicy": {"type": "workspaceWrite"}},
+        {"threadId": THREAD, "approvalPolicy": "never", "sandboxPolicy": {"type": "dangerFullAccess"}}]
+    await s.close()
+
+
+async def test_an_error_reply_is_one_call_failed_and_changes_nothing(tmp_path: Path) -> None:
+    steps = _steps("settings_switch")
+    refused = (_refused(_update(steps, 0), "effort refused") + _refused(_update(steps, 3), "model refused")
+               + _refused(_update(steps, 1), "mode refused"))
+    s = Session(tmp_path, _switching_start(steps) + refused + _settled(steps))
+    first = await s.ready()
+    failed = []
+    for call in (lambda: s.orch.set_effort("low"), lambda: s.orch.set_model(ASTRA), lambda: s.orch.set_mode("ask")):
+        await call()
+        failed += await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert failed == [CallFailed("set_effort", "Codex did not switch the effort to low: effort refused"),
+                      CallFailed("set_model", f"Codex did not switch the model to {ASTRA}: model refused"),
+                      CallFailed("set_mode", "Codex did not switch the mode to ask: mode refused")]
+    again = await s.until(lambda e: isinstance(e, SessionReady))
+    assert isinstance(again[-1], SessionReady) and not _of(again, StateChanged)
+    assert (again[-1].model, again[-1].effort, again[-1].mode) == (first.model, first.effort, first.mode)
+    await s.close()
+
+
+async def test_a_reply_that_changes_nothing_sends_no_state_changed(tmp_path: Path) -> None:
+    steps = _steps("settings_switch")
+    s = Session(tmp_path, _switching_start(steps) + _update(steps, 0) + [MARK])
+    await s.ready()
+    await s.orch.set_effort("xhigh")  # the effort already in force
+    got = await s.until(_marked)
+    assert got and _marked(got[-1]) and not _switch_events(got)
+    assert s.params(SETTINGS) == [{"threadId": THREAD, "effort": "xhigh"}]
+    await s.close()
+
+
+async def test_turn_start_after_an_effort_switch_carries_the_new_effort(tmp_path: Path) -> None:
+    """A `turn/start` with an effort sets the thread's own, so the start-up effort sent after a switch would undo
+    it. `send()` follows at once: the reply to the switch is not in yet when `turn/start` is written."""
+    steps = _steps("settings_switch")
+    s = Session(tmp_path, _switching_start(steps) + _update(steps, 0) + _switching_turn(steps, 2))
+    await s.ready(effort="medium")
+    await s.orch.set_effort("high")
+    events = await s.turn(RIVERS)
+    assert [p.get("effort") for p in s.params("turn/start")] == ["high"]
+    assert _switch_events(events) == [StateChanged(effort="high")] and events[-1].status == "completed"
+    assert [m.get("method") for m in s.written()][-2:] == [SETTINGS, "turn/start"]
+    await s.close()
+
+
+async def test_a_refused_effort_switch_leaves_turn_start_on_the_effort_in_force(tmp_path: Path) -> None:
+    steps = _steps("settings_switch")
+    s = Session(tmp_path, _switching_start(steps) + _refused(_update(steps, 0), "no") + _switching_turn(steps, 2))
+    await s.ready(effort="medium")
+    await s.orch.set_effort("high")
+    got = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert isinstance(got[-1], CallFailed)
+    await s.turn(RIVERS)
+    assert [p.get("effort") for p in s.params("turn/start")] == ["medium"]
+    await s.close()
+
+
+async def test_session_ready_sent_again_carries_the_switched_model_effort_and_mode(tmp_path: Path) -> None:
+    steps = _steps("settings_switch")
+    s = Session(tmp_path, _switching_start(steps) + _update(steps, 0) + _update(steps, 3) + _update(steps, 1)
+                + _settled(steps))
+    first = await s.ready()
+    assert (first.model, first.effort, first.mode) == (SOL, "xhigh", "workspace")
+    for call in (lambda: s.orch.set_effort("low"), lambda: s.orch.set_model(ASTRA), lambda: s.orch.set_mode("ask")):
+        await call()
+        await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    again = await s.until(lambda e: isinstance(e, SessionReady))
+    assert isinstance(again[-1], SessionReady) and again[-1].session_id == first.session_id
+    assert (again[-1].model, again[-1].effort, again[-1].mode) == (ASTRA, "low", "ask")
+    assert not _of(s.events, CallFailed)
+    await s.close()
+
+
+async def test_quick_switches_are_written_in_order_and_each_answered_by_its_own_reply(tmp_path: Path) -> None:
+    """Three calls with no wait between them. The stand-in reads all three before it answers any, so a call
+    that waited for an earlier reply would never be read; the middle one is refused."""
+    steps = _steps("settings_switch")
+    effort, mode, model = _update(steps, 0), _refused(_update(steps, 1), "mode refused"), _update(steps, 3)
+    calls = [effort[0], mode[0], model[0]]
+    replies = [effort[1], mode[1], model[1]]
+    s = Session(tmp_path, _switching_start(steps) + calls + replies)
+    await s.ready()
+    await s.orch.set_effort("low")
+    await s.orch.set_mode("ask")
+    await s.orch.set_model(ASTRA, "medium")
+    got: list[Any] = []
+    while len(got) < 3:
+        part = _switch_events(await s.until(lambda e: isinstance(e, (StateChanged, CallFailed))))
+        assert part, "a switch was not answered"
+        got += part
+    assert got == [StateChanged(effort="low"),
+                   CallFailed("set_mode", "Codex did not switch the mode to ask: mode refused"),
+                   StateChanged(model=ASTRA, effort="medium")]
+    assert s.params(SETTINGS) == [
+        {"threadId": THREAD, "effort": "low"},
+        {"threadId": THREAD, "approvalPolicy": "on-request", "sandboxPolicy": {"type": "workspaceWrite"}},
+        {"threadId": THREAD, "model": ASTRA, "effort": "medium"}]
+    assert s.records("mismatch") == []
+    await s.close()
+
+
+async def test_a_switch_in_the_middle_of_a_turn_is_written_at_once(tmp_path: Path) -> None:
+    """In the capture the switch went in while the turn's command ran; Codex answered it inside the turn. The
+    stand-in plays nothing more of the turn until it has read the switch."""
+    steps = _steps("settings_switch")
+    s = Session(tmp_path, _switching_start(steps) + _switching_turn(steps, 1))
+    await s.ready()
+    await s.orch.send(RIVERS)
+    before = await s.until(lambda e: isinstance(e, Activity) and e.event.kind == "command")
+    assert not _of(before, TurnEnded)
+    await s.orch.set_model(ASTRA, "medium")
+    rest = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert isinstance(rest[-1], TurnEnded) and rest[-1].status == "completed"
+    assert _switch_events(rest) == [StateChanged(model=ASTRA, effort="medium")]
+    assert [m.get("method") for m in s.written()][-2:] == ["turn/start", SETTINGS]
+    assert s.records("mismatch") == []
+    await s.close()
+
+
+async def test_a_switch_before_the_session_is_ready_or_after_it_ended_raises(tmp_path: Path) -> None:
+    steps = _steps("settings_switch")
+    s = Session(tmp_path, _switching_start(steps))
+    calls: list[Callable[[], Any]] = [lambda: s.orch.set_effort("low"), lambda: s.orch.set_model(ASTRA),
+                                      lambda: s.orch.set_mode("ask")]
+    for call in calls:
+        with pytest.raises(OrchestratorError, match="not running"):
+            await call()
+    await s.start()  # the handshake has begun; its replies are not read yet
+    for call in calls:
+        with pytest.raises(OrchestratorError, match="still starting"):
+            await call()
+    await s.until(lambda e: isinstance(e, SessionReady))
+    await s.close()
+    for call in calls:
+        with pytest.raises(OrchestratorError, match="not running"):
+            await call()
+    assert s.params(SETTINGS) == [] and not _switch_events(s.events)
+
+
+async def test_thread_settings_updated_lines_are_not_turned_into_state_changed(tmp_path: Path) -> None:
+    """Codex sends `thread/settings/updated` for a `turn/start` with an effort as well, and older captures hold
+    such lines with settings other than their thread's: only the adapter's own switches change the state."""
+    steps = _steps("settings_switch")
+    turn = _switching_turn(steps, 2)
+    assert any(st["msg"].get("method") == "thread/settings/updated" for st in turn)  # inside the turn
+    between = _update(steps, 3)[2]  # model gpt-6.2-astra at effort medium, with no switch asked for
+    s = Session(tmp_path, _switching_start(steps) + turn + [between, MARK])
+    await s.ready()
+    events = await s.turn(RIVERS)
+    after = await s.until(_marked)
+    assert events[-1].status == "completed" and after and _marked(after[-1])
+    assert not _of(s.events, StateChanged)
     await s.close()

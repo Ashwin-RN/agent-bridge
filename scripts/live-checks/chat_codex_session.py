@@ -2,7 +2,7 @@
 
 Run from the checkout:  uv run python scripts/live-checks/chat_codex_session.py [--model M] [--effort low]
                         [--cwd <empty folder>] [--mode workspace|ask|full-access] [--no-isolate-bridge]
-                        [--stop]
+                        [--switch] [--stop]
 
 Not part of the test suite. It starts the real `codex app-server --stdio` once, in a throwaway working
 folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
@@ -13,7 +13,13 @@ folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
 2. one short turn at the effort given (low by default): a one-word reply. In a mode that never asks, no
    `ApprovalRequested` may arrive; in `ask` mode one that does is answered No;
 3. a usage refresh after the turn (the context meter and the plan's limits);
-4. with `--stop` only (off by default): a turn that runs a long, harmless command (a Python `time.sleep`
+4. with `--switch` only (off by default): `set_effort` to another effort the model offers, `set_model` to
+   another listed model and back (skipped when only one is listed), and `set_mode("ask")` and back to the
+   starting mode (`workspace` and back when the session started in `ask`). Each must come back as a
+   `StateChanged` with what was asked, Codex's own `thread/settings/updated` that follows must hold the same
+   model, effort, approval policy and sandbox as the adapter (read from the wire, never printed), no
+   `CallFailed` may come, and one short turn after the switches must complete;
+5. with `--stop` only (off by default): a turn that runs a long, harmless command (a Python `time.sleep`
    whose length, `STOP_NUMBER`, is a number found nowhere else), stopped once the command's row has
    started and its process is seen running. It checks that the turn ends `interrupted`, that no result
    is shown for the stopped command then or later, that no `CallFailed` arrives, that a following short turn completes,
@@ -51,7 +57,7 @@ for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
-from agent_bridge.chat.codex import DEFAULT_MODE, MODES, CodexOrchestrator  # noqa: E402
+from agent_bridge.chat.codex import DEFAULT_MODE, MODES, SANDBOX_POLICY, CodexOrchestrator  # noqa: E402
 from agent_bridge.chat.contract import (  # noqa: E402
     Activity,
     ApprovalRequested,
@@ -59,6 +65,7 @@ from agent_bridge.chat.contract import (  # noqa: E402
     SessionEnded,
     SessionOptions,
     SessionReady,
+    StateChanged,
     TurnEnded,
     UsageUpdated,
 )
@@ -189,6 +196,83 @@ async def stop_check(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, 
     checks.append(("--stop: no result shown for the stopped command", not results))
 
 
+class CodexSettings:
+    """The settings Codex last reported in `thread/settings/updated`, kept from the wire log. Nothing of it is
+    printed: the full settings also hold the working folder."""
+
+    def __init__(self) -> None:
+        self.seen = 0
+        self.last: dict[str, Any] = {}
+
+    def wire(self, direction: str, obj: Any) -> None:
+        if direction == "in" and isinstance(obj, dict) and obj.get("method") == "thread/settings/updated":
+            settings = (obj.get("params") or {}).get("threadSettings")
+            if isinstance(settings, dict):
+                self.seen += 1
+                self.last = settings
+
+    async def after(self, seen: int, seconds: float = 10) -> bool:
+        """Waits for a notification later than the `seen`th; Codex sends it right after its reply."""
+        end = time.monotonic() + seconds
+        while self.seen <= seen and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        return self.seen > seen
+
+
+async def switch_check(orch: CodexOrchestrator, run: Run, ready: SessionReady, codex: CodexSettings,
+                       checks: list[tuple[str, bool]]) -> None:
+    """--switch: the effort, the model and the mode switched and switched back, then a short turn."""
+    first = len(run.events)
+    state = {"model": ready.model, "effort": ready.effort, "mode": ready.mode}
+
+    async def switch(call: str, *args: str, want: dict[str, str]) -> None:
+        seen = codex.seen
+        await getattr(orch, call)(*args)
+        event = await run.until(lambda e: isinstance(e, (StateChanged, CallFailed)), 60)
+        name = f"--switch: {call}({', '.join(args)})"
+        ok = isinstance(event, StateChanged) and all(getattr(event, k) == v for k, v in want.items())
+        checks.append((f"{name} came back as StateChanged with {want}", ok))
+        if isinstance(event, StateChanged):
+            state.update({k: v for k, v in (("model", event.model), ("effort", event.effort),
+                                            ("mode", event.mode)) if v is not None})
+        reported = await codex.after(seen)
+        mode = MODES.get(str(state["mode"]))
+        held = codex.last
+        agrees = (reported and mode is not None and held.get("model") == state["model"]
+                  and held.get("effort") == state["effort"] and held.get("approvalPolicy") == mode.approval_policy
+                  and (held.get("sandboxPolicy") or {}).get("type") == SANDBOX_POLICY[mode.sandbox])
+        checks.append((f"{name}: Codex reports the settings the adapter holds", bool(agrees)))
+
+    model = next((m for m in ready.capabilities.models if m.id == ready.model), None)
+    offered = (model.efforts if model and model.efforts else ("low", "medium", "high"))
+    other_effort = next((e for e in offered if e != state["effort"]), None)
+    if other_effort is None:
+        print("   (--switch: the model offers no other effort; effort not switched)")
+    else:
+        await switch("set_effort", other_effort, want={"effort": other_effort})
+
+    others = [m.id for m in ready.capabilities.models if m.id != ready.model]
+    if not others or not ready.model:
+        print("   (--switch: no other model listed; model not switched)")
+    else:
+        await switch("set_model", others[0], want={"model": others[0]})
+        await switch("set_model", ready.model, want={"model": ready.model})
+
+    start_mode = str(ready.mode)
+    other_mode = "ask" if start_mode != "ask" else DEFAULT_MODE
+    await switch("set_mode", other_mode, want={"mode": other_mode})
+    await switch("set_mode", start_mode, want={"mode": start_mode})
+
+    await orch.send("Reply with the single word: ok. Use no tools.")
+    while True:
+        end = await run.until(lambda e: isinstance(e, (TurnEnded, ApprovalRequested)), 150)
+        if not isinstance(end, ApprovalRequested):
+            break
+        await orch.answer(end.request_id, "deny")
+    checks.append(("--switch: a short turn after the switches completed", bool(end and end.status == "completed")))
+    checks.append(("--switch: no CallFailed", not any(isinstance(e, CallFailed) for e in run.events[first:])))
+
+
 async def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model")
@@ -197,6 +281,8 @@ async def main() -> int:
     ap.add_argument("--mode", default=DEFAULT_MODE, choices=sorted(MODES))
     ap.add_argument("--isolate-bridge", action=argparse.BooleanOptionalAction, default=True,
                     help="give the bridge server Codex starts a temp state folder (default on)")
+    ap.add_argument("--switch", action="store_true",
+                    help="also switch the effort, the model and the mode and back, then run a short turn (default off)")
     ap.add_argument("--stop", action="store_true",
                     help="also stop a turn during a long command and check the command ends (default off)")
     args = ap.parse_args()
@@ -206,7 +292,9 @@ async def main() -> int:
     bridge_state: Path | None = None
     if args.isolate_bridge:
         bridge_state = Path(tempfile.mkdtemp(prefix="chat-codex-live-bridge-"))
-    orch = CodexOrchestrator(bridge_env={"AGENT_BRIDGE_STATE_DIR": str(bridge_state)} if bridge_state else None)
+    codex_settings = CodexSettings()
+    orch = CodexOrchestrator(bridge_env={"AGENT_BRIDGE_STATE_DIR": str(bridge_state)} if bridge_state else None,
+                             wire_log=codex_settings.wire)
     full = args.mode == "full-access"  # abc starts it only with --dangerously-skip-permissions
     options = SessionOptions(cwd=str(cwd), model=args.model, effort=args.effort, mode=None if full else args.mode,
                              skip_permissions=full, env={"AGENT_BRIDGE_STATE_DIR": str(state)})
@@ -245,6 +333,8 @@ async def main() -> int:
         usage = await run.until(lambda e: isinstance(e, UsageUpdated) and e.context_size is not None, 30)
         checks.append(("context meter after the refresh", bool(usage and usage.context_used)))
 
+        if args.switch:
+            await switch_check(orch, run, ready, codex_settings, checks)
         if args.stop:
             await stop_check(orch, run, checks)
     finally:

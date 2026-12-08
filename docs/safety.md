@@ -89,11 +89,12 @@ What it does not cover: the database owner check needs both bridges to use the s
 
 ## abc with Codex
 
-The chat app (`abc --orchestrator codex`) sets Codex's approval policy and sandbox when the session starts. See [Chat app](install.md#chat-app) for the modes.
+The chat app (`abc --orchestrator codex`) sets Codex's approval policy and sandbox when the session starts, and again when you switch the mode. See [Chat app](install.md#chat-app) for the modes.
 
 - **By default Codex is never asked.** Its own commands and edits run in Codex's `workspace-write` sandbox: they may change the project folder and the temp folder, and Codex reports the network as off for them. What the sandbox blocks just fails; nobody is asked to allow it.
-- **The bridge's tools are approved in advance** in the two modes that never ask (the default and `full-access`), so Codex can start sub-agents through the bridge without asking. A sub-agent started that way is not held by Codex's sandbox: `run` accepts any folder as `cwd` and an `edit` mode, and the sub-agent then works under the rules in [What a subagent can touch](#what-a-subagent-can-touch).
+- **The bridge's tools are approved in advance** in every mode, `ask` included, so Codex can start sub-agents through the bridge without asking. A sub-agent started that way is not held by Codex's sandbox: `run` accepts any folder as `cwd` and an `edit` mode, and the sub-agent then works under the rules in [What a subagent can touch](#what-a-subagent-can-touch).
 - **An MCP tool of any other server** that Codex would ask about is refused in those two modes, and the transcript shows the failed call with Codex's message.
-- **`--mode ask`** asks instead: Codex asks before it does something its sandbox would block, and abc approves nothing in advance. A "for this session" answer lasts until the session ends; abc never makes Codex save a rule for good.
+- **`--mode ask`** asks instead: Codex asks before it does something its sandbox would block. It does not ask about the bridge's tools: Codex takes that approval only when a session starts, so a session started without it could not be switched to a mode that never asks and still use the bridge. A "for this session" answer lasts until the session ends; abc never makes Codex save a rule for good.
 - **`--dangerously-skip-permissions`** starts `full-access`: Codex never asks and has no sandbox, so its commands run with your rights, network included.
+- **Switching the mode** changes the approval policy and the sandbox from the next turn. The bridge's tools are approved in every mode, so a switch changes nothing about them. `full-access` can be switched to only in a session started with `--dangerously-skip-permissions`.
 - On Windows, Codex's `unelevated` sandbox let a direct connection out in testing (see [What a subagent can touch](#what-a-subagent-can-touch)), so "network off" is what Codex reports, not a promise.

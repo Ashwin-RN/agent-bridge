@@ -15,9 +15,10 @@ Start-up is exactly this, and no other call:
    the session ends as `failed_to_start` with a line saying to run `codex login`. No account with
    `requiresOpenaiAuth` false is a provider with an API key, and goes on;
 4. request `thread/start` with `cwd`, the mode's `approvalPolicy` and `sandbox`, and `model` when one was
-   asked for. In the two modes that never ask, `config` also approves the bridge's own tools in advance
-   (`mcp_servers.agent-bridge.tools.<name>.approval_mode = "approve"`), since Codex refuses an MCP tool it
-   would ask about when it may not ask. A Codex with no `agent-bridge` server refuses that config with an
+   asked for. In every mode `config` also approves the bridge's own tools in advance
+   (`mcp_servers.agent-bridge.tools.<name>.approval_mode = "approve"`): Codex refuses an MCP tool it would
+   ask about when it may not ask, and the approval can be given at `thread/start` only, so a session that
+   started without it could never switch to a mode that does not ask and keep the bridge. A Codex with no `agent-bridge` server refuses that config with an
    error that names `mcp_servers.agent-bridge`; on that error alone `thread/start` is sent once more
    without `config`. `ephemeral` is not sent;
 5. its reply gives the thread id (the session id), the model, the effort and the CLI version, and
@@ -28,7 +29,8 @@ Start-up is exactly this, and no other call:
 Any failure on the way (an error reply, the process exiting) is the single event
 `SessionEnded("failed_to_start")`, and no process is left.
 
-Modes (`MODES`), chosen at start and held for the whole thread; nothing is repeated on `turn/start`:
+Modes (`MODES`), chosen at start on `thread/start` and switched later with `set_mode` (see Switching); no
+mode is repeated on `turn/start`:
 
 - `workspace`, the default (`DEFAULT_MODE`): approval policy `never`, sandbox `workspace-write`. Codex
   never asks: what its sandbox blocks just fails.
@@ -55,8 +57,8 @@ the same way with its title marked; one still unanswered when the turn ends is r
 one that comes with no turn open is refused at once and not shown. Any other server request is answered
 at once as before, and a notice in the turn names it.
 
-A turn is `turn/start` with the thread id, the input (images as `localImage` items, then the text) and
-the effort when one was asked for. Codex's own turn id comes in the reply and in `turn/started`, and
+A turn is `turn/start` with the thread id, the input (images as `localImage` items, then the text) and,
+in a session started with an effort, the effort last asked for (see Switching). Codex's own turn id comes in the reply and in `turn/started`, and
 `turn/interrupt` uses it. Only lines whose `threadId` is the session's thread count: Codex runs its own
 sub-agents as child threads on the same connection, and their lines are ignored here. Items become the
 same `StreamEvent` shapes `stream_events` gives `codex exec --json`: agent messages (streamed as
@@ -81,8 +83,33 @@ a command left alone ends with its own; either carries the old turn's id and arr
 middle of a later turn. Every `item/*` line of a command that outlived its turn, stopped or not, is dropped
 by its item id, whichever turn is open, and the id is forgotten at its `item/completed`.
 
-Not built yet: switching model, effort or mode during a session, resuming a session, slash commands,
-background tasks, and showing the work of Codex's own sub-agents.
+Switching. `set_model`, `set_effort` and `set_mode` each write one `thread/settings/update` with the thread id
+and what changes: `model`, `effort`, or `approvalPolicy` with `sandboxPolicy` (`{"type": "workspaceWrite"}` or
+`{"type": "dangerFullAccess"}`, not the `thread/start` spelling). Codex 0.172.0 replies `{}` and then sends
+`thread/settings/updated` with the whole settings; it takes the call between turns and in the middle of one,
+and its schema says each field applies to the turns that follow. Whether a running turn picks it up was not
+captured. No call waits for its reply. A reply without an error changes the adapter's model, effort and mode
+and sends one `StateChanged` with only what changed, or nothing when nothing did; an error reply is one
+`CallFailed` and changes nothing. No error reply was ever captured. `thread/settings/updated` is not read:
+Codex sends it for a `turn/start` with an effort too, and older captures hold such lines with settings their
+thread never had. `SessionReady`, when sent again, carries the state after the switches.
+
+Codex checks nothing: it accepted an effort no model has and a model that does not exist, and only the next
+turn failed. So an effort is checked here, against the efforts the model list gives the model in force (or the
+one a switch still unanswered asked for); a model the list does not have takes any effort. The model is not
+checked, since a provider with an API key may serve models the list does not name. A model switch with no
+effort brings the new model's default effort when the effort in force is not one it offers. `full-access`
+can be switched to only in a session started with `skip_permissions`. The bridge's tools are approved in
+every mode, so a switch changes nothing about them.
+
+A `turn/start` with an effort sets the thread's effort, so one carrying the start-up effort after a switch
+would undo it. In a session started with an effort, `turn/start` carries the effort last asked for: the
+start-up effort until a switch carries another, then that switch's effort from the moment it is written
+(a `send()` straight after a switch comes after it on the wire), and the effort in force again when Codex
+refuses the switch. A session started with no effort sends none on `turn/start`, switched or not.
+
+Not built yet: resuming a session, slash commands, background tasks, and showing the work of Codex's own
+sub-agents.
 """
 
 from __future__ import annotations
@@ -114,6 +141,7 @@ from agent_bridge.chat.contract import (
     SessionEnded,
     SessionOptions,
     SessionReady,
+    StateChanged,
     TurnEnded,
     TurnStarted,
     Unsupported,
@@ -148,19 +176,22 @@ class Mode:
     choice: Choice
     approval_policy: str
     sandbox: str
-    approve_bridge: bool  # send `config` approving the bridge's tools: only where Codex may never ask
 
 
 MODES: dict[str, Mode] = {
     "workspace": Mode(Choice("workspace", "Never ask, stay in the project",
                              "Codex asks nothing; its commands and edits are held to the project folder"),
-                      "never", "workspace-write", True),
+                      "never", "workspace-write"),
     "ask": Mode(Choice("ask", "Ask before leaving the project",
                        "Codex asks before it does what its sandbox would block"),
-                "on-request", "workspace-write", False),
+                "on-request", "workspace-write"),
     FULL_ACCESS: Mode(Choice(FULL_ACCESS, "Never ask, no sandbox", "Codex asks nothing and runs with no sandbox"),
-                      "never", "danger-full-access", True),
+                      "never", "danger-full-access"),
 }
+
+# How `thread/settings/update` spells each mode's sandbox; `thread/start` takes the names in `Mode.sandbox`.
+SANDBOX_POLICY = {"workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess"}
+SETTINGS_UPDATE = "thread/settings/update"
 
 _COMMAND_APPROVAL = "item/commandExecution/requestApproval"
 _FILE_APPROVAL = "item/fileChange/requestApproval"
@@ -183,20 +214,22 @@ def mode_problem(mode: str) -> str:
             f"and {FULL_ACCESS} with --dangerously-skip-permissions.")
 
 
-def bridge_config(*, approve_tools: bool = True, env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+def bridge_config(*, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """The `thread/start` config for the bridge's MCP server: every bridge tool approved in advance, and the
-    environment the server is to get. None when there is nothing to set.
+    environment the server is to get.
+
+    The tools are approved in every mode. Codex takes this config on `thread/start` only: a mode switch
+    cannot add it later (`thread/settings/update` has no such field, and resuming the thread with it changed
+    nothing), so a session started in `ask` without it and switched to a mode that never asks would have the
+    bridge's tools refused for good.
 
     The environment has to travel here. Codex drops a launch override (`-c mcp_servers.agent-bridge.env...`)
-    for a server that a thread's own config also names, so one given at launch would be lost exactly when the
-    tools are approved.
+    for a server that a thread's own config also names, so one given at launch would be lost.
     """
-    server: dict[str, Any] = {}
-    if approve_tools:
-        server["tools"] = {name: {"approval_mode": "approve"} for name in BRIDGE_TOOLS}
+    server: dict[str, Any] = {"tools": {name: {"approval_mode": "approve"} for name in BRIDGE_TOOLS}}
     if env:
         server["env"] = dict(env)
-    return {"mcp_servers": {BRIDGE_SERVER: server}} if server else None
+    return {"mcp_servers": {BRIDGE_SERVER: server}}
 
 
 @dataclass
@@ -360,6 +393,12 @@ class CodexOrchestrator:
         self._unanswered: set[str] = set()  # the turn's command items whose approval the user has not answered
         self._outlived: set[str] = set()  # command items that outlived their turn: their late lines are dropped
 
+        # switching: `_model`, `_effort` and `_mode` change only on a switch's reply; `_wanted` already holds what
+        # the latest switch written asked for, so a `turn/start` or a check made before that reply follows it
+        self._wanted: dict[str, str | None] = {}
+        self._switches = 0
+        self._last_switch: dict[str, int] = {}  # per field, the number of the latest switch that carried it
+
     # --- the Orchestrator methods -------------------------------------------------------------
 
     async def start(self, options: SessionOptions) -> None:
@@ -429,8 +468,8 @@ class CodexOrchestrator:
         items = [{"type": "localImage", "path": self._image_path(a)} for a in attachments]
         items.append({"type": "text", "text": text})
         params: dict[str, Any] = {"threadId": self._thread_id, "input": items}
-        if self._effort_asked:
-            params["effort"] = self._effort_asked
+        if self._effort_asked and self._wanted.get("effort"):
+            params["effort"] = self._wanted["effort"]  # never the start-up effort over a switch: it would undo it
         self._turn_count += 1
         turn = f"t{self._turn_count}"
         self._turn_id = turn
@@ -488,13 +527,43 @@ class CodexOrchestrator:
             self._interrupt()  # a refused MCP tool call does not stop the turn by itself
 
     async def set_model(self, model: str, effort: str | None = None) -> None:
-        raise Unsupported("Switching the model during a Codex session is not built yet.")
+        """Switches the model for the turns that follow. The model itself is not checked: Codex accepts any, a
+        turn on one that does not exist fails with a clear message, and a provider with an API key may serve
+        models the list does not have. An `effort` given is checked against the new model's efforts. With none
+        given, when the effort in force is one the new model does not offer, its default effort goes along.
+        The effort is sent only when it changes."""
+        self._require_switchable()
+        if effort is not None:
+            self._check_effort(effort, model)
+        else:
+            offered, current = self._efforts_of(model), self._wanted.get("effort")
+            if offered and current is not None and current not in offered:
+                effort = self._default_effort(model)
+        changes: dict[str, str] = {"model": model}
+        if effort is not None and effort != self._wanted.get("effort"):
+            changes["effort"] = effort
+        self._switch("set_model", changes)
 
     async def set_effort(self, effort: str) -> None:
-        raise Unsupported("Switching the effort during a Codex session is not built yet.")
+        """Switches the effort for the turns that follow, checked against the efforts of the model in force
+        (or the one a switch still unanswered asked for).
+
+        `turn/start` carries an effort only in a session started with one, and then it is the effort last asked
+        for: the start-up effort until a switch carries another, that switch's effort from the moment it is
+        written, and the effort in force again when Codex refuses it. A `turn/start` with an effort sets the
+        thread's own, so sending the start-up effort after a switch would undo it."""
+        self._require_switchable()
+        self._check_effort(effort, self._wanted.get("model"))
+        self._switch("set_effort", {"effort": effort})
 
     async def set_mode(self, mode: str) -> None:
-        raise Unsupported("Switching the mode during a Codex session is not built yet.")
+        """Switches the approval policy and the sandbox together, for the turns that follow. `full-access` only
+        in a session started with `skip_permissions`; such a session may switch among all three. The bridge's
+        tools are approved in every mode, so a switch changes nothing about them."""
+        self._require_switchable()
+        if mode not in MODES or (mode == FULL_ACCESS and not (self._options and self._options.skip_permissions)):
+            raise Unsupported(mode_problem(mode))
+        self._switch("set_mode", {"mode": mode})
 
     async def refresh_usage(self) -> None:
         peer = self._require_running()
@@ -570,16 +639,13 @@ class CodexOrchestrator:
                                   "sandbox": mode.sandbox}
         if self._options.model:
             params["model"] = self._options.model
-        config = bridge_config(approve_tools=mode.approve_bridge, env=self._bridge_env)
-        if config is None:
-            self._call("thread/start", params, self._on_thread_started)
-            return
         # A Codex with no `agent-bridge` server refuses this config, and its error names the setting
         # ("failed to load configuration: invalid transport in `mcp_servers.agent-bridge`"). Only that
-        # error is answered by starting again without the config: the bridge's tools are then refused
-        # like any MCP tool Codex would ask about. Any other error ends the start and is shown.
+        # error is answered by starting again without the config: the bridge's tools are then treated
+        # like any other MCP tool (asked about in `ask`, refused where Codex may not ask). Any other error
+        # ends the start and is shown.
         without = dict(params)
-        params["config"] = config
+        params["config"] = bridge_config(env=self._bridge_env)
 
         def refused(reply: Reply) -> None:
             message = reply.error.message if reply.error is not None else ""
@@ -601,6 +667,7 @@ class CodexOrchestrator:
         self._model = _str(result.get("model")) or _str(thread.get("model")) or (self._options and self._options.model)
         self._effort = self._effort_asked or _str(result.get("reasoningEffort")) or _str(thread.get("reasoningEffort"))
         self._version = _str(thread.get("cliVersion"))
+        self._wanted = {"model": self._model, "effort": self._effort, "mode": self._mode}
         self._ready = True
         self._send_ready()
         held, self._held = self._held, []
@@ -621,8 +688,8 @@ class CodexOrchestrator:
             effort=self._effort,
             mode=self._mode,
             cwd=self._options.cwd,
-            capabilities=Capabilities(models=self._models, modes=self._modes(), images=True, interrupt=True,
-                                      context_meter=True),
+            capabilities=Capabilities(models=self._models, modes=self._modes(), switch_model=True, switch_effort=True,
+                                      switch_mode=True, images=True, interrupt=True, context_meter=True),
             mcp_servers=self._mcp_sent,
             orchestrator=self.name,
             version=self._version,
@@ -635,6 +702,74 @@ class CodexOrchestrator:
         """The modes, `full-access` only when the session was started with the flag that allows it."""
         allowed = self._options is not None and self._options.skip_permissions
         return tuple(m.choice for name, m in MODES.items() if name != FULL_ACCESS or allowed)
+
+    # --- switching ----------------------------------------------------------------------------
+
+    def _require_switchable(self) -> RpcPeer:
+        peer = self._require_running()
+        if not self._ready or self._thread_id is None:
+            raise OrchestratorError("The Codex session is still starting.")
+        return peer
+
+    def _efforts_of(self, model: str | None) -> tuple[str, ...]:
+        """The efforts `model` offers by the model list. Empty when the list does not have it or names none:
+        Codex gives no effort list for the session as a whole, so any effort is then sent as asked."""
+        choice = next((m for m in self._models if m.id == model), None)
+        return choice.efforts if choice is not None else ()
+
+    def _default_effort(self, model: str) -> str | None:
+        choice = next((m for m in self._models if m.id == model), None)
+        return choice.default_effort if choice is not None else None
+
+    def _check_effort(self, effort: str, model: str | None) -> None:
+        # Codex itself takes any effort, even one no model has, so a wrong one is caught here or not at all.
+        offered = self._efforts_of(model)
+        if offered and effort not in offered:
+            raise Unsupported(f"Effort {effort!r} is not offered by {model}; choose one of {', '.join(offered)}.")
+
+    def _switch(self, call: str, changes: dict[str, str]) -> None:
+        """Writes one `thread/settings/update` for `changes` (`model`, `effort`, `mode`) and returns at once
+        (contract rule 8). Its own reply decides: `{}` changes the state and sends one `StateChanged` with what
+        actually changed, an error is one `CallFailed` and changes nothing. Codex accepts it in the middle of a
+        turn too; its `thread/settings/updated` notification is not read."""
+        params: dict[str, Any] = {"threadId": self._thread_id}
+        if "model" in changes:
+            params["model"] = changes["model"]
+        if "effort" in changes:
+            params["effort"] = changes["effort"]
+        if "mode" in changes:
+            mode = MODES[changes["mode"]]
+            params["approvalPolicy"] = mode.approval_policy
+            params["sandboxPolicy"] = {"type": SANDBOX_POLICY[mode.sandbox]}
+        self._switches += 1
+        number = self._switches
+        assert self._peer is not None
+        try:
+            self._peer.request(SETTINGS_UPDATE, params,
+                               on_reply=lambda reply: self._on_switched(call, number, changes, reply))
+        except RpcClosed as exc:
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc
+        for name, value in changes.items():
+            self._wanted[name] = value
+            self._last_switch[name] = number
+
+    def _on_switched(self, call: str, number: int, changes: dict[str, str], reply: Reply) -> None:
+        if self._ended or self._closing:
+            return
+        held = {"model": self._model, "effort": self._effort, "mode": self._mode}
+        if reply.error is not None:
+            for name in changes:
+                if self._last_switch.get(name) == number:  # no later switch of this field is waiting for its reply
+                    self._wanted[name] = held[name]
+            asked = " and ".join(f"the {name} to {value}" for name, value in changes.items())
+            self._emit(CallFailed(call, f"Codex did not switch {asked}: {reply.error.message or 'no reason given'}"))
+            return
+        changed = {name: value for name, value in changes.items() if value != held[name]}
+        self._model = changes.get("model", self._model)
+        self._effort = changes.get("effort", self._effort)
+        self._mode = changes.get("mode", self._mode)
+        if changed:
+            self._emit(StateChanged(**changed))
 
     # --- what Codex sends ---------------------------------------------------------------------
 
