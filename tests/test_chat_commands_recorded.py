@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,8 @@ from test_chat_codex_resume import _here, _settled
 
 from agent_bridge.chat.app import HISTORY_END, PAST_INTERRUPTED, ChatApp
 from agent_bridge.chat.codex import COMPACT, COMPACTING, NAME_NOW, NAMED, RENAME
+from agent_bridge.chat.codex_review import GIT_SLOW
+from agent_bridge.chat.codex_review import check as review_check
 from agent_bridge.chat.codex_history import COMPACTED, HISTORY_ENTRIES, STEPS_LEFT_OUT, history_event
 from agent_bridge.chat.contract import (
     Activity,
@@ -107,17 +110,40 @@ async def test_a_reopened_session_has_the_name_codex_gives_in_its_resume_reply(t
     await s.close()
 
 
+# --- the check before a review -----------------------------------------------------------------------
+
+_GIT_STANDIN = """import sys, time
+args = sys.argv[1:]
+if "status" in args or "--verify" in args:
+    time.sleep(60)
+print("true")
+"""
+
+
+async def test_a_folder_too_large_to_list_in_time_does_not_hold_back_a_review_but_a_slow_branch_check_does(
+        tmp_path: Path) -> None:
+    """A stand-in for git that says the folder is a work tree at once and then does not answer. Listing what is
+    uncommitted only saves a turn, so `/review` may start (None); a branch not checked in time is still refused."""
+    script = tmp_path / "git_standin.py"
+    script.write_text(_GIT_STANDIN, encoding="utf-8")
+    git = [sys.executable, str(script)]
+    assert await review_check(str(tmp_path), "", git=git, seconds=2.0) is None
+    assert await review_check(str(tmp_path), "main", git=git, seconds=2.0) == GIT_SLOW.format(seconds=2.0)
+
+
 # --- histories on the screen ------------------------------------------------------------------------
 
 
-def _recorded_page(name: str) -> dict[str, Any]:
-    """The `thread/turns/list` reply recorded in the fixture. The captures of this file asked for it oldest
-    first (`sortDirection: "asc"`); abc asks for the newest first, so the page is put in that order here."""
+def _recorded_page(name: str, oldest_first: bool = True) -> dict[str, Any]:
+    """The `thread/turns/list` reply recorded in the fixture. Most captures of this file asked for it oldest
+    first (`sortDirection: "asc"`); abc asks for the newest first, so such a page is put in that order here.
+    `oldest_first` is false for a capture that asked as abc does."""
     steps = _steps(name)
     call = next(s["msg"]["id"] for s in steps if s["dir"] == "out" and s["msg"].get("method") == "thread/turns/list")
     reply = next(s["msg"] for s in steps if s["dir"] == "in" and s["msg"].get("id") == call and "method" not in s["msg"])
     result = copy.deepcopy(reply["result"])
-    result["data"].reverse()
+    if oldest_first:
+        result["data"].reverse()
     return result
 
 
@@ -177,3 +203,33 @@ async def test_a_turn_too_long_to_show_is_drawn_with_its_message_the_count_line_
         assert len(steps) == HISTORY_ENTRIES - 1 and all(step.state != "running" for step in steps)
         order = [r for r in app.transcript.rows() if isinstance(r, (UserRow, NoticeRow, StepRow))]
         assert isinstance(order[0], UserRow) and isinstance(order[1], NoticeRow) and isinstance(order[2], StepRow)
+
+
+@pytest.mark.parametrize("name", ["review", "review_stop", "resume_review_stopped"])
+async def test_a_review_in_a_recorded_history_is_drawn_as_one_turn_and_never_as_a_message_of_the_user(name: str) -> None:
+    """`review`: a completed review's two saved turns are one past turn on the screen, with its line, its two
+    steps and its text once, and no "Interrupted". `review_stop` (its history was recorded in the summary view,
+    which leaves the steps out): the stopped review is one past turn marked as stopped once.
+    `resume_review_stopped`: another stopped review, its session reopened the way abc does it and its history
+    asked for as abc asks (newest first, the full view); Codex saved no step for the command it ended."""
+    page = _recorded_page(name, oldest_first=name != "resume_review_stopped")
+    prompts = [item["content"][0]["text"] for turn in page["data"] for item in turn["items"]
+               if item["type"] == "userMessage" and turn["rootTurnId"] != turn["id"]]
+    assert len(prompts) == 1  # the prompt Codex wrote itself (the instructions given, in `review_stop`)
+    history = history_event(page)
+    assert history is not None and len(history.turns) == 3  # the turn before, the review, the turn after
+    app = ChatApp(ScriptedOrchestrator(ready(CAPS), [], history=history), SessionOptions(cwd="/work", resume="s1"),
+                  tick=0.02)
+    async with app.run_test(size=SIZE) as pilot:
+        await _draw(app, pilot)
+        users = [row.text for row in rows(app, UserRow)]
+        assert len(users) == 2 and prompts[0] not in users
+        assert sum(1 for text in _notices(app) if text.startswith("You ran /review")) == 1
+        stopped = sum(1 for text in _notices(app) if text.endswith(PAST_INTERRUPTED))
+        replies = [row.text for row in rows(app, AssistantRow)]
+        if name == "review":
+            assert stopped == 0 and len(rows(app, StepRow)) == 2
+            assert sum(1 for text in replies if text.startswith("The patch changes addition to subtraction")) == 1
+        else:
+            assert stopped == 1 and rows(app, StepRow) == []
+            assert sum(1 for text in replies if text.startswith("Review was interrupted.")) == 1

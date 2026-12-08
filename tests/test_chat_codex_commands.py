@@ -146,9 +146,9 @@ async def test_a_command_codex_does_not_have_raises_and_writes_nothing(tmp_path:
     s = Session(tmp_path, "rename")
     ready = await s.ready()
     assert ready.capabilities.run_command and ready.slash_commands == COMMANDS
-    assert [c.name for c in COMMANDS] == ["compact", "rename"]
+    assert [c.name for c in COMMANDS] == ["compact", "rename", "review"]
     with pytest.raises(Unsupported):
-        await s.orch.run_command("review", "")
+        await s.orch.run_command("no-such-command", "")
     assert _methods(s) == ["initialize", "initialized", "account/read", "model/list", "thread/start"]
     await s.close()
 

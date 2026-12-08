@@ -19,6 +19,23 @@ What Codex 0.172.0 was seen to give (see the Codex section of `docs/internals.md
 - A compaction (`thread/compact/start`) is a turn of its own holding only a `contextCompaction` item, with no
   text. It is shown as the one line `COMPACTED`.
 
+Reviews. Codex saves one review (`review/start`) as two turns, the first followed by the second, where the
+second turn's id is the id `review/start` answered with and both name it as `rootTurnId`. The first holds the
+prompt Codex wrote itself as a `userMessage`, then the reviewer's steps, and is `interrupted` even when the review
+completed. The second holds an `enteredReviewMode` item (its `review` the label, such as "current changes"), an
+`exitedReviewMode` item (its `review` the review's text) and an `agentMessage` with the same text, `completed`; or,
+for a stopped review recorded with the `summary` view, only the `agentMessage` "Review was interrupted. ..." and
+`interrupted`. Two turns next to each other are read as one review only when all of this holds (`_review_pair`):
+the second's `rootTurnId` is its own id and the first's is the second's id; the first is `interrupted` and holds
+exactly one `userMessage`, as its first item; the second holds no `userMessage` and only items of the three kinds
+above; a `completed` second holds exactly one `enteredReviewMode` and one `exitedReviewMode`, an `interrupted` one
+at most one of each. Such a pair is one past turn (`_review_turn`): the line `REVIEW_RAN` with the label (or
+`REVIEW_RAN_BARE` when the page has none), the first turn's steps, the review's text once (as the live turn shows
+it, `codex_review.ReviewText`), and the second turn's ending, so a completed review is not marked stopped. Any
+other shape is shown turn by turn as before. The pair is read before the page is cut to `HISTORY_ENTRIES`, so the
+cut keeps or drops it whole. The newest 20 turns can split a pair only one way: the second on the page and the
+first not; the second is then shown on its own (its message, no line, its own ending).
+
 How much is shown. The screen draws a history one row at a time, and a long one is slow (about 2.5 s for 220
 rows, 28 s for 1220, measured headless). So the newest whole turns are kept while their entries add up to no
 more than `HISTORY_ENTRIES`, never more than `HISTORY_TURNS` and always at least the newest turn; `older` is
@@ -47,6 +64,12 @@ COMPACTED = "The conversation was compacted here."
 IMPLEMENT_PLAN = "Implement the plan."
 PLAN_APPROVED = "You approved the plan."
 
+# A review's two saved turns, read as one (see Reviews): the line it opens with, with the label Codex gave the
+# review when the page holds it, and the item types the second turn may hold.
+REVIEW_RAN = "You ran /review ({label})."
+REVIEW_RAN_BARE = "You ran /review."
+_REVIEW_ITEMS = frozenset({"enteredReviewMode", "exitedReviewMode", "agentMessage"})
+
 # The item types shown, each as `item_events` shapes it live. Any other type is skipped.
 _SHOWN = frozenset({"agentMessage", "reasoning", "plan", "commandExecution", "mcpToolCall", "fileChange",
                     "webSearch", "contextCompaction"})
@@ -67,13 +90,22 @@ def history_event(result: Any) -> SessionHistory | None:
     raw_turns.reverse()  # Codex lists the newest first
     turns: list[PastTurn] = []
     after_plan = False  # the turn before this one, in the page, ended its planning with a plan item
-    for raw in raw_turns:
-        items = [i for i in raw.get("items") or () if isinstance(i, dict)] if isinstance(raw.get("items"), list) else []
+    index = 0
+    while index < len(raw_turns):
+        raw = raw_turns[index]
+        if index + 1 < len(raw_turns) and _review_pair(raw, raw_turns[index + 1]):
+            # The two saved turns of one review (see Reviews) are one past turn, read before any cut is made.
+            turns.append(_review_turn(raw, raw_turns[index + 1]))
+            after_plan = False
+            index += 2
+            continue
+        items = _items(raw)
         entries = _entries(items, after_plan)
         status, error = _ending(raw)
         if entries or status != "completed":
             turns.append(PastTurn(tuple(entries), status, error))  # type: ignore[arg-type]
         after_plan = any(i.get("type") == "plan" and (_text(i.get("text")) or "").strip() for i in items)
+        index += 1
     kept = _newest(turns)
     older = bool(result.get("nextCursor")) or len(kept) < len(turns)
     if not kept:
@@ -109,6 +141,63 @@ def _cut(turn: PastTurn) -> PastTurn:
     left_out = len(entries) - len(head) - len(tail)
     line = StreamEvent("notice", text=STEPS_LEFT_OUT.format(count=left_out), raw_type="history:left_out")
     return PastTurn((*head, line, *tail), turn.status, turn.error)
+
+
+def _items(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    items = raw.get("items")
+    return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+
+
+def _review_pair(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Whether two turns, oldest first and next to each other on the page, are the two saved turns of one review
+    exactly as the recordings show them (see Reviews). Anything else is not a review."""
+    review_id = _text(second.get("id"))
+    if not review_id or _text(first.get("id")) in (None, review_id):
+        return False
+    if first.get("rootTurnId") != review_id or second.get("rootTurnId") != review_id:
+        return False
+    if first.get("status") != "interrupted" or second.get("status") not in ("completed", "interrupted"):
+        return False
+    first_items, second_items = _items(first), _items(second)
+    users = [i for i in first_items if i.get("type") == "userMessage"]
+    if len(users) != 1 or not first_items or first_items[0] is not users[0]:
+        return False
+    kinds = [i.get("type") for i in second_items]
+    if not kinds or any(kind not in _REVIEW_ITEMS for kind in kinds):
+        return False
+    entered, exited = kinds.count("enteredReviewMode"), kinds.count("exitedReviewMode")
+    if second.get("status") == "completed":
+        return entered == 1 and exited == 1
+    return entered <= 1 and exited <= 1
+
+
+def _review_turn(first: dict[str, Any], second: dict[str, Any]) -> PastTurn:
+    """One review as one past turn: the line that it ran and of what, the first turn's steps without the prompt
+    Codex wrote, and the review's text once, read as the live turn reads it (`ReviewText`); then the second
+    turn's ending."""
+    from agent_bridge.chat.codex_review import ReviewText
+
+    second_items = _items(second)
+    label = next((_text(i.get("review")) for i in second_items if i.get("type") == "enteredReviewMode"), None)
+    line = REVIEW_RAN.format(label=label.strip()) if label and label.strip() else REVIEW_RAN_BARE
+    entries: list[StreamEvent | UserMessage] = [
+        StreamEvent("notice", text=line, item_id=_text(second.get("id")), raw_type="history:review")]
+    entries.extend(_entries([i for i in _items(first) if i.get("type") != "userMessage"], False))
+    status, error = _ending(second)
+    text = ReviewText()
+    for item in second_items:
+        if item.get("type") == "exitedReviewMode":
+            text.exited(_text(item.get("review")) or "", _text(item.get("id")))
+        elif item.get("type") == "agentMessage":
+            held = text.before_message(_text(item.get("text")) or "")
+            if held is not None:
+                entries.append(StreamEvent("notice", text=held[0], item_id=held[1], raw_type="history:review"))
+            entries.extend(_entries([item], False))
+    held = text.at_end()
+    if held is not None:
+        entries.append(StreamEvent("message" if status == "completed" else "notice", text=held[0], item_id=held[1],
+                                   raw_type="history:review"))
+    return PastTurn(tuple(entries), status, error)  # type: ignore[arg-type]
 
 
 def _entries(items: list[dict[str, Any]], after_plan: bool) -> list[StreamEvent | UserMessage]:

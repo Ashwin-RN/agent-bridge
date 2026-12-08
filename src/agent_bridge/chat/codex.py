@@ -342,9 +342,33 @@ recorded in the Codex section of `docs/internals.md`; what is built on it:
   name or one of spaces is refused) is one `CallFailed("run_command")` with Codex's message. The
   `thread/name/updated` notification Codex may send is not read: the reply decides, as for a switch. With
   nothing typed after `/rename`, one `Notice` says the name, or that there is none, and how to set one.
+- `/review` (`codex_review.py`) runs only when the user types it; nothing in abc starts one. `/review` alone reviews
+  the uncommitted changes (`target {"type": "uncommittedChanges"}`), `/review NAME` the changes against the
+  branch NAME (`{"type": "baseBranch", "branch": NAME}`, trimmed). With an abc turn open (the plan approval
+  included) `Busy` is raised and nothing is written, as for `/compact`. Then, since Codex checks no target, abc
+  checks with `git` in the session's folder, awaited inside `run_command` (local, bounded by `git_check_seconds`,
+  in a child process): the folder is in a Git work tree; for `/review` alone something is staged, unstaged or
+  untracked; for `/review NAME` the name does not start with "-" and names a commit. A check that fails, and a
+  `git` that is missing or slow, is one `Notice` (a plain line) and nothing is written. One that passes opens the
+  abc turn before `run_command` returns (`TurnStarted`, then a notice saying what is reviewed), then writes
+  `review/start {"threadId", "target"}`. The review runs on the session's thread in two Codex turns: its items
+  and its `turn/completed` carry the id the reply gives (R), while its one `turn/started` names another (S), and
+  only S is taken by `turn/interrupt` (Codex refuses R). So the reply's id is never used, and Stop is the stop of
+  any turn: `turn/interrupt` with the id `turn/started` gave, held until it comes. Items are shown as in any
+  turn: the reviewer's commands are steps; `enteredReviewMode` shows nothing (abc's line says it); the prompt
+  Codex writes itself, a `userMessage`, is not shown and is not counted as a steer's item; the review's text
+  comes twice (the `exitedReviewMode` item's `review`, then a completed `agentMessage`) and is shown once, as the
+  message (`ReviewText`: when the message differs, as after a stop, the exit item's text is a notice before it).
+  The empty `agentMessage` Codex starts and never completes shows nothing. `turn/completed` ends the turn with its
+  status. An error reply to `review/start` ends it `failed` with Codex's message. A message sent with `steer()`
+  during the review comes back `no_turn` at once and nothing is written, an approval in it offers no message with
+  No (a message into a review was never recorded), and `send()` raises `Busy`. A stopped review's commands are
+  not ended with `thread/backgroundTerminals/*`: Codex was seen to end the one running itself and to list no
+  background terminal after; a late line of one would be dropped as any outlived command's.
+  In a reopened session a review's two saved turns read as one (see `codex_history`).
 
-Not built yet: loading turns older than the newest `HISTORY_TURNS`, `/clear`, a session picker, `/review`, and
-showing the work of Codex's own sub-agents.
+Not built yet: loading turns older than the newest `HISTORY_TURNS`, `/clear`, a session picker, a `/review` of a
+commit or with instructions of the user's own, and showing the work of Codex's own sub-agents.
 """
 
 from __future__ import annotations
@@ -360,6 +384,9 @@ from typing import Any
 
 from agent_bridge.chat.bridge_tasks import BridgeTasks
 from agent_bridge.chat.codex_history import HISTORY_TURNS, history_event
+from agent_bridge.chat.codex_review import CHECK_SECONDS, REVIEW, REVIEW_REFUSED, REVIEW_WAIT, ReviewText
+from agent_bridge.chat.codex_review import check as review_check
+from agent_bridge.chat.codex_review import target as review_target
 from agent_bridge.chat.codex_steer import NOTE_LOST, STEER, Steer, Steers
 from agent_bridge.chat.contract import (
     Activity,
@@ -422,6 +449,8 @@ RENAME = "thread/name/set"
 COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("compact", "Compact the conversation to free context", "", "codex"),
     SlashCommand("rename", "Give this session a name", "<name>", "codex"),
+    SlashCommand("review", "Have Codex review the uncommitted changes, or the changes against a branch", "[branch]",
+                 "codex"),
 )
 COMPACT_WAIT = "A turn is running. Wait for it to end, then run /compact again."
 COMPACTING = "Compacting the conversation."
@@ -566,7 +595,9 @@ def item_events(method: str, item: dict[str, Any]) -> list[StreamEvent]:
     item_id = _str(item.get("id"))
     status = _str(item.get("status"))
     raw = f"{method}:{itype}"
-    if itype == "userMessage":
+    if itype in {"userMessage", "enteredReviewMode", "exitedReviewMode"}:
+        # A review's two marks: abc says what it reviews itself, and the exit item's text is the message that
+        # follows it, read by the review turn (see Commands).
         return []
     if itype == "agentMessage":
         if not completed:
@@ -635,7 +666,9 @@ class CodexOrchestrator:
 
     `bridge_state_dir` is the bridge's state folder, whose stream logs give a bridge job's id while Codex waits
     on it and its activity (see Bridge jobs). Only when it is given is anything read on disk, and nothing there
-    is ever written. `close_cancel_seconds` bounds the wait for the cancels sent at close.
+    is ever written. `close_cancel_seconds` bounds the wait for the cancels sent at close. `git_command` is the argv
+    that runs `git` for `/review`'s check (found on PATH by default; a test passes a stand-in), and
+    `git_check_seconds` bounds that check.
     """
 
     name = "codex"
@@ -652,6 +685,8 @@ class CodexOrchestrator:
         close_grace_seconds: float = 3.0,
         bridge_state_dir: Path | None = None,
         close_cancel_seconds: float = CLOSE_CANCEL_SECONDS,
+        git_command: Sequence[str] | None = None,
+        git_check_seconds: float = CHECK_SECONDS,
     ) -> None:
         self._command = list(command) if command else None
         self._codex_bin = codex_bin
@@ -662,6 +697,8 @@ class CodexOrchestrator:
         self._close_grace = close_grace_seconds
         self._bridge_state_dir = Path(bridge_state_dir) if bridge_state_dir is not None else None
         self._close_cancel = close_cancel_seconds
+        self._git_command = list(git_command) if git_command else None
+        self._git_seconds = git_check_seconds
         self._bridge = BridgeTasks(self._emit, lambda call, message: self._emit(CallFailed(call, message)),
                                    self._cancel_job, self._bridge_state_dir)
         self._steers = Steers(self._emit, lambda text: self._notice(text, STEER), self._write_steer)
@@ -699,6 +736,7 @@ class CodexOrchestrator:
         self._interrupt_sent = False
         self._turn_tokens: dict[str, int] | None = None
         self._compacting = False  # the abc turn is a compaction /compact started: it takes no message
+        self._review: ReviewText | None = None  # the abc turn is a review /review started: it takes no message
         self._context_used: int | None = None
         self._context_size: int | None = None
         self._temp_files: list[Path] = []
@@ -824,8 +862,8 @@ class CodexOrchestrator:
         self._require_running()
         if not self._ready or self._thread_id is None:
             raise OrchestratorError("The Codex session is still starting.")
-        if self._turn_id is None or self._compacting:
-            # A compaction turn takes no message: it waits, and goes out as the next one (see Commands).
+        if self._turn_id is None or self._compacting or self._review is not None:
+            # A compaction or review turn takes no message: it waits, and goes out as the next one (see Commands).
             self._emit(SteerReturned(message_id, "no_turn"))
             return
         self._add_steer(Steer(message_id, text, self._input(text, attachments), self._turn_id))
@@ -935,8 +973,8 @@ class CodexOrchestrator:
         if option_id == "stop" and request.kind == "mcp" and self._turn_id is not None:
             self._interrupt()  # a refused MCP tool call does not stop the turn by itself
         note = message.strip() if isinstance(message, str) else ""
-        if note and option_id == "deny" and request.kind in _NOTE_KINDS and not request.child:
-            self._send_note(note)
+        if note and option_id == "deny" and request.kind in _NOTE_KINDS and not request.child and self._review is None:
+            self._send_note(note)  # never into a review: a message sent into one was not recorded
 
     def _send_note(self, note: str) -> None:
         """The note of a refusal, written after the refusal as a steer of the adapter's own (no `message_id`):
@@ -1008,14 +1046,54 @@ class CodexOrchestrator:
     async def run_command(self, name: str, argument: str = "") -> None:
         """Runs one of abc's own Codex commands (`COMMANDS`) and returns at once (see Commands). `/compact` with
         no turn running starts a turn; while one runs it raises `Busy` and writes nothing. `/rename` with an
-        argument names the session, and with none says its name."""
+        argument names the session, and with none says its name. `/review` first checks with `git`, awaited here
+        and bounded (see `_review_command`)."""
         self._require_switchable()
         if name == "compact":
             self._compact()
         elif name == "rename":
             self._rename(argument)
+        elif name == "review":
+            await self._review_command(argument)
         else:
             raise Unsupported(NO_COMMAND.format(name=name))
+
+    async def _review_command(self, argument: str) -> None:
+        """`/review` (see Commands): with a turn open, `Busy` and nothing written. Then the check with `git` in the
+        session's folder (`codex_review.check`), awaited here: it is local, bounded by `git_check_seconds`, and
+        runs in a child process, so the event loop goes on. A check that fails is one `Notice` and nothing is
+        written. A check that passes opens the abc turn before this returns (contract rules 2 and 12), then
+        `review/start` is written. The screen calls this from a worker, so a turn may have started while git ran:
+        that is checked again after it."""
+        if self._turn_id is not None:
+            raise Busy(REVIEW_WAIT)
+        assert self._options is not None
+        problem = await review_check(self._options.cwd, argument, git=self._git_command, seconds=self._git_seconds)
+        self._require_switchable()  # the session may have ended while git ran
+        if self._turn_id is not None:
+            raise Busy(REVIEW_WAIT)
+        if problem is not None:
+            self._emit(Notice(problem))
+            return
+        target = review_target(argument)
+        assert self._peer is not None
+        turn = self._open_turn()
+        self._review = ReviewText()
+        self._codex_turn_planning = False  # a review never opens the plan approval
+        self._plan_text = self._plan_item = None
+        self._notice(target.line, "abc:review")
+
+        def replied(reply: Reply) -> None:
+            # The reply's turn id is never used: `turn/interrupt` with it is refused. `turn/started` names the
+            # Codex turn Stop must name (see Commands).
+            if reply.error is not None and self._turn_id == turn and not (self._ended or self._closing):
+                message = reply.error.message or "no reason given"
+                self._close_turn("failed", error=REVIEW_REFUSED.format(message=message))
+
+        try:
+            self._peer.request(REVIEW, {"threadId": self._thread_id, "target": target.wire}, on_reply=replied)
+        except RpcClosed as exc:
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
 
     def _compact(self) -> None:
         """`thread/compact/start`, only with no turn running: Codex ends a running turn to compact (it was seen
@@ -1472,9 +1550,12 @@ class CodexOrchestrator:
         elif method in {"item/started", "item/completed"}:
             item = params.get("item")
             if isinstance(item, dict):
-                if item.get("type") == "userMessage":
-                    # The turn's own input, or a steered message reaching Codex (see Steering).
+                if item.get("type") == "userMessage" and self._review is None:
+                    # The turn's own input, or a steered message reaching Codex (see Steering). In a review it is
+                    # the prompt Codex wrote itself: no steer can be waiting, and it is not counted.
                     self._steers.user_message(_str(params.get("turnId")) or self._codex_turn, _str(item.get("id")))
+                if self._review is not None and self._turn_id is not None and method == "item/completed":
+                    self._review_item(item)
                 self._track_command(method, item)
                 self._track_plan(method, item)
                 for event in item_events(method, item):
@@ -1651,8 +1732,9 @@ class CodexOrchestrator:
             detail=detail,
             can_edit_input=False,
             # No may carry a note, written as a steer into the session's own turn; a sub-agent's note would reach
-            # the main model, not the sub-agent that asked, so a child's request takes none.
-            can_add_message=not child,
+            # the main model, not the sub-agent that asked, so a child's request takes none. Nor does one in a
+            # review: a message written into a review turn was never recorded (see Commands).
+            can_add_message=not child and self._review is None,
             item_id=_str(params.get("itemId")),
         )
 
@@ -1687,6 +1769,19 @@ class CodexOrchestrator:
             self._unanswered.discard(item_id)
         elif self._turn_id is not None:
             self._commands[item_id] = item
+
+    def _review_item(self, item: dict[str, Any]) -> None:
+        """A completed item of a review turn: the exit item's text is held, and shown before a message that is
+        not the same text (see `ReviewText`); the message itself is shown as any message is."""
+        assert self._review is not None
+        itype = item.get("type")
+        if itype == "exitedReviewMode":
+            self._review.exited(_str(item.get("review")) or "", _str(item.get("id")))
+        elif itype == "agentMessage":
+            held = self._review.before_message(_str(item.get("text")) or "")
+            if held is not None:
+                self._activity(StreamEvent("notice", text=held[0], item_id=held[1],
+                                           raw_type="item/completed:exitedReviewMode"))
 
     def _track_plan(self, method: str, item: dict[str, Any]) -> None:
         """Keeps the running Codex turn's last plan, for the plan approval at its end."""
@@ -1820,9 +1915,19 @@ class CodexOrchestrator:
         # background terminal, one still waiting for its approval never runs. No result is made up for them:
         # the screen closes the rows a turn leaves open itself, as interrupted.
         left_running: dict[str, str] = {}
-        if status == "interrupted":
+        reviewing = self._review is not None
+        if status == "interrupted" and not reviewing:
+            # Not for a review: Codex was seen to end a stopped review's running command itself and to list no
+            # background terminal after, so nothing is sent for them (see Commands).
             left_running = {item_id: unwrap_shell_command(_str(item.get("command")) or "")
                             for item_id, item in self._commands.items() if item_id not in self._unanswered}
+        if reviewing:
+            assert self._review is not None
+            held = self._review.at_end()
+            if held is not None:
+                # No message followed the exit item: its text is the review's reply when the review completed.
+                self._activity(StreamEvent("message" if status == "completed" else "notice", text=held[0],
+                                           item_id=held[1], raw_type="item/completed:exitedReviewMode"))
         abc_turn = self._turn_id
         self._close_turn(
             status,
@@ -2002,6 +2107,7 @@ class CodexOrchestrator:
         self._steers.turn_over(self._turn_id, status)  # contract rule 10: what was sent into it, before TurnEnded
         turn, self._turn_id = self._turn_id, None
         self._compacting = False
+        self._review = None
         self._plan_stage = None
         self._plan_text = self._plan_item = None
         self._codex_turn_planning = False

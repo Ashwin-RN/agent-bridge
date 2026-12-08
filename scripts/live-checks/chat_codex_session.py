@@ -2,7 +2,7 @@
 
 Run from the checkout:  uv run python scripts/live-checks/chat_codex_session.py [--model M] [--effort low]
                         [--cwd <empty folder>] [--mode workspace|ask|plan|full-access] [--no-isolate-bridge]
-                        [--switch] [--plan] [--job] [--stop] [--steer] [--commands] [--reopen]
+                        [--switch] [--plan] [--job] [--stop] [--steer] [--commands] [--review] [--reopen]
 
 Not part of the test suite. It starts the real `codex app-server --stdio` once, in a throwaway working
 folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
@@ -67,7 +67,16 @@ folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
    during it; a turn after it must recall the word. Then a turn asked for a long list, and once its text
    streams `run_command("compact")`: it must raise `Busy` with `COMPACT_WAIT`, write nothing, and the turn
    must complete by itself (not `interrupted`). No `CallFailed` may come in the step.
-10. with `--reopen` only (off by default, and refused with `--no-isolate-bridge`; three more turns): before the
+10. with `--review` only (off by default, and refused with `--cwd`; one review turn): before the session
+   starts, the new temp working folder is made a Git repository with `git` (`make_review_folder`): one file,
+   `REVIEW_FILE`, committed with a made-up identity passed as `-c user.name=... -c user.email=...` and with no
+   system or global config of the machine's read, then changed and left uncommitted. After the other steps,
+   `run_command("review", "")` must write `review/start` once (counted from the wire log, never printed) and be
+   exactly one turn, started and completed, opening with the line `REVIEWING`; the review's text must arrive as
+   one non-empty message, and that text must appear in no other row of the turn. Then
+   `run_command("review", REVIEW_NO_BRANCH)` must write nothing and give one `Notice` with the line
+   `NO_BRANCH`. No `CallFailed` may come in the step.
+11. with `--reopen` only (off by default, and refused with `--no-isolate-bridge`; three more turns): before the
    first session closes, one more turn asks Codex to remember `RECALL_WORD`. After it is closed, a second
    orchestrator reopens it with `resume` and the same temp bridge state folder: `SessionReady` must carry the
    same session id, the `SessionHistory` that follows must hold that turn's message and Codex's reply, and a
@@ -122,6 +131,7 @@ from agent_bridge.chat.codex import (  # noqa: E402
     CodexOrchestrator,
     mode_after_plan,
 )
+from agent_bridge.chat.codex_review import NO_BRANCH, REVIEW, REVIEWING  # noqa: E402
 from agent_bridge.chat.contract import (  # noqa: E402
     Activity,
     ApprovalRequested,
@@ -168,6 +178,12 @@ REMEMBER = f"Remember the word {RECALL_WORD}. Reply with the single word: noted.
 SESSION_NAME = "live check notes"
 COMPACT_WORD = "juniper"
 REMEMBER_COMPACT = f"Remember the word {COMPACT_WORD}. Reply with the single word: noted. Use no tools."
+# The --review step: the file committed and then changed in the working folder, the made-up identity of that one
+# commit, and a branch name that does not exist.
+REVIEW_FILE = "calc.py"
+REVIEW_NAME = "Live Check"
+REVIEW_EMAIL = "live-check@example.invalid"
+REVIEW_NO_BRANCH = "no-such-branch-xyz"
 
 
 def show(event: Any) -> None:
@@ -665,6 +681,68 @@ async def commands_check(orch: CodexOrchestrator, run: Run, compacts: CompactCal
     checks.append(("--commands: no CallFailed", not any(isinstance(e, CallFailed) for e in run.events[first:])))
 
 
+class ReviewCalls:
+    """How many `review/start` calls the adapter wrote, counted from the wire log. Nothing of it is printed."""
+
+    def __init__(self) -> None:
+        self.written = 0
+
+    def wire(self, direction: str, obj: Any) -> None:
+        if direction == "out" and isinstance(obj, dict) and obj.get("method") == REVIEW:
+            self.written += 1
+
+
+def make_review_folder(cwd: Path) -> str | None:
+    """--review: makes `cwd` a Git repository with one committed file and an uncommitted change to it, before the
+    session starts. The identity is made up and passed on the command line, and git reads no config of the
+    machine's for these calls. Returns a line saying what failed, or None."""
+    identity = ["-c", f"user.name={REVIEW_NAME}", "-c", f"user.email={REVIEW_EMAIL}"]
+    with tempfile.TemporaryDirectory(prefix="chat-codex-live-git-") as empty:
+        no_config = Path(empty) / "gitconfig"  # an empty global config, in place of the machine's
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(no_config))
+        try:
+            no_config.write_text("", encoding="utf-8")
+            if any(cwd.iterdir()):
+                return f"--review needs an empty working folder, and {cwd} is not"
+            (cwd / REVIEW_FILE).write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            for args in (["init", "-q"], ["add", REVIEW_FILE], ["commit", "-q", "-m", "one file"]):
+                subprocess.run(["git", *identity, *args], cwd=cwd, env=env, check=True, capture_output=True,
+                               timeout=30)
+            (cwd / REVIEW_FILE).write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return f"--review could not make its Git folder: {exc}"
+    return None
+
+
+async def review_check(orch: CodexOrchestrator, run: Run, reviews: ReviewCalls,
+                       checks: list[tuple[str, bool]]) -> None:
+    """--review: `/review` of the uncommitted change made before the session started, then `/review` against a
+    branch that does not exist."""
+    first = len(run.events)
+    mark, written = len(run.events), reviews.written
+    await orch.run_command("review", "")
+    end, _ = await answer_turn(orch, run, 600)
+    part = run.events[mark:]
+    checks.append(("--review: review/start written once", reviews.written == written + 1))
+    one_turn = sum(isinstance(e, TurnStarted) for e in part) == 1 and sum(isinstance(e, TurnEnded) for e in part) == 1
+    checks.append(("--review: the review was one turn, started and completed",
+                   one_turn and bool(end and end.status == "completed")))
+    lines = [e.event.text for e in part if isinstance(e, Activity) and e.event.kind == "notice"]
+    checks.append(("--review: the turn opened with the line saying what is reviewed", lines[:1] == [REVIEWING]))
+    messages = [e.event.text or "" for e in part if isinstance(e, Activity) and e.event.kind == "message"]
+    texts = [e.event.text or "" for e in part if isinstance(e, Activity)]
+    checks.append(("--review: the review's text arrived once and is not empty",
+                   len(messages) == 1 and bool(messages[0].strip()) and texts.count(messages[0]) == 1))
+
+    mark, written = len(run.events), reviews.written
+    await orch.run_command("review", REVIEW_NO_BRANCH)
+    said = await run.until(lambda e: isinstance(e, (Notice, TurnStarted, CallFailed)), 30)
+    checks.append(("--review: a branch that does not exist gave the plain line",
+                   isinstance(said, Notice) and said.text == NO_BRANCH.format(name=REVIEW_NO_BRANCH)))
+    checks.append(("--review: a branch that does not exist wrote nothing", reviews.written == written))
+    checks.append(("--review: no CallFailed", not any(isinstance(e, CallFailed) for e in run.events[first:])))
+
+
 async def plan_check(orch: CodexOrchestrator, run: Run, mode_now: str, cwd: Path,
                      checks: list[tuple[str, bool]]) -> None:
     """--plan: plan mode, a plan approved with yes and carried out in the same abc turn."""
@@ -817,7 +895,13 @@ async def main() -> int:
     ap.add_argument("--commands", action="store_true",
                     help="also rename the session, compact it between turns and recall a word across that, and "
                          "ask to compact while a long reply runs; three more turns and a compaction (default off)")
+    ap.add_argument("--review", action="store_true",
+                    help="also make the working folder a Git folder with an uncommitted change, review it, and ask "
+                         "for a review against a branch that does not exist; one review turn (default off)")
     args = ap.parse_args()
+    if args.review and args.cwd:
+        print("--review makes its own Git folder in a new temp folder: drop --cwd.", file=sys.stderr)
+        return 2
     if args.job and not args.isolate_bridge:
         print("--job reads and cancels bridge jobs, so it runs only with the temp state folder: "
               "drop --no-isolate-bridge.", file=sys.stderr)
@@ -832,12 +916,19 @@ async def main() -> int:
     bridge_state: Path | None = None
     if args.isolate_bridge:
         bridge_state = Path(tempfile.mkdtemp(prefix="chat-codex-live-bridge-"))
+    if args.review:
+        problem = make_review_folder(cwd)
+        if problem:
+            print(problem, file=sys.stderr)
+            return 1
     codex_settings = CodexSettings()
     compacts = CompactCalls()
+    reviews = ReviewCalls()
 
     def wire(direction: str, obj: Any) -> None:
         codex_settings.wire(direction, obj)
         compacts.wire(direction, obj)
+        reviews.wire(direction, obj)
 
     def make() -> CodexOrchestrator:
         return CodexOrchestrator(bridge_env={"AGENT_BRIDGE_STATE_DIR": str(bridge_state)} if bridge_state else None,
@@ -898,6 +989,8 @@ async def main() -> int:
             await steer_check(orch, run, modes[-1] if modes else str(ready.mode), checks)
         if args.commands:
             await commands_check(orch, run, compacts, checks)
+        if args.review:
+            await review_check(orch, run, reviews, checks)
         if args.reopen:
             await orch.send(REMEMBER)
             end, _ = await answer_turn(orch, run)
