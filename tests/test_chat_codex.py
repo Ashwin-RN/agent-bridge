@@ -30,6 +30,7 @@ from agent_bridge.chat.codex import (
     UNHANDLED_NOTICE,
     CodexOrchestrator,
     item_events,
+    mode_after_plan,
     mode_problem,
 )
 from agent_bridge.chat.contract import (
@@ -42,6 +43,8 @@ from agent_bridge.chat.contract import (
     McpServer,
     Orchestrator,
     OrchestratorError,
+    Question,
+    QuestionOption,
     RateLimit,
     SessionEnded,
     SessionOptions,
@@ -226,7 +229,7 @@ async def test_start_up_writes_exactly_the_handshake_and_session_ready_comes_fir
     assert (ready.orchestrator, ready.version, ready.session_id) == ("codex", "0.172.0", THREAD)
     assert (ready.model, ready.effort, ready.mode, ready.cwd) == ("gpt-6.2-sol", "xhigh", "workspace", str(tmp_path))
     caps = ready.capabilities
-    assert [m.id for m in caps.modes] == ["workspace", "ask"]
+    assert [m.id for m in caps.modes] == ["workspace", "ask", "plan"]
     assert [m.id for m in caps.models] == ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"]
     sol = caps.models[0]
     assert sol.label == "GPT-6.2-Sol" and sol.description == "Fast, go-to model for coding and everyday work."
@@ -557,8 +560,8 @@ async def test_an_error_reply_to_turn_start_fails_the_turn(tmp_path: Path) -> No
 async def test_a_server_request_that_is_not_an_approval_gets_an_error_reply(tmp_path: Path) -> None:
     steps = _steps("stream")
     end = _at(steps, _method("turn/completed"))
-    ask = [{"dir": "in", "msg": {"id": 50, "method": "item/tool/requestUserInput",
-                                 "params": {"threadId": THREAD, "questions": []}}},
+    ask = [{"dir": "in", "msg": {"id": 50, "method": "item/tool/call",
+                                 "params": {"threadId": THREAD}}},
            {"dir": "out", "msg": {"id": 50, "error": {"code": -32601, "message": "any"}}}]
     s = Session(tmp_path, steps[:end] + ask + steps[end:])
     await s.ready()
@@ -833,7 +836,8 @@ async def test_the_default_mode_never_asks_stays_in_the_workspace_and_approves_t
                                          "config": BRIDGE_CONFIG}]
     assert ready.mode == "workspace"
     assert [(m.id, m.label) for m in ready.capabilities.modes] == [("workspace", "Never ask, stay in the project"),
-                                                                    ("ask", "Ask before leaving the project")]
+                                                                    ("ask", "Ask before leaving the project"),
+                                                                    ("plan", "Plan, change nothing")]
     await s.turn(RIVERS)
     assert s.params("turn/start") == [{"threadId": THREAD, "input": [{"type": "text", "text": RIVERS}]}]
     await s.close()
@@ -844,7 +848,7 @@ async def test_ask_mode_asks_on_request_inside_the_workspace_with_the_bridge_too
     ready = await s.ready(mode="ask")
     assert s.params("thread/start") == [{"cwd": str(tmp_path), "approvalPolicy": "on-request",
                                          "sandbox": "workspace-write", "config": BRIDGE_CONFIG}]
-    assert ready.mode == "ask" and [m.id for m in ready.capabilities.modes] == ["workspace", "ask"]
+    assert ready.mode == "ask" and [m.id for m in ready.capabilities.modes] == ["workspace", "ask", "plan"]
     await s.close()
 
 
@@ -856,7 +860,7 @@ async def test_skip_permissions_starts_full_access_with_no_sandbox_whatever_the_
     assert ready.mode == "full-access"
     assert [(m.id, m.label) for m in ready.capabilities.modes] == [
         ("workspace", "Never ask, stay in the project"), ("ask", "Ask before leaving the project"),
-        ("full-access", "Never ask, no sandbox")]
+        ("plan", "Plan, change nothing"), ("full-access", "Never ask, no sandbox")]
     await s.close()
 
 
@@ -1752,8 +1756,8 @@ async def test_no_activity_and_no_approval_is_shown_with_no_turn_open(tmp_path: 
         line("item/started", item={"type": "mcpToolCall", "id": "call_late", "server": "notes", "tool": "search",
                                    "status": "inProgress", "arguments": {}}),
         line("item/started", item={"type": "webSearch", "id": "ws_late", "query": "late"}),
-        {"dir": "in", "msg": {"id": 62, "method": "item/tool/requestUserInput",
-                              "params": {"threadId": THREAD, "questions": []}}},
+        {"dir": "in", "msg": {"id": 62, "method": "item/tool/call",
+                              "params": {"threadId": THREAD}}},
         {"dir": "out", "msg": {"id": 62, "error": {"code": -32601, "message": "any"}}},
         {"dir": "in", "msg": {"id": 63, "method": "item/permissions/requestApproval",
                               "params": {"threadId": THREAD, "turnId": CODEX_TURN}}},
@@ -2128,4 +2132,727 @@ async def test_thread_settings_updated_lines_are_not_turned_into_state_changed(t
     after = await s.until(_marked)
     assert events[-1].status == "completed" and after and _marked(after[-1])
     assert not _of(s.events, StateChanged)
+    await s.close()
+
+
+# --- Plan mode ----------------------------------------------------------------------------------
+#
+# `plan_flow` is one session: plan mode switched on, turn A with a plan, turn B with a revised plan, turn B2
+# with no plan, `thread/prepareApprovedPlan`, plan mode switched off, and turn C that carries the plan out. The
+# tests cut it into the start-up, the two updates, the four turns and the prepare call, and splice them in the
+# order each test makes the adapter call. Its thread starts on gpt-6.2-sol at effort xhigh.
+
+PREPARE = "thread/prepareApprovedPlan"
+TURN_C = "00000000-0000-7000-8000-000000000013"
+PLAN_ITEM_A = "00000000-0000-7000-8000-000000000007"
+
+
+def _plan_flow() -> dict[str, Any]:
+    steps = _steps("plan_flow")
+    prepare = _out(steps, PREPARE)
+    return {"start": _switching_start(steps), "enter": _update(steps, 0), "leave": _update(steps, 1),
+            "A": _switching_turn(steps, 0), "B": _switching_turn(steps, 1), "B2": _switching_turn(steps, 2),
+            "C": _switching_turn(steps, 3), "prepare": steps[prepare: prepare + 2]}
+
+
+def _plans(steps: list[dict[str, Any]]) -> list[str]:
+    """The texts of the plan items completed in `steps`."""
+    return [st["msg"]["params"]["item"]["text"] for st in steps if st["dir"] == "in"
+            and st["msg"].get("method") == "item/completed" and st["msg"]["params"]["item"]["type"] == "plan"]
+
+
+def _last_tokens(steps: list[dict[str, Any]]) -> dict[str, int]:
+    rows = [st["msg"]["params"]["tokenUsage"]["last"] for st in steps if st["dir"] == "in"
+            and st["msg"].get("method") == "thread/tokenUsage/updated"]
+    return {k: v for k, v in rows[-1].items() if isinstance(v, int) and not isinstance(v, bool)}
+
+
+def _ok(method: str, fixture_id: int) -> list[dict[str, Any]]:
+    """A client request `method` answered with `{}`."""
+    return [{"dir": "out", "msg": {"id": fixture_id, "method": method, "params": {}}},
+            {"dir": "in", "msg": {"id": fixture_id, "result": {}}}]
+
+
+def _error_reply(call: list[dict[str, Any]], message: str) -> list[dict[str, Any]]:
+    """The first step of `call` (a client request), answered with an error. No capture has one."""
+    return [call[0], {"dir": "in", "msg": {"id": call[0]["msg"]["id"], "error": {"code": -32600, "message": message}}}]
+
+
+def _collaboration(mode: str, effort: str = "xhigh") -> dict[str, Any]:
+    return {"mode": mode, "settings": {"model": SOL, "reasoning_effort": effort, "developer_instructions": None}}
+
+
+async def _plan_open(s: Session, *, started: bool = False, **options: Any) -> tuple[list[Any], ApprovalRequested]:
+    """Starts `s` (unless `started`), switches to plan (unless it starts there) and sends one turn that ends with
+    a plan."""
+    if not started:
+        await s.ready(**options)
+    if options.get("mode") != "plan":
+        await s.orch.set_mode("plan")
+        await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    await s.orch.send("plan it")
+    got = await s.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded)))
+    assert got and isinstance(got[-1], ApprovalRequested), got
+    return got, got[-1]
+
+
+def test_a_plan_item_is_one_message_at_its_completion() -> None:
+    item = {"type": "plan", "id": "p1", "text": ""}
+    assert item_events("item/started", item) == []
+    whole, = item_events("item/completed", dict(item, text="## Plan\n\nOne step.\n"))
+    assert (whole.kind, whole.text, whole.item_id) == ("message", "## Plan\n\nOne step.\n", "p1")
+    assert item_events("item/completed", item) == []
+
+
+async def test_plan_is_offered_after_ask_as_the_plan_mode(tmp_path: Path) -> None:
+    s = Session(tmp_path / "plain", "stream")
+    ready = await s.ready()
+    caps = ready.capabilities
+    assert [m.id for m in caps.modes] == ["workspace", "ask", "plan"] and caps.plan_mode_id == "plan"
+    plan = caps.modes[2]
+    assert plan.label == "Plan, change nothing" and "changes nothing" in plan.description
+    await s.close()
+    s = Session(tmp_path / "skip", "stream")
+    ready = await s.ready(skip_permissions=True)
+    assert [m.id for m in ready.capabilities.modes] == ["workspace", "ask", "plan", "full-access"]
+    await s.close()
+    assert "workspace, ask, plan" in mode_problem("yolo") and "workspace, ask, plan" in mode_problem("full-access")
+
+
+async def test_switching_into_plan_carries_the_plan_collaboration_mode_and_the_read_only_sandbox(
+        tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"])
+    await s.ready()
+    await s.orch.set_mode("plan")
+    got = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert got[-1] == StateChanged(mode="plan")
+    assert s.params(SETTINGS) == [{"threadId": THREAD, "approvalPolicy": "never", "sandboxPolicy": {"type": "readOnly"},
+                                   "collaborationMode": _collaboration("plan")}]
+    assert s.records("mismatch") == []
+    await s.close()
+
+
+async def test_switching_out_of_plan_carries_the_default_collaboration_mode(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["leave"])
+    await s.ready()
+    for mode in ("plan", "ask"):
+        await s.orch.set_mode(mode)
+        await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert _switch_events(s.events) == [StateChanged(mode="plan"), StateChanged(mode="ask")]
+    assert s.params(SETTINGS)[1] == {"threadId": THREAD, "approvalPolicy": "on-request",
+                                     "sandboxPolicy": {"type": "workspaceWrite"},
+                                     "collaborationMode": _collaboration("default")}
+    await s.close()
+
+
+async def test_a_switch_into_plan_carries_the_effort_last_asked_for_and_keeps_it(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + _ok(SETTINGS, 801) + p["enter"] + p["B2"])
+    await s.ready(effort="xhigh")
+    await s.orch.set_effort("low")
+    await s.orch.set_mode("plan")  # before the effort's reply: it carries the effort asked for, not the one in force
+    got = await s.until(lambda e: isinstance(e, StateChanged) and e.mode is not None)
+    assert _switch_events(got) == [StateChanged(effort="low"), StateChanged(mode="plan")]
+    assert s.params(SETTINGS)[1]["collaborationMode"] == _collaboration("plan", "low")
+    events = await s.turn("What is 2+2?")
+    assert events[-1].status == "completed"
+    assert s.params("turn/start")[0]["effort"] == "low"
+    await s.close()
+
+
+async def test_a_session_started_in_plan_enters_it_with_one_update_before_session_ready(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"])
+    await s.start(mode="plan")
+    first = await s.until(lambda e: True)
+    ready = first[0]
+    assert isinstance(ready, SessionReady) and ready.mode == "plan"
+    assert [m.get("method") for m in s.written()] == ["initialize", "initialized", "account/read", "model/list",
+                                                       "thread/start", SETTINGS]
+    assert s.params("thread/start") == [{"cwd": str(tmp_path), "approvalPolicy": "never", "sandbox": "read-only",
+                                         "config": BRIDGE_CONFIG}]
+    assert s.params(SETTINGS) == [{"threadId": THREAD, "collaborationMode": _collaboration("plan")}]
+    await s.close()
+
+
+async def test_a_start_in_plan_refused_by_codex_is_one_failed_start(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + _error_reply(p["enter"], "no plan mode here"))
+    await s.start(mode="plan")
+    got = await s.until(lambda e: isinstance(e, SessionEnded))
+    assert got == [SessionEnded("failed_to_start", None, "Codex refused thread/settings/update: no plan mode here")]
+    await s.orch.close()
+
+
+async def test_a_plan_streams_into_the_transcript_and_is_shown_there_once(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"])
+    got, request = await _plan_open(s)
+    plan, = _plans(p["A"])
+    pieces = [a for a in _activity(got, "message_delta") if a.item_id == PLAN_ITEM_A]
+    assert len(pieces) > 1 and "".join(a.text or "" for a in pieces) == plan
+    assert [a.text for a in _activity(got, "message") if a.item_id == PLAN_ITEM_A] == [plan]
+    assert not [a for a in _activity(got, "notice") if "plan" in (a.text or "")]
+    assert request.detail == plan and request.item_id == PLAN_ITEM_A
+    await s.close()
+
+
+async def test_a_plan_turn_opens_the_plan_approval_and_keeps_the_turn_open(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"])
+    got, request = await _plan_open(s)
+    plan, = _plans(p["A"])
+    assert not _of(got, TurnEnded)
+    assert (request.request_id, request.kind, request.title) == ("plan:t1", "plan", "Approve the plan")
+    assert [(o.id, o.label, o.kind) for o in request.options] == [("allow", "Approve the plan", "allow_once"),
+                                                                  ("deny", "Keep planning", "deny")]
+    assert "workspace" in request.options[0].description
+    assert request.detail == plan and request.input == {"plan": plan}
+    assert not request.can_edit_input and request.edit_text is None and not request.can_add_message
+    assert not await s.until(lambda e: isinstance(e, TurnEnded), timeout=0.3)
+    await s.close()
+
+
+async def test_yes_carries_out_the_plan_in_the_same_turn_and_goes_back_to_the_mode_before_plan(
+        tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + p["prepare"] + p["leave"] + p["C"])
+    got, request = await _plan_open(s)
+    plan, = _plans(p["A"])
+    await s.orch.answer(request.request_id, "allow")
+    events = got + await s.until(lambda e: isinstance(e, TurnEnded))
+    assert len(_of(events, TurnStarted)) == 1
+    assert _of(events, TurnEnded) == [TurnEnded("t1", "completed", None, _last_tokens(p["C"]), 19.041)]
+    closed, = _of(events, ApprovalClosed)
+    back, = [e for e in events if isinstance(e, StateChanged) and e.mode != "plan"]
+    first_c = next(a for a in events if isinstance(a, Activity) and a.event.item_id == "msg_0004")
+    assert closed == ApprovalClosed("plan:t1", "answered") and back == StateChanged(mode="workspace")
+    assert events.index(closed) < events.index(back) < events.index(first_c)
+    written = [m.get("method") for m in s.written()]
+    assert written[written.index(PREPARE) - 1:] == ["turn/start", PREPARE, SETTINGS, "turn/start"]
+    assert s.params(PREPARE) == [{"threadId": THREAD, "markdown": plan}]
+    assert s.params(SETTINGS)[1] == {"threadId": THREAD, "approvalPolicy": "never",
+                                     "sandboxPolicy": {"type": "workspaceWrite"},
+                                     "collaborationMode": _collaboration("default")}
+    assert s.params("turn/start")[1] == {"threadId": THREAD, "input": [{"type": "text", "text": "Implement the plan."}]}
+    assert s.records("mismatch") == []
+    await s.close()
+
+
+async def test_yes_goes_back_to_the_mode_in_force_when_plan_was_entered(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + _ok(SETTINGS, 801) + p["enter"] + p["A"] + p["prepare"] + p["leave"] + p["C"])
+    await s.ready()
+    await s.orch.set_mode("ask")
+    await s.until(lambda e: isinstance(e, StateChanged))
+    got, request = await _plan_open(s, started=True)
+    assert "ask" in request.options[0].description
+    await s.orch.answer(request.request_id, "allow")
+    events = got + await s.until(lambda e: isinstance(e, TurnEnded))
+    assert events[-1].status == "completed"
+    assert _switch_events(s.events)[-1] == StateChanged(mode="ask")
+    assert s.params(SETTINGS)[2]["approvalPolicy"] == "on-request"
+    assert s.params(SETTINGS)[2]["collaborationMode"] == _collaboration("default")
+    await s.close()
+
+
+def test_the_mode_after_a_plan_is_the_one_before_it_or_the_default() -> None:
+    assert [mode_after_plan(m) for m in ("ask", "workspace", "full-access", None, "plan")] == [
+        "ask", "workspace", "full-access", DEFAULT_MODE, DEFAULT_MODE]
+
+
+async def test_a_session_started_in_plan_carries_out_the_plan_in_the_default_mode(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + p["prepare"] + p["leave"] + p["C"])
+    got, request = await _plan_open(s, mode="plan")
+    await s.orch.answer(request.request_id, "allow")
+    events = got + await s.until(lambda e: isinstance(e, TurnEnded))
+    assert events[-1].status == "completed"
+    assert _switch_events(events) == [StateChanged(mode=DEFAULT_MODE)]
+    assert s.params(SETTINGS)[1] == {"threadId": THREAD, "approvalPolicy": "never",
+                                     "sandboxPolicy": {"type": "workspaceWrite"},
+                                     "collaborationMode": _collaboration("default")}
+    await s.close()
+
+
+async def test_no_ends_the_turn_completed_and_the_session_stays_in_plan(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + p["B"])
+    got, request = await _plan_open(s)
+    await s.orch.answer(request.request_id, "deny")
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert [e for e in events if isinstance(e, (ApprovalClosed, TurnEnded))] == [
+        ApprovalClosed("plan:t1", "answered"), TurnEnded("t1", "completed", None, _last_tokens(p["A"]), 10.595)]
+    again = await _asked(s, "change it")
+    revised, = _of(again, ApprovalRequested)
+    assert revised.request_id == "plan:t2" and revised.detail == _plans(p["B"])[0]
+    assert PREPARE not in [m.get("method") for m in s.written()] and len(s.params(SETTINGS)) == 1
+    assert not [e for e in s.events if isinstance(e, StateChanged) and e.mode != "plan"]
+    await s.close()
+
+
+async def test_send_while_the_plan_approval_is_open_raises_busy(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"])
+    await _plan_open(s)
+    with pytest.raises(Busy):
+        await s.orch.send("something else")
+    assert len(s.params("turn/start")) == 1
+    await s.close()
+
+
+async def test_stop_with_the_plan_approval_open_ends_the_turn_and_writes_no_turn_interrupt(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"])
+    _, request = await _plan_open(s)
+    await s.orch.interrupt()
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert [e for e in events if isinstance(e, (ApprovalClosed, TurnEnded))] == [
+        ApprovalClosed(request.request_id, "cancelled"),
+        TurnEnded("t1", "interrupted", None, _last_tokens(p["A"]), 10.595)]
+    await s.close()
+    assert s.params("turn/interrupt") == [] and PREPARE not in [m.get("method") for m in s.written()]
+
+
+async def test_stop_after_yes_before_codex_answers_ends_the_turn_once_and_goes_no_further(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + p["prepare"] + [MARK])
+    _, request = await _plan_open(s)
+    await s.orch.answer(request.request_id, "allow")
+    await s.orch.interrupt()  # nothing else runs in between: the prepare call is written, its reply not read
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert [e for e in events if isinstance(e, (ApprovalClosed, TurnEnded))] == [
+        ApprovalClosed(request.request_id, "answered"),
+        TurnEnded("t1", "interrupted", None, _last_tokens(p["A"]), 10.595)]
+    after = await s.until(_marked)  # the prepare reply came before the mark and was let go
+    assert after and _marked(after[-1]) and not _of(after, TurnEnded) and not _switch_events(after)
+    written = [m.get("method") for m in s.written()]
+    assert written.count(PREPARE) == 1 and written.count(SETTINGS) == 1 and written.count("turn/start") == 1
+    assert "turn/interrupt" not in written
+    await s.close()
+
+
+async def test_stop_once_the_plan_is_being_carried_out_interrupts_codexs_second_turn(tmp_path: Path) -> None:
+    p = _plan_flow()
+    head = p["C"][: _at(p["C"], _method("turn/started")) + 1]
+    stop = [{"dir": "out", "msg": {"id": 811, "method": "turn/interrupt", "params": {}}},
+            {"dir": "in", "msg": {"id": 811, "result": {}}}, _interrupted_end(p["C"])]
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + p["prepare"] + p["leave"] + head + stop)
+    _, request = await _plan_open(s)
+    await s.orch.answer(request.request_id, "allow")
+    await s.until(lambda e: isinstance(e, StateChanged) and e.mode == "workspace")
+    await s.orch.interrupt()
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert _of(s.events, TurnEnded) == [TurnEnded("t1", "interrupted", None, _last_tokens(p["A"]), 11.495)]
+    assert s.params("turn/interrupt") == [{"threadId": THREAD, "turnId": TURN_C}]
+    assert not await s.until(lambda e: isinstance(e, TurnEnded), timeout=0.3) and events
+    await s.close()
+
+
+async def test_stop_while_leaving_plan_ends_the_turn_at_once_and_the_switch_still_counts(tmp_path: Path) -> None:
+    p = _plan_flow()
+    leave = p["leave"][:1] + [{"dir": "sleep", "s": 1.0}] + p["leave"][1:]  # Codex is slow to answer it
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + p["prepare"] + leave + [MARK])
+    _, request = await _plan_open(s)
+    await s.orch.answer(request.request_id, "allow")
+    await until(lambda: len(s.params(SETTINGS)) == 2)
+    await s.orch.interrupt()
+    events = await s.until(_marked)
+    ends = _of(events, TurnEnded)
+    assert ends == [TurnEnded("t1", "interrupted", None, _last_tokens(p["A"]), 10.595)]
+    assert events.index(ends[0]) < events.index(StateChanged(mode="workspace"))  # applied once Codex confirms it
+    assert len(s.params("turn/start")) == 1 and s.params("turn/interrupt") == []
+    await s.close()
+
+
+async def test_a_prepare_reply_with_no_prompt_ends_the_turn_failed(tmp_path: Path) -> None:
+    p = _plan_flow()
+    prepare = copy.deepcopy(p["prepare"])
+    prepare[1]["msg"]["result"] = {}
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + prepare + [MARK])
+    _, request = await _plan_open(s)
+    await s.orch.answer(request.request_id, "allow")
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert events[-1] == TurnEnded("t1", "failed", "Codex gave no prompt to carry out the plan.",
+                                   _last_tokens(p["A"]), 10.595)
+    await s.until(_marked)
+    assert len(s.params(SETTINGS)) == 1 and len(s.params("turn/start")) == 1
+    await s.close()
+
+
+async def test_a_switch_into_plan_with_no_known_effort_sends_a_null_effort(tmp_path: Path) -> None:
+    p = _plan_flow()
+    start = copy.deepcopy(p["start"])
+    reply = start[_reply_to(start, "thread/start")]["msg"]["result"]
+    reply["reasoningEffort"] = reply["thread"]["reasoningEffort"] = None
+    s = Session(tmp_path, start + p["enter"])
+    ready = await s.ready()
+    assert ready.effort is None
+    await s.orch.set_mode("plan")
+    got = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert got[-1] == StateChanged(mode="plan")
+    assert s.params(SETTINGS)[0]["collaborationMode"] == _collaboration("plan", None)  # type: ignore[arg-type]
+    await s.close()
+
+
+async def test_a_refused_prepare_ends_the_turn_failed_and_the_session_stays_in_plan(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + _error_reply(p["prepare"], "no such plan") + [MARK])
+    _, request = await _plan_open(s)
+    await s.orch.answer(request.request_id, "allow")
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert events[-1] == TurnEnded("t1", "failed", "Codex did not take the plan: no such plan",
+                                   _last_tokens(p["A"]), 10.595)
+    after = await s.until(_marked)
+    assert not _switch_events(after) and len(s.params(SETTINGS)) == 1 and len(s.params("turn/start")) == 1
+    await s.close()
+
+
+async def test_a_refused_update_leaving_plan_ends_the_turn_failed_and_the_session_stays_in_plan(
+        tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + p["prepare"] + _error_reply(p["leave"], "busy")
+                + [MARK])
+    _, request = await _plan_open(s)
+    await s.orch.answer(request.request_id, "allow")
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert events[-1] == TurnEnded("t1", "failed", "Codex did not leave plan mode: busy", _last_tokens(p["A"]), 10.595)
+    assert not _switch_events(events)  # no CallFailed: the turn's end says it
+    after = await s.until(_marked)
+    assert not _switch_events(after) and len(s.params("turn/start")) == 1
+    await s.close()
+
+
+async def test_a_refused_second_turn_start_ends_the_turn_failed_and_goes_back_to_plan(tmp_path: Path) -> None:
+    p = _plan_flow()
+    refused = _error_reply(p["C"], "input too large")
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + p["prepare"] + p["leave"] + refused + _ok(SETTINGS, 821))
+    _, request = await _plan_open(s)
+    await s.orch.answer(request.request_id, "allow")
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert events[-1] == TurnEnded("t1", "failed", "Codex did not start carrying out the plan: input too large",
+                                   _last_tokens(p["A"]), 10.595)
+    after = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert _switch_events(events) == [StateChanged(mode="workspace")] and after[-1] == StateChanged(mode="plan")
+    assert s.params(SETTINGS)[2] == {"threadId": THREAD, "approvalPolicy": "never",
+                                     "sandboxPolicy": {"type": "readOnly"}, "collaborationMode": _collaboration("plan")}
+    await s.close()
+
+
+async def test_yes_after_the_user_left_plan_while_the_approval_was_open_keeps_their_mode(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + p["leave"] + p["prepare"] + p["C"])
+    _, request = await _plan_open(s)
+    await s.orch.set_mode("ask")
+    await s.until(lambda e: isinstance(e, StateChanged) and e.mode == "ask")
+    await s.orch.answer(request.request_id, "allow")
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert events[-1].status == "completed"
+    written = [m.get("method") for m in s.written()]
+    assert written[written.index(PREPARE):] == [PREPARE, "turn/start"] and len(s.params(SETTINGS)) == 2
+    assert _switch_events(s.events)[-1] == StateChanged(mode="ask")
+    await s.close()
+
+
+async def test_close_with_the_plan_approval_open_closes_it_before_the_turn_ends(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"])
+    _, request = await _plan_open(s)
+    rest = await s.close()
+    assert rest == [ApprovalClosed(request.request_id, "cancelled"), TurnEnded("t1", "interrupted"), rest[-1]]
+    assert isinstance(rest[-1], SessionEnded) and rest[-1].reason == "closed"
+
+
+async def test_the_process_dying_with_the_plan_approval_open_closes_it_before_the_turn_ends(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + [{"dir": "sleep", "s": 0.3}, {"dir": "exit", "code": 3}])
+    _, request = await _plan_open(s)
+    events = await s.until(lambda e: isinstance(e, SessionEnded))
+    assert [type(e) for e in events if isinstance(e, (ApprovalClosed, TurnEnded, SessionEnded))] == [
+        ApprovalClosed, TurnEnded, SessionEnded]
+    assert _of(events, ApprovalClosed) == [ApprovalClosed(request.request_id, "cancelled")]
+    assert _of(events, TurnEnded)[0].status == "failed" and events[-1].reason == "crashed"
+    await s.orch.close()
+
+
+async def test_stop_that_comes_too_late_for_a_planning_turn_opens_no_plan_approval(tmp_path: Path) -> None:
+    """Codex may complete a turn that Stop came too late to interrupt. The user asked to stop, so the plan it
+    ended with is not asked about and the turn ends there."""
+    p = _plan_flow()
+    started = _at(p["A"], _method("turn/started"))
+    stop = [{"dir": "out", "msg": {"id": 812, "method": "turn/interrupt", "params": {}}},
+            {"dir": "in", "msg": {"id": 812, "result": {}}}]
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"][: started + 1] + stop + p["A"][started + 1:] + [MARK])
+    await s.ready()
+    await s.orch.set_mode("plan")
+    await s.until(lambda e: isinstance(e, StateChanged))
+    await s.orch.send("plan it")
+    await s.until(lambda e: isinstance(e, TurnStarted))
+    await s.orch.interrupt()
+    events = await s.until(_marked)
+    assert events and _marked(events[-1]) and _plans(p["A"])
+    assert not _of(events, ApprovalRequested)
+    assert _of(events, TurnEnded) == [TurnEnded("t1", "completed", None, _last_tokens(p["A"]), 10.595)]
+    assert len(s.params("turn/interrupt")) == 1 and s.records("mismatch") == []
+    await s.close()
+
+
+async def test_a_plan_mode_turn_with_no_plan_ends_as_any_turn(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["B2"])
+    await s.ready()
+    await s.orch.set_mode("plan")
+    await s.until(lambda e: isinstance(e, StateChanged))
+    events = await s.turn("What is 2+2?")
+    assert not _of(events, ApprovalRequested) and events[-1] == TurnEnded("t1", "completed", None,
+                                                                         _last_tokens(p["B2"]), 2.595)
+    await s.close()
+
+
+async def test_a_plan_item_in_a_turn_not_in_plan_mode_opens_no_approval(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["A"])
+    await s.ready()
+    events = await s.turn("plan it")
+    assert not _of(events, ApprovalRequested) and events[-1].status == "completed"
+    assert [a.text for a in _activity(events, "message") if a.item_id == PLAN_ITEM_A] == _plans(p["A"])
+    await s.close()
+
+
+async def test_the_last_plan_of_a_turn_is_the_one_asked_about(tmp_path: Path) -> None:
+    p = _plan_flow()
+    turn = p["A"]
+    end = _at(turn, _method("turn/completed"))
+    second = copy.deepcopy(turn[_at(turn, _item("item/completed", "plan"))])
+    second["msg"]["params"]["item"].update(id="plan-second", text="## The second plan\n")
+    s = Session(tmp_path, p["start"] + p["enter"] + turn[:end] + [second] + turn[end:])
+    _, request = await _plan_open(s)
+    assert request.detail == "## The second plan\n" and request.item_id == "plan-second"
+    await s.close()
+
+
+# --- Questions ----------------------------------------------------------------------------------
+#
+# `question_forms` is one session: plan mode, turn 1 with a question answered with typed text, turn 2 with a
+# question answered with `{"answers": {}}`, plan mode off, turn 3 with no question and a `sleep` item.
+
+QUESTION = "item/tool/requestUserInput"
+FILE_CHOICE = Question(
+    id="file_choice", text="Which file should be changed?", header="File choice",
+    options=(QuestionOption("notes.txt (Recommended)", "Change the existing notes.txt file."),
+             QuestionOption("A new file", "Create a separate file for the change.")),
+    multi_select=False, allow_text=True)
+TYPED = "a third file called extra.txt"
+
+
+def _question_turns() -> list[list[dict[str, Any]]]:
+    steps = _steps("question_forms")
+    return [_switching_turn(steps, n) for n in range(3)]
+
+
+def _question_start() -> list[dict[str, Any]]:
+    return _switching_start(_steps("question_forms"))
+
+
+def _ask_steps(questions: list[dict[str, Any]], *, thread: str = THREAD, fixture_id: int = 50) -> list[dict[str, Any]]:
+    """A question request of the captured shape with `questions`, and the reply the adapter is to write."""
+    params = {"threadId": thread, "turnId": CODEX_TURN, "itemId": "call_late", "questions": questions,
+              "isBlocking": True, "autoResolutionMs": None}
+    return [{"dir": "in", "msg": {"id": fixture_id, "method": QUESTION, "params": params}},
+            {"dir": "out", "msg": {"id": fixture_id, "result": {"answers": {}}}}]
+
+
+def _captured_questions() -> list[dict[str, Any]]:
+    return copy.deepcopy(_request_params(_steps("question_forms"), QUESTION)["questions"])
+
+
+async def _asked(s: Session, text: str) -> list[Any]:
+    """Sends `text` and returns the events up to the first approval (or the turn's end), which stays open."""
+    await s.orch.send(text)
+    got = await s.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded)))
+    assert got and isinstance(got[-1], ApprovalRequested), got
+    return got
+
+
+async def test_a_question_is_shown_with_its_options_and_a_typed_answer_is_sent(tmp_path: Path) -> None:
+    s = Session(tmp_path, _question_start() + _question_turns()[0])
+    await s.ready()
+    events = await _asked(s, "ask me")
+    request = events[-1]
+    assert (request.request_id, request.kind, request.title) == ("0", "question", "Codex has a question")
+    assert request.questions == (FILE_CHOICE,) and request.item_id == "call_0002"
+    assert [(o.id, o.kind) for o in request.options] == [("allow", "allow_once"), ("deny", "deny")]
+    assert not request.can_edit_input and not request.can_add_message
+    await s.orch.answer("0", "allow", answers={"file_choice": [TYPED]})
+    events += await s.until(lambda e: isinstance(e, TurnEnded))
+    assert _answers(s) == [{"id": 0, "result": {"answers": {"file_choice": {"answers": [TYPED]}}}}]
+    assert _of(events, ApprovalClosed) == [ApprovalClosed("0", "answered")]  # Codex's resolved line adds nothing
+    assert events[-1].status == "completed" and s.records("mismatch") == []
+    await s.close()
+
+
+async def test_a_question_takes_typed_text_only_when_codex_allows_it(tmp_path: Path) -> None:
+    turn = _question_turns()[0]
+    asked = _at(turn, _method(QUESTION))
+    turn[asked]["msg"]["params"]["questions"][0]["isOther"] = False
+    s = Session(tmp_path, _question_start() + turn)
+    await s.ready()
+    events = await _turn_answering(s, "ask me", _choose("deny"))
+    request, = _of(events, ApprovalRequested)
+    assert request.questions[0].allow_text is False
+    await s.close()
+
+
+async def test_skipping_a_question_sends_no_answer_and_the_turn_goes_on(tmp_path: Path) -> None:
+    s = Session(tmp_path, _question_start() + _question_turns()[1])
+    await s.ready()
+    events = await _turn_answering(s, "ask me", _choose("deny"))
+    assert _answers(s) == [{"id": 1, "result": {"answers": {}}}]
+    assert _of(events, ApprovalClosed) == [ApprovalClosed("1", "answered")]
+    assert events[-1].status == "completed" and _activity(events, "message")[-1].text == "I received no answer."
+    await s.close()
+
+
+async def test_an_answer_to_some_of_the_questions_sends_those(tmp_path: Path) -> None:
+    turn = _question_turns()[0]
+    asked = _at(turn, _method(QUESTION))
+    turn[asked]["msg"]["params"]["questions"].append(
+        {"id": "colour", "header": "Colour", "question": "Which colour?", "isOther": False, "isSecret": False,
+         "options": [{"label": "Red", "description": ""}, {"label": "Blue", "description": ""}]})
+    s = Session(tmp_path, _question_start() + turn)
+    await s.ready()
+    request = (await _asked(s, "ask me"))[-1]
+    assert [q.id for q in request.questions] == ["file_choice", "colour"]
+    await s.orch.answer(request.request_id, "allow", answers={"colour": ["Blue"]})
+    await s.until(lambda e: isinstance(e, TurnEnded))
+    assert _answers(s) == [{"id": 0, "result": {"answers": {"colour": {"answers": ["Blue"]}}}}]
+    await s.close()
+
+
+async def test_codex_resolving_an_open_question_closes_it_as_cancelled(tmp_path: Path) -> None:
+    turn = _question_turns()[0]
+    reply = _at(turn, lambda m: "method" not in m and "answers" in (m.get("result") or {}))
+    s = Session(tmp_path, _question_start() + turn[:reply] + turn[reply + 1:])
+    await s.ready()
+    events = await _turn_answering(s, "ask me", lambda request: None)
+    assert _of(events, ApprovalClosed) == [ApprovalClosed("0", "cancelled")] and events[-1].status == "completed"
+    assert _answers(s) == []
+    with pytest.raises(OrchestratorError):
+        await s.orch.answer("0", "deny")
+    await s.close()
+
+
+async def test_stop_with_a_question_open_closes_it_before_the_turn_ends(tmp_path: Path) -> None:
+    turn = _question_turns()[0]
+    asked = _at(turn, _method(QUESTION))
+    stop = [{"dir": "out", "msg": {"id": 811, "method": "turn/interrupt", "params": {}}},
+            {"dir": "in", "msg": {"id": 811, "result": {}}}, _interrupted_end(turn)]
+    s = Session(tmp_path, _question_start() + turn[: asked + 1] + stop)
+    await s.ready()
+    events = await _asked(s, "ask me")
+    await s.orch.interrupt()
+    events += await s.until(lambda e: isinstance(e, TurnEnded))
+    assert [e for e in events if isinstance(e, (ApprovalClosed, TurnEnded))] == [
+        ApprovalClosed("0", "cancelled"), TurnEnded("t1", "interrupted", None, events[-1].usage, 0.9)]
+    assert s.params("turn/interrupt") == [{"threadId": THREAD, "turnId": CODEX_TURN}]
+    assert _answers(s) == []  # Codex resolves the question itself once the turn is stopped
+    await s.close()
+
+
+async def test_close_with_a_question_open_closes_it_before_the_turn_ends(tmp_path: Path) -> None:
+    turn = _question_turns()[0]
+    s = Session(tmp_path, _question_start() + turn[: _at(turn, _method(QUESTION)) + 1])
+    await s.ready()
+    await _asked(s, "ask me")
+    rest = await s.close()
+    assert rest == [ApprovalClosed("0", "cancelled"), TurnEnded("t1", "interrupted"), rest[-1]]
+
+
+async def test_a_question_with_no_turn_open_is_sent_no_answer_and_not_shown(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    end = _at(steps, _method("turn/completed"))
+    s = Session(tmp_path, steps[: end + 1] + [{"dir": "sleep", "s": 0.2}] + _ask_steps(_captured_questions()) + [MARK])
+    await s.ready()
+    events = await s.turn(RIVERS)
+    after = await s.until(_marked)
+    assert _answers(s) == [{"id": 50, "result": {"answers": {}}}] and s.records("mismatch") == []
+    assert not _of(events + after, ApprovalRequested) and not _of(after, Activity)
+    await s.close()
+
+
+async def test_a_sub_agents_question_is_sent_no_answer_and_not_shown(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    end = _at(steps, _method("turn/completed"))
+    s = Session(tmp_path, steps[:end] + _ask_steps(_captured_questions(), thread=CHILD) + steps[end:])
+    await s.ready()
+    events = await s.turn(RIVERS)
+    assert _answers(s) == [{"id": 50, "result": {"answers": {}}}] and s.records("mismatch") == []
+    assert not _of(events, ApprovalRequested) and events[-1].status == "completed"
+    assert any("sub-agents asked a question" in (a.text or "") for a in _activity(events, "notice"))
+    await s.close()
+
+
+async def test_a_question_with_nothing_to_ask_is_sent_no_answer(tmp_path: Path) -> None:
+    steps = _steps("stream")
+    end = _at(steps, _method("turn/completed"))
+    s = Session(tmp_path, steps[:end] + _ask_steps([]) + steps[end:])
+    await s.ready()
+    events = await s.turn(RIVERS)
+    assert _answers(s) == [{"id": 50, "result": {"answers": {}}}] and s.records("mismatch") == []
+    assert not _of(events, ApprovalRequested) and events[-1].status == "completed"
+    assert any("nothing to answer" in (a.text or "") for a in _activity(events, "notice"))
+    await s.close()
+
+
+async def test_sending_the_answers_with_none_given_sends_no_answer(tmp_path: Path) -> None:
+    """The dialog's yes with nothing chosen is the reply Codex was seen to take as no answer."""
+    s = Session(tmp_path, _question_start() + _question_turns()[1])
+    await s.ready()
+    events = await _asked(s, "ask me")
+    request = events[-1]
+    await s.orch.answer(request.request_id, "allow")
+    events += await s.until(lambda e: isinstance(e, TurnEnded))
+    assert _answers(s) == [{"id": json.loads(request.request_id), "result": {"answers": {}}}]
+    assert events[-1].status == "completed" and s.records("mismatch") == []
+    await s.close()
+
+
+async def test_a_question_that_names_no_thread_is_shown_as_the_sessions_own(tmp_path: Path) -> None:
+    turn = _question_turns()[0]
+    del turn[_at(turn, _method(QUESTION))]["msg"]["params"]["threadId"]
+    s = Session(tmp_path, _question_start() + turn)
+    await s.ready()
+    events = await _turn_answering(s, "ask me", _choose("deny"))
+    request, = _of(events, ApprovalRequested)
+    assert request.kind == "question" and request.questions == (FILE_CHOICE,)
+    await s.close()
+
+
+async def test_a_question_while_the_plan_approval_is_open_is_sent_no_answer_and_not_shown(tmp_path: Path) -> None:
+    """No Codex turn runs while the plan approval is open, so a question then has no turn to belong to."""
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + _ask_steps(_captured_questions()) + [MARK])
+    _, request = await _plan_open(s)
+    after = await s.until(_marked)
+    assert after and _marked(after[-1])
+    assert _answers(s) == [{"id": 50, "result": {"answers": {}}}] and s.records("mismatch") == []
+    assert not _of(after, ApprovalRequested) and not _of(after, ApprovalClosed) and not _of(after, TurnEnded)
+    await s.orch.answer(request.request_id, "deny")  # the plan approval is still the open one
+    assert (await s.until(lambda e: isinstance(e, TurnEnded)))[-1].status == "completed"
+    await s.close()
+
+
+async def test_a_switch_into_plan_after_a_refused_effort_switch_carries_the_effort_still_in_force(tmp_path: Path) -> None:
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + _refused(p["enter"], "effort refused") + p["enter"])
+    await s.ready(effort="xhigh")
+    await s.orch.set_effort("low")
+    failed = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert _of(failed, CallFailed) and not _of(failed, StateChanged)
+    await s.orch.set_mode("plan")
+    got = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+    assert got[-1] == StateChanged(mode="plan")
+    assert s.params(SETTINGS)[1]["collaborationMode"] == _collaboration("plan", "xhigh")
     await s.close()

@@ -299,9 +299,12 @@ With pip, install `agent-bridge[chat]`. Without the extra, `abc` prints one line
 |---|---|
 | `workspace` (the default) | Codex never asks. Its own commands and edits are held to the project folder and the temp folder by its sandbox; what the sandbox blocks just fails. The bridge's tools are approved in advance, so Codex can start sub-agents without asking. An MCP tool of another server that Codex would ask about is refused. |
 | `ask` (`--mode ask`) | Codex asks before it does something its sandbox would block, such as writing outside the project, and says why. The bridge's tools are approved in advance here too, so starting a sub-agent is not asked about. |
+| `plan` (`--mode plan`) | Codex reads and plans and changes nothing itself. When a plan is ready you are asked about it. Yes makes Codex carry it out, in the mode you were in before plan (`workspace` if the session started in plan), in the same turn. No keeps planning: tell Codex what to change. Esc is No. The plan cannot be edited in the dialog, since Codex carries out its own plan whatever it is sent. Stop pressed right after Yes can end the turn with plan mode already left and nothing carried out; the footer shows the mode you are in. |
 | `full-access` (`--dangerously-skip-permissions`) | Codex never asks and runs with no sandbox. Only this flag starts it, whatever `--mode` says; `--mode full-access` alone is refused. |
 
 When Codex asks (a command, a change to files, an MCP tool), you get four answers: **Yes**; **Yes, for this session**, so Codex does not ask again about the same command, the same files or the same tool until the session ends; **No**, and Codex goes on without it; **No, and stop the turn**. Esc answers No. A "for this session" answer lasts for that session only: abc never asks Codex to save a rule for good, so nothing is written to your Codex config. When one of Codex's own sub-agents asks, the question is shown the same way, with its title starting "Sub-agent:".
+
+In plan mode Codex may ask you a question, with answers to pick from and often a line to type your own. Esc sends no answer, and Codex goes on without one.
 
 Stopping a Codex turn also ends the command it was running. A command Codex was still asking you about when you stopped never ran.
 

@@ -36,6 +36,8 @@ mode is repeated on `turn/start`:
   never asks: what its sandbox blocks just fails.
 - `ask` (`--mode ask`): `on-request` with `workspace-write`. Codex asks when it wants to do something the
   sandbox blocked, and says why.
+- `plan` (`--mode plan`, `Capabilities.plan_mode_id`): `never` with `read-only`, and Codex's collaboration
+  mode `plan`. Codex reads and plans and changes nothing itself; see Plan mode.
 - `full-access`: `never` with `danger-full-access`, no sandbox. Only with `--dangerously-skip-permissions`,
   which picks it whatever `--mode` says; only then is it listed.
 
@@ -84,8 +86,9 @@ middle of a later turn. Every `item/*` line of a command that outlived its turn,
 by its item id, whichever turn is open, and the id is forgotten at its `item/completed`.
 
 Switching. `set_model`, `set_effort` and `set_mode` each write one `thread/settings/update` with the thread id
-and what changes: `model`, `effort`, or `approvalPolicy` with `sandboxPolicy` (`{"type": "workspaceWrite"}` or
-`{"type": "dangerFullAccess"}`, not the `thread/start` spelling). Codex 0.172.0 replies `{}` and then sends
+and what changes: `model`, `effort`, or `approvalPolicy` with `sandboxPolicy` (`{"type": "workspaceWrite"}`,
+`{"type": "readOnly"}` or `{"type": "dangerFullAccess"}`, not the `thread/start` spelling), and for a switch into
+or out of plan `collaborationMode` (see Plan mode). Codex 0.172.0 replies `{}` and then sends
 `thread/settings/updated` with the whole settings; it takes the call between turns and in the middle of one,
 and its schema says each field applies to the turns that follow. Whether a running turn picks it up was not
 captured. No call waits for its reply. A reply without an error changes the adapter's model, effort and mode
@@ -107,6 +110,56 @@ would undo it. In a session started with an effort, `turn/start` carries the eff
 start-up effort until a switch carries another, then that switch's effort from the moment it is written
 (a `send()` straight after a switch comes after it on the wire), and the effort in force again when Codex
 refuses the switch. A session started with no effort sends none on `turn/start`, switched or not.
+
+Plan mode. Codex calls it a collaboration mode. `thread/settings/update` with `collaborationMode: {"mode":
+"plan" | "default", "settings": {"model", "reasoning_effort", "developer_instructions": null}}` enters and
+leaves it; its settings set the thread's model and effort, so they carry the model and effort last asked for
+(null for an effort that is not known) and a switch into or out of plan changes neither. Only a switch that
+enters or leaves plan carries it; a switch between two other modes writes what it wrote before plan existed.
+`thread/start` has no such field: a session started in plan starts with the `read-only` sandbox and then
+sends one `thread/settings/update` with `collaborationMode` alone before `SessionReady`, and nothing else is
+sent before its reply; a refusal is a failed start.
+
+A Codex turn in plan mode that plans ends with a `plan` item (Markdown, streamed by `item/plan/delta`). It is
+shown in the transcript as a message, once: pieces as `message_delta`, then the whole as `message`, with the
+item's id; a plan turn often has no other message. A plan item is shown so in any mode.
+
+The plan approval: one abc turn over two Codex turns. When a Codex turn completes that was started in plan,
+with plan still the mode in force and the one last asked for, no Stop pending and a plan item (the last, if
+several), the abc turn does not end: `ApprovalRequested(kind="plan")` shows the plan with "Approve the plan"
+(`allow_once`) and "Keep planning" (`deny`, so Esc picks it). Plan editing is not offered: Codex was seen to
+carry out its own plan whatever text it was sent. No sends `ApprovalClosed`, then `TurnEnded(completed)`, and
+the session stays in plan. Yes is three calls, each on the reply to the one before: `thread/prepareApprovedPlan`
+with the plan, which answers with a prompt ("Implement the plan."); one `thread/settings/update` leaving plan
+for `mode_after_plan` (the mode in force when plan was entered, or `DEFAULT_MODE` for a session that started
+in plan), whose reply sends its `StateChanged`; then `turn/start` with that prompt. That second Codex turn
+belongs to the same abc turn, and one `TurnEnded` comes at its end. A user who switched out of plan while the
+approval was open keeps that mode: no leaving update is sent. A refused `prepareApprovedPlan` or leaving update
+ends the turn `failed` with the session in plan; a refused second `turn/start` ends it `failed` and sends one
+update back into plan. While the approval is open, or yes is between its calls, no Codex turn runs: `send()`
+raises `Busy`, and `interrupt()` closes the approval as cancelled and ends the turn `interrupted` at once with no
+`turn/interrupt` (Codex answers one with an error when no turn runs); each reply still on its way then finds
+the turn ended and goes no further, except that a leaving update already written is applied when Codex
+confirms it. Once the second `turn/start` is written Stop is the ordinary one: `turn/interrupt` goes out with
+the second Codex turn's id as soon as it is known. `close()` or a dying process closes the approval like any
+other.
+
+What is reset where. At the end of each Codex turn: the open requests (closed, a sub-agent's refused), the
+commands kept for Stop, the interrupt flags and Codex's turn id. At the end of the abc turn only: the abc turn
+id, the token counts reported on `TurnEnded` (the last ones Codex reported in the abc turn) and its duration
+(the Codex turns' `durationMs` summed, the time the approval was open not counted).
+
+Questions. In plan mode the model can ask the user: the server request `item/tool/requestUserInput` with
+`questions: [{"id", "header", "question", "isOther", "isSecret", "options": [{"label", "description"}]}]`.
+One from the session's own thread, inside a running Codex turn, with at least one question that has an id
+and a text, becomes `ApprovalRequested(kind="question")`, a `Question` per question (`allow_text` is
+`isOther`, never multi-select), with "Send the answers" (`allow_once`) and "Skip the question" (`deny`).
+The reply is `{"answers": {<id>: {"answers": [<labels or typed text>]}}}` for the questions answered; Skip,
+Esc or no answers send `{"answers": {}}`, which the model reads as no answer while the turn goes on. It closes
+like any approval. Any other question is sent `{"answers": {}}` at once and not shown, with a notice when a
+turn is open: one with no turn open, one of Codex's own sub-agents, one with no question in it. That empty
+reply is the one non-answer Codex was seen to take; an error reply to a question was never captured.
+`isSecret` true and `autoResolutionMs` not null were never captured and have no rule of their own.
 
 Not built yet: resuming a session, slash commands, background tasks, and showing the work of Codex's own
 sub-agents.
@@ -137,6 +190,8 @@ from agent_bridge.chat.contract import (
     McpServer,
     ModelChoice,
     OrchestratorError,
+    Question,
+    QuestionOption,
     RateLimit,
     SessionEnded,
     SessionOptions,
@@ -164,6 +219,7 @@ BRIDGE_CONFIG_KEY = f"mcp_servers.{BRIDGE_SERVER}"  # how a Codex config error n
 
 DEFAULT_MODE = "workspace"
 FULL_ACCESS = "full-access"
+PLAN = "plan"
 SUB_AGENT = "Sub-agent: "
 
 # Stop also ends the commands the stopped turn left running. Codex keeps such a command alive as a background
@@ -176,6 +232,7 @@ class Mode:
     choice: Choice
     approval_policy: str
     sandbox: str
+    collaboration: str = "default"  # Codex's collaboration mode: "plan" only in plan mode
 
 
 MODES: dict[str, Mode] = {
@@ -185,17 +242,23 @@ MODES: dict[str, Mode] = {
     "ask": Mode(Choice("ask", "Ask before leaving the project",
                        "Codex asks before it does what its sandbox would block"),
                 "on-request", "workspace-write"),
+    PLAN: Mode(Choice(PLAN, "Plan, change nothing",
+                      "Codex reads and plans; it changes nothing until you approve the plan"),
+               "never", "read-only", collaboration="plan"),
     FULL_ACCESS: Mode(Choice(FULL_ACCESS, "Never ask, no sandbox", "Codex asks nothing and runs with no sandbox"),
                       "never", "danger-full-access"),
 }
 
 # How `thread/settings/update` spells each mode's sandbox; `thread/start` takes the names in `Mode.sandbox`.
-SANDBOX_POLICY = {"workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess"}
+SANDBOX_POLICY = {"workspace-write": "workspaceWrite", "read-only": "readOnly", "danger-full-access": "dangerFullAccess"}
 SETTINGS_UPDATE = "thread/settings/update"
+PREPARE_PLAN = "thread/prepareApprovedPlan"
 
 _COMMAND_APPROVAL = "item/commandExecution/requestApproval"
 _FILE_APPROVAL = "item/fileChange/requestApproval"
 _ELICITATION = "mcpServer/elicitation/request"
+_QUESTION = "item/tool/requestUserInput"
+_NO_ANSWER: dict[str, Any] = {"answers": {}}  # read by the model as "no answer", and the turn goes on
 _DECISION = {"allow": "accept", "allow_session": "acceptForSession", "deny": "decline", "stop": "cancel"}
 _SESSION_ONLY = "Lasts until this session ends; nothing is saved."
 
@@ -212,6 +275,12 @@ def mode_problem(mode: str) -> str:
                 f"Codex's other modes are {others} (the default is {DEFAULT_MODE}).")
     return (f"Codex has no mode {mode!r}. Its modes are {others} (the default is {DEFAULT_MODE}), "
             f"and {FULL_ACCESS} with --dangerously-skip-permissions.")
+
+
+def mode_after_plan(before: str | None) -> str:
+    """The mode an approved plan is carried out in: the mode in force when plan was entered, or the default
+    mode for a session that started in plan. Kept on its own so the rule is easy to change."""
+    return before if before in MODES and before != PLAN else DEFAULT_MODE
 
 
 def bridge_config(*, env: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -234,16 +303,18 @@ def bridge_config(*, env: Mapping[str, str] | None = None) -> dict[str, Any]:
 
 @dataclass
 class _Request:
-    """A server request this adapter answers later: an approval shown to the user."""
+    """An approval shown to the user: a server request this adapter answers later, or the plan approval,
+    which is no server request and is answered with calls of its own."""
 
-    request_id: str  # the contract's id: the wire id as JSON text
-    wire_id: RequestId  # the id as Codex sent it, sent back unchanged
+    request_id: str  # the contract's id: the wire id as JSON text, or `plan:<turn>` for the plan approval
+    wire_id: RequestId | None  # the id as Codex sent it, sent back unchanged; None for the plan approval
     method: str
-    kind: str  # "command", "edit" or "mcp"
+    kind: str  # "command", "edit", "mcp", "question" or "plan"
     child: bool  # from one of Codex's own sub-agents (another thread)
     options: tuple[ApprovalOption, ...]
     shown: bool = True  # open on the screen: no ApprovalClosed yet
     item_id: str | None = None  # the command item a command approval is about
+    plan: str | None = None  # the plan approval's Markdown
 
 
 def child_env(base: Mapping[str, str] | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -278,6 +349,13 @@ def item_events(method: str, item: dict[str, Any]) -> list[StreamEvent]:
             return []
         text = _joined(item.get("summary")) or _joined(item.get("content"))
         return [StreamEvent("thinking", text=text, item_id=item_id, raw_type=raw)] if text else []
+    if itype == "plan":
+        # Plan mode's plan, in Markdown: streamed by `item/plan/delta`, whole here. It is shown as a message,
+        # once; a plan turn often ends with no other message, so this is the only place it is read.
+        if not completed:
+            return []
+        text = _str(item.get("text")) or ""
+        return [StreamEvent("message", text=text, item_id=item_id, raw_type=raw)] if text.strip() else []
     if itype == "commandExecution":
         full = _str(item.get("command")) or ""
         common: dict[str, Any] = dict(text=unwrap_shell_command(full), input=full, item_id=item_id, status=status,
@@ -382,6 +460,14 @@ class CodexOrchestrator:
         self._context_size: int | None = None
         self._temp_files: list[Path] = []
 
+        # plan mode: one abc turn may span two Codex turns, the one that planned and the one that carries it out
+        self._mode_before_plan: str | None = None  # the mode in force when plan was last entered
+        self._codex_turn_planning = False  # the running Codex turn was started in plan mode
+        self._plan_text: str | None = None  # the running Codex turn's last plan
+        self._plan_item: str | None = None
+        self._plan_stage: str | None = None  # "asking", "preparing" or "leaving": no Codex turn runs
+        self._turn_ms: float | None = None  # the abc turn's Codex turns' durations, summed
+
         # modes and approvals
         self._mode = DEFAULT_MODE
         self._requests: dict[str, _Request] = {}  # answered later: open on the screen, or owed on the wire
@@ -464,26 +550,43 @@ class CodexOrchestrator:
         if not self._ready or self._thread_id is None:
             raise OrchestratorError("The Codex session is still starting.")
         if self._turn_id is not None:
-            raise Busy("A turn is still running.")
+            raise Busy("A turn is still running.")  # the plan approval's dialog too: its turn is still open
         items = [{"type": "localImage", "path": self._image_path(a)} for a in attachments]
         items.append({"type": "text", "text": text})
-        params: dict[str, Any] = {"threadId": self._thread_id, "input": items}
-        if self._effort_asked and self._wanted.get("effort"):
-            params["effort"] = self._wanted["effort"]  # never the start-up effort over a switch: it would undo it
         self._turn_count += 1
         turn = f"t{self._turn_count}"
         self._turn_id = turn
         self._codex_turn = None
         self._interrupt_wanted = self._interrupt_sent = False
         self._turn_tokens = None
+        self._turn_ms = None
+        self._plan_stage = None
         self._emit(TurnStarted(turn, "user"))
         try:
-            peer.request("turn/start", params, on_reply=lambda reply: self._on_turn_started(turn, reply))
+            self._start_codex_turn(peer, turn, items)
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
 
+    def _start_codex_turn(self, peer: RpcPeer, turn: str, items: list[dict[str, Any]], *,
+                          implementing: bool = False, left_plan: bool = False) -> None:
+        """Writes `turn/start` for the abc turn `turn`: the user's message, or the prompt that carries out an
+        approved plan (`implementing`; `left_plan` when the approval switched the session out of plan)."""
+        params: dict[str, Any] = {"threadId": self._thread_id, "input": items}
+        if self._effort_asked and self._wanted.get("effort"):
+            params["effort"] = self._wanted["effort"]  # never the start-up effort over a switch: it would undo it
+        self._codex_turn_planning = self._wanted.get("mode") == PLAN
+        self._plan_text = self._plan_item = None
+        peer.request("turn/start", params, on_reply=lambda reply: self._on_turn_started(
+            turn, reply, implementing=implementing, left_plan=left_plan))
+
     async def interrupt(self) -> None:
         if self._turn_id is None or self._ended or self._closing:
+            return
+        if self._plan_stage is not None:
+            # No Codex turn runs (the plan approval is open, or yes is between its calls), so there is nothing to
+            # send `turn/interrupt` for: Codex answers it with an error then. The turn ends here, and the calls
+            # still in flight find it ended and go no further.
+            self._close_turn("interrupted", usage=self._turn_tokens, duration_s=self._duration())
             return
         self._interrupt()
 
@@ -504,7 +607,11 @@ class CodexOrchestrator:
         answers: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         """Answers an open approval. Codex takes no edited input and no message (the request says so with
-        `can_edit_input` and `can_add_message` False); like the other routes, any given are not sent."""
+        `can_edit_input` and `can_add_message` False); like the other routes, any given are not sent.
+
+        A question is answered with `answers`, keyed by the question ids, each the labels chosen or the text
+        typed; only the questions given are sent. Its deny option, or no `answers`, sends no answer at all. The
+        plan approval is answered with calls of its own (see `_approve_plan`)."""
         request = self._requests.get(request_id)
         if request is None or not request.shown:
             raise OrchestratorError(f"No open approval {request_id}.")
@@ -513,12 +620,24 @@ class CodexOrchestrator:
         peer = self._peer
         self._requests.pop(request_id, None)
         request.shown = False
+        if request.kind == "plan":
+            self._emit(ApprovalClosed(request_id, "answered"))
+            if option_id == "deny":
+                # No: the planning turn ends here, and the session stays in plan mode.
+                self._close_turn("completed", usage=self._turn_tokens, duration_s=self._duration())
+            else:
+                self._approve_plan(request.plan or "")
+            return
         if request.item_id is not None:
             self._unanswered.discard(request.item_id)  # answered: the command may run, so Stop may have to end it
+        if request.kind == "question":
+            result = _question_answer(option_id, answers)
+        else:
+            result = _answer(request.kind, option_id)
         try:
             if peer is None:
                 raise RpcClosed("Codex is not running.")
-            await peer.respond(request.wire_id, _answer(request.kind, option_id))
+            await peer.respond(request.wire_id, result)
         except RpcClosed as exc:
             self._emit(ApprovalClosed(request_id, "cancelled"))
             raise OrchestratorError(f"Codex is not running: {exc}") from exc
@@ -558,8 +677,12 @@ class CodexOrchestrator:
 
     async def set_mode(self, mode: str) -> None:
         """Switches the approval policy and the sandbox together, for the turns that follow. `full-access` only
-        in a session started with `skip_permissions`; such a session may switch among all three. The bridge's
-        tools are approved in every mode, so a switch changes nothing about them."""
+        in a session started with `skip_permissions`; such a session may switch among all four. The bridge's
+        tools are approved in every mode, so a switch changes nothing about them.
+
+        A switch into or out of `plan` also carries Codex's collaboration mode (`plan` or `default`), whose
+        settings set the thread's model and effort: they carry the model and effort last asked for, so the
+        switch changes neither (see `_collaboration`)."""
         self._require_switchable()
         if mode not in MODES or (mode == FULL_ACCESS and not (self._options and self._options.skip_permissions)):
             raise Unsupported(mode_problem(mode))
@@ -668,6 +791,15 @@ class CodexOrchestrator:
         self._effort = self._effort_asked or _str(result.get("reasoningEffort")) or _str(thread.get("reasoningEffort"))
         self._version = _str(thread.get("cliVersion"))
         self._wanted = {"model": self._model, "effort": self._effort, "mode": self._mode}
+        if self._mode == PLAN:
+            # `thread/start` has no collaboration mode: plan is entered with one update before anything else is
+            # sent, and a refusal ends the start like any other refused start-up call.
+            self._call(SETTINGS_UPDATE, {"threadId": thread_id, "collaborationMode": self._collaboration(PLAN)},
+                       lambda reply: self._now_ready())
+            return
+        self._now_ready()
+
+    def _now_ready(self) -> None:
         self._ready = True
         self._send_ready()
         held, self._held = self._held, []
@@ -688,8 +820,9 @@ class CodexOrchestrator:
             effort=self._effort,
             mode=self._mode,
             cwd=self._options.cwd,
-            capabilities=Capabilities(models=self._models, modes=self._modes(), switch_model=True, switch_effort=True,
-                                      switch_mode=True, images=True, interrupt=True, context_meter=True),
+            capabilities=Capabilities(models=self._models, modes=self._modes(), plan_mode_id=PLAN, switch_model=True,
+                                      switch_effort=True, switch_mode=True, images=True, interrupt=True,
+                                      context_meter=True),
             mcp_servers=self._mcp_sent,
             orchestrator=self.name,
             version=self._version,
@@ -727,12 +860,27 @@ class CodexOrchestrator:
         if offered and effort not in offered:
             raise Unsupported(f"Effort {effort!r} is not offered by {model}; choose one of {', '.join(offered)}.")
 
-    def _switch(self, call: str, changes: dict[str, str]) -> None:
+    def _collaboration(self, mode: str) -> dict[str, Any]:
+        """Codex's collaboration mode for `mode`. Its settings set the thread's model and effort, so they carry
+        the ones last asked for (a switch still unanswered included) and entering or leaving plan changes
+        neither. A session whose effort is not known (Codex named none and none was asked for) sends null,
+        which Codex's schema allows; what Codex then uses was not captured."""
+        return {"mode": MODES[mode].collaboration,
+                "settings": {"model": self._wanted.get("model"), "reasoning_effort": self._wanted.get("effort"),
+                             "developer_instructions": None}}
+
+    def _switch(self, call: str, changes: dict[str, str], *,
+                then: Callable[[str | None], None] | None = None) -> None:
         """Writes one `thread/settings/update` for `changes` (`model`, `effort`, `mode`) and returns at once
         (contract rule 8). Its own reply decides: `{}` changes the state and sends one `StateChanged` with what
         actually changed, an error is one `CallFailed` and changes nothing. Codex accepts it in the middle of a
-        turn too; its `thread/settings/updated` notification is not read."""
+        turn too; its `thread/settings/updated` notification is not read.
+
+        A mode switch into or out of `plan` carries `collaborationMode` too, and with it the model and effort
+        last asked for, which are then tracked as part of the switch. `then`, when given, is called after the
+        reply with None or the error's message, and takes the place of the `CallFailed`."""
         params: dict[str, Any] = {"threadId": self._thread_id}
+        tracked = dict(changes)
         if "model" in changes:
             params["model"] = changes["model"]
         if "effort" in changes:
@@ -741,35 +889,47 @@ class CodexOrchestrator:
             mode = MODES[changes["mode"]]
             params["approvalPolicy"] = mode.approval_policy
             params["sandboxPolicy"] = {"type": SANDBOX_POLICY[mode.sandbox]}
+            if (self._wanted.get("mode") == PLAN) != (changes["mode"] == PLAN):
+                params["collaborationMode"] = self._collaboration(changes["mode"])
+                tracked.update(model=self._wanted.get("model"), effort=self._wanted.get("effort"))  # type: ignore[arg-type]
         self._switches += 1
         number = self._switches
         assert self._peer is not None
         try:
             self._peer.request(SETTINGS_UPDATE, params,
-                               on_reply=lambda reply: self._on_switched(call, number, changes, reply))
+                               on_reply=lambda reply: self._on_switched(call, number, changes, tracked, reply, then))
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc
-        for name, value in changes.items():
+        for name, value in tracked.items():
             self._wanted[name] = value
             self._last_switch[name] = number
 
-    def _on_switched(self, call: str, number: int, changes: dict[str, str], reply: Reply) -> None:
+    def _on_switched(self, call: str, number: int, changes: dict[str, str], tracked: dict[str, str | None],
+                     reply: Reply, then: Callable[[str | None], None] | None = None) -> None:
         if self._ended or self._closing:
             return
         held = {"model": self._model, "effort": self._effort, "mode": self._mode}
         if reply.error is not None:
-            for name in changes:
+            for name in tracked:
                 if self._last_switch.get(name) == number:  # no later switch of this field is waiting for its reply
                     self._wanted[name] = held[name]
+            message = reply.error.message or "no reason given"
+            if then is not None:
+                then(message)
+                return
             asked = " and ".join(f"the {name} to {value}" for name, value in changes.items())
-            self._emit(CallFailed(call, f"Codex did not switch {asked}: {reply.error.message or 'no reason given'}"))
+            self._emit(CallFailed(call, f"Codex did not switch {asked}: {message}"))
             return
-        changed = {name: value for name, value in changes.items() if value != held[name]}
-        self._model = changes.get("model", self._model)
-        self._effort = changes.get("effort", self._effort)
-        self._mode = changes.get("mode", self._mode)
+        changed = {name: value for name, value in tracked.items() if value is not None and value != held[name]}
+        if tracked.get("mode") == PLAN and held["mode"] != PLAN:
+            self._mode_before_plan = held["mode"]
+        self._model = tracked.get("model", self._model)
+        self._effort = tracked.get("effort", self._effort)
+        self._mode = tracked.get("mode", self._mode) or self._mode
         if changed:
             self._emit(StateChanged(**changed))
+        if then is not None:
+            then(None)
 
     # --- what Codex sends ---------------------------------------------------------------------
 
@@ -800,10 +960,15 @@ class CodexOrchestrator:
         elif method in {"item/reasoning/textDelta", "item/reasoning/summaryTextDelta"}:
             self._activity(StreamEvent("thinking_delta", text=_str(params.get("delta")) or "",
                                        item_id=_str(params.get("itemId")), raw_type=method))
+        elif method == "item/plan/delta":
+            # The plan streams like a message, so its row is built as it is written (see `item_events`).
+            self._activity(StreamEvent("message_delta", text=_str(params.get("delta")) or "",
+                                       item_id=_str(params.get("itemId")), raw_type=method))
         elif method in {"item/started", "item/completed"}:
             item = params.get("item")
             if isinstance(item, dict):
                 self._track_command(method, item)
+                self._track_plan(method, item)
                 for event in item_events(method, item):
                     self._activity(event)
         elif method == "turn/started":
@@ -832,6 +997,9 @@ class CodexOrchestrator:
     async def _on_request(self, request_id: RequestId, method: str, params: Any) -> None:
         assert self._peer is not None
         params = params if isinstance(params, dict) else {}
+        if method == _QUESTION:
+            await self._on_question(request_id, params)
+            return
         kind = _approval_kind(method, params)
         if kind is not None:
             await self._on_approval(request_id, method, kind, params)
@@ -882,6 +1050,43 @@ class CodexOrchestrator:
         if item_id is not None:
             self._unanswered.add(item_id)
         self._emit(event)
+
+    async def _on_question(self, wire_id: RequestId, params: dict[str, Any]) -> None:
+        """Codex asks the user something (plan mode's `request_user_input` tool). Shown inside the open turn
+        when it comes from the session's own thread with at least one question it can read. Any other is sent
+        no answer at once (`{"answers": {}}`, the one reply other than a real answer that Codex was seen to take:
+        the model reads it as no answer and the turn goes on) and is not shown: one with no turn open, one of
+        Codex's own sub-agents (never captured, so no way of showing it is built), one with no question in it."""
+        assert self._peer is not None
+        thread = params.get("threadId")
+        mine = thread is None or (self._thread_id is not None and thread == self._thread_id)
+        questions = _questions(params.get("questions"))
+        running = (self._turn_id is not None and self._plan_stage is None and self._thread_id is not None
+                   and not (self._ended or self._closing))
+        if not (mine and running and questions):
+            try:
+                await self._peer.respond(wire_id, _NO_ANSWER)
+            except RpcClosed:
+                return
+            if running:
+                who = "Codex" if mine else "One of Codex's sub-agents"
+                why = "with nothing to answer" if mine else "that abc does not show"
+                self._notice(f"{who} asked a question {why}; it was sent no answer.", _QUESTION)
+            return
+        request_id = json.dumps(wire_id)
+        options = (ApprovalOption("allow", "Send the answers", "allow_once"),
+                   ApprovalOption("deny", "Skip the question", "deny", "Codex is told there is no answer and goes on."))
+        self._requests[request_id] = _Request(request_id, wire_id, _QUESTION, "question", False, options)
+        self._emit(ApprovalRequested(
+            request_id=request_id,
+            kind="question",
+            title="Codex has a question",
+            options=options,
+            questions=questions,
+            can_edit_input=False,
+            can_add_message=False,
+            item_id=_str(params.get("itemId")),
+        ))
 
     def _approval_event(self, request_id: str, kind: str, params: dict[str, Any], child: bool) -> ApprovalRequested:
         reason = _str(params.get("reason"))
@@ -970,6 +1175,14 @@ class CodexOrchestrator:
         elif self._turn_id is not None:
             self._commands[item_id] = item
 
+    def _track_plan(self, method: str, item: dict[str, Any]) -> None:
+        """Keeps the running Codex turn's last plan, for the plan approval at its end."""
+        if method != "item/completed" or item.get("type") != "plan" or self._turn_id is None or self._plan_stage:
+            return
+        text = _str(item.get("text")) or ""
+        if text.strip():
+            self._plan_text, self._plan_item = text, _str(item.get("id"))
+
     def _outlived_line(self, method: str, params: dict[str, Any]) -> bool:
         """Whether an `item/*` line belongs to a command that outlived its turn. Codex sends such a command's
         output and `item/completed` with the old turn's id, between turns or in the middle of a later turn; it
@@ -1028,11 +1241,25 @@ class CodexOrchestrator:
 
     # --- turns --------------------------------------------------------------------------------
 
-    async def _on_turn_started(self, turn: str, reply: Reply) -> None:
-        if self._turn_id != turn:
+    async def _on_turn_started(self, turn: str, reply: Reply, *, implementing: bool = False,
+                               left_plan: bool = False) -> None:
+        if self._turn_id != turn or self._plan_stage is not None:
             return
         if reply.error is not None:
-            self._close_turn("failed", error=reply.error.message or "Codex refused the turn.")
+            message = reply.error.message or "Codex refused the turn."
+            if not implementing:
+                self._close_turn("failed", error=message)
+            else:
+                # The plan was not carried out, so a session that left plan for it goes back to plan, as when an
+                # earlier call of the approval is refused. Its own StateChanged (or CallFailed) follows the turn's
+                # end. A user who switched out of plan while the approval was open keeps that mode.
+                self._close_turn("failed", error=f"Codex did not start carrying out the plan: {message}",
+                                 usage=self._turn_tokens, duration_s=self._duration())
+                if left_plan and self._wanted.get("mode") != PLAN:
+                    try:
+                        self._switch("set_mode", {"mode": PLAN})
+                    except OrchestratorError:
+                        pass  # the process is gone; `on_exit` ends the session
             await self._settle()
             return
         result = reply.result if isinstance(reply.result, dict) else {}
@@ -1040,7 +1267,7 @@ class CodexOrchestrator:
         self._learn_codex_turn(_str(codex_turn.get("id")))
 
     def _learn_codex_turn(self, codex_turn: str | None) -> None:
-        if self._turn_id is None or not codex_turn or self._codex_turn is not None:
+        if self._turn_id is None or not codex_turn or self._codex_turn is not None or self._plan_stage is not None:
             return
         self._codex_turn = codex_turn
         self._send_interrupt()
@@ -1057,13 +1284,19 @@ class CodexOrchestrator:
             pass  # `on_exit` ends the turn
 
     def _on_turn_completed(self, params: dict[str, Any]) -> None:
-        if self._turn_id is None:
-            return
+        if self._turn_id is None or self._plan_stage is not None:
+            return  # between the two Codex turns of an approved plan no Codex turn of this abc turn runs
         turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
         error = turn.get("error") if isinstance(turn.get("error"), dict) else {}
         message = _str(error.get("message"))
         status = _TURN_STATUS.get(str(turn.get("status")), "failed" if message else "completed")
         duration = turn.get("durationMs")
+        if isinstance(duration, (int, float)):
+            self._turn_ms = (self._turn_ms or 0) + duration
+        if status == "completed" and self._plan_to_approve():
+            self._end_codex_turn()
+            self._ask_plan()
+            return
         # A stopped turn's commands get no `item/completed` before `turn/completed`: one that ran goes on as a
         # background terminal, one still waiting for its approval never runs. No result is made up for them:
         # the screen closes the rows a turn leaves open itself, as interrupted.
@@ -1075,10 +1308,108 @@ class CodexOrchestrator:
             status,
             error=message if status == "failed" else None,
             usage=self._turn_tokens,
-            duration_s=round(duration / 1000, 3) if isinstance(duration, (int, float)) else None,
+            duration_s=self._duration(),
         )
         if left_running and STOP_ENDS_COMMANDS:
             self._end_commands(left_running)
+
+    def _duration(self) -> float | None:
+        return round(self._turn_ms / 1000, 3) if self._turn_ms is not None else None
+
+    # --- plan approval ------------------------------------------------------------------------
+
+    def _plan_to_approve(self) -> bool:
+        """Whether the Codex turn that just completed asks for the plan approval: it was started in plan mode,
+        plan is still the mode in force and the one last asked for, it produced a plan, and no Stop is pending."""
+        return (self._codex_turn_planning and self._plan_text is not None and self._mode == PLAN
+                and self._wanted.get("mode") == PLAN and not self._interrupt_wanted)
+
+    def _ask_plan(self) -> None:
+        """Opens the plan approval. The abc turn stays open; no Codex turn runs until it is answered."""
+        assert self._turn_id is not None
+        text, self._plan_text = self._plan_text or "", None
+        request_id = f"plan:{self._turn_id}"  # never the JSON text of a wire id
+        self._plan_stage = "asking"
+        back = mode_after_plan(self._mode_before_plan)
+        options = (
+            ApprovalOption("allow", "Approve the plan", "allow_once",
+                           f"Codex leaves plan mode for {back} and carries out the plan."),
+            ApprovalOption("deny", "Keep planning", "deny", "Codex stays in plan mode; say what to change."),
+        )
+        self._requests[request_id] = _Request(request_id, None, PREPARE_PLAN, "plan", False, options, plan=text)
+        self._emit(ApprovalRequested(
+            request_id=request_id,
+            kind="plan",
+            title="Approve the plan",
+            options=options,
+            input={"plan": text},
+            detail=text,
+            can_edit_input=False,  # Codex carries out its own plan whatever text `prepareApprovedPlan` is sent
+            can_add_message=False,
+            item_id=self._plan_item,
+        ))
+
+    def _approve_plan(self, text: str) -> None:
+        """Yes, in three calls, each written on the reply to the one before: `thread/prepareApprovedPlan` with the
+        plan, which answers with the prompt to carry it out; one `thread/settings/update` leaving plan for
+        `mode_after_plan`; `turn/start` with that prompt. The second Codex turn belongs to the same abc turn.
+
+        A refused call ends the turn `failed` with the session in plan. A Stop before `turn/start` is written
+        ends the turn at once (see `interrupt`); each reply then finds the turn ended and goes no further, except
+        that a leaving update already written is still applied when Codex confirms it."""
+        turn, peer = self._turn_id, self._peer
+        assert turn is not None
+        self._plan_stage = "preparing"
+
+        def fail(message: str) -> None:
+            self._close_turn("failed", error=message, usage=self._turn_tokens, duration_s=self._duration())
+
+        def current(stage: str) -> bool:
+            return not (self._ended or self._closing) and self._turn_id == turn and self._plan_stage == stage
+
+        def prepared(reply: Reply) -> None:
+            if not current("preparing"):
+                return
+            try:
+                if reply.error is not None:
+                    fail(f"Codex did not take the plan: {reply.error.message or 'no reason given'}")
+                    return
+                prompt = reply.result.get("prompt") if isinstance(reply.result, dict) else None
+                if not isinstance(prompt, str) or not prompt.strip():
+                    fail("Codex gave no prompt to carry out the plan.")
+                    return
+                if self._wanted.get("mode") != PLAN:
+                    implement(prompt, left_plan=False)  # the user left plan while it was open: that mode stands
+                    return
+                self._plan_stage = "leaving"
+                self._switch("set_mode", {"mode": mode_after_plan(self._mode_before_plan)},
+                             then=lambda error: left(prompt, error))
+            except Exception as exc:  # the peer would swallow it and leave the turn open
+                fail(f"Carrying out the plan failed: {type(exc).__name__}: {exc}")
+
+        def left(prompt: str, error: str | None) -> None:
+            if not current("leaving"):
+                return
+            if error is not None:
+                fail(f"Codex did not leave plan mode: {error}")
+                return
+            try:
+                implement(prompt, left_plan=True)
+            except Exception as exc:
+                fail(f"Carrying out the plan failed: {type(exc).__name__}: {exc}")
+
+        def implement(prompt: str, *, left_plan: bool) -> None:
+            self._plan_stage = None
+            assert self._peer is not None
+            self._start_codex_turn(self._peer, turn, [{"type": "text", "text": prompt}], implementing=True,
+                                   left_plan=left_plan)
+
+        try:
+            if peer is None:
+                raise RpcClosed("Codex is not running.")
+            peer.request(PREPARE_PLAN, {"threadId": self._thread_id, "markdown": text}, on_reply=prepared)
+        except RpcClosed:
+            pass  # `on_exit` ends the turn and the session
 
     def _end_commands(self, commands: dict[str, str]) -> None:
         """Asks Codex for the thread's background terminals and ends those of `commands` (item id: command
@@ -1143,14 +1474,25 @@ class CodexOrchestrator:
                     duration_s: float | None = None) -> None:
         if self._turn_id is None:
             return
-        self._close_requests(turn_over=True)  # contract rule 6: ApprovalClosed before TurnEnded
+        self._end_codex_turn()  # contract rule 6: ApprovalClosed before TurnEnded, the plan approval's too
         turn, self._turn_id = self._turn_id, None
+        self._plan_stage = None
+        self._plan_text = self._plan_item = None
+        self._codex_turn_planning = False
+        self._turn_ms = None
+        self._emit(TurnEnded(turn, status, error, usage, duration_s))  # type: ignore[arg-type]
+
+    def _end_codex_turn(self) -> None:
+        """What belongs to one Codex turn, reset at its end, whether or not the abc turn ends with it: its open
+        requests (closed, a sub-agent's refused), Codex's turn id, the interrupt flags, and the commands kept for
+        Stop. The abc turn's own state (its id, token counts, summed duration, the plan approval's stage) is
+        reset by `_close_turn` alone."""
+        self._close_requests(turn_over=True)
         self._codex_turn = None
         self._interrupt_wanted = self._interrupt_sent = False
         self._outlived.update(self._commands)  # whatever they still send belongs to no turn
         self._commands.clear()
         self._unanswered.clear()
-        self._emit(TurnEnded(turn, status, error, usage, duration_s))  # type: ignore[arg-type]
 
     def _image_path(self, attachment: ImageAttachment) -> str:
         if attachment.path:
@@ -1284,7 +1626,32 @@ def _answer(kind: str, option_id: str) -> dict[str, Any]:
 
 
 def _refusal(kind: str) -> dict[str, Any]:
-    return _answer(kind, "deny")
+    return _NO_ANSWER if kind == "question" else _answer(kind, "deny")
+
+
+def _question_answer(option_id: str, answers: Mapping[str, Sequence[str]] | None) -> dict[str, Any]:
+    """The reply to a question: the answers given, each a list of labels or typed text, keyed by question id;
+    no answer at all for the deny option or when none were given."""
+    if option_id == "deny" or not answers:
+        return {"answers": {}}
+    return {"answers": {str(qid): {"answers": [str(value) for value in values]} for qid, values in answers.items()}}
+
+
+def _questions(raw: Any) -> tuple[Question, ...]:
+    """The questions of an `item/tool/requestUserInput` request that can be shown: each needs an id and a text.
+    A question takes typed text of the user's own only when Codex says so (`isOther`)."""
+    found: list[Question] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict) or not _str(item.get("id")) or not _str(item.get("question")):
+            continue
+        options = tuple(
+            QuestionOption(str(o["label"]), _str(o.get("description")) or "")
+            for o in (item.get("options") if isinstance(item.get("options"), list) else [])
+            if isinstance(o, dict) and o.get("label")
+        )
+        found.append(Question(id=str(item["id"]), text=str(item["question"]), header=_str(item.get("header")) or "",
+                              options=options, multi_select=False, allow_text=item.get("isOther") is True))
+    return tuple(found)
 
 
 async def _maybe(value: Any) -> None:

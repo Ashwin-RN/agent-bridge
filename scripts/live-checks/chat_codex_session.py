@@ -1,8 +1,8 @@
 """Drive one real Codex session through the chat adapter and print every event.
 
 Run from the checkout:  uv run python scripts/live-checks/chat_codex_session.py [--model M] [--effort low]
-                        [--cwd <empty folder>] [--mode workspace|ask|full-access] [--no-isolate-bridge]
-                        [--switch] [--stop]
+                        [--cwd <empty folder>] [--mode workspace|ask|plan|full-access] [--no-isolate-bridge]
+                        [--switch] [--plan] [--stop]
 
 Not part of the test suite. It starts the real `codex app-server --stdio` once, in a throwaway working
 folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
@@ -19,7 +19,15 @@ folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
    `StateChanged` with what was asked, Codex's own `thread/settings/updated` that follows must hold the same
    model, effort, approval policy and sandbox as the adapter (read from the wire, never printed), no
    `CallFailed` may come, and one short turn after the switches must complete;
-5. with `--stop` only (off by default): a turn that runs a long, harmless command (a Python `time.sleep`
+5. with `--plan` only (off by default): a small `notes.txt` (one line, `walnut`) is written in the working
+   folder (the step is skipped as failed when one is already there), the session is switched to `plan`
+   (unless it started there), and Codex is asked to plan adding one line, `PLAN_LINE`, to it. Once the
+   `kind == "plan"` approval comes (a question on the way is sent no answer) it is answered yes. It checks
+   that the plan cannot be edited, that exactly one `TurnEnded` comes for the whole thing and it is completed,
+   that the file then holds the line, that a `StateChanged` goes back to the mode the step started in
+   (`workspace` when the session started in plan), and that no `CallFailed` came. A request Codex makes while
+   carrying the plan out is allowed only when it names `notes.txt`;
+6. with `--stop` only (off by default): a turn that runs a long, harmless command (a Python `time.sleep`
    whose length, `STOP_NUMBER`, is a number found nowhere else), stopped once the command's row has
    started and its process is seen running. It checks that the turn ends `interrupted`, that no result
    is shown for the stopped command then or later, that no `CallFailed` arrives, that a following short turn completes,
@@ -57,7 +65,14 @@ for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
-from agent_bridge.chat.codex import DEFAULT_MODE, MODES, SANDBOX_POLICY, CodexOrchestrator  # noqa: E402
+from agent_bridge.chat.codex import (  # noqa: E402
+    DEFAULT_MODE,
+    MODES,
+    PLAN,
+    SANDBOX_POLICY,
+    CodexOrchestrator,
+    mode_after_plan,
+)
 from agent_bridge.chat.contract import (  # noqa: E402
     Activity,
     ApprovalRequested,
@@ -74,6 +89,8 @@ T0 = time.monotonic()
 # The --stop command sleeps this many seconds: a number unlikely to be in any other process's command line.
 STOP_NUMBER = "4817.29"
 STOP_COMMAND = f'py -c "import time; time.sleep({STOP_NUMBER})"'
+# The line the --plan step asks Codex to plan adding to notes.txt, then carry out.
+PLAN_LINE = "finished 6203"
 
 
 def show(event: Any) -> None:
@@ -196,6 +213,56 @@ async def stop_check(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, 
     checks.append(("--stop: no result shown for the stopped command", not results))
 
 
+async def plan_check(orch: CodexOrchestrator, run: Run, mode_now: str, cwd: Path,
+                     checks: list[tuple[str, bool]]) -> None:
+    """--plan: plan mode, a plan approved with yes and carried out in the same abc turn."""
+    first = len(run.events)
+    notes = cwd / "notes.txt"
+    if notes.exists():
+        checks.append(("--plan: the working folder had no notes.txt of its own", False))
+        return
+    notes.write_text("walnut\n", encoding="utf-8")
+    if mode_now != PLAN:
+        await orch.set_mode(PLAN)
+        event = await run.until(lambda e: isinstance(e, (StateChanged, CallFailed)), 60)
+        checks.append(("--plan: switched to plan", isinstance(event, StateChanged) and event.mode == PLAN))
+    back = mode_after_plan(mode_now if mode_now != PLAN else None)
+    await orch.send(f"Plan how to add a second line reading '{PLAN_LINE}' to notes.txt in this folder.")
+    approval = None
+    while True:
+        event = await run.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded)), 300)
+        if isinstance(event, ApprovalRequested) and event.kind == "plan":
+            approval = event
+            break
+        if not isinstance(event, ApprovalRequested):
+            break  # the turn ended, or the wait gave up, with no plan to approve
+        deny = next(o.id for o in event.options if o.kind == "deny")
+        await orch.answer(event.request_id, deny)  # a question: no answer, and Codex goes on
+    checks.append(("--plan: a plan approval came", approval is not None))
+    if approval is None:
+        if not any(isinstance(e, TurnEnded) for e in run.events[first:]):
+            await orch.interrupt()
+            await run.until(lambda e: isinstance(e, TurnEnded), 60)
+        return
+    checks.append(("--plan: the plan cannot be edited", not approval.can_edit_input))
+    await orch.answer(approval.request_id, "allow")
+    while True:
+        event = await run.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded)), 300)
+        if not isinstance(event, ApprovalRequested):
+            break
+        about_notes = "notes.txt" in f"{event.title} {event.detail or ''}"
+        await orch.answer(event.request_id, "allow" if about_notes else "deny")
+    await run.until(lambda e: False, 3, quiet=True)  # a second TurnEnded or a late CallFailed has a moment to come
+    ended = [e for e in run.events[first:] if isinstance(e, TurnEnded)]
+    checks.append(("--plan: exactly one TurnEnded for the whole turn, completed",
+                   len(ended) == 1 and ended[0].status == "completed"))
+    text = notes.read_text(encoding="utf-8", errors="replace")
+    checks.append(("--plan: notes.txt now holds the line", PLAN_LINE in text))
+    checks.append((f"--plan: a StateChanged back to {back}",
+                   any(isinstance(e, StateChanged) and e.mode == back for e in run.events[first:])))
+    checks.append(("--plan: no CallFailed", not any(isinstance(e, CallFailed) for e in run.events[first:])))
+
+
 class CodexSettings:
     """The settings Codex last reported in `thread/settings/updated`, kept from the wire log. Nothing of it is
     printed: the full settings also hold the working folder."""
@@ -283,6 +350,8 @@ async def main() -> int:
                     help="give the bridge server Codex starts a temp state folder (default on)")
     ap.add_argument("--switch", action="store_true",
                     help="also switch the effort, the model and the mode and back, then run a short turn (default off)")
+    ap.add_argument("--plan", action="store_true",
+                    help="also plan a one-line change in plan mode, approve it and check it was made (default off)")
     ap.add_argument("--stop", action="store_true",
                     help="also stop a turn during a long command and check the command ends (default off)")
     args = ap.parse_args()
@@ -335,6 +404,8 @@ async def main() -> int:
 
         if args.switch:
             await switch_check(orch, run, ready, codex_settings, checks)
+        if args.plan:
+            await plan_check(orch, run, str(ready.mode), cwd, checks)  # --switch ends in the starting mode
         if args.stop:
             await stop_check(orch, run, checks)
     finally:
