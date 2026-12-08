@@ -49,7 +49,10 @@ Approvals. Three server requests become an `ApprovalRequested` inside the open t
 and `cancel` for a command or a file change; for an MCP tool `accept`, `accept` with `_meta.persist =
 "session"` and `decline`, and the last one is `decline` followed by `turn/interrupt`, since a cancelled
 tool call does not stop the turn. Nothing ever asks Codex to save a rule for good. Codex's own id goes
-back as it came; the contract's `request_id` is that id as JSON text.
+back as it came; the contract's `request_id` is that id as JSON text. "No" on one of these three requests of
+the session's own thread can carry a message (`can_add_message`): the request is declined as without one,
+then the message is written as a steer of the adapter's own (see Steering), and Codex reads it next. Codex
+has no field for a message on the decline itself.
 
 A request stays open until it is answered or Codex resolves it itself (`serverRequest/resolved`). When
 the turn ends for any reason, what is still open is closed as `cancelled` before `TurnEnded`.
@@ -226,6 +229,63 @@ ordinary `tool_call` and `tool_result` rows are as before. What Codex 0.172.0 an
   When Codex dies by itself nothing can be cancelled, and the tasks are left as they were, as the Claude route
   leaves its own.
 
+Steering (`codex_steer.py`, `Capabilities.steer`). `steer()` sends a message into the running turn with
+`turn/steer {"threadId", "expectedTurnId": <Codex's turn id>, "input": <items as turn/start takes them>}`.
+What Codex 0.172.0 was seen to do:
+
+1. While a turn runs it answers `{"turnId"}` at once (in one capture, with three refused steers written just
+   before, the four replies came together a few seconds later, in the order written).
+2. It takes the message in at its next step: a reply it was writing is cut off and never completes (no
+   `item/completed` for it), and a new message follows. Taking it in is a `userMessage` item (`item/started`
+   and `item/completed`, both with the same id) in the same Codex turn, holding the input as sent.
+3. The first `userMessage` item of every Codex turn is the turn's own input. Codex echoes no id of the
+   client's, so a steer is matched to its item by order alone.
+4. Two steers written one after the other were both taken, as two items in the order written, and the reply
+   followed both.
+5. A steer while a command runs was taken while it still ran: its item came before the command's result.
+6. A steer after the turn's last message, before `turn/completed`, was taken: the turn went on and replied
+   to it. A later turn's reply named it as the user's last message.
+7. A steer followed at once by `turn/interrupt`: both answered (`{"turnId"}`, then `{}`), then `turn/completed`
+   `interrupted` with no item for the steer. Codex drops it.
+8. Refusals, all code -32600: `no active turn to steer` (before any turn, and right after one completed),
+   ``expected active turn id `X` but found `Y` ``, `input must not be empty`, and `Invalid request: missing
+   field \\`expectedTurnId\\``. The adapter sends neither of the last two.
+9. A steer while a command's approval was open was taken; once the command was declined, the item came and
+   the model followed the message. A decline followed at once by a steer (a command, and an MCP tool call
+   declined with `action: decline`, whose item then failed with "user rejected MCP tool call") went the same
+   way: the decline's `serverRequest/resolved`, the declined item, then the steer's item.
+10. A steer into a plan-mode turn was taken before the plan item, and the plan followed it.
+11. A steer with a `localImage` item before its text was taken whole, and the model read the picture.
+
+Not recorded: a declined file change or a permissions request followed by a steer (the adapter treats a
+file change like a command; permissions requests are not shown here at all), a steer into the turn that
+carries out an approved plan, a steer while Codex retries, a steer into a sub-agent's thread, and whether a
+steer Codex dropped stays in the thread's history.
+
+What is built. Each steer has exactly one outcome: `SteerDelivered` when its `userMessage` item comes (the
+first item of a Codex turn is its input; each later one is the next steer written into that turn that Codex
+has not refused), or `SteerReturned`, always before the `TurnEnded` of its turn and before `SessionEnded`:
+
+- `no_turn` when no turn runs at the call (nothing is written), when Codex refuses it with `no active turn`,
+  and when its turn completes by itself before Codex took it: the message goes out as the next one.
+- `stopped` when its turn ends `interrupted`, Stop or `close()`.
+- `failed` with a line when Codex refuses it otherwise ("Codex did not take the message: ..."; it is not
+  sent again, since another Codex turn may be running by then), when its turn fails, and when the process
+  dies.
+
+A steer is held, not written, while no Codex turn can take it: before Codex names the turn (it is written
+with that id once the `turn/start` reply or `turn/started` gives it), while the plan approval is open or
+yes is between its calls (written into the Codex turn that carries out the plan; returned `no_turn` when
+Keep planning ends the turn), and once Stop is on its way (Codex would take it and drop it; it comes back
+`stopped`). One written into a planning Codex turn and not yet taken when that turn ends into the plan
+approval is returned `no_turn`. A `userMessage` item no waiting steer explains is not shown. Images go as
+`send()` writes them.
+
+The message of a refusal is a steer with no `message_id`: written right after the decline (with No, and stop
+the turn, or with any other answer, a message is ignored; a sub-agent's request offers none). It is shown
+once, as a notice ("Your note with the refusal: ..."), when its item comes; if it cannot reach Codex, that
+is one `CallFailed("answer")` saying why, and never a `SteerReturned`.
+
 Not built yet: resuming a session, slash commands, and showing the work of Codex's own sub-agents.
 """
 
@@ -241,6 +301,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat.bridge_tasks import BridgeTasks
+from agent_bridge.chat.codex_steer import NOTE_LOST, STEER, Steer, Steers
 from agent_bridge.chat.contract import (
     Activity,
     ApprovalClosed,
@@ -262,6 +323,7 @@ from agent_bridge.chat.contract import (
     SessionOptions,
     SessionReady,
     StateChanged,
+    SteerReturned,
     TurnEnded,
     TurnStarted,
     Unsupported,
@@ -329,6 +391,7 @@ _ELICITATION = "mcpServer/elicitation/request"
 _QUESTION = "item/tool/requestUserInput"
 _NO_ANSWER: dict[str, Any] = {"answers": {}}  # read by the model as "no answer", and the turn goes on
 _DECISION = {"allow": "accept", "allow_session": "acceptForSession", "deny": "decline", "stop": "cancel"}
+_NOTE_KINDS = frozenset({"command", "edit", "mcp"})  # the approvals whose No may carry a note (see Steering)
 _SESSION_ONLY = "Lasts until this session ends; nothing is saved."
 
 _IMAGE_SUFFIX = {"image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/gif": ".gif",
@@ -505,6 +568,7 @@ class CodexOrchestrator:
         self._close_cancel = close_cancel_seconds
         self._bridge = BridgeTasks(self._emit, lambda call, message: self._emit(CallFailed(call, message)),
                                    self._cancel_job, self._bridge_state_dir)
+        self._steers = Steers(self._emit, lambda text: self._notice(text, STEER), self._write_steer)
 
         self._queue: asyncio.Queue[ChatEvent] = asyncio.Queue()
         self._peer: RpcPeer | None = None
@@ -630,8 +694,7 @@ class CodexOrchestrator:
             raise OrchestratorError("The Codex session is still starting.")
         if self._turn_id is not None:
             raise Busy("A turn is still running.")  # the plan approval's dialog too: its turn is still open
-        items = [{"type": "localImage", "path": self._image_path(a)} for a in attachments]
-        items.append({"type": "text", "text": text})
+        items = self._input(text, attachments)
         self._turn_count += 1
         turn = f"t{self._turn_count}"
         self._turn_id = turn
@@ -645,6 +708,42 @@ class CodexOrchestrator:
             self._start_codex_turn(peer, turn, items)
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
+
+    def _input(self, text: str, attachments: Sequence[ImageAttachment]) -> list[dict[str, Any]]:
+        """Codex's input items for a message: the images as `localImage` items, then the text. `turn/start` and
+        `turn/steer` take the same."""
+        items: list[dict[str, Any]] = [{"type": "localImage", "path": self._image_path(a)} for a in attachments]
+        items.append({"type": "text", "text": text})
+        return items
+
+    async def steer(self, message_id: str, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
+        """Sends a message into the running turn and returns at once (see Steering). Its outcome comes back as
+        `SteerDelivered` when Codex's `userMessage` item for it comes, or as `SteerReturned`. With no turn running
+        it comes back at once with the `no_turn` reason. Raises `OrchestratorError` when the session is not
+        running or still starting, and when an image cannot be written; nothing is kept then."""
+        self._require_running()
+        if not self._ready or self._thread_id is None:
+            raise OrchestratorError("The Codex session is still starting.")
+        if self._turn_id is None:
+            self._emit(SteerReturned(message_id, "no_turn"))
+            return
+        self._add_steer(Steer(message_id, text, self._input(text, attachments), self._turn_id))
+
+    def _add_steer(self, steer: Steer) -> None:
+        """Writes a steer into the running Codex turn, or holds it while none can take it: no Codex turn id yet
+        (just after `send()`, between the two Codex turns of an approved plan, the plan approval open) or a Stop
+        on its way, since Codex would accept it and then drop it."""
+        can_write = self._codex_turn is not None and not self._interrupt_wanted  # no Codex turn id while a plan waits
+        try:
+            self._steers.add(steer, self._codex_turn if can_write else None)
+        except RpcClosed as exc:
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
+
+    def _write_steer(self, steer: Steer, on_reply: Callable[[Reply], None]) -> None:
+        if self._peer is None:
+            raise RpcClosed("Codex is not running.")
+        self._peer.request(STEER, {"threadId": self._thread_id, "expectedTurnId": steer.codex_turn,
+                                   "input": steer.items}, on_reply=on_reply)
 
     def _start_codex_turn(self, peer: RpcPeer, turn: str, items: list[dict[str, Any]], *,
                           implementing: bool = False, left_plan: bool = False) -> None:
@@ -688,8 +787,15 @@ class CodexOrchestrator:
         message: str | None = None,
         answers: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
-        """Answers an open approval. Codex takes no edited input and no message (the request says so with
-        `can_edit_input` and `can_add_message` False); like the other routes, any given are not sent.
+        """Answers an open approval. Codex takes no edited input (`can_edit_input` is False); like the other
+        routes, any given is not sent.
+
+        A `message` goes with No (`deny`) on a command, file change or MCP tool approval of the session's own
+        thread (`can_add_message` True there): the request is declined as without one, then the message is
+        written as a steer into the running turn, so the model reads it next (see Steering). It is shown once,
+        as a notice, when Codex has it; if it cannot reach Codex, that is one `CallFailed("answer")`. A message
+        with any other option, with No, and stop the turn (the turn is stopped, so nothing would read it), or
+        on any other request, is ignored and nothing is written for it.
 
         A question is answered with `answers`, keyed by the question ids, each the labels chosen or the text
         typed; only the questions given are sent. Its deny option, or no `answers`, sends no answer at all. The
@@ -727,6 +833,20 @@ class CodexOrchestrator:
         self._emit(ApprovalClosed(request_id, "answered"))
         if option_id == "stop" and request.kind == "mcp" and self._turn_id is not None:
             self._interrupt()  # a refused MCP tool call does not stop the turn by itself
+        note = message.strip() if isinstance(message, str) else ""
+        if note and option_id == "deny" and request.kind in _NOTE_KINDS and not request.child:
+            self._send_note(note)
+
+    def _send_note(self, note: str) -> None:
+        """The note of a refusal, written after the refusal as a steer of the adapter's own (no `message_id`):
+        delivered, it is one notice; not, one `CallFailed("answer")`."""
+        if self._turn_id is None:
+            self._emit(CallFailed("answer", NOTE_LOST.format(why="the turn had ended.")))
+            return
+        try:
+            self._add_steer(Steer(None, note, [{"type": "text", "text": note}], self._turn_id))
+        except OrchestratorError as exc:
+            self._emit(CallFailed("answer", NOTE_LOST.format(why=exc)))
 
     async def set_model(self, model: str, effort: str | None = None) -> None:
         """Switches the model for the turns that follow. The model itself is not checked: Codex accepts any, a
@@ -919,7 +1039,7 @@ class CodexOrchestrator:
             cwd=self._options.cwd,
             capabilities=Capabilities(models=self._models, modes=self._modes(), plan_mode_id=PLAN, switch_model=True,
                                       switch_effort=True, switch_mode=True, images=True, interrupt=True,
-                                      context_meter=True, background_tasks=True, stop_task=True),
+                                      context_meter=True, background_tasks=True, stop_task=True, steer=True),
             mcp_servers=self._mcp_sent,
             orchestrator=self.name,
             version=self._version,
@@ -1090,6 +1210,9 @@ class CodexOrchestrator:
         elif method in {"item/started", "item/completed"}:
             item = params.get("item")
             if isinstance(item, dict):
+                if item.get("type") == "userMessage":
+                    # The turn's own input, or a steered message reaching Codex (see Steering).
+                    self._steers.user_message(_str(params.get("turnId")) or self._codex_turn, _str(item.get("id")))
                 self._track_command(method, item)
                 self._track_plan(method, item)
                 for event in item_events(method, item):
@@ -1265,7 +1388,9 @@ class CodexOrchestrator:
             input=tool_input,
             detail=detail,
             can_edit_input=False,
-            can_add_message=False,
+            # No may carry a note, written as a steer into the session's own turn; a sub-agent's note would reach
+            # the main model, not the sub-agent that asked, so a child's request takes none.
+            can_add_message=not child,
             item_id=_str(params.get("itemId")),
         )
 
@@ -1397,6 +1522,8 @@ class CodexOrchestrator:
             return
         self._codex_turn = codex_turn
         self._send_interrupt()
+        if not self._interrupt_wanted:
+            self._steers.write_held(self._turn_id, codex_turn)  # sent while no Codex turn could take them
 
     def _send_interrupt(self) -> None:
         """Sends `turn/interrupt` once, as soon as it is wanted and Codex's turn id is known."""
@@ -1421,6 +1548,9 @@ class CodexOrchestrator:
         if isinstance(duration, (int, float)):
             self._turn_ms = (self._turn_ms or 0) + duration
         if status == "completed" and self._plan_to_approve():
+            # What was written into the planning turn and not taken cannot be taken now; a steer still held
+            # waits for the Codex turn that carries the plan out.
+            self._steers.codex_turn_over(self._turn_id, status)
             self._end_codex_turn()
             self._ask_plan()
             return
@@ -1607,6 +1737,7 @@ class CodexOrchestrator:
         if self._turn_id is None:
             return
         self._end_codex_turn()  # contract rule 6: ApprovalClosed before TurnEnded, the plan approval's too
+        self._steers.turn_over(self._turn_id, status)  # contract rule 10: what was sent into it, before TurnEnded
         turn, self._turn_id = self._turn_id, None
         self._plan_stage = None
         self._plan_text = self._plan_item = None
@@ -1698,6 +1829,7 @@ class CodexOrchestrator:
             return
         if self._turn_id is not None:
             self._close_turn("interrupted" if reason == "closed" else "failed", error=error)
+        self._steers.session_over()  # nothing waits past SessionEnded (none should be left by now)
         self._close_requests(turn_over=True)
         # A task still running is left as it is, as the Claude route leaves its tasks when its process dies; its
         # log is no longer followed.

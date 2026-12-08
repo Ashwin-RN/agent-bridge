@@ -19,14 +19,16 @@ Rules every orchestrator keeps:
    returns, so an `interrupt()` straight after `send()` always ends in a `TurnEnded`. A `turn_id` is
    the orchestrator's own name for the turn; a route's id for it may come later or not at all.
 3. `Activity` and `ApprovalRequested` arrive only inside a turn. A repeated `SessionReady`,
-   `ApprovalClosed`, `TaskUpdated`, `UsageUpdated`, `StateChanged`, `CommandsChanged` and
-   `CallFailed` may arrive at any time.
+   `ApprovalClosed`, `TaskUpdated`, `UsageUpdated`, `StateChanged`, `CommandsChanged`,
+   `CallFailed`, `SteerDelivered` and `SteerReturned` may arrive at any time.
 4. Streamed text: `Activity` events of kind `message_delta` (and `thinking_delta`) carry the next
    piece of text for one `item_id`; the `message` (or `thinking`) event with the same `item_id`
    carries the whole text and replaces what the pieces built. A route that does not stream sends
    only the whole one. A route that sends only pieces is valid too: pieces with no `item_id` and no
    whole text after them. Such a run of pieces is one text, and it is over when any event that is
-   not a piece of the same kind arrives, or at `TurnEnded`.
+   not a piece of the same kind arrives, or at `TurnEnded`. A `SteerDelivered` also ends every text
+   still streaming, with an `item_id` or without: the agent may never send the whole of a message
+   that a steered message cut off, and what it writes after is a new text.
 5. `tool_call`/`tool_result` and `command`/`command_result` pair by `item_id`. A `file_edit` with
    the `item_id` of an open `tool_call` is that call's result. A step with no result by `TurnEnded`
    is over; the screen closes it. `parent_id` names the tool call of the agent's own sub-agent that
@@ -37,13 +39,22 @@ Rules every orchestrator keeps:
    After `interrupt()`, open approvals are closed with reason `cancelled` before `TurnEnded`. A
    request with `questions` asks the user something: it is answered with `answers` and an allowing
    option, or refused like any other.
-7. `send()` while a turn is running raises `Busy`: the screen keeps its own queue.
+7. `send()` while a turn is running raises `Busy`: the screen keeps its own queue, or, on a route
+   with `Capabilities.steer`, sends the message into the running turn with `steer()` (rule 10).
 8. No method blocks on the agent's reply. Results come back as events. A call the route can tell is
    impossible raises at once (`Unsupported`, `Busy`, `OrchestratorError`); a call the agent turns
    down afterwards (a model it will not switch to, a mode it will not enter) comes back as
    `CallFailed`, and nothing has changed unless a `StateChanged` says so.
 9. `SessionEnded` is the last event, whichever way the session stopped, and `events()` then ends.
    A turn still running is ended first: `ApprovalClosed` for what is open, then `TurnEnded`.
+10. Steering. `steer(message_id, text)` sends a message into the running turn and returns at once
+   (rule 8); `message_id` is the caller's own name for it. Every `steer()` that did not raise ends
+   in exactly one of two events with that `message_id`: `SteerDelivered` (the agent has the
+   message, as part of the turn, from this point on) or `SteerReturned` (it did not get it, and
+   the reason says why). That event comes before the `TurnEnded` of the turn the message was sent
+   into when that turn ends first, and always before `SessionEnded`. A route that cannot steer
+   raises `Unsupported`. `steer()` with no turn running does not raise: the message comes back as
+   `SteerReturned(reason="no_turn")`.
 """
 
 from __future__ import annotations
@@ -93,6 +104,7 @@ class Capabilities:
     slash_passthrough: bool = False  # a "/name args" message is run by the agent as a command
     background_tasks: bool = False  # TaskUpdated events arrive
     stop_task: bool = False
+    steer: bool = False  # steer() sends a message into the running turn (rule 10)
 
 
 @dataclass(frozen=True)
@@ -277,6 +289,28 @@ class CommandsChanged:
 
 
 @dataclass(frozen=True)
+class SteerDelivered:
+    """A message sent with `steer()` reached the agent: it is part of the turn from this point on."""
+
+    message_id: str
+
+
+@dataclass(frozen=True)
+class SteerReturned:
+    """A message sent with `steer()` did not reach the agent, and comes back to the user.
+
+    `no_turn`: no turn was running any more (none had started, or it ended by itself before the
+    message could go in); the message can go as the next one. `stopped`: the turn was stopped and
+    the message went with it. `failed`: the agent refused it or the turn failed; `error` says why,
+    in a line fit to show.
+    """
+
+    message_id: str
+    reason: Literal["no_turn", "stopped", "failed"]
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class TurnEnded:
     turn_id: str
     status: Literal["completed", "interrupted", "failed"] = "completed"
@@ -303,6 +337,8 @@ ChatEvent = (
     | StateChanged
     | CommandsChanged
     | CallFailed
+    | SteerDelivered
+    | SteerReturned
     | TurnEnded
     | SessionEnded
 )
@@ -341,6 +377,11 @@ class Orchestrator(Protocol):
 
     async def send(self, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
         """Send the user's message and start a turn. Raises `Busy` while a turn is running."""
+
+    async def steer(self, message_id: str, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
+        """Send a message into the running turn and return at once (rule 10). `message_id` is the
+        caller's own; the outcome comes back as `SteerDelivered` or `SteerReturned` with it. Raises
+        `Unsupported` on a route that cannot steer."""
 
     async def interrupt(self) -> None:
         """Stop the running turn, and anything it left running. Does nothing between turns."""

@@ -12,6 +12,13 @@ Each `send()` plays the next list in `turns`, waiting `delay` seconds between ev
 drops the rest of the running turn, closes open approvals and ends the turn as interrupted. `push()`
 delivers events outside any script (a background task update, a turn the user did not start).
 Every call is recorded in `calls`.
+
+Steering is off unless `ready.capabilities.steer` is set, so the screen queues as it does on a route
+that cannot steer; `steer()` then raises `Unsupported`. With it on, `steer()` keeps the message as
+waiting in the running turn; a test settles it with `push(SteerDelivered(...))` or
+`push(SteerReturned(...))`. The stand-in keeps contract rule 10 itself: a message still waiting is
+returned `stopped` when the turn is interrupted or the session closed, and `no_turn` just before a
+scripted `TurnEnded`; with no turn running it is returned `no_turn` at once.
 """
 
 from __future__ import annotations
@@ -32,8 +39,11 @@ from agent_bridge.chat.contract import (
     SessionOptions,
     SessionReady,
     StateChanged,
+    SteerDelivered,
+    SteerReturned,
     TurnEnded,
     TurnStarted,
+    Unsupported,
     UsageUpdated,
 )
 
@@ -58,6 +68,7 @@ class ScriptedOrchestrator:
         self._turn_task: asyncio.Task[None] | None = None
         self._turn_id: str | None = None
         self._open: dict[str, asyncio.Future[None]] = {}
+        self._steering: list[str] = []  # messages sent into the running turn, waiting for their outcome
         self._closed = False
 
     # --- the Orchestrator methods ---
@@ -88,6 +99,20 @@ class ScriptedOrchestrator:
             self._queue.put_nowait(turn.pop(0))
         self._turn_task = asyncio.create_task(self._play(turn))
 
+    async def steer(self, message_id: str, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
+        self.calls.append(Call("steer", (message_id, text, tuple(attachments))))
+        if not self.ready.capabilities.steer:
+            raise Unsupported("This session cannot send a message into a running turn.")
+        if self._turn_task is None or self._turn_task.done():
+            self._queue.put_nowait(SteerReturned(message_id, "no_turn"))  # contract rule 10
+            return
+        self._steering.append(message_id)
+
+    def _return_steering(self, reason: str) -> None:
+        waiting, self._steering = self._steering, []
+        for message_id in waiting:
+            self._queue.put_nowait(SteerReturned(message_id, reason))  # type: ignore[arg-type]
+
     async def interrupt(self) -> None:
         self.calls.append(Call("interrupt"))
         await self._stop_turn()
@@ -104,6 +129,7 @@ class ScriptedOrchestrator:
         for request_id in list(self._open):
             self._open.pop(request_id).cancel()
             self._queue.put_nowait(ApprovalClosed(request_id, "cancelled"))
+        self._return_steering("stopped")
         if self._turn_id is not None:
             self._queue.put_nowait(TurnEnded(self._turn_id, "interrupted"))
             self._turn_id = None
@@ -158,8 +184,10 @@ class ScriptedOrchestrator:
     # --- for tests ---
 
     def push(self, *events: ChatEvent) -> None:
-        """Deliver events now, outside any scripted turn."""
+        """Deliver events now, outside any scripted turn. A steered message's outcome settles it."""
         for event in events:
+            if isinstance(event, (SteerDelivered, SteerReturned)) and event.message_id in self._steering:
+                self._steering.remove(event.message_id)
             self._queue.put_nowait(event)
 
     def called(self, name: str) -> list[Call]:
@@ -171,6 +199,8 @@ class ScriptedOrchestrator:
                 await asyncio.sleep(self.delay)
             if isinstance(event, TurnStarted):
                 self._turn_id = event.turn_id
+            if isinstance(event, TurnEnded):
+                self._return_steering("no_turn")  # the turn ended by itself before the message went in
             self._queue.put_nowait(event)
             if isinstance(event, ApprovalRequested):
                 waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()

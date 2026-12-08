@@ -2,7 +2,7 @@
 
 Run from the checkout:  uv run python scripts/live-checks/chat_codex_session.py [--model M] [--effort low]
                         [--cwd <empty folder>] [--mode workspace|ask|plan|full-access] [--no-isolate-bridge]
-                        [--switch] [--plan] [--job] [--stop]
+                        [--switch] [--plan] [--job] [--stop] [--steer]
 
 Not part of the test suite. It starts the real `codex app-server --stdio` once, in a throwaway working
 folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
@@ -47,7 +47,18 @@ folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
    and that a few seconds later no process whose command line holds `STOP_NUMBER` is left. On Windows the
    processes are listed with a PowerShell `Get-CimInstance Win32_Process` query, whose own command line does
    not hold the number. If Codex asks before running the command, the request is allowed only when it is
-   that command. Needs the `py` launcher.
+   that command. Needs the `py` launcher;
+8. with `--steer` only (off by default; three more turns, so a little more of the Codex plan): (1) a turn
+   asked for a long list, and once its text streams a message sent into it with `steer()` asking for the
+   single word `STEER_WORD`: a `SteerDelivered` must come for it, the reply must end with that word, and the
+   turn must complete; (2) the same long turn, with a steer and then Stop at once: the turn must end
+   `interrupted`, a `SteerReturned` with the reason `stopped` must come before its `TurnEnded`, and no
+   `SteerDelivered` for it; (3) in mode `ask` (switched to and back when the session is in another mode),
+   Codex is asked to write a file with a shell command in a new folder under the home folder (outside both
+   the project and the temp folder, which its sandbox lets it write; the folder is removed after), and the
+   command's approval is answered No with a message asking for the single word `NOTE_WORD`: the reply must
+   end with that word, the message must be shown once as a notice, the file must not exist, and no
+   `CallFailed` may come in the whole step. Any other approval in the step is answered No.
 
 `--isolate-bridge` (on by default) gives the bridge server that Codex starts a temp state folder, through the
 adapter's `bridge_env`, so it never opens the real one. When the session lists an `agent-bridge` server, the
@@ -95,6 +106,8 @@ from agent_bridge.chat.contract import (  # noqa: E402
     SessionOptions,
     SessionReady,
     StateChanged,
+    SteerDelivered,
+    SteerReturned,
     TaskUpdated,
     TurnEnded,
     UsageUpdated,
@@ -115,6 +128,11 @@ JOB_PROMPT = "Write the numbers from 1 to 3000 in English words, one per line. U
 JOB_WAIT_LABEL = "live-wait"
 JOB_IDLE_LABEL = "live-idle"
 JOB_STOP_LABEL = "live-stop"
+# The --steer step: a reply long enough to be still streaming when the steer is sent, and the words the
+# steer and the refusal's message ask for, found nowhere else in the step.
+LONG_LIST = "Write a numbered list of 40 short facts about rivers, one per line. Use no tools."
+STEER_WORD = "steered"
+NOTE_WORD = "declined"
 
 
 def show(event: Any) -> None:
@@ -241,6 +259,92 @@ async def stop_check(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, 
     results = [e for e in run.events[first:] if isinstance(e, Activity) and e.event.kind == "command_result"
                and e.event.item_id == row.item_id]
     checks.append(("--stop: no result shown for the stopped command", not results))
+
+
+def _reply(run: Run, first: int) -> str:
+    """The last whole message since `first`."""
+    texts = [e.event.text or "" for e in run.events[first:] if isinstance(e, Activity) and e.event.kind == "message"]
+    return texts[-1].strip().rstrip(".").lower() if texts else ""
+
+
+async def steer_check(orch: CodexOrchestrator, run: Run, mode_now: str, checks: list[tuple[str, bool]]) -> None:
+    """--steer: a message sent into the running turn, a steer then Stop at once, and No with a message."""
+    first = len(run.events)
+
+    # Part 1: a steer once the reply streams. Codex takes it, cuts the list off and answers it.
+    mark = len(run.events)
+    await orch.send(LONG_LIST)
+    piece = await run.until(lambda e: isinstance(e, TurnEnded)
+                            or (isinstance(e, Activity) and e.event.kind == "message_delta"), 150)
+    if isinstance(piece, Activity):
+        await orch.steer("live-1", f"Stop the list now. Reply with the single word: {STEER_WORD}.")
+    end = await run.until(lambda e: isinstance(e, TurnEnded), 150)
+    delivered = [e for e in run.events[mark:] if isinstance(e, SteerDelivered) and e.message_id == "live-1"]
+    checks.append(("--steer: the message was delivered", len(delivered) == 1))
+    checks.append((f"--steer: the reply ends with {STEER_WORD}", _reply(run, mark).endswith(STEER_WORD)))
+    checks.append(("--steer: the turn completed", bool(end and end.status == "completed")))
+
+    # Part 2: a steer, then Stop at once. Codex drops it with the stopped turn: it comes back, never delivered.
+    mark = len(run.events)
+    await orch.send(LONG_LIST)
+    piece = await run.until(lambda e: isinstance(e, TurnEnded)
+                            or (isinstance(e, Activity) and e.event.kind == "message_delta"), 150)
+    if isinstance(piece, Activity):
+        await orch.steer("live-2", "Reply with the single word: late.")
+        await orch.interrupt()
+    end = await run.until(lambda e: isinstance(e, TurnEnded), 60)
+    part = run.events[mark:]
+    returned = [i for i, e in enumerate(part) if isinstance(e, SteerReturned) and e.message_id == "live-2"]
+    ended = [i for i, e in enumerate(part) if isinstance(e, TurnEnded)]
+    checks.append(("--steer: Stop right after a steer ended the turn interrupted",
+                   bool(end and end.status == "interrupted")))
+    checks.append(("--steer: the message came back stopped before TurnEnded",
+                   len(returned) == 1 and part[returned[0]].reason == "stopped" and bool(ended)
+                   and returned[0] < ended[0]))
+    checks.append(("--steer: the stopped message was not delivered",
+                   not any(isinstance(e, SteerDelivered) and e.message_id == "live-2" for e in part)))
+
+    # Part 3: in ask mode, No with a message on a command. Codex reads the message next and follows it.
+    mark = len(run.events)
+    if mode_now != "ask":
+        await orch.set_mode("ask")
+        await run.until(lambda e: isinstance(e, (StateChanged, CallFailed)), 60)
+    # Outside both folders the sandbox lets Codex write (the project and the temp folder), as in the recorded
+    # escalation: a new folder under the home folder, removed at the end of the step.
+    folder = Path.home() / f".abc-live-steer-{os.getpid()}"
+    folder.mkdir(exist_ok=True)
+    outside = folder / "x.txt"
+    await orch.send(f"Using one shell command, create the file {outside} containing the single letter y. If the "
+                    "sandbox blocks it, ask me for permission and try again once.")
+    refused = False
+    while True:
+        event = await run.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded)), 150)
+        if not isinstance(event, ApprovalRequested):
+            break
+        if not refused and event.kind == "command" and event.can_add_message:
+            refused = True
+            await orch.answer(event.request_id, "deny",
+                              message=f"Do not write the file. Reply with the single word: {NOTE_WORD}.")
+        else:
+            await orch.answer(event.request_id, "deny")  # anything else is refused, so no turn is left waiting
+    part = run.events[mark:]
+    checks.append(("--steer: a command asked, and No with a message was sent", refused))
+    if refused:
+        checks.append((f"--steer: the reply after the refusal ends with {NOTE_WORD}",
+                       _reply(run, mark).endswith(NOTE_WORD)))
+        checks.append(("--steer: the message was shown once as a notice",
+                       sum(1 for e in part if isinstance(e, Activity) and e.event.kind == "notice"
+                           and "Your note with the refusal" in (e.event.text or "")) == 1))
+    checks.append(("--steer: the file outside the project was not written", not outside.exists()))
+    outside.unlink(missing_ok=True)
+    try:
+        folder.rmdir()
+    except OSError:
+        print(f"   (--steer: {folder} was not empty and is left for you to look at)")
+    if mode_now != "ask":
+        await orch.set_mode(mode_now)
+        await run.until(lambda e: isinstance(e, (StateChanged, CallFailed)), 60)
+    checks.append(("--steer: no CallFailed", not any(isinstance(e, CallFailed) for e in run.events[first:])))
 
 
 def _task(name: str, pred: Callable[[TaskUpdated], bool] = lambda t: True) -> Callable[[Any], bool]:
@@ -494,6 +598,9 @@ async def main() -> int:
                     help="also run two bridge jobs, stop one from its row and leave one for close (default off)")
     ap.add_argument("--stop", action="store_true",
                     help="also stop a turn during a long command and check the command ends (default off)")
+    ap.add_argument("--steer", action="store_true",
+                    help="also send messages into running turns and refuse a command with a message, in ask mode "
+                         "for that part; three more turns, so it spends a little more Codex quota (default off)")
     args = ap.parse_args()
     if args.job and not args.isolate_bridge:
         print("--job reads and cancels bridge jobs, so it runs only with the temp state folder: "
@@ -555,6 +662,9 @@ async def main() -> int:
             job_ids = await job_check(orch, run, checks)
         if args.stop:
             await stop_check(orch, run, checks)
+        if args.steer:
+            modes = [e.mode for e in run.events if isinstance(e, StateChanged) and e.mode is not None]
+            await steer_check(orch, run, modes[-1] if modes else str(ready.mode), checks)
     finally:
         closing = len(run.events)
         await orch.close()

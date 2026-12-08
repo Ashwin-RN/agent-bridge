@@ -38,7 +38,8 @@ The rules of `contract.py` hold here:
 5. Tool calls and results pair by the tool use id; `parent_id` names the sub-agent's tool call.
 6. An approval stays open until `answer()` or `ApprovalClosed`. `interrupt()` closes open approvals
    as `cancelled` before the turn's `TurnEnded("interrupted")`.
-7. `send()` while a turn is running raises `Busy`.
+7. `send()` while a turn is running raises `Busy`. `steer()` raises `Unsupported`: this route sends
+   nothing into a running turn, and `Capabilities.steer` is off, so the screen queues the message.
 8. No method waits for Claude's reply; replies come back as events.
 9. `SessionEnded` is the last event, whichever way the session stopped, and `events()` then ends.
 """
@@ -358,6 +359,9 @@ class ClaudeOrchestrator:
             await self._write({"type": "user", "message": {"role": "user", "content": content}})
         except OrchestratorError:
             raise  # the supervisor ends the turn when the process is gone
+
+    async def steer(self, message_id: str, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
+        raise Unsupported("Claude Code cannot take a message into a running turn here; it is queued instead.")
 
     async def interrupt(self) -> None:
         if self._turn_id is None or self._proc is None or self._ended:

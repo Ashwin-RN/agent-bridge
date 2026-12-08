@@ -995,7 +995,7 @@ async def test_a_command_approval_shows_the_command_and_allow_accepts_it(tmp_pat
     assert request.title == "Run this command?" and request.detail == 'py -c "print(6*7)"'
     assert request.input == {"command": asked["command"], "cwd": "C:\\work\\project"}
     assert request.item_id == asked["itemId"] and request.tool is None
-    assert not request.can_edit_input and not request.can_add_message and not request.questions
+    assert not request.can_edit_input and request.can_add_message and not request.questions
     assert [(o.id, o.label, o.kind) for o in request.options] == [
         ("allow", "Yes", "allow_once"), ("allow_session", "Yes, for this session", "allow_always"),
         ("deny", "No", "deny"), ("stop", "No, and stop the turn", "other")]
@@ -1120,7 +1120,7 @@ async def test_an_mcp_tool_approval_shows_the_tool_and_its_parameters_and_allow_
     params = asked["_meta"]["tool_params"]
     assert tool.tool == "agent-bridge.run" and tool.title == 'Allow the agent-bridge MCP server to run tool "run"?'
     assert tool.input == params and tool.detail == json.dumps(params, indent=2, ensure_ascii=False)
-    assert tool.item_id is None and not tool.can_edit_input and not tool.can_add_message
+    assert tool.item_id is None and not tool.can_edit_input and tool.can_add_message
     assert [o.id for o in tool.options] == OPTION_IDS and "this tool" in tool.options[1].description
     assert _answers(s) == [{"id": 0, "result": {"decision": "accept"}},
                            {"id": 1, "result": {"action": "accept", "content": {}}}]

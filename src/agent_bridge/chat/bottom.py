@@ -20,7 +20,8 @@ from agent_bridge.chat.contract import ApprovalOption, ApprovalRequested, Questi
 
 
 class PromptArea(TextArea):
-    """The prompt. Enter submits; Shift+Enter, Ctrl+J and backslash-Enter add a line.
+    """The prompt. Enter submits; Shift+Enter, Ctrl+J and backslash-Enter add a line. Alt+Enter does
+    nothing: it is not a key of the prompt.
 
     Up and Down walk the history when the cursor is on the first or last line, and move through the
     slash menu while it is open.
@@ -53,7 +54,7 @@ class PromptArea(TextArea):
                 return
             self.post_message(self.Submitted(self, self.text))
             return
-        if event.key in ("shift+enter", "ctrl+j", "alt+enter"):
+        if event.key in ("shift+enter", "ctrl+j"):
             event.stop()
             event.prevent_default()
             self.insert("\n")

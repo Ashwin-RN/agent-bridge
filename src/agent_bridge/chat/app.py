@@ -7,6 +7,7 @@ slash commands all arrive as data in the events (see `contract.py`).
 from __future__ import annotations
 
 import asyncio
+import bisect
 import gc
 import time
 from collections.abc import Awaitable, Callable
@@ -45,6 +46,8 @@ from agent_bridge.chat.contract import (
     SessionReady,
     SlashCommand,
     StateChanged,
+    SteerDelivered,
+    SteerReturned,
     TaskUpdated,
     TurnEnded,
     TurnStarted,
@@ -82,6 +85,7 @@ APP_COMMANDS: tuple[MenuItem, ...] = (
 
 HELP_TEXT = """Shortcuts
   enter send · shift+enter, ctrl+j or \\ then enter: new line
+  enter while the agent works: into its turn when the session can take it, else sent after the turn
   up/down on the first or last line: history
   esc: close a menu, or interrupt the agent
   shift+tab or alt+m: next permission mode · alt+p: model
@@ -98,6 +102,7 @@ SUB_POLL_SECONDS = 0.25  # how often an open sub-agent's log is read
 SUB_BATCH = 20  # more new items than this in one read are drawn together, not one by one
 SUB_TAIL = 500  # opening a log that already holds more than this draws only its newest part
 TASK_HINT = "↑/↓ move · enter open · x stop · esc back"
+STEERING_MARK = " · going into this turn"  # after a message sent into the running turn, until the agent has it
 
 
 class ChatApp(App[int]):
@@ -152,6 +157,17 @@ class ChatApp(App[int]):
         self.turn_id: str | None = None
         self.turn_started_at = 0.0
         self.queue: list[str] = []
+        # The messages at the queue's front that came back from steering with no turn to take them, by their
+        # sending number: they go before anything queued, in the order they were sent.
+        self._front: list[int] = []
+        # messages sent into the running turn (steer), by their id, in sending order: (number, text)
+        self.steering: dict[str, tuple[int, str]] = {}
+        self._steer_count = 0
+        # messages given back to the prompt: what was put there, so later ones keep the sending order
+        self._returned: list[tuple[int, str]] = []
+        self._returned_draft = ""
+        self._returned_shown: str | None = None
+        self._steer_errors: set[str] = set()  # error lines shown for returned messages in this turn
         # the conversation's rows are drawn by its painter (see activity.py)
         self.painter = ActivityPainter(cwd=self._cwd, expanded=lambda: self.expanded)
         # an open sub-agent: its rows are read from the bridge's stream log (see subagent.py)
@@ -288,6 +304,10 @@ class ChatApp(App[int]):
             self._refresh_menu()
         elif isinstance(event, CallFailed):
             await self._ev_call_failed(event)
+        elif isinstance(event, SteerDelivered):
+            await self._ev_steer_delivered(event)
+        elif isinstance(event, SteerReturned):
+            await self._ev_steer_returned(event)
         elif isinstance(event, TurnEnded):
             await self._ev_turn_ended(event)
         elif isinstance(event, SessionEnded):
@@ -319,6 +339,7 @@ class ChatApp(App[int]):
             await self.add_row(NoticeRow("Interrupted · tell the agent what to do instead"))
         self.busy = False
         self.turn_id = None
+        self._steer_errors.clear()
         self._draw_working()
         if self.capabilities.context_meter and self._usage_refresh_ok:
             self.run_worker(self._auto_refresh_usage(), group="calls", exit_on_error=False)
@@ -351,6 +372,12 @@ class ChatApp(App[int]):
         self.open_steps.clear()
         for request in list(self.approvals):
             self._ev_approval_closed(request.request_id)
+        # Contract rule 10 returns every steered message before this; any a route left waiting goes back to
+        # the prompt all the same, with nothing drawn for it.
+        for number, text in list(self.steering.values()):
+            self._give_back(number, text)
+        self.steering.clear()
+        self._draw_queue()
         text = f"Session ended ({event.reason}"
         if event.exit_code is not None:
             text += f", exit code {event.exit_code}"
@@ -361,6 +388,69 @@ class ChatApp(App[int]):
             await self.add_row(NoticeRow(text))
         else:
             await self.add_row(ErrorRow(text))
+
+    # --- steering: messages sent into the running turn ---
+
+    async def _ev_steer_delivered(self, event: SteerDelivered) -> None:
+        """The agent has the message: it becomes the user's row here, and a reply it cut off ends here."""
+        entry = self.steering.pop(event.message_id, None)
+        if entry is None:
+            return
+        self._draw_queue()
+        await self.painter.end_texts()
+        await self.painter.add_row(UserRow(entry[1]))
+
+    async def _ev_steer_returned(self, event: SteerReturned) -> None:
+        """The agent did not get the message. With no turn running it goes out as the next message, ahead of
+        anything queued; otherwise it goes back to the prompt, ahead of what the user typed since."""
+        entry = self.steering.pop(event.message_id, None)
+        if entry is None:
+            return
+        number, text = entry
+        if event.reason == "no_turn" and not self.ended:
+            at = bisect.bisect(self._front, number)  # among the ones that came back, by sending order
+            self._front.insert(at, number)
+            self.queue.insert(at, text)
+            self._draw_queue()
+            await self._send_queued()  # at once when no turn runs; else when this one ends
+            return
+        self._draw_queue()
+        self._give_back(number, text)
+        if event.reason == "failed":
+            line = event.error or "The message did not reach the agent."
+            if line not in self._steer_errors:  # several messages failed with their turn: said once
+                self._steer_errors.add(line)
+                await self.show_error(line)
+
+    def _give_back(self, number: int, text: str) -> None:
+        """Puts a message back in the prompt, ahead of the draft. Messages given back together keep their
+        sending order; once the user changes the prompt, all of it is the draft that later ones go ahead of."""
+        current = self.prompt.text
+        if current != self._returned_shown:
+            self._returned, self._returned_draft = [], current
+        self._returned.append((number, text))
+        self._returned.sort()
+        parts = [returned for _, returned in self._returned]
+        if self._returned_draft:
+            parts.append(self._returned_draft)
+        self._history_pos = None
+        self.prompt.set_text("\n".join(parts))
+        self._returned_shown = self.prompt.text
+
+    async def _steer(self, text: str) -> None:
+        self._steer_count += 1
+        number = self._steer_count
+        message_id = f"steer-{number}"
+        self.steering[message_id] = (number, text)
+        self._draw_queue()
+        try:
+            await self.orchestrator.steer(message_id, text)
+        except Exception as exc:  # noqa: BLE001 - nothing is lost: the message goes back to the prompt
+            if self.steering.pop(message_id, None) is None:
+                return
+            self._draw_queue()
+            self._give_back(number, text)
+            await self.show_error(str(exc) if isinstance(exc, OrchestratorError) else f"Could not send: {exc}")
 
     # --- activity ---
 
@@ -769,9 +859,18 @@ class ChatApp(App[int]):
                                              (f"({elapsed}s · esc to interrupt)", theme.DIM)))
 
     def _draw_queue(self) -> None:
-        self.queued.set_class(bool(self.queue), "on")
-        lines = [f"> {' '.join(text.split())}" for text in self.queue]
-        self.queued.update(Content("\n".join(lines)))
+        """Above the prompt: the messages going into the running turn, marked so, then the queued ones."""
+        self.queued.set_class(bool(self.queue or self.steering), "on")
+        parts: list[tuple[str, str] | str] = []
+        for _, text in self.steering.values():
+            if parts:
+                parts.append("\n")
+            parts += [f"> {' '.join(text.split())}", (STEERING_MARK, theme.DIM)]
+        for text in self.queue:
+            if parts:
+                parts.append("\n")
+            parts.append(f"> {' '.join(text.split())}")
+        self.queued.update(Content.assemble(*parts))
 
     def _ev_tick(self) -> None:
         self._frame += 1
@@ -804,15 +903,18 @@ class ChatApp(App[int]):
             await self.show_error("The session has ended.")
             return
         if self.busy:
-            self.queue.append(text)
-            self._draw_queue()
+            if self.capabilities.steer:
+                await self._steer(text)  # into the running turn; its row comes when the agent has it
+            else:
+                self.queue.append(text)
+                self._draw_queue()
             return
         # A message sent now is answered in the conversation: show it. One that was queued and goes
         # out later leaves an open sub-agent alone.
         self.close_task_view()
         await self._send(text)
 
-    async def _send(self, text: str) -> None:
+    async def _send(self, text: str, *, front: int | None = None) -> None:
         row = UserRow(text)
         await self.add_row(row)
         self.transcript.follow()
@@ -824,6 +926,8 @@ class ChatApp(App[int]):
         except Busy:
             await row.remove()
             self.queue.insert(0, text)
+            if front is not None:
+                self._front.insert(0, front)
             self._draw_queue()
         except OrchestratorError as exc:
             self.busy = False
@@ -838,8 +942,9 @@ class ChatApp(App[int]):
         if not self.queue or self.busy or self.ended:
             return
         text = self.queue.pop(0)
+        front = self._front.pop(0) if self._front else None
         self._draw_queue()
-        await self._send(text)
+        await self._send(text, front=front)
 
     async def show_error(self, text: str) -> None:
         try:

@@ -73,6 +73,14 @@ class ActivityPainter:
         self.open_steps.clear()
         self.loose_text = self.loose_thinking = None
 
+    async def end_texts(self) -> None:
+        """A steered message reached the agent (contract rule 4): every text still streaming is finished with
+        what it has, so what the agent writes next starts a new row under the message. Steps stay open."""
+        for row in self.open_texts:
+            await row.finish()
+        self.open_texts.clear()
+        self.loose_text = self.loose_thinking = None
+
     async def place(self, row: Widget, parent_id: str | None) -> Widget:
         parent = self.items.get(parent_id) if parent_id else None
         if isinstance(parent, StepRow):
