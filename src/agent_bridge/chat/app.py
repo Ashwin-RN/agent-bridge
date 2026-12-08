@@ -42,6 +42,7 @@ from agent_bridge.chat.contract import (
     CommandsChanged,
     Notice,
     OrchestratorError,
+    RateLimit,
     SessionEnded,
     SessionHistory,
     SessionOptions,
@@ -85,6 +86,8 @@ APP_COMMANDS: tuple[MenuItem, ...] = (
     MenuItem("clear", "Clear the conversation"),
     MenuItem("exit", "Leave abc"),
     MenuItem("tasks", "Sub-agents and background tasks: open one or stop it"),
+    MenuItem("status", "The session: its id, name, folder, model, context and limits"),
+    MenuItem("mcp", "The session's MCP servers and their states"),
 )
 
 HELP_TEXT = """Shortcuts
@@ -99,7 +102,9 @@ HELP_TEXT = """Shortcuts
   esc: leave the tasks, or close an open sub-agent
   ctrl+c: copy the selection, or twice to exit
 Commands
-  /model /effort /mode /tasks /help /clear /exit, and the agent's own commands"""
+  /model /effort /mode /status /mcp /tasks /help /clear /exit, and the session's own commands"""
+
+NO_MCP = "This session has no MCP servers."
 
 TASK_KEEP_SECONDS = 30.0  # an ended task's row stays this long, then shows only under Ctrl+T
 SUB_POLL_SECONDS = 0.25  # how often an open sub-agent's log is read
@@ -160,6 +165,13 @@ class ChatApp(App[int]):
         self.mode: str | None = options.mode
         self.agent_commands: tuple[SlashCommand, ...] = ()
         self.context_left: int | None = None
+        # the usage last reported, for /status: the context's numbers, and each rate-limit window by its name
+        self.context_used: int | None = None
+        self.context_size: int | None = None
+        self.limits: dict[str, RateLimit] = {}
+        # whether the session has a conversation to reopen: a turn started, or an earlier one was shown
+        self.turns_started = 0
+        self.history_shown = False
         self.ended = False
         # turn state
         self.busy = False
@@ -337,6 +349,7 @@ class ChatApp(App[int]):
         self._draw_footer()
 
     async def _ev_turn_started(self, event: TurnStarted) -> None:
+        self.turns_started += 1
         self.busy = True
         self.turn_id = event.turn_id
         self.turn_started_at = self.clock()
@@ -483,6 +496,7 @@ class ChatApp(App[int]):
         A painter of its own draws it, its item ids forgotten after each turn: a route may give a new item the
         id an old one had (Codex numbers its messages per process), and a live step or text must never be drawn
         into an old row. A step a past turn left open is closed as a live turn's would be."""
+        self.history_shown = True
         painter = ActivityPainter(cwd=self._cwd, expanded=lambda: self.expanded)
         painter.transcript = self.transcript
         painter.begin_batch()
@@ -823,6 +837,9 @@ class ChatApp(App[int]):
         if event.context_used is not None and event.context_size:
             used = event.context_used * 100 / event.context_size
             self.context_left = max(0, min(100, round(100 - used)))
+            self.context_used, self.context_size = event.context_used, event.context_size
+        for limit in event.limits:  # an update with no windows (the context alone) keeps the ones known
+            self.limits[limit.name] = limit
         self._draw_footer()
 
     def _ev_state(self, event: StateChanged) -> None:
@@ -1057,7 +1074,13 @@ class ChatApp(App[int]):
             self.action_tasks()
             return True
         if name == "help":
-            await self.add_row(NoticeRow(HELP_TEXT))
+            await self.add_row(NoticeRow(self._help_text()))
+            return True
+        if name == "status":
+            await self.add_row(NoticeRow(self.status_text()))
+            return True
+        if name == "mcp":
+            await self.add_row(NoticeRow(self.mcp_text()))
             return True
         if name == "exit":
             await self.action_quit()
@@ -1075,11 +1098,101 @@ class ChatApp(App[int]):
                 else:
                     await self._send_quiet(text)
             return True
-        known = any(command.name.lower() == name for command in self.agent_commands)
-        if known and not caps.slash_passthrough:
+        command = next((c for c in self.agent_commands if c.name.lower() == name), None)
+        if command is not None and caps.run_command:
+            # The route runs it (contract rule 12). The argument goes as typed, so a route can tell a command
+            # given nothing from one given only spaces.
+            await self._run_command(command.name, rest)
+            return True
+        if command is not None and not caps.slash_passthrough:
             await self.show_error(f"This session cannot run /{name} from here.")
             return True
         return False
+
+    async def _run_command(self, name: str, argument: str) -> None:
+        """One of the route's own commands. Its outcome comes as events; a command that must wait for the turn
+        to end says so in a plain line, and any other refusal is an error line."""
+        if self.ended:
+            await self.show_error("The session has ended.")
+            return
+        try:
+            await self.orchestrator.run_command(name, argument)
+        except Busy as exc:
+            await self.add_row(NoticeRow(str(exc)))
+        except OrchestratorError as exc:
+            await self.show_error(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            await self.show_error(f"/{name} failed: {exc}")
+
+    def _help_text(self) -> str:
+        """The shortcuts and the screen's commands, then, on a route that runs commands itself (rule 12), those
+        commands as it lists them."""
+        mine = {item.name for item in APP_COMMANDS}
+        own = [c for c in self.agent_commands if c.name.lower() not in mine]
+        if not own or not self.capabilities.run_command:
+            return HELP_TEXT
+        lines = [f"  /{c.name}{' ' + c.argument_hint if c.argument_hint else ''}"
+                 f"{': ' + c.description if c.description else ''}" for c in own]
+        return HELP_TEXT + "\nThis session's own commands\n" + "\n".join(lines)
+
+    def status_text(self) -> str:
+        """`/status`: what the screen holds about the session, one fact a line. Nothing here asks the route."""
+        ready = self.ready
+        route = (ready.orchestrator if ready else "") or getattr(self.orchestrator, "name", "")
+        version = ready.version if ready and ready.version else "version not reported"
+        rows: list[tuple[str, str]] = [("Route", f"{route} {version}".strip())]
+        rows.append(("Session", (ready.session_id if ready else None) or "not started"))
+        if ready and ready.name:
+            rows.append(("Name", ready.name))
+        rows.append(("Folder", self._cwd()))
+        label = self._model_label()
+        model = f"{label} ({self.model})" if label and self.model and label != self.model else (label or "not reported")
+        rows.append(("Model", model))
+        rows.append(("Effort", self.effort or "not reported"))
+        mode_label = next((m.label for m in self.capabilities.modes if m.id == self.mode), None)
+        if mode_label and mode_label != self.mode:
+            rows.append(("Mode", f"{mode_label} ({self.mode})"))
+        else:
+            rows.append(("Mode", self.mode or "not reported"))
+        if self.context_used is not None and self.context_size:
+            left = f" · {self.context_left}% left" if self.context_left is not None else ""
+            rows.append(("Context", f"{self.context_used:,} of {self.context_size:,} tokens used{left}"))
+        else:
+            rows.append(("Context", "not reported yet"))
+        if self.limits:
+            for limit in self.limits.values():
+                parts = [f"{limit.used_percent:g}% used" if limit.used_percent is not None else "use not reported"]
+                if limit.resets_at:
+                    parts.append(f"resets {limit.resets_at}")
+                if limit.status:
+                    parts.append(limit.status)
+                rows.append((f"Limit {limit.name}", ", ".join(parts)))
+        else:
+            rows.append(("Limits", "none reported yet"))
+        servers = len(ready.mcp_servers) if ready else 0
+        rows.append(("MCP servers", f"{servers} (/mcp lists them)" if servers else "none"))
+        width = max(len(key) for key, _ in rows) + 2
+        return "Status\n" + "\n".join(f"  {key.ljust(width)}{value}" for key, value in rows)
+
+    def mcp_text(self) -> str:
+        """`/mcp`: the MCP servers and their states as the session last reported them, or one line for none."""
+        servers = self.ready.mcp_servers if self.ready else ()
+        if not servers:
+            return NO_MCP
+        width = max(len(server.name) for server in servers) + 2
+        return "MCP servers\n" + "\n".join(f"  {s.name.ljust(width)}{s.status or 'state not reported'}"
+                                           for s in servers)
+
+    def session_to_reopen(self) -> str | None:
+        """The id of the session for the line printed after abc exits: the session's id when its route can reopen
+        sessions and it has a conversation (a turn started in it, or it was itself reopened). None when it never
+        started. No route was recorded reopening a session that never had a turn, so none is offered."""
+        ready = self.ready
+        if ready is None or not ready.session_id or not ready.capabilities.resume:
+            return None
+        if self.turns_started or self.history_shown or self.options.resume:
+            return ready.session_id
+        return None
 
     async def _send_quiet(self, text: str) -> None:
         """Send without a user row (a command whose effect is already on screen)."""

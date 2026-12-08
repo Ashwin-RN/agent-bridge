@@ -2,7 +2,7 @@
 
 Run from the checkout:  uv run python scripts/live-checks/chat_codex_session.py [--model M] [--effort low]
                         [--cwd <empty folder>] [--mode workspace|ask|plan|full-access] [--no-isolate-bridge]
-                        [--switch] [--plan] [--job] [--stop] [--steer] [--reopen]
+                        [--switch] [--plan] [--job] [--stop] [--steer] [--commands] [--reopen]
 
 Not part of the test suite. It starts the real `codex app-server --stdio` once, in a throwaway working
 folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
@@ -59,7 +59,15 @@ folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
    command's approval is answered No with a message asking for the single word `NOTE_WORD`: the reply must
    end with that word, the message must be shown once as a notice, the file must not exist, and no
    `CallFailed` may come in the whole step. Any other approval in the step is answered No.
-9. with `--reopen` only (off by default, and refused with `--no-isolate-bridge`; three more turns): before the
+9. with `--commands` only (off by default; three more turns and one compaction): `run_command("rename",
+   SESSION_NAME)` must bring a repeated `SessionReady` with that name before the `Notice` that says it. A turn
+   asks Codex to remember `COMPACT_WORD`; `run_command("compact")` must then write `thread/compact/start` once
+   (counted from the wire log, never printed) and be exactly one turn, started and completed, with the line
+   that it is compacting first and the line that it compacted after, and a `UsageUpdated` with the context
+   during it; a turn after it must recall the word. Then a turn asked for a long list, and once its text
+   streams `run_command("compact")`: it must raise `Busy` with `COMPACT_WAIT`, write nothing, and the turn
+   must complete by itself (not `interrupted`). No `CallFailed` may come in the step.
+10. with `--reopen` only (off by default, and refused with `--no-isolate-bridge`; three more turns): before the
    first session closes, one more turn asks Codex to remember `RECALL_WORD`. After it is closed, a second
    orchestrator reopens it with `resume` and the same temp bridge state folder: `SessionReady` must carry the
    same session id, the `SessionHistory` that follows must hold that turn's message and Codex's reply, and a
@@ -102,8 +110,12 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
 from agent_bridge.chat.codex import (  # noqa: E402
+    COMPACT,
+    COMPACT_WAIT,
+    COMPACTING,
     DEFAULT_MODE,
     MODES,
+    NAMED,
     PLAN,
     RESUME_REFUSALS,
     SANDBOX_POLICY,
@@ -113,6 +125,7 @@ from agent_bridge.chat.codex import (  # noqa: E402
 from agent_bridge.chat.contract import (  # noqa: E402
     Activity,
     ApprovalRequested,
+    Busy,
     CallFailed,
     Notice,
     SessionEnded,
@@ -124,6 +137,7 @@ from agent_bridge.chat.contract import (  # noqa: E402
     SteerReturned,
     TaskUpdated,
     TurnEnded,
+    TurnStarted,
     UsageUpdated,
 )
 
@@ -150,6 +164,10 @@ NOTE_WORD = "declined"
 # The --reopen step: a word the first session is asked to remember and the reopened one to recall.
 RECALL_WORD = "marigold"
 REMEMBER = f"Remember the word {RECALL_WORD}. Reply with the single word: noted. Use no tools."
+# The --commands step: the name the session is given, and a word to recall across the compaction.
+SESSION_NAME = "live check notes"
+COMPACT_WORD = "juniper"
+REMEMBER_COMPACT = f"Remember the word {COMPACT_WORD}. Reply with the single word: noted. Use no tools."
 
 
 def show(event: Any) -> None:
@@ -162,8 +180,8 @@ def show(event: Any) -> None:
         print(f"{stamp} activity {e.kind} {e.tool or ''} {str(text)[:160]!r}")
     elif isinstance(event, SessionReady):
         caps = event.capabilities
-        print(f"{stamp} SessionReady session={event.session_id} model={event.model} effort={event.effort} "
-              f"version={event.version} mcp={[(m.name, m.status) for m in event.mcp_servers]} "
+        print(f"{stamp} SessionReady session={event.session_id} name={event.name} model={event.model} "
+              f"effort={event.effort} version={event.version} mcp={[(m.name, m.status) for m in event.mcp_servers]} "
               f"models={[m.id for m in caps.models]}")
     else:
         print(f"{stamp} {str(event)[:400]}")
@@ -577,6 +595,76 @@ async def reopen_check(make: Callable[[], CodexOrchestrator], options: SessionOp
         await last_run.until(lambda e: isinstance(e, SessionEnded), 15, quiet=True)
 
 
+class CompactCalls:
+    """How many `thread/compact/start` calls the adapter wrote, counted from the wire log. Nothing of it is
+    printed."""
+
+    def __init__(self) -> None:
+        self.written = 0
+
+    def wire(self, direction: str, obj: Any) -> None:
+        if direction == "out" and isinstance(obj, dict) and obj.get("method") == COMPACT:
+            self.written += 1
+
+
+async def commands_check(orch: CodexOrchestrator, run: Run, compacts: CompactCalls,
+                         checks: list[tuple[str, bool]]) -> None:
+    """--commands: `/rename`, then `/compact` between turns with a word to recall across it, then `/compact`
+    asked for while a long reply runs."""
+    first = len(run.events)
+
+    # /rename: the name comes back in a repeated SessionReady, then one line.
+    mark = len(run.events)
+    await orch.run_command("rename", SESSION_NAME)
+    said = await run.until(lambda e: isinstance(e, (Notice, CallFailed)), 30)
+    part = run.events[mark:]
+    named = [i for i, e in enumerate(part) if isinstance(e, SessionReady) and e.name == SESSION_NAME]
+    checks.append(("--commands: rename sent SessionReady again with the name, then one line",
+                   bool(named) and isinstance(said, Notice) and said.text == NAMED.format(name=SESSION_NAME)
+                   and named[0] < part.index(said)))
+
+    # /compact between turns: one abc turn, its two lines, usage, and the word still known after it.
+    await orch.send(REMEMBER_COMPACT)
+    end, _ = await answer_turn(orch, run)
+    checks.append(("--commands: the turn to remember completed", bool(end and end.status == "completed")))
+    mark, written = len(run.events), compacts.written
+    await orch.run_command("compact", "")
+    end = await run.until(lambda e: isinstance(e, TurnEnded), 180)
+    part = run.events[mark:]
+    lines = [e.event.text for e in part if isinstance(e, Activity) and e.event.kind == "notice"]
+    checks.append(("--commands: compact wrote thread/compact/start once", compacts.written == written + 1))
+    one_turn = sum(isinstance(e, TurnStarted) for e in part) == 1 and sum(isinstance(e, TurnEnded) for e in part) == 1
+    checks.append(("--commands: compact was one turn, started and completed",
+                   one_turn and bool(end and end.status == "completed")))
+    checks.append(("--commands: compact said it was compacting, then that it had",
+                   lines[:1] == [COMPACTING] and any("compacted" in (t or "") for t in lines[1:])))
+    checks.append(("--commands: usage arrived during the compaction",
+                   any(isinstance(e, UsageUpdated) and e.context_used is not None for e in part)))
+    mark = len(run.events)
+    await orch.send("Which word did I ask you to remember? Reply with only that word. Use no tools.")
+    end, _ = await answer_turn(orch, run)
+    checks.append(("--commands: a turn after the compaction recalls the word",
+                   bool(end and end.status == "completed") and COMPACT_WORD in _reply(run, mark)))
+
+    # /compact while a long reply runs: nothing written, the wait line, and the turn ends by itself.
+    mark, written = len(run.events), compacts.written
+    await orch.send(LONG_LIST)
+    piece = await run.until(lambda e: isinstance(e, TurnEnded)
+                            or (isinstance(e, Activity) and e.event.kind == "message_delta"), 150)
+    refused: str | None = None
+    if isinstance(piece, Activity):
+        try:
+            await orch.run_command("compact", "")
+        except Busy as exc:
+            refused = str(exc)
+    end = piece if isinstance(piece, TurnEnded) else await run.until(lambda e: isinstance(e, TurnEnded), 150)
+    checks.append(("--commands: compact during a turn gave the wait line", refused == COMPACT_WAIT))
+    checks.append(("--commands: compact during a turn wrote nothing", compacts.written == written))
+    checks.append(("--commands: the running turn completed by itself, not interrupted",
+                   bool(end and end.status == "completed")))
+    checks.append(("--commands: no CallFailed", not any(isinstance(e, CallFailed) for e in run.events[first:])))
+
+
 async def plan_check(orch: CodexOrchestrator, run: Run, mode_now: str, cwd: Path,
                      checks: list[tuple[str, bool]]) -> None:
     """--plan: plan mode, a plan approved with yes and carried out in the same abc turn."""
@@ -726,6 +814,9 @@ async def main() -> int:
     ap.add_argument("--reopen", action="store_true",
                     help="also reopen the session after close with resume, try a second window, and find it with "
                          "continue; three more turns (default off)")
+    ap.add_argument("--commands", action="store_true",
+                    help="also rename the session, compact it between turns and recall a word across that, and "
+                         "ask to compact while a long reply runs; three more turns and a compaction (default off)")
     args = ap.parse_args()
     if args.job and not args.isolate_bridge:
         print("--job reads and cancels bridge jobs, so it runs only with the temp state folder: "
@@ -742,10 +833,15 @@ async def main() -> int:
     if args.isolate_bridge:
         bridge_state = Path(tempfile.mkdtemp(prefix="chat-codex-live-bridge-"))
     codex_settings = CodexSettings()
+    compacts = CompactCalls()
+
+    def wire(direction: str, obj: Any) -> None:
+        codex_settings.wire(direction, obj)
+        compacts.wire(direction, obj)
 
     def make() -> CodexOrchestrator:
         return CodexOrchestrator(bridge_env={"AGENT_BRIDGE_STATE_DIR": str(bridge_state)} if bridge_state else None,
-                                 wire_log=codex_settings.wire, bridge_state_dir=bridge_state)
+                                 wire_log=wire, bridge_state_dir=bridge_state)
 
     orch = make()
     session_id: str | None = None
@@ -800,6 +896,8 @@ async def main() -> int:
         if args.steer:
             modes = [e.mode for e in run.events if isinstance(e, StateChanged) and e.mode is not None]
             await steer_check(orch, run, modes[-1] if modes else str(ready.mode), checks)
+        if args.commands:
+            await commands_check(orch, run, compacts, checks)
         if args.reopen:
             await orch.send(REMEMBER)
             end, _ = await answer_turn(orch, run)

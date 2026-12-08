@@ -16,8 +16,9 @@ Rules every orchestrator keeps:
 2. A turn is everything between `TurnStarted` and the `TurnEnded` with the same `turn_id`. Turns do
    not overlap. `origin="agent"` marks a turn the user did not start (a background task finished and
    the agent picked it up). The `TurnStarted` of a turn the user started is queued before `send()`
-   returns, so an `interrupt()` straight after `send()` always ends in a `TurnEnded`. A `turn_id` is
-   the orchestrator's own name for the turn; a route's id for it may come later or not at all.
+   (or `run_command()`, rule 12) returns, so an `interrupt()` straight after it always ends in a
+   `TurnEnded`. A `turn_id` is the orchestrator's own name for the turn; a route's id for it may come
+   later or not at all.
 3. `Activity` and `ApprovalRequested` arrive only inside a turn. A repeated `SessionReady`,
    `ApprovalClosed`, `TaskUpdated`, `UsageUpdated`, `StateChanged`, `CommandsChanged`,
    `CallFailed`, `SteerDelivered`, `SteerReturned` and `Notice` may arrive at any time.
@@ -53,8 +54,9 @@ Rules every orchestrator keeps:
    message, as part of the turn, from this point on) or `SteerReturned` (it did not get it, and
    the reason says why). That event comes before the `TurnEnded` of the turn the message was sent
    into when that turn ends first, and always before `SessionEnded`. A route that cannot steer
-   raises `Unsupported`. `steer()` with no turn running does not raise: the message comes back as
-   `SteerReturned(reason="no_turn")`.
+   raises `Unsupported`. `steer()` with no turn running, or with a turn running that takes no
+   messages (a compaction a command started, rule 12), does not raise: the message comes back as
+   `SteerReturned(reason="no_turn")` and can go as the next message.
 11. A reopened session (`SessionOptions.resume` or `continue_last`). `SessionHistory` carries its
    earlier conversation, for display only: the past turns, oldest first, each an ordered list of
    entries in which a `UserMessage` may stand anywhere among the steps (a message sent into a running
@@ -64,6 +66,19 @@ Rules every orchestrator keeps:
    are not included. It is sent at most once per session start, after the first `SessionReady` and
    before any `TurnStarted`; a route with nothing to show sends none. It is not a turn: it opens no
    approval, starts no task, changes no usage, and nothing in it can be answered, stopped or cancelled.
+12. A route's own commands. A route with `Capabilities.run_command` runs the commands it lists in
+   `SessionReady.slash_commands` itself. `run_command(name, argument)` takes the name without its
+   slash and the text typed after the name and the space that follows it, as typed (empty when nothing
+   was), and returns at once (rule 8). A name the route does not run, or a command it cannot run now
+   (one that must wait for the running turn to end raises `Busy`), raises with a line fit to show and
+   changes nothing. Every call that did not raise ends in exactly one of three events: a `Notice` (what
+   was done, or what there is to know), the `TurnEnded` of a turn the command started, or
+   `CallFailed(call="run_command")` when the agent turns the command down afterwards. A turn a command
+   starts is a turn like any other: its `TurnStarted` is queued before `run_command()` returns (rule 2),
+   and Stop and the end of the session end it as they end any turn. A repeated `SessionReady` carrying
+   what the command changed (a new session name) comes before the `Notice` that says so. A route
+   without the flag raises `Unsupported`; its listed commands are run by the agent when it has
+   `slash_passthrough`, and not at all otherwise.
 """
 
 from __future__ import annotations
@@ -114,6 +129,7 @@ class Capabilities:
     background_tasks: bool = False  # TaskUpdated events arrive
     stop_task: bool = False
     steer: bool = False  # steer() sends a message into the running turn (rule 10)
+    run_command: bool = False  # run_command() runs the commands listed in slash_commands (rule 12)
 
 
 @dataclass(frozen=True)
@@ -169,6 +185,7 @@ class SessionReady:
     tools: tuple[str, ...] = ()
     orchestrator: str = ""  # "claude", "codex", "agy", ...
     version: str | None = None  # the CLI's own version, when it reports one
+    name: str | None = None  # the session's own name, when it has one
 
 
 @dataclass(frozen=True)
@@ -288,7 +305,8 @@ class StateChanged:
 class CallFailed:
     """A call that returned without an error was turned down by the agent afterwards."""
 
-    call: str  # the Orchestrator method: "set_model", "set_effort", "set_mode", "refresh_usage", "stop_task", ...
+    call: str  # the Orchestrator method: "set_model", "set_effort", "set_mode", "refresh_usage", "stop_task",
+    #            "run_command", ...
     message: str  # fit to show to the user
 
 
@@ -308,8 +326,9 @@ class SteerDelivered:
 class SteerReturned:
     """A message sent with `steer()` did not reach the agent, and comes back to the user.
 
-    `no_turn`: no turn was running any more (none had started, or it ended by itself before the
-    message could go in); the message can go as the next one. `stopped`: the turn was stopped and
+    `no_turn`: no turn could take it (none was running, it ended by itself before the message could
+    go in, or the turn running takes no messages, as a compaction does); the message can go as the
+    next one. `stopped`: the turn was stopped and
     the message went with it. `failed`: the agent refused it or the turn failed; `error` says why,
     in a line fit to show.
     """
@@ -456,6 +475,11 @@ class Orchestrator(Protocol):
         """Ask the route for current usage. The answer comes as `UsageUpdated`."""
 
     async def stop_task(self, task_id: str) -> None: ...
+
+    async def run_command(self, name: str, argument: str = "") -> None:
+        """Run one of the route's own commands and return at once (rule 12). `name` is one of
+        `SessionReady.slash_commands`, without its slash; `argument` is the text typed after it. Raises
+        `Unsupported` on a route without `Capabilities.run_command`."""
 
     async def close(self) -> None:
         """End the session and leave no process behind. Safe to call twice."""

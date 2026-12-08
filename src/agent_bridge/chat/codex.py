@@ -319,8 +319,32 @@ recorded in the Codex section of `docs/internals.md`; what is built on it:
   process is left. A `thread/tokenUsage/updated` that comes outside any turn after the reply is usage like any
   other; `thread/goal/cleared` is not read.
 
-Not built yet: loading turns older than the newest `HISTORY_TURNS`, slash commands, and showing the work of
-Codex's own sub-agents.
+- The history shown is cut to the newest whole turns whose entries stay within `HISTORY_ENTRIES` (see
+  `codex_history`); Codex still has the whole conversation.
+- The reply's `thread.name` (null when never set) is the session's name in `SessionReady`.
+
+Commands (contract rule 12, `Capabilities.run_command`). Codex 0.172.0 runs no slash command for an outside
+client: a message that starts with "/" is plain text to the model. So `SessionReady.slash_commands` lists
+abc's own (`COMMANDS`), and `run_command` builds each on a call of Codex's own. What Codex was seen to do is
+recorded in the Codex section of `docs/internals.md`; what is built on it:
+
+- `/compact`: with no abc turn open, an abc turn starts at once (`TurnStarted`, then a notice saying the
+  conversation is being compacted) and `thread/compact/start {"threadId"}` is written. Codex replies `{}` and
+  runs a turn of its own holding one `contextCompaction` item; that Codex turn is this abc turn's, read like any
+  other (its id for Stop, its usage, its `turn/completed` ending it), and the item's completion is the line that
+  it was compacted. An error reply ends the turn `failed`. A message sent with `steer()` while it runs is
+  returned `no_turn` at once and nothing is written, so the screen sends it as the next message. With an abc
+  turn open (the plan approval included) `Busy` is raised and nothing is written: Codex was seen to end a
+  running turn `interrupted` to compact. Stop during the compaction is the stop of any turn: Codex was seen to end
+  a compaction turn `interrupted`, with no item, when asked as it began.
+- `/rename <name>`: `thread/name/set {"threadId", "name"}` with the argument trimmed, in a turn or not. Its
+  reply `{}` keeps the name, sends `SessionReady` again with it, then one `Notice`; an error reply (an empty
+  name or one of spaces is refused) is one `CallFailed("run_command")` with Codex's message. The
+  `thread/name/updated` notification Codex may send is not read: the reply decides, as for a switch. With
+  nothing typed after `/rename`, one `Notice` says the name, or that there is none, and how to set one.
+
+Not built yet: loading turns older than the newest `HISTORY_TURNS`, `/clear`, a session picker, `/review`, and
+showing the work of Codex's own sub-agents.
 """
 
 from __future__ import annotations
@@ -358,6 +382,7 @@ from agent_bridge.chat.contract import (
     SessionEnded,
     SessionOptions,
     SessionReady,
+    SlashCommand,
     StateChanged,
     SteerReturned,
     TurnEnded,
@@ -389,6 +414,23 @@ CONTINUE_NONE = "There is no earlier abc session in this folder, so this is a ne
 CONTINUE_TOO_FAR = ("abc found none of its own sessions among the newest {count} in this folder, so this is a new "
                     "session.")
 HISTORY_FAILED = "The earlier conversation could not be loaded ({why}). The session goes on from where it was."
+
+# abc's own commands on Codex (see Commands). Codex has none an outside client can run by a message: each is
+# built here on a call of Codex's own.
+COMPACT = "thread/compact/start"
+RENAME = "thread/name/set"
+COMMANDS: tuple[SlashCommand, ...] = (
+    SlashCommand("compact", "Compact the conversation to free context", "", "codex"),
+    SlashCommand("rename", "Give this session a name", "<name>", "codex"),
+)
+COMPACT_WAIT = "A turn is running. Wait for it to end, then run /compact again."
+COMPACTING = "Compacting the conversation."
+COMPACT_REFUSED = "Codex did not compact the conversation: {message}"
+NAMED = "This session is now named “{name}”."
+NAME_NOW = "This session is named “{name}”. /rename <name> gives it another."
+NO_NAME = "This session has no name. /rename <name> gives it one."
+RENAME_REFUSED = "Codex did not rename the session: {message}"
+NO_COMMAND = "Codex has no command /{name} here."
 # `--continue` reads the folder's sessions this many at a time, newest first, and stops after this many pages.
 CONTINUE_PAGE = 25
 CONTINUE_PAGES = 8
@@ -647,6 +689,7 @@ class CodexOrchestrator:
         self._mcp_sent: tuple[McpServer, ...] = ()
         self._resumed = False  # the thread was reopened with `thread/resume`, not started
         self._after_ready: list[ChatEvent] = []  # the history and the lines sent right after the first SessionReady
+        self._name: str | None = None  # the thread's name, from the start-up reply or the last /rename
 
         # the turn
         self._turn_id: str | None = None
@@ -655,6 +698,7 @@ class CodexOrchestrator:
         self._interrupt_wanted = False
         self._interrupt_sent = False
         self._turn_tokens: dict[str, int] | None = None
+        self._compacting = False  # the abc turn is a compaction /compact started: it takes no message
         self._context_used: int | None = None
         self._context_size: int | None = None
         self._temp_files: list[Path] = []
@@ -746,6 +790,14 @@ class CodexOrchestrator:
         if self._turn_id is not None:
             raise Busy("A turn is still running.")  # the plan approval's dialog too: its turn is still open
         items = self._input(text, attachments)
+        turn = self._open_turn()
+        try:
+            self._start_codex_turn(peer, turn, items)
+        except RpcClosed as exc:
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
+
+    def _open_turn(self) -> str:
+        """Starts an abc turn the user asked for, by a message or a command, and queues its `TurnStarted`."""
         self._turn_count += 1
         turn = f"t{self._turn_count}"
         self._turn_id = turn
@@ -755,10 +807,7 @@ class CodexOrchestrator:
         self._turn_ms = None
         self._plan_stage = None
         self._emit(TurnStarted(turn, "user"))
-        try:
-            self._start_codex_turn(peer, turn, items)
-        except RpcClosed as exc:
-            raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
+        return turn
 
     def _input(self, text: str, attachments: Sequence[ImageAttachment]) -> list[dict[str, Any]]:
         """Codex's input items for a message: the images as `localImage` items, then the text. `turn/start` and
@@ -775,7 +824,8 @@ class CodexOrchestrator:
         self._require_running()
         if not self._ready or self._thread_id is None:
             raise OrchestratorError("The Codex session is still starting.")
-        if self._turn_id is None:
+        if self._turn_id is None or self._compacting:
+            # A compaction turn takes no message: it waits, and goes out as the next one (see Commands).
             self._emit(SteerReturned(message_id, "no_turn"))
             return
         self._add_steer(Steer(message_id, text, self._input(text, attachments), self._turn_id))
@@ -955,6 +1005,65 @@ class CodexOrchestrator:
         self._require_switchable()
         self._bridge.stop(task_id)
 
+    async def run_command(self, name: str, argument: str = "") -> None:
+        """Runs one of abc's own Codex commands (`COMMANDS`) and returns at once (see Commands). `/compact` with
+        no turn running starts a turn; while one runs it raises `Busy` and writes nothing. `/rename` with an
+        argument names the session, and with none says its name."""
+        self._require_switchable()
+        if name == "compact":
+            self._compact()
+        elif name == "rename":
+            self._rename(argument)
+        else:
+            raise Unsupported(NO_COMMAND.format(name=name))
+
+    def _compact(self) -> None:
+        """`thread/compact/start`, only with no turn running: Codex ends a running turn to compact (it was seen
+        to), so the call is never written into one. The compaction Codex then runs is an abc turn from here."""
+        if self._turn_id is not None:
+            raise Busy(COMPACT_WAIT)
+        assert self._peer is not None
+        turn = self._open_turn()
+        self._compacting = True
+        self._codex_turn_planning = False
+        self._plan_text = self._plan_item = None
+        self._notice(COMPACTING, "abc:compact")
+
+        def replied(reply: Reply) -> None:
+            if reply.error is not None and self._turn_id == turn and not (self._ended or self._closing):
+                message = reply.error.message or "no reason given"
+                self._close_turn("failed", error=COMPACT_REFUSED.format(message=message))
+
+        try:
+            self._peer.request(COMPACT, {"threadId": self._thread_id}, on_reply=replied)
+        except RpcClosed as exc:
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
+
+    def _rename(self, argument: str) -> None:
+        """`thread/name/set` with the argument, trimmed; the reply decides. Nothing typed: one line with the name.
+        A name of spaces only is sent as an empty one, which Codex refuses."""
+        if argument == "":
+            self._emit(Notice(NAME_NOW.format(name=self._name) if self._name else NO_NAME))
+            return
+        name = argument.strip()
+        assert self._peer is not None
+
+        def replied(reply: Reply) -> None:
+            if self._ended or self._closing:
+                return
+            if reply.error is not None:
+                self._emit(CallFailed("run_command", RENAME_REFUSED.format(message=reply.error.message or
+                                                                          "no reason given")))
+                return
+            self._name = name
+            self._send_ready()
+            self._emit(Notice(NAMED.format(name=name)))
+
+        try:
+            self._peer.request(RENAME, {"threadId": self._thread_id, "name": name}, on_reply=replied)
+        except RpcClosed as exc:
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc
+
     def _cancel_job(self, job_id: str, on_reply: Callable[[Reply], None]) -> asyncio.Future[Any]:
         """Writes the bridge's `cancel` for `job_id` as a tool call of the thread, Codex's own way to call one."""
         peer = self._peer
@@ -1118,6 +1227,7 @@ class CodexOrchestrator:
         self._model = _str(result.get("model")) or _str(thread.get("model")) or (self._options and self._options.model)
         self._effort = self._effort_asked or _str(result.get("reasoningEffort")) or _str(thread.get("reasoningEffort"))
         self._version = _str(thread.get("cliVersion"))
+        self._name = _str(thread.get("name")) or None  # null when never set; a reopened session's own name
         self._wanted = {"model": self._model, "effort": self._effort, "mode": self._mode}
         collaboration = result.get("collaborationMode") if isinstance(result.get("collaborationMode"), dict) else {}
         if self._mode == PLAN or (self._resumed and collaboration.get("mode") == "plan"):
@@ -1189,10 +1299,12 @@ class CodexOrchestrator:
             capabilities=Capabilities(models=self._models, modes=self._modes(), plan_mode_id=PLAN, switch_model=True,
                                       switch_effort=True, switch_mode=True, images=True, interrupt=True,
                                       resume=True, context_meter=True, background_tasks=True, stop_task=True,
-                                      steer=True),
+                                      steer=True, run_command=True),
+            slash_commands=COMMANDS,
             mcp_servers=self._mcp_sent,
             orchestrator=self.name,
             version=self._version,
+            name=self._name,
         ))
 
     def _mcp_servers(self) -> tuple[McpServer, ...]:
@@ -1889,6 +2001,7 @@ class CodexOrchestrator:
         self._end_codex_turn()  # contract rule 6: ApprovalClosed before TurnEnded, the plan approval's too
         self._steers.turn_over(self._turn_id, status)  # contract rule 10: what was sent into it, before TurnEnded
         turn, self._turn_id = self._turn_id, None
+        self._compacting = False
         self._plan_stage = None
         self._plan_text = self._plan_item = None
         self._codex_turn_planning = False

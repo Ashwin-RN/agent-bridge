@@ -40,6 +40,7 @@ The rules of `contract.py` hold here:
    as `cancelled` before the turn's `TurnEnded("interrupted")`.
 7. `send()` while a turn is running raises `Busy`. `steer()` raises `Unsupported`: this route sends
    nothing into a running turn, and `Capabilities.steer` is off, so the screen queues the message.
+   `run_command()` raises `Unsupported` too: Claude Code runs its commands from a "/name" message.
 8. No method waits for Claude's reply; replies come back as events.
 9. `SessionEnded` is the last event, whichever way the session stopped, and `events()` then ends.
 """
@@ -431,6 +432,11 @@ class ClaudeOrchestrator:
     async def stop_task(self, task_id: str) -> None:
         self._require_running()
         await self._control({"subtype": "stop_task", "task_id": task_id}, value=task_id)
+
+    async def run_command(self, name: str, argument: str = "") -> None:
+        """This route runs no command itself (`Capabilities.run_command` is off): Claude Code runs its own
+        commands from a "/name args" message (`slash_passthrough`)."""
+        raise Unsupported(f"Claude Code runs /{name} itself: send it as a message.")
 
     async def close(self) -> None:
         if self._closing:

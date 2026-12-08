@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import os
+import shlex
 import sys
 from collections.abc import Sequence
 from typing import Any
@@ -84,6 +85,21 @@ def session_options(args: argparse.Namespace, cwd: str | None = None) -> Any:
     )
 
 
+REOPEN = "To reopen this session: {command}"
+
+
+def reopen_line(orchestrator: str, session_id: str | None) -> str | None:
+    """The line printed after the screen is gone: the command that reopens the session, as it is to be typed, with
+    `--orchestrator` only when the session's is not the default. None when there is no session to reopen."""
+    if not session_id:
+        return None
+    parts = ["abc"]
+    if orchestrator != build_parser().get_default("orchestrator"):
+        parts += ["--orchestrator", orchestrator]
+    parts += ["--resume", session_id if session_id.replace("-", "").isalnum() else shlex.quote(session_id)]
+    return REOPEN.format(command=" ".join(parts))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if not textual_available():
@@ -105,6 +121,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     app = ChatApp(orchestrator, options)
     app.run()
+    if not args.demo:  # the demo plays a script: there is nothing to reopen
+        line = reopen_line(args.orchestrator, app.session_to_reopen())
+        if line:
+            print(line)
     return app.return_code or 0
 
 

@@ -18,11 +18,19 @@ that cannot steer; `steer()` then raises `Unsupported`. With it on, `steer()` ke
 waiting in the running turn; a test settles it with `push(SteerDelivered(...))` or
 `push(SteerReturned(...))`. The stand-in keeps contract rule 10 itself: a message still waiting is
 returned `stopped` when the turn is interrupted or the session closed, and `no_turn` just before a
-scripted `TurnEnded`; with no turn running it is returned `no_turn` at once.
+scripted `TurnEnded`; with no turn running, or in a turn a command started (which takes no messages), it is
+returned `no_turn` at once.
 
 A reopened session: `history` (a `SessionHistory`) is queued by `start()` right after `ready`, so it comes
 after the first `SessionReady` and before any turn, once (contract rule 11); `notices` (lines, as `Notice`
 events) follow it.
+
+The route's own commands (contract rule 12) are off unless `ready.capabilities.run_command` is set;
+`run_command()` then raises `Unsupported`, as it does for a name `ready.slash_commands` does not list.
+`commands` maps a listed name to the events it gives. A list that starts with `TurnStarted` is played as
+a turn, exactly as `send()` plays one (Busy while a turn runs, the `TurnStarted` queued before the call
+returns); any other list is queued at once. A listed command with no script gives one `Notice` naming it,
+so every call that did not raise has its outcome.
 """
 
 from __future__ import annotations
@@ -66,6 +74,7 @@ class ScriptedOrchestrator:
         usage: UsageUpdated | None = None,
         history: SessionHistory | None = None,
         notices: Sequence[str] = (),
+        commands: Mapping[str, Sequence[ChatEvent]] | None = None,
     ) -> None:
         self.ready = ready
         self.turns = [list(turn) for turn in turns]
@@ -73,12 +82,14 @@ class ScriptedOrchestrator:
         self.usage = usage
         self.history = history
         self.notices = tuple(notices)
+        self.commands = {name: list(events) for name, events in (commands or {}).items()}
         self.calls: list[Call] = []
         self._queue: asyncio.Queue[ChatEvent | None] = asyncio.Queue()
         self._turn_task: asyncio.Task[None] | None = None
         self._turn_id: str | None = None
         self._open: dict[str, asyncio.Future[None]] = {}
         self._steering: list[str] = []  # messages sent into the running turn, waiting for their outcome
+        self._command_turn = False  # the running turn is one a command started: it takes no messages
         self._closed = False
 
     # --- the Orchestrator methods ---
@@ -106,7 +117,9 @@ class ScriptedOrchestrator:
             raise Busy("A turn is still running.")
         if not self.turns:
             raise OrchestratorError("The script has no more turns.")
-        turn = self.turns.pop(0)
+        self._start_turn(self.turns.pop(0))
+
+    def _start_turn(self, turn: list[ChatEvent]) -> None:
         if turn and isinstance(turn[0], TurnStarted):
             # Contract rule 2: the user's TurnStarted is queued before send() returns.
             self._turn_id = turn[0].turn_id
@@ -117,7 +130,7 @@ class ScriptedOrchestrator:
         self.calls.append(Call("steer", (message_id, text, tuple(attachments))))
         if not self.ready.capabilities.steer:
             raise Unsupported("This session cannot send a message into a running turn.")
-        if self._turn_task is None or self._turn_task.done():
+        if self._turn_task is None or self._turn_task.done() or self._command_turn:
             self._queue.put_nowait(SteerReturned(message_id, "no_turn"))  # contract rule 10
             return
         self._steering.append(message_id)
@@ -147,6 +160,7 @@ class ScriptedOrchestrator:
         if self._turn_id is not None:
             self._queue.put_nowait(TurnEnded(self._turn_id, "interrupted"))
             self._turn_id = None
+        self._command_turn = False
 
     async def answer(
         self,
@@ -187,6 +201,22 @@ class ScriptedOrchestrator:
     async def stop_task(self, task_id: str) -> None:
         self.calls.append(Call("stop_task", (task_id,)))
 
+    async def run_command(self, name: str, argument: str = "") -> None:
+        self.calls.append(Call("run_command", (name, argument)))
+        if not self.ready.capabilities.run_command:
+            raise Unsupported("This session runs no command of its own.")
+        if not any(command.name == name for command in self.ready.slash_commands):
+            raise Unsupported(f"This session has no command /{name}.")
+        events = list(self.commands.get(name, ()))
+        if events and isinstance(events[0], TurnStarted):
+            if self._turn_task is not None and not self._turn_task.done():
+                raise Busy("A turn is still running.")
+            self._start_turn(events)  # contract rule 12: a turn like any other
+            self._command_turn = True
+            return
+        for event in events or [Notice(f"Ran /{name}.")]:
+            self._queue.put_nowait(event)
+
     async def close(self) -> None:
         self.calls.append(Call("close"))
         if self._closed:
@@ -222,3 +252,4 @@ class ScriptedOrchestrator:
                 await waiter
             if isinstance(event, TurnEnded):
                 self._turn_id = None
+                self._command_turn = False
