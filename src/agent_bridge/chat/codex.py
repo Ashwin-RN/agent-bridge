@@ -603,6 +603,7 @@ class CodexOrchestrator:
             # send `turn/interrupt` for: Codex answers it with an error then. The turn ends here, and the calls
             # still in flight find it ended and go no further.
             self._close_turn("interrupted", usage=self._turn_tokens, duration_s=self._duration())
+            await self._settle()  # a sub-agent's refusals owed by the turn's end: no line from Codex may come
             return
         self._interrupt()
 
@@ -641,6 +642,7 @@ class CodexOrchestrator:
             if option_id == "deny":
                 # No: the planning turn ends here, and the session stays in plan mode.
                 self._close_turn("completed", usage=self._turn_tokens, duration_s=self._duration())
+                await self._settle()  # a sub-agent's refusals owed by the turn's end: no line from Codex may come
             else:
                 self._approve_plan(request.plan or "")
             return

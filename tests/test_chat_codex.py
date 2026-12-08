@@ -2910,3 +2910,27 @@ async def test_output_of_a_command_of_another_thread_is_not_sent(tmp_path: Path)
     assert events[-1].status == "completed"
     assert _activity(events, "command_output") == []
     await s.close()
+
+
+@pytest.mark.parametrize("how", ["keep planning", "stop"])
+async def test_a_sub_agents_request_open_with_the_plan_approval_is_refused_when_the_turn_ends_there(
+        tmp_path: Path, how: str) -> None:
+    """Keep planning and Stop end the turn outside a line from Codex: the sub-agent's refusal is written then,
+    with no further line from Codex to carry it."""
+    p = _plan_flow()
+    asked = copy.deepcopy(_steps("child")[_at(_steps("child"), _method(COMMAND_APPROVAL))])
+    asked["msg"]["id"] = 61
+    asked["msg"]["params"]["threadId"] = CHILD
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + [asked])
+    _, plan = await _plan_open(s)
+    child = (await s.until(lambda e: isinstance(e, ApprovalRequested)))[-1]
+    assert child.title.startswith("Sub-agent:") and _answers(s) == []
+    if how == "stop":
+        await s.orch.interrupt()
+    else:
+        await s.orch.answer(plan.request_id, "deny")
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert ApprovalClosed(child.request_id, "cancelled") in events
+    await until(lambda: bool(_answers(s)), timeout=5)
+    assert _answers(s) == [{"id": 61, "result": {"decision": "decline"}}]
+    await s.close()
