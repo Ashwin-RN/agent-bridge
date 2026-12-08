@@ -126,6 +126,10 @@ class BridgeTasks:
         self._close_dead = False  # at close, Codex could no longer be written to
         self._shut = False
 
+    def running(self) -> int:
+        """How many tasks have not ended: jobs started and not yet known to have stopped, whatever the turn."""
+        return sum(1 for task in self.tasks.values() if not task.ended)
+
     @property
     def closing(self) -> bool:
         """`cancel_all` is waiting: the bridge's item lines are still wanted."""

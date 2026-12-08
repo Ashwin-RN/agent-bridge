@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import dataclasses
 import gc
 import time
 from collections.abc import Awaitable, Callable
@@ -45,6 +46,8 @@ from agent_bridge.chat.contract import (
     RateLimit,
     SessionEnded,
     SessionHistory,
+    SessionInfo,
+    SessionList,
     SessionOptions,
     SessionReady,
     SlashCommand,
@@ -106,6 +109,21 @@ Commands
 
 NO_MCP = "This session has no MCP servers."
 
+# Sessions in one window (contract rule 13): on a route with `Capabilities.sessions`, /clear starts a fresh session
+# and /resume opens a saved one. The menu and /help show them only there.
+RESUME_ITEM = MenuItem("resume", "Open a saved session of this folder")
+CLEAR_FRESH = "Clear the conversation and start a fresh session"
+HELP_SESSIONS = ("\n  /resume: pick a saved session of this folder · /resume ID: open that session"
+                 "\n  /clear: start a fresh session in this window; the one you leave stays saved")
+NO_SESSIONS = "There is no saved session in this folder yet."
+SESSIONS_TITLE = "Open a saved session"
+SESSIONS_NOTE = "Newest first. The window keeps its permission mode."
+SESSIONS_WINDOW = 8  # the picker shows this many sessions at a time
+MORE_SESSIONS = "\x00more"  # the id of the picker's "more" row: no session has it
+SWITCHING_LINE = "Switching sessions. Send it again once the new one is ready."
+ALREADY_HERE = "This window is in session {id} already."
+PREVIEW_WIDTH = 60
+
 TASK_KEEP_SECONDS = 30.0  # an ended task's row stays this long, then shows only under Ctrl+T
 SUB_POLL_SECONDS = 0.25  # how often an open sub-agent's log is read
 SUB_BATCH = 20  # more new items than this in one read are drawn together, not one by one
@@ -117,6 +135,24 @@ STEERING_MARK = " · going into this turn"  # after a message sent into the runn
 OLDER_TURNS = "Older turns of this session are not shown."
 PAST_INTERRUPTED = "Interrupted"
 HISTORY_END = "─── the earlier conversation is above; this session goes on from here ───"
+
+
+def session_label(info: SessionInfo) -> str:
+    """A saved session's row in the picker: its name, else the start of its first message."""
+    text = info.name or " ".join(info.preview.split()) or info.session_id
+    return text if len(text) <= PREVIEW_WIDTH else text[: PREVIEW_WIDTH - 1].rstrip() + "…"
+
+
+def ago(then: float | None, now: float) -> str:
+    """How long ago, in words: "just now", "5 minutes ago", "3 hours ago", "2 days ago"."""
+    if then is None:
+        return "time not reported"
+    seconds = max(0, int(now - then))
+    for size, unit in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if seconds >= size:
+            count = seconds // size
+            return f"{count} {unit}{'' if count == 1 else 's'} ago"
+    return "just now"
 
 
 class ChatApp(App[int]):
@@ -172,6 +208,14 @@ class ChatApp(App[int]):
         # whether the session has a conversation to reopen: a turn started, or an earlier one was shown
         self.turns_started = 0
         self.history_shown = False
+        # the same for the session the window is in now: it changes with a switch (contract rule 13)
+        self._reopenable = bool(options.resume)
+        # a switch the screen asked for and the route has not settled: "new_session" or "open_session"
+        self._switching: str | None = None
+        self._listing = False  # a page of saved sessions was asked for and has not come
+        self._sessions: list[SessionInfo] = []  # the saved sessions listed so far, for the picker
+        self._sessions_next: str | None = None  # the cursor of the next page, when there is one
+        self.wall_clock: Callable[[], float] = time.time  # for how long ago a saved session was used
         self.ended = False
         # turn state
         self.busy = False
@@ -305,7 +349,11 @@ class ChatApp(App[int]):
 
     async def handle_event(self, event: Any) -> None:
         if isinstance(event, SessionReady):
+            if self._switching is not None and self.ready is not None and event.session_id != self.ready.session_id:
+                await self._switched()  # only a switch this screen asked for clears it: never an id change alone
             self._ev_ready(event)
+        elif isinstance(event, SessionList):
+            await self._ev_session_list(event)
         elif isinstance(event, TurnStarted):
             await self._ev_turn_started(event)
         elif isinstance(event, Activity):
@@ -350,6 +398,7 @@ class ChatApp(App[int]):
 
     async def _ev_turn_started(self, event: TurnStarted) -> None:
         self.turns_started += 1
+        self._reopenable = True
         self.busy = True
         self.turn_id = event.turn_id
         self.turn_started_at = self.clock()
@@ -387,7 +436,117 @@ class ChatApp(App[int]):
             if not self._usage_refresh_ok:
                 return
             self._usage_refresh_ok = False  # asked after every turn: say it once, then stop asking
+        if event.call in ("new_session", "open_session"):
+            self._switching = None  # refused: the window stays in its session and nothing on screen changes
+        elif event.call == "list_sessions":
+            self._listing = False
         await self.show_error(event.message)
+
+    # --- sessions in one window (contract rule 13) ---
+
+    async def _switched(self) -> None:
+        """A switch this screen asked for is confirmed: the conversation, the open sub-agent, the task rows and the
+        context meter were the old session's, and go. The rate limits are the account's and stay. What follows
+        (the new `SessionReady`, an opened session's history) is drawn as at start-up."""
+        call = self._switching
+        self._switching = None
+        self.close_task_view()
+        if self._task_focused() is not None:
+            self._leave_tasks()
+        for row in list(self.tasks.values()):
+            await row.remove()
+        self.tasks.clear()
+        await self._clear_rows()
+        self.context_left = self.context_used = self.context_size = None
+        self._reopenable = call == "open_session"  # a fresh session cannot be reopened until it has had a turn
+
+    async def _clear_rows(self) -> None:
+        await self.transcript.clear_rows(keep=None)
+        self.items.clear()
+        self.welcome = WelcomeBox()
+        await self.transcript.add_row(self.welcome)
+        self.welcome.show(self._welcome_facts())
+
+    async def _start_switch(self, call: str, *args: Any) -> None:
+        """`new_session()` or `open_session(id)`. Nothing on screen changes here: the rows go only once the
+        route confirms the switch, so a refusal (a turn or jobs still running, a session open elsewhere) leaves
+        the screen as it was, with the route's line."""
+        if self.ended:
+            await self.show_error("The session has ended.")
+            return
+        if self._switching is not None:
+            await self.add_row(NoticeRow(SWITCHING_LINE))
+            return
+        self._switching = call
+        try:
+            await getattr(self.orchestrator, call)(*args)
+        except Busy as exc:
+            self._switching = None
+            await self.add_row(NoticeRow(str(exc)))
+        except OrchestratorError as exc:
+            self._switching = None
+            await self.show_error(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            self._switching = None
+            await self.show_error(f"{call} failed: {exc}")
+
+    async def _list_sessions(self, cursor: str | None) -> None:
+        if self.ended:
+            await self.show_error("The session has ended.")
+            return
+        if cursor is None:
+            self._sessions, self._sessions_next = [], None
+        self._listing = True
+        try:
+            await self.orchestrator.list_sessions(cursor)
+        except Busy as exc:
+            self._listing = False
+            await self.add_row(NoticeRow(str(exc)))
+        except OrchestratorError as exc:
+            self._listing = False
+            await self.show_error(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            self._listing = False
+            await self.show_error(f"list_sessions failed: {exc}")
+
+    async def _ev_session_list(self, event: SessionList) -> None:
+        if not self._listing:
+            return  # nothing asked for it any more
+        self._listing = False
+        first_new = len(self._sessions)
+        self._sessions.extend(event.sessions)
+        self._sessions_next = event.next_cursor
+        if not self._sessions:
+            await self.add_row(NoticeRow(NO_SESSIONS))
+            return
+        self.open_sessions_picker(select=first_new if event.cursor else None)
+
+    def open_sessions_picker(self, *, select: int | None = None) -> None:
+        now = self.wall_clock()
+        items = [ChoiceItem(info.session_id, session_label(info),
+                            " · ".join(part for part in (ago(info.used_at, now), info.made_by) if part))
+                 for info in self._sessions]
+        if self._sessions_next:
+            items.append(ChoiceItem(MORE_SESSIONS, "More sessions…"))
+        current = next((info.session_id for info in self._sessions if info.current), None)
+        if self.approval.is_open:
+            return
+        self.menu.close()
+        self._set_prompt_visible(False)
+        self.choice.open("sessions", SESSIONS_TITLE, items, current, enabled=True, note=SESSIONS_NOTE,
+                         window=SESSIONS_WINDOW, select=select)
+
+    async def _pick_session(self, session_id: str) -> None:
+        if session_id == MORE_SESSIONS:
+            await self._list_sessions(self._sessions_next)
+            return
+        await self._open_session(session_id)
+
+    async def _open_session(self, session_id: str) -> None:
+        if self.ready is not None and session_id == self.ready.session_id:
+            await self.add_row(NoticeRow(ALREADY_HERE.format(id=session_id)))
+            return
+        await self._start_switch("open_session", session_id)
 
     async def _ev_session_ended(self, event: SessionEnded) -> None:
         self.ended = True
@@ -497,6 +656,7 @@ class ChatApp(App[int]):
         id an old one had (Codex numbers its messages per process), and a live step or text must never be drawn
         into an old row. A step a past turn left open is closed as a live turn's would be."""
         self.history_shown = True
+        self._reopenable = True
         painter = ActivityPainter(cwd=self._cwd, expanded=lambda: self.expanded)
         painter.transcript = self.transcript
         painter.begin_batch()
@@ -961,6 +1121,14 @@ class ChatApp(App[int]):
         if self.ended:
             await self.show_error("The session has ended.")
             return
+        if self._switching is not None:
+            # It would go to the session being left, or before the new one's history: it goes back to the prompt,
+            # ahead of anything typed since.
+            draft = self.prompt.text
+            self._history_pos = None
+            self.prompt.set_text(f"{text}\n{draft}" if draft else text)
+            self.flash(SWITCHING_LINE)
+            return
         if self.busy:
             if self.capabilities.steer:
                 await self._steer(text)  # into the running turn; its row comes when the agent has it
@@ -1024,9 +1192,18 @@ class ChatApp(App[int]):
 
     # --- slash commands ---
 
+    def _app_commands(self) -> list[MenuItem]:
+        """The screen's own commands: /resume, and /clear as a fresh session, only on a route that can switch
+        sessions (contract rule 13)."""
+        if not self.capabilities.sessions:
+            return list(APP_COMMANDS)
+        items = [dataclasses.replace(item, description=CLEAR_FRESH) if item.name == "clear" else item
+                 for item in APP_COMMANDS]
+        return [*items, RESUME_ITEM]
+
     def menu_items(self, typed: str) -> list[MenuItem]:
-        names = {item.name for item in APP_COMMANDS}
-        items = list(APP_COMMANDS)
+        items = self._app_commands()
+        names = {item.name for item in items}
         for command in self.agent_commands:
             if command.name not in names:
                 names.add(command.name)
@@ -1085,6 +1262,15 @@ class ChatApp(App[int]):
         if name == "exit":
             await self.action_quit()
             return True
+        if name == "clear" and caps.sessions:
+            await self._start_switch("new_session")  # the rows go once the fresh session is confirmed
+            return True
+        if name == "resume" and caps.sessions:
+            if arg:
+                await self._open_session(arg)
+            else:
+                await self._list_sessions(None)
+            return True
         if name == "clear":
             await self.transcript.clear_rows(keep=None)
             self.items.clear()
@@ -1127,13 +1313,14 @@ class ChatApp(App[int]):
     def _help_text(self) -> str:
         """The shortcuts and the screen's commands, then, on a route that runs commands itself (rule 12), those
         commands as it lists them."""
-        mine = {item.name for item in APP_COMMANDS}
+        mine = {item.name for item in self._app_commands()}
+        base = HELP_TEXT + (HELP_SESSIONS if self.capabilities.sessions else "")
         own = [c for c in self.agent_commands if c.name.lower() not in mine]
         if not own or not self.capabilities.run_command:
-            return HELP_TEXT
+            return base
         lines = [f"  /{c.name}{' ' + c.argument_hint if c.argument_hint else ''}"
                  f"{': ' + c.description if c.description else ''}" for c in own]
-        return HELP_TEXT + "\nThis session's own commands\n" + "\n".join(lines)
+        return base + "\nThis session's own commands\n" + "\n".join(lines)
 
     def status_text(self) -> str:
         """`/status`: what the screen holds about the session, one fact a line. Nothing here asks the route."""
@@ -1186,13 +1373,13 @@ class ChatApp(App[int]):
     def session_to_reopen(self) -> str | None:
         """The id of the session for the line printed after abc exits: the session's id when its route can reopen
         sessions and it has a conversation (a turn started in it, or it was itself reopened). None when it never
-        started. No route was recorded reopening a session that never had a turn, so none is offered."""
+        started. No route was recorded reopening a session that never had a turn, so none is offered. After a
+        switch in the window it is the session the window ends in: an opened one, or a fresh one once it has had
+        a turn."""
         ready = self.ready
         if ready is None or not ready.session_id or not ready.capabilities.resume:
             return None
-        if self.turns_started or self.history_shown or self.options.resume:
-            return ready.session_id
-        return None
+        return ready.session_id if self._reopenable else None
 
     async def _send_quiet(self, text: str) -> None:
         """Send without a user row (a command whose effect is already on screen)."""
@@ -1258,6 +1445,8 @@ class ChatApp(App[int]):
             await self._set_effort(event.item.id)
         elif event.purpose == "mode":
             await self._set_mode(event.item.id)
+        elif event.purpose == "sessions":
+            await self._pick_session(event.item.id)
 
     async def _set_model(self, model: str) -> None:
         if not self.capabilities.switch_model:

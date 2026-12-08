@@ -21,7 +21,7 @@ Rules every orchestrator keeps:
    later or not at all.
 3. `Activity` and `ApprovalRequested` arrive only inside a turn. A repeated `SessionReady`,
    `ApprovalClosed`, `TaskUpdated`, `UsageUpdated`, `StateChanged`, `CommandsChanged`,
-   `CallFailed`, `SteerDelivered`, `SteerReturned` and `Notice` may arrive at any time.
+   `CallFailed`, `SteerDelivered`, `SteerReturned`, `Notice` and `SessionList` may arrive at any time.
 4. Streamed text: `Activity` events of kind `message_delta` (and `thinking_delta`) carry the next
    piece of text for one `item_id`; the `message` (or `thinking`) event with the same `item_id`
    carries the whole text and replaces what the pieces built. A route that does not stream sends
@@ -63,9 +63,10 @@ Rules every orchestrator keeps:
    turn is one more user message inside it), the steps being whole `StreamEvent`s of the kinds
    `Activity` carries (no pieces: a `message`, never a `message_delta`), and the turn's ending
    (`completed`, `interrupted`, or `failed` with its error). `older` says that older turns exist and
-   are not included. It is sent at most once per session start, after the first `SessionReady` and
-   before any `TurnStarted`; a route with nothing to show sends none. It is not a turn: it opens no
-   approval, starts no task, changes no usage, and nothing in it can be answered, stopped or cancelled.
+   are not included. It is sent at most once per session opened (at start, or by `open_session()`, rule
+   13), after that session's first `SessionReady` and before any `TurnStarted`; a route with nothing to
+   show sends none. It is not a turn: it opens no approval, starts no task, changes no usage, and nothing
+   in it can be answered, stopped or cancelled.
 12. A route's own commands. A route with `Capabilities.run_command` runs the commands it lists in
    `SessionReady.slash_commands` itself. `run_command(name, argument)` takes the name without its
    slash and the text typed after the name and the space that follows it, as typed (empty when nothing
@@ -79,6 +80,25 @@ Rules every orchestrator keeps:
    what the command changed (a new session name) comes before the `Notice` that says so. A route
    without the flag raises `Unsupported`; its listed commands are run by the agent when it has
    `slash_passthrough`, and not at all otherwise.
+13. Sessions in one window. A route with `Capabilities.sessions` can leave the session for another while it
+   runs: `new_session()` starts a fresh one, `open_session(session_id)` reopens a saved one, and
+   `list_sessions(cursor)` asks for the saved sessions a page at a time. These are calls the screen makes
+   for commands of its own (`/clear`, `/resume`), not route commands (rule 12). Each returns at once (rule
+   8). None is allowed while a turn runs: each then raises `Busy` and nothing changes. A route may refuse a
+   switch, or the list that leads to one, at the call for reasons of its own too (work of the session still
+   running), raising `Busy` with a line fit to show. `new_session()` and `open_session()` are the two switches; while one is on its way,
+   `send()`, `run_command()`, the `set_*` calls and the three calls raise `Busy`. Every switch that did not
+   raise ends in exactly one of two outcomes:
+   - the switch: a repeated `SessionReady` with the new session's id, then, for an opened session with an
+     earlier conversation, its `SessionHistory` (rule 11), then any `Notice` about it (a session that moved
+     folders). From that `SessionReady` on, everything is the new session's: its name, its model and effort,
+     its usage (the context meter starts again; rate limits belong to the account and carry on), its tasks
+     (no `TaskUpdated` of the old session comes after it) and its turns. The permission mode is the one the
+     window was in. The old session is left as it was saved; nothing more of it arrives.
+   - `CallFailed(call="new_session")` or `CallFailed(call="open_session")`, with a line saying why: the
+     session is the one it was, and nothing about it changed.
+   `list_sessions()` ends in exactly one `SessionList` with the `cursor` it was called with, or
+   `CallFailed(call="list_sessions")`. A route without the flag raises `Unsupported` for all three.
 """
 
 from __future__ import annotations
@@ -130,6 +150,7 @@ class Capabilities:
     stop_task: bool = False
     steer: bool = False  # steer() sends a message into the running turn (rule 10)
     run_command: bool = False  # run_command() runs the commands listed in slash_commands (rule 12)
+    sessions: bool = False  # new_session(), list_sessions() and open_session() work (rule 13)
 
 
 @dataclass(frozen=True)
@@ -373,6 +394,27 @@ class Notice:
 
 
 @dataclass(frozen=True)
+class SessionInfo:
+    """One saved session a route can reopen (rule 13)."""
+
+    session_id: str
+    name: str | None = None  # the session's own name, when it has one
+    preview: str = ""  # the start of its first message
+    used_at: float | None = None  # when it was last used, in seconds since the epoch
+    made_by: str | None = None  # the app that made it, in the route's own word
+    current: bool = False  # the session this window is in
+
+
+@dataclass(frozen=True)
+class SessionList:
+    """One page of saved sessions, newest first, as `list_sessions(cursor)` asked (rule 13)."""
+
+    sessions: tuple[SessionInfo, ...]
+    cursor: str | None = None  # the cursor this page was asked for with; None for the first page
+    next_cursor: str | None = None  # what to pass to `list_sessions` for the next page; None on the last
+
+
+@dataclass(frozen=True)
 class TurnEnded:
     turn_id: str
     status: Literal["completed", "interrupted", "failed"] = "completed"
@@ -403,6 +445,7 @@ ChatEvent = (
     | SteerReturned
     | SessionHistory
     | Notice
+    | SessionList
     | TurnEnded
     | SessionEnded
 )
@@ -480,6 +523,18 @@ class Orchestrator(Protocol):
         """Run one of the route's own commands and return at once (rule 12). `name` is one of
         `SessionReady.slash_commands`, without its slash; `argument` is the text typed after it. Raises
         `Unsupported` on a route without `Capabilities.run_command`."""
+
+    async def new_session(self) -> None:
+        """Leave the session for a fresh one in the same window and return at once (rule 13). Raises `Busy`
+        while a turn runs, and `Unsupported` on a route without `Capabilities.sessions`."""
+
+    async def list_sessions(self, cursor: str | None = None) -> None:
+        """Ask for one page of the saved sessions and return at once (rule 13); a `SessionList` follows. Raises
+        `Unsupported` on a route without `Capabilities.sessions`."""
+
+    async def open_session(self, session_id: str) -> None:
+        """Leave the session for the saved one `session_id` in the same window and return at once (rule 13).
+        Raises `Busy` while a turn runs, and `Unsupported` on a route without `Capabilities.sessions`."""
 
     async def close(self) -> None:
         """End the session and leave no process behind. Safe to call twice."""

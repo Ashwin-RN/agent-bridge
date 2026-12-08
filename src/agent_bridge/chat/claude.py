@@ -438,6 +438,16 @@ class ClaudeOrchestrator:
         commands from a "/name args" message (`slash_passthrough`)."""
         raise Unsupported(f"Claude Code runs /{name} itself: send it as a message.")
 
+    async def new_session(self) -> None:
+        """Not on this route (`Capabilities.sessions` is off): `/clear` goes to Claude Code as a message."""
+        raise Unsupported("This session cannot start another one in the same window.")
+
+    async def list_sessions(self, cursor: str | None = None) -> None:
+        raise Unsupported("This session cannot list other sessions.")
+
+    async def open_session(self, session_id: str) -> None:
+        raise Unsupported("This session cannot open another one in the same window.")
+
     async def close(self) -> None:
         if self._closing:
             return

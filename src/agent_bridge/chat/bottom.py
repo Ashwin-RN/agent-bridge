@@ -150,7 +150,10 @@ class ChoiceItem:
 
 
 class ChoiceBox(Widget, can_focus=True):
-    """A picker in the prompt's place: the model, the effort, the mode."""
+    """A picker in the prompt's place: the model, the effort, the mode, a session to open.
+
+    With a `window`, only that many rows are drawn, the selected one among them, as the slash menu does: a long
+    list (a page of sessions) stays inside the screen. Without one every row is drawn."""
 
     class Picked(Message):
         def __init__(self, box: ChoiceBox, purpose: str, item: ChoiceItem) -> None:
@@ -168,6 +171,7 @@ class ChoiceBox(Widget, can_focus=True):
         self.enabled = True
         self.note = ""
         self.selected = 0
+        self.window: int | None = None
         self.body = Static()
 
     def compose(self) -> Any:
@@ -178,14 +182,26 @@ class ChoiceBox(Widget, can_focus=True):
         return self.has_class("on")
 
     def open(self, purpose: str, title: str, items: Sequence[ChoiceItem], current: str | None,
-             *, enabled: bool, note: str = "") -> None:
+             *, enabled: bool, note: str = "", window: int | None = None, select: int | None = None) -> None:
         self.purpose, self.title, self.items = purpose, title, list(items)
         self.current, self.enabled, self.note = current, enabled, note
+        self.window = window
         ids = [item.id for item in self.items]
-        self.selected = ids.index(current) if current in ids else 0
+        if select is not None and 0 <= select < len(self.items):
+            self.selected = select
+        else:
+            self.selected = ids.index(current) if current in ids else 0
         self.add_class("on")
         self._draw()
         self.focus()
+
+    def shown_rows(self) -> range:
+        """The indexes of the rows drawn: all of them, or a window holding the selected one."""
+        count = len(self.items)
+        if self.window is None or count <= self.window:
+            return range(count)
+        start = max(0, min(self.selected - self.window + 1, count - self.window))
+        return range(start, start + self.window)
 
     def close(self) -> None:
         self.remove_class("on")
@@ -195,7 +211,8 @@ class ChoiceBox(Widget, can_focus=True):
         if self.note:
             parts += ["\n", (self.note, theme.DIM)]
         parts.append("\n")
-        for index, item in enumerate(self.items):
+        for index in self.shown_rows():
+            item = self.items[index]
             mark = " ✔" if item.id == self.current else ""
             pointer = theme.POINTER if index == self.selected else " "
             line = f"{pointer} {index + 1}. {item.label}{mark}"

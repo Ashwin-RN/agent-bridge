@@ -31,11 +31,22 @@ The route's own commands (contract rule 12) are off unless `ready.capabilities.r
 a turn, exactly as `send()` plays one (Busy while a turn runs, the `TurnStarted` queued before the call
 returns); any other list is queued at once. A listed command with no script gives one `Notice` naming it,
 so every call that did not raise has its outcome.
+
+Sessions in one window (contract rule 13) are off unless `ready.capabilities.sessions` is set; the three calls
+then raise `Unsupported`. `sessions` holds the saved sessions as pages: `list_sessions(cursor)` queues one
+`SessionList` with the page the cursor names (the first for None, then "1", "2", ...), each entry marked
+`current` when its id is the session's now. `switches` maps `NEW` (for `new_session()`) or a session id (for
+`open_session()`) to the events of that switch, queued at once; with no script, a fresh session is a
+`SessionReady` with the id `new-1`, `new-2`, ..., an id listed in `sessions` a `SessionReady` with that id and
+name, and any other id one `CallFailed`. A `SessionReady` that opens a script becomes the session's facts.
+The stand-in keeps the rule's refusals itself: each call raises `Busy` while a turn runs, and the two switches
+also while a bridge task it has delivered (in a turn or with `push()`) has not ended.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
@@ -44,22 +55,30 @@ from agent_bridge.chat.contract import (
     ApprovalRequested,
     Busy,
     Call,
+    CallFailed,
     ChatEvent,
     ImageAttachment,
     Notice,
     OrchestratorError,
     SessionEnded,
     SessionHistory,
+    SessionInfo,
+    SessionList,
     SessionOptions,
     SessionReady,
     StateChanged,
     SteerDelivered,
     SteerReturned,
+    TaskUpdated,
     TurnEnded,
     TurnStarted,
     Unsupported,
     UsageUpdated,
 )
+
+NEW = "new"  # the key of `switches` that scripts `new_session()`
+SWITCH_TURN = "A turn is running."
+SWITCH_TASKS = "{count} bridge task(s) of this session still running."
 
 
 class ScriptedOrchestrator:
@@ -75,6 +94,8 @@ class ScriptedOrchestrator:
         history: SessionHistory | None = None,
         notices: Sequence[str] = (),
         commands: Mapping[str, Sequence[ChatEvent]] | None = None,
+        sessions: Sequence[Sequence[SessionInfo]] = (),
+        switches: Mapping[str, Sequence[ChatEvent]] | None = None,
     ) -> None:
         self.ready = ready
         self.turns = [list(turn) for turn in turns]
@@ -83,6 +104,10 @@ class ScriptedOrchestrator:
         self.history = history
         self.notices = tuple(notices)
         self.commands = {name: list(events) for name, events in (commands or {}).items()}
+        self.sessions = [tuple(page) for page in sessions]
+        self.switches = {key: list(events) for key, events in (switches or {}).items()}
+        self._fresh = 0  # fresh sessions started with no script
+        self._running_tasks: set[str] = set()  # bridge tasks delivered that have not ended
         self.calls: list[Call] = []
         self._queue: asyncio.Queue[ChatEvent | None] = asyncio.Queue()
         self._turn_task: asyncio.Task[None] | None = None
@@ -217,6 +242,58 @@ class ScriptedOrchestrator:
         for event in events or [Notice(f"Ran /{name}.")]:
             self._queue.put_nowait(event)
 
+    def _check_sessions(self, *, switch: bool) -> None:
+        if not self.ready.capabilities.sessions:
+            raise Unsupported("This session cannot switch to another one.")
+        if self._turn_task is not None and not self._turn_task.done():
+            raise Busy(SWITCH_TURN)  # contract rule 13
+        if switch and self._running_tasks:
+            raise Busy(SWITCH_TASKS.format(count=len(self._running_tasks)))
+
+    def _play_switch(self, events: list[ChatEvent]) -> None:
+        if events and isinstance(events[0], SessionReady):
+            self.ready = events[0]
+            self._running_tasks.clear()  # the old session's tasks are not this one's
+        for event in events:
+            self._queue.put_nowait(event)
+
+    async def new_session(self) -> None:
+        self.calls.append(Call("new_session"))
+        self._check_sessions(switch=True)
+        events = list(self.switches.get(NEW, ()))
+        if not events:
+            self._fresh += 1
+            events = [dataclasses.replace(self.ready, session_id=f"new-{self._fresh}", name=None)]
+        self._play_switch(events)
+
+    async def open_session(self, session_id: str) -> None:
+        self.calls.append(Call("open_session", (session_id,)))
+        self._check_sessions(switch=True)
+        if session_id == self.ready.session_id:
+            raise OrchestratorError("This window is in that session already.")
+        events = list(self.switches.get(session_id, ()))
+        if not events:
+            listed = next((info for page in self.sessions for info in page if info.session_id == session_id), None)
+            events = ([dataclasses.replace(self.ready, session_id=session_id, name=listed.name)] if listed is not None
+                      else [CallFailed("open_session", f"There is no session {session_id}.")])
+        self._play_switch(events)
+
+    async def list_sessions(self, cursor: str | None = None) -> None:
+        self.calls.append(Call("list_sessions", (cursor,)))
+        self._check_sessions(switch=False)
+        index = int(cursor) if cursor else 0
+        page = self.sessions[index] if index < len(self.sessions) else ()
+        shown = tuple(dataclasses.replace(info, current=info.session_id == self.ready.session_id) for info in page)
+        more = str(index + 1) if index + 1 < len(self.sessions) else None
+        self._queue.put_nowait(SessionList(shown, cursor, more))
+
+    def _note_task(self, event: ChatEvent) -> None:
+        if isinstance(event, TaskUpdated) and event.kind == "bridge":
+            if event.state in ("started", "progress"):
+                self._running_tasks.add(event.task_id)
+            else:
+                self._running_tasks.discard(event.task_id)
+
     async def close(self) -> None:
         self.calls.append(Call("close"))
         if self._closed:
@@ -232,6 +309,7 @@ class ScriptedOrchestrator:
         for event in events:
             if isinstance(event, (SteerDelivered, SteerReturned)) and event.message_id in self._steering:
                 self._steering.remove(event.message_id)
+            self._note_task(event)
             self._queue.put_nowait(event)
 
     def called(self, name: str) -> list[Call]:
@@ -245,6 +323,7 @@ class ScriptedOrchestrator:
                 self._turn_id = event.turn_id
             if isinstance(event, TurnEnded):
                 self._return_steering("no_turn")  # the turn ended by itself before the message went in
+            self._note_task(event)
             self._queue.put_nowait(event)
             if isinstance(event, ApprovalRequested):
                 waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()

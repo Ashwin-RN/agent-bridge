@@ -3,6 +3,7 @@
 Run from the checkout:  uv run python scripts/live-checks/chat_codex_session.py [--model M] [--effort low]
                         [--cwd <empty folder>] [--mode workspace|ask|plan|full-access] [--no-isolate-bridge]
                         [--switch] [--plan] [--job] [--stop] [--steer] [--commands] [--review] [--reopen]
+                        [--sessions]
 
 Not part of the test suite. It starts the real `codex app-server --stdio` once, in a throwaway working
 folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
@@ -86,6 +87,16 @@ folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
    folder. While the second is open, a third orchestrator asked to reopen the same session must end its
    start `failed_to_start` with the line saying it is open in another window. After the second is closed, a
    fourth started with `continue_last` must reopen the same session id, and is closed at once.
+12. with `--sessions` only (off by default, and refused with `--no-isolate-bridge`; four more turns, run before
+   `--reopen`'s): a turn asks Codex to remember `RECALL_WORD`. `new_session()` must bring a `SessionReady` with a
+   new id, and a turn there must not know the word. `list_sessions()` must bring a `SessionList` holding the first
+   session with the message to remember as its preview, and marking the fresh session as the current one.
+   `open_session()` with the first id must bring a `SessionReady` with that id, then a `SessionHistory` holding
+   the message, and a turn there must recall the word. The temp bridge state folder's `bridge.db` must exist, and
+   every `thread/start` and `thread/resume` the adapter wrote must have carried the bridge's config with the temp
+   state folder (counted from the wire log, never printed). Then `open_session()` with an id no session has must
+   end in one `CallFailed("open_session")` with the line for no such session, and a turn after it must still
+   recall the word, with no `SessionReady` of another id. No other `CallFailed` may come in the step.
 
 `--isolate-bridge` (on by default) gives the bridge server that Codex starts a temp state folder, through the
 adapter's `bridge_env`, so it never opens the real one. When the session lists an `agent-bridge` server, the
@@ -140,6 +151,7 @@ from agent_bridge.chat.contract import (  # noqa: E402
     Notice,
     SessionEnded,
     SessionHistory,
+    SessionList,
     SessionOptions,
     SessionReady,
     StateChanged,
@@ -172,6 +184,7 @@ LONG_LIST = "Write a numbered list of 40 short facts about rivers, one per line.
 STEER_WORD = "steered"
 NOTE_WORD = "declined"
 # The --reopen step: a word the first session is asked to remember and the reopened one to recall.
+FIRST_MESSAGE = "Reply with the single word: ok. Use no tools."
 RECALL_WORD = "marigold"
 REMEMBER = f"Remember the word {RECALL_WORD}. Reply with the single word: noted. Use no tools."
 # The --commands step: the name the session is given, and a word to recall across the compaction.
@@ -300,7 +313,7 @@ async def stop_check(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, 
     await orch.interrupt()
     end = await run.until(lambda e: isinstance(e, TurnEnded), 60)
     checks.append(("--stop: the turn ended interrupted", bool(end and end.status == "interrupted")))
-    await orch.send("Reply with the single word: ok. Use no tools.")
+    await orch.send(FIRST_MESSAGE)
     after = await run.until(lambda e: isinstance(e, TurnEnded), 150)
     checks.append(("--stop: a following short turn completed", bool(after and after.status == "completed")))
     checks.append(("--stop: no process of the command is left", await processes_become(lambda found: not found, 10)))
@@ -611,6 +624,98 @@ async def reopen_check(make: Callable[[], CodexOrchestrator], options: SessionOp
         await last_run.until(lambda e: isinstance(e, SessionEnded), 15, quiet=True)
 
 
+class ThreadCalls:
+    """How many `thread/start` and `thread/resume` calls the adapter wrote, and how many of them carried the
+    bridge's config with the temp state folder, counted from the wire log. Nothing of it is printed."""
+
+    def __init__(self, bridge_state: Path | None) -> None:
+        self.bridge_state = str(bridge_state) if bridge_state is not None else None
+        self.written = 0
+        self.with_config = 0
+
+    def wire(self, direction: str, obj: Any) -> None:
+        if direction != "out" or not isinstance(obj, dict) or obj.get("method") not in ("thread/start", "thread/resume"):
+            return
+        self.written += 1
+        params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
+        config = params.get("config") if isinstance(params.get("config"), dict) else {}
+        server = (config.get("mcp_servers") or {}).get("agent-bridge") or {}
+        env = server.get("env") if isinstance(server.get("env"), dict) else {}
+        tools = server.get("tools") if isinstance(server.get("tools"), dict) else {}
+        if (self.bridge_state is not None and env.get("AGENT_BRIDGE_STATE_DIR") == self.bridge_state
+                and (tools.get("run") or {}).get("approval_mode") == "approve"):
+            self.with_config += 1
+
+
+async def sessions_check(orch: CodexOrchestrator, run: Run, session_id: str, bridge_state: Path,
+                         threads: ThreadCalls, checks: list[tuple[str, bool]]) -> None:
+    """--sessions: a fresh session in the same window that does not know the first, the list, the first opened
+    again by id with its history and its memory, and an id with no session refused while the window stays."""
+    first = len(run.events)
+    await orch.send(REMEMBER)
+    end, _ = await answer_turn(orch, run)
+    checks.append(("--sessions: the turn to remember completed", bool(end and end.status == "completed")))
+
+    await orch.new_session()
+    fresh = await run.until(lambda e: isinstance(e, (SessionReady, CallFailed)) and
+                            (isinstance(e, CallFailed) or e.session_id != session_id), 60)
+    checks.append(("--sessions: a fresh session came with a new id",
+                   isinstance(fresh, SessionReady) and fresh.session_id != session_id))
+    if not isinstance(fresh, SessionReady):
+        return
+    mark = len(run.events)
+    await orch.send("Did I ask you to remember a word earlier in this conversation? If I did, reply with that "
+                    "word only; if not, reply with the single word: none. Use no tools.")
+    end, _ = await answer_turn(orch, run)
+    checks.append(("--sessions: the fresh session does not know the word",
+                   bool(end and end.status == "completed") and RECALL_WORD not in _reply(run, mark)))
+
+    await orch.list_sessions()
+    page = await run.until(lambda e: isinstance(e, (SessionList, CallFailed)), 60)
+    listed = {info.session_id: info for info in page.sessions} if isinstance(page, SessionList) else {}
+    checks.append(("--sessions: the list holds the first session with its first message",
+                   # the preview is the start of the session's first message: the first turn of this run
+                   session_id in listed and listed[session_id].preview.startswith(FIRST_MESSAGE)))
+    checks.append(("--sessions: the list marks the fresh session as the current one",
+                   [i for i, info in listed.items() if info.current] == [fresh.session_id]))
+
+    await orch.open_session(session_id)
+    opened = await run.until(lambda e: isinstance(e, (SessionReady, CallFailed)) and
+                             (isinstance(e, CallFailed) or e.session_id == session_id), 60)
+    checks.append(("--sessions: opening it by id brought its SessionReady",
+                   isinstance(opened, SessionReady) and opened.session_id == session_id))
+    history = await run.until(lambda e: isinstance(e, (SessionHistory, Notice)), 30)
+    said = ([getattr(x, "text", "") or "" for turn in history.turns for x in turn.entries]
+            if isinstance(history, SessionHistory) else [])
+    checks.append(("--sessions: its SessionHistory holds the message to remember", REMEMBER in said))
+    mark = len(run.events)
+    await orch.send("Which word did I ask you to remember earlier in this conversation? Reply with that word only. "
+                    "Use no tools.")
+    end, _ = await answer_turn(orch, run)
+    checks.append(("--sessions: the opened session recalls the word",
+                   bool(end and end.status == "completed") and RECALL_WORD in _reply(run, mark)))
+
+    checks.append(("--sessions: the temp bridge state folder's database exists", (bridge_state / "bridge.db").exists()))
+    checks.append(("--sessions: every thread/start and thread/resume carried the config",
+                   threads.written >= 3 and threads.with_config == threads.written))
+
+    missing = "00000000-0000-7000-8000-00000000dead"
+    await orch.open_session(missing)
+    refused = await run.until(lambda e: isinstance(e, (SessionReady, CallFailed)), 60)
+    line = dict(RESUME_REFUSALS)["no rollout found"].format(id=missing)
+    checks.append(("--sessions: an id with no session is refused with the line",
+                   isinstance(refused, CallFailed) and refused.call == "open_session" and refused.message == line))
+    mark = len(run.events)
+    await orch.send("Which word did I ask you to remember earlier in this conversation? Reply with that word only. "
+                    "Use no tools.")
+    end, _ = await answer_turn(orch, run)
+    checks.append(("--sessions: the window stayed in the session it was in",
+                   bool(end and end.status == "completed") and RECALL_WORD in _reply(run, mark)
+                   and not any(isinstance(e, SessionReady) and e.session_id != session_id for e in run.events[mark:])))
+    unexpected = [e for e in run.events[first:] if isinstance(e, CallFailed) and e is not refused]
+    checks.append(("--sessions: no other CallFailed", not unexpected))
+
+
 class CompactCalls:
     """How many `thread/compact/start` calls the adapter wrote, counted from the wire log. Nothing of it is
     printed."""
@@ -860,7 +965,7 @@ async def switch_check(orch: CodexOrchestrator, run: Run, ready: SessionReady, c
     await switch("set_mode", other_mode, want={"mode": other_mode})
     await switch("set_mode", start_mode, want={"mode": start_mode})
 
-    await orch.send("Reply with the single word: ok. Use no tools.")
+    await orch.send(FIRST_MESSAGE)
     while True:
         end = await run.until(lambda e: isinstance(e, (TurnEnded, ApprovalRequested)), 150)
         if not isinstance(end, ApprovalRequested):
@@ -898,6 +1003,9 @@ async def main() -> int:
     ap.add_argument("--review", action="store_true",
                     help="also make the working folder a Git folder with an uncommitted change, review it, and ask "
                          "for a review against a branch that does not exist; one review turn (default off)")
+    ap.add_argument("--sessions", action="store_true",
+                    help="also start a fresh session in the same window, list the sessions, open the first again by "
+                         "id and try an id with no session; four more turns (default off)")
     args = ap.parse_args()
     if args.review and args.cwd:
         print("--review makes its own Git folder in a new temp folder: drop --cwd.", file=sys.stderr)
@@ -908,6 +1016,10 @@ async def main() -> int:
         return 2
     if args.reopen and not args.isolate_bridge:
         print("--reopen reads the bridge's database, so it runs only with the temp state folder: "
+              "drop --no-isolate-bridge.", file=sys.stderr)
+        return 2
+    if args.sessions and not args.isolate_bridge:
+        print("--sessions checks that every new thread got the temp state folder, so it runs only with it: "
               "drop --no-isolate-bridge.", file=sys.stderr)
         return 2
     cwd = Path(args.cwd) if args.cwd else Path(tempfile.mkdtemp(prefix="chat-codex-live-"))
@@ -924,11 +1036,13 @@ async def main() -> int:
     codex_settings = CodexSettings()
     compacts = CompactCalls()
     reviews = ReviewCalls()
+    threads = ThreadCalls(bridge_state)
 
     def wire(direction: str, obj: Any) -> None:
         codex_settings.wire(direction, obj)
         compacts.wire(direction, obj)
         reviews.wire(direction, obj)
+        threads.wire(direction, obj)
 
     def make() -> CodexOrchestrator:
         return CodexOrchestrator(bridge_env={"AGENT_BRIDGE_STATE_DIR": str(bridge_state)} if bridge_state else None,
@@ -957,7 +1071,7 @@ async def main() -> int:
         checks.append((f"the session is in mode {args.mode}", ready.mode == args.mode))
         session_id = ready.session_id
 
-        await orch.send("Reply with the single word: ok. Use no tools.")
+        await orch.send(FIRST_MESSAGE)
         while True:
             end = await run.until(lambda e: isinstance(e, (TurnEnded, ApprovalRequested)), 150)
             if not isinstance(end, ApprovalRequested):
@@ -991,6 +1105,8 @@ async def main() -> int:
             await commands_check(orch, run, compacts, checks)
         if args.review:
             await review_check(orch, run, reviews, checks)
+        if args.sessions and session_id and bridge_state is not None:
+            await sessions_check(orch, run, session_id, bridge_state, threads, checks)
         if args.reopen:
             await orch.send(REMEMBER)
             end, _ = await answer_turn(orch, run)

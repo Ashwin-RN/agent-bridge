@@ -367,8 +367,50 @@ recorded in the Codex section of `docs/internals.md`; what is built on it:
   background terminal after; a late line of one would be dropped as any outlived command's.
   In a reopened session a review's two saved turns read as one (see `codex_history`).
 
-Not built yet: loading turns older than the newest `HISTORY_TURNS`, `/clear`, a session picker, a `/review` of a
-commit or with instructions of the user's own, and showing the work of Codex's own sub-agents.
+Sessions in one window (contract rule 13, `Capabilities.sessions`). One Codex process holds several threads: a
+second `thread/start` works and its thread knows nothing of the first, `thread/resume` reopens a saved session
+while the process has a thread of its own, and `thread/unsubscribe` leaves a thread. What Codex 0.172.0 was seen to
+do is recorded in the Codex section of `docs/internals.md`; what is built on it:
+
+- Every call is refused with `Busy` and nothing written while a turn is open (the plan approval included), and
+  while another switch is on its way; also while a bridge job of the session has not ended,
+  with a line that says how many and that they can be stopped (Ctrl+T, then x) or waited for. Nothing is
+  cancelled by itself: unsubscribing a thread with jobs running was never recorded.
+- `new_session()`: `thread/start` with the session's folder, the window's mode (its policy and sandbox) and model,
+  and the bridge's config, through `_open_thread` as at start-up, its one retry included. Codex's `thread/start`
+  was never recorded with an effort, so the window's effort goes on every `turn/start` of the new thread. The
+  plan collaboration mode is set with `thread/settings/update` as at start-up.
+- `open_session(id)`: the start-up's reopening, `thread/read` for the folder then `thread/resume` with the window's
+  mode, the bridge's config and no model, so the session comes back with the model and effort it last had; one
+  history page; and the `MOVED` notice when it was last used in another folder. Opening the session the window
+  is in raises at once. The `RESUME_REFUSALS` lines refuse the switch instead of ending abc; the one for a
+  session open in another window says to try again there (`HELD_IN_WINDOW`), since abc is running.
+- In plan, or with an opened thread back in Codex's plan collaboration mode, the switch sets the collaboration
+  mode with one `thread/settings/update` before it is done, as at start-up (on a second thread: not recorded);
+  a refusal of it leaves the new thread again and refuses the switch.
+- Until the switch is done, nothing of the window's own state changes, `send()` and the other calls raise `Busy`,
+  and the new thread's lines (its MCP servers starting, its usage after the resume reply) are held; for a fresh
+  thread, whose id is not known until Codex's reply, every other thread's lines are. A refusal drops them,
+  leaves a thread already loaded for it with `thread/unsubscribe`, and is one `CallFailed`.
+- Done: the per-session state is reset (name, model and effort, the context meter, the settings switches, the
+  requests, the plan approval's state and the turn's leftover items, all already cleared at the turn's end, and
+  the bridge tasks, which all ended; the old ones are still awaited at close), a counter
+  makes a late reply to a `/rename` or a settings update of the old session be dropped, `SessionReady` goes out
+  with the new id, then the history, its notices and the held lines, and then `thread/unsubscribe` of the old
+  thread, whose reply is not read. Kept for the process: the turn numbering (ids stay unique), the steering
+  bookkeeping (empty between turns), the models, the version and the MCP servers when the new thread names none.
+- A thread left is in `_left`: Codex still sends `thread/status/changed` for it and would send a turn's
+  notifications to anyone who started one, and none of its lines is read, not even the file-change and
+  resolved-request tracking that counts for a sub-agent's thread. A request of a left thread is refused at once
+  and shown nowhere. Opening it again takes it out (Codex notifies a resumed thread in full again).
+- `list_sessions(cursor)`: `thread/list {"cwd", "sortKey": "updated_at", "limit": SESSIONS_PAGE, "cursor"}`, one
+  `SessionList` per page with Codex's `nextCursor`. Each entry: `name` (null when never set), `preview`,
+  `recencyAt` (else `updatedAt`) as when it was used, `originator` as the app that made it, and `current` when
+  its id is the window's thread. A session open in another process is listed like any other; opening it is
+  refused. A thread that never had a turn is not listed and cannot be opened.
+
+Not built yet: loading turns older than the newest `HISTORY_TURNS`, a `/review` of a commit or with instructions
+of the user's own, searching the saved sessions, and showing the work of Codex's own sub-agents.
 """
 
 from __future__ import annotations
@@ -378,7 +420,7 @@ import json
 import os
 import tempfile
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -407,6 +449,8 @@ from agent_bridge.chat.contract import (
     QuestionOption,
     RateLimit,
     SessionEnded,
+    SessionInfo,
+    SessionList,
     SessionOptions,
     SessionReady,
     SlashCommand,
@@ -435,6 +479,9 @@ RESUME_REFUSALS: tuple[tuple[str, str], ...] = (
     ("already has an active writer",
      "Codex session {id} is open in another window. Close it there first, then start abc again."),
 )
+# The same refusal for a switch inside an open window (`/resume`): abc is running, so nothing is started again.
+HELD_ELSEWHERE = "already has an active writer"
+HELD_IN_WINDOW = "Codex session {id} is open in another window. Close it there first, then try again."
 RESUME_REFUSED = "Codex did not reopen session {id}: {message}"
 MOVED = "This session was last used in {was}. It works in {now} now."
 CONTINUE_NONE = "There is no earlier abc session in this folder, so this is a new session."
@@ -463,6 +510,27 @@ NO_COMMAND = "Codex has no command /{name} here."
 # `--continue` reads the folder's sessions this many at a time, newest first, and stops after this many pages.
 CONTINUE_PAGE = 25
 CONTINUE_PAGES = 8
+
+# Sessions in one window (see Sessions in one window). The list is read this many at a time, newest first.
+SESSIONS_PAGE = 25
+LIST = "thread/list"
+UNSUBSCRIBE = "thread/unsubscribe"
+SWITCH_TURN = "A turn is running. Wait for it to end, then try again."
+SWITCHING = "abc is switching sessions. Wait for that to finish, then try again."
+SAME_SESSION = "This window is in session {id} already."
+NO_SESSION_ID = "Give the id of the session to open."
+NEW_SESSION_REFUSED = "Codex did not start a new session: {message}"
+LIST_REFUSED = "Codex did not list the sessions: {message}"
+HELD_LINES = 200  # at most this many lines of the session being switched to are held until the switch is done
+
+
+def jobs_running(count: int) -> str:
+    """The line a switch is refused with while sub-agent jobs of the session still run (the owner's decision 2):
+    how many, and that they can be stopped or waited for. Nothing is cancelled by itself."""
+    one = count == 1
+    them = "it" if one else "them"
+    return (f"{count} sub-agent job{'' if one else 's'} of this conversation {'is' if one else 'are'} still running. "
+            f"Stop {them} (Ctrl+T, then x) or wait for {them} to end, then try again.")
 
 # The bridge's MCP server as Codex names it, and the tools it registers (`agent_bridge.server`).
 BRIDGE_SERVER = "agent-bridge"
@@ -572,6 +640,49 @@ class _Request:
     shown: bool = True  # open on the screen: no ApprovalClosed yet
     item_id: str | None = None  # the command item a command approval is about
     plan: str | None = None  # the plan approval's Markdown
+
+
+@dataclass(frozen=True)
+class _ThreadFacts:
+    """What a `thread/start` or `thread/resume` reply says about the thread."""
+
+    thread_id: str
+    model: str | None
+    effort: str | None
+    version: str | None
+    name: str | None
+    plan: bool  # it came back in Codex's plan collaboration mode
+
+
+def _thread_facts(result: Any) -> _ThreadFacts | None:
+    """The facts of a `thread/start` or `thread/resume` reply; None when it names no thread."""
+    result = result if isinstance(result, dict) else {}
+    thread = result.get("thread") if isinstance(result.get("thread"), dict) else {}
+    thread_id = _str(thread.get("id"))
+    if not thread_id:
+        return None
+    collaboration = result.get("collaborationMode") if isinstance(result.get("collaborationMode"), dict) else {}
+    return _ThreadFacts(
+        thread_id=thread_id,
+        model=_str(result.get("model")) or _str(thread.get("model")),
+        effort=_str(result.get("reasoningEffort")) or _str(thread.get("reasoningEffort")),
+        version=_str(thread.get("cliVersion")),
+        name=_str(thread.get("name")) or None,  # null when never set
+        plan=collaboration.get("mode") == "plan",
+    )
+
+
+@dataclass
+class _SessionSwitch:
+    """A switch to another session on its way (see Sessions in one window): from the call until its
+    `SessionReady` is queued or it is refused. Nothing of the window's own state changes until then."""
+
+    call: str  # "new_session" or "open_session"
+    old: str | None  # the thread the window is in, left once the switch is done
+    target: str | None  # the thread switched to; for a fresh session, None until Codex names it
+    loaded: bool = False  # Codex has the target loaded: a switch refused from now on leaves it again
+    lines: list[tuple[str, dict[str, Any]]] = field(default_factory=list)  # held lines of other threads
+    after: list[ChatEvent] = field(default_factory=list)  # sent right after its SessionReady: history, lines
 
 
 def child_env(base: Mapping[str, str] | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -727,6 +838,15 @@ class CodexOrchestrator:
         self._resumed = False  # the thread was reopened with `thread/resume`, not started
         self._after_ready: list[ChatEvent] = []  # the history and the lines sent right after the first SessionReady
         self._name: str | None = None  # the thread's name, from the start-up reply or the last /rename
+        # `turn/start` carries the effort last asked for: in a session started with one, and in a fresh session
+        # started in the window, whose effort can go nowhere else (see Sessions in one window)
+        self._effort_on_turns = False
+
+        # sessions in one window
+        self._session_switch: _SessionSwitch | None = None
+        self._left: set[str] = set()  # threads this window has left: nothing more of them is read
+        self._generation = 0  # counts the switches done, so a reply to a call of a session left is not applied
+        self._old_bridges: list[BridgeTasks] = []  # the bridge tasks of sessions left, shut, awaited at close
 
         # the turn
         self._turn_id: str | None = None
@@ -774,6 +894,7 @@ class CodexOrchestrator:
         self._started = True
         self._options = options
         self._effort_asked = options.effort
+        self._effort_on_turns = bool(options.effort)
         mode = FULL_ACCESS if options.skip_permissions else (options.mode or DEFAULT_MODE)
         if mode not in MODES or (mode == FULL_ACCESS and not options.skip_permissions):
             self._end("failed_to_start", None, mode_problem(mode))
@@ -825,6 +946,8 @@ class CodexOrchestrator:
         peer = self._require_running()
         if not self._ready or self._thread_id is None:
             raise OrchestratorError("The Codex session is still starting.")
+        if self._session_switch is not None:
+            raise Busy(SWITCHING)  # a turn would go to the thread the window is leaving
         if self._turn_id is not None:
             raise Busy("A turn is still running.")  # the plan approval's dialog too: its turn is still open
         items = self._input(text, attachments)
@@ -889,7 +1012,7 @@ class CodexOrchestrator:
         """Writes `turn/start` for the abc turn `turn`: the user's message, or the prompt that carries out an
         approved plan (`implementing`; `left_plan` when the approval switched the session out of plan)."""
         params: dict[str, Any] = {"threadId": self._thread_id, "input": items}
-        if self._effort_asked and self._wanted.get("effort"):
+        if self._effort_on_turns and self._wanted.get("effort"):
             params["effort"] = self._wanted["effort"]  # never the start-up effort over a switch: it would undo it
         self._codex_turn_planning = self._wanted.get("mode") == PLAN
         self._plan_text = self._plan_item = None
@@ -1125,10 +1248,11 @@ class CodexOrchestrator:
             return
         name = argument.strip()
         assert self._peer is not None
+        generation = self._generation
 
         def replied(reply: Reply) -> None:
-            if self._ended or self._closing:
-                return
+            if self._ended or self._closing or generation != self._generation:
+                return  # the window has left that session since: its name is not this one's
             if reply.error is not None:
                 self._emit(CallFailed("run_command", RENAME_REFUSED.format(message=reply.error.message or
                                                                           "no reason given")))
@@ -1153,6 +1277,220 @@ class CodexOrchestrator:
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc
 
+    # --- sessions in one window ---------------------------------------------------------------
+
+    def _require_sessions(self, *, switch: bool) -> RpcPeer:
+        """The checks every call of rule 13 makes before it writes anything: a running, ready session, no switch on
+        its way, no turn open (the plan approval included), and with `switch` no bridge job of the session still
+        running (nothing is cancelled by itself). All three calls pass `switch`: the list is how `/resume`
+        starts."""
+        peer = self._require_switchable()
+        if self._turn_id is not None:
+            raise Busy(SWITCH_TURN)
+        if switch:
+            running = self._bridge.running()
+            if running:
+                raise Busy(jobs_running(running))
+        return peer
+
+    async def new_session(self) -> None:
+        """Leaves the session for a fresh one in the same window, and returns at once (see Sessions in one window):
+        `thread/start` with the session's folder, the window's mode and model and the bridge's config. Once Codex
+        has started it, `SessionReady` with its id, then `thread/unsubscribe` of the old thread. A refusal is one
+        `CallFailed("new_session")` and the window stays where it was."""
+        self._require_sessions(switch=True)
+        switch = _SessionSwitch("new_session", self._thread_id, None)
+        self._session_switch = switch
+        mode = self._wanted.get("mode") or self._mode
+        model = self._wanted.get("model")
+        self._open_thread("thread/start", {}, base=self._thread_params(mode=mode, model=model),
+                          on_started=lambda reply: self._fresh_started(switch, reply),
+                          fail=lambda message: self._switch_refused(switch, message),
+                          alive=lambda: self._session_switch is switch)
+
+    async def open_session(self, session_id: str) -> None:
+        """Leaves the session for the saved session `session_id` in the same window, and returns at once (see
+        Sessions in one window): the start-up's reopening (`thread/read` for the folder it was last used in,
+        `thread/resume` with the window's mode and the bridge's config, one history page), then `SessionReady`
+        with its id and its history, then `thread/unsubscribe` of the old thread. A refusal (`RESUME_REFUSALS`'
+        lines) is one `CallFailed("open_session")` and the window stays where it was."""
+        self._require_sessions(switch=True)
+        wanted = session_id.strip()
+        if not wanted:
+            raise OrchestratorError(NO_SESSION_ID)
+        if wanted == self._thread_id:
+            raise OrchestratorError(SAME_SESSION.format(id=wanted))
+        switch = _SessionSwitch("open_session", self._thread_id, wanted)
+        self._session_switch = switch
+        # Only to learn the folder the session was last used in, as at start-up: an error reply is passed over.
+        self._call("thread/read", {"threadId": wanted, "includeTurns": False},
+                   lambda reply: self._resume_in_window(switch, _thread_cwd(reply.result)),
+                   on_error=lambda reply: self._resume_in_window(switch, None),
+                   fail=lambda message: self._switch_refused(switch, message),
+                   alive=lambda: self._session_switch is switch)
+
+    async def list_sessions(self, cursor: str | None = None) -> None:
+        """One page of the folder's saved sessions, newest first, whichever app made them: `thread/list` with
+        `SESSIONS_PAGE` and the cursor, answered by one `SessionList` (or `CallFailed("list_sessions")`). Returns
+        at once. Refused as the switches are, bridge jobs still running included: the list is how `/resume`
+        starts, and `/resume` is refused while jobs of the conversation run."""
+        peer = self._require_sessions(switch=True)
+
+        def listed(reply: Reply) -> None:
+            if self._ended or self._closing:
+                return
+            if reply.error is not None:
+                self._emit(CallFailed("list_sessions", LIST_REFUSED.format(message=reply.error.message or
+                                                                            "no reason given")))
+                return
+            try:
+                result = reply.result if isinstance(reply.result, dict) else {}
+                data = result.get("data") if isinstance(result.get("data"), list) else []
+                # the session the window is in when the page comes, a switch done meanwhile included
+                sessions = tuple(info for info in (_session_info(entry, self._thread_id) for entry in data)
+                                 if info is not None)
+                page = SessionList(sessions, cursor, _str(result.get("nextCursor")) or None)
+            except Exception as exc:  # the peer would swallow it and leave the call with no outcome
+                page = CallFailed("list_sessions", LIST_REFUSED.format(message=f"{type(exc).__name__}: {exc}"))
+            self._emit(page)
+
+        try:
+            peer.request(LIST, self._list_params(cursor, SESSIONS_PAGE), on_reply=listed)
+        except RpcClosed as exc:
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc
+
+    def _resume_in_window(self, switch: _SessionSwitch, was_in: str | None) -> None:
+        """`thread/resume` of the session to open, as at start-up but with the window's mode and no model: the
+        session comes back with the model and effort it last had."""
+        assert self._options is not None and switch.target is not None
+        if was_in and not same_folder(was_in, self._options.cwd):
+            switch.after.append(Notice(MOVED.format(was=was_in, now=self._options.cwd)))
+        mode = self._wanted.get("mode") or self._mode
+        self._open_thread("thread/resume", {"threadId": switch.target, "excludeTurns": True}, switch.target,
+                          base=self._thread_params(mode=mode),
+                          on_started=lambda reply: self._resumed_in_window(switch, reply),
+                          fail=lambda message: self._switch_refused(switch, message),
+                          alive=lambda: self._session_switch is switch)
+
+    def _fresh_started(self, switch: _SessionSwitch, reply: Reply) -> None:
+        facts = _thread_facts(reply.result)
+        if facts is None:
+            self._switch_refused(switch, NEW_SESSION_REFUSED.format(message="its thread/start reply has no thread id"))
+            return
+        switch.target, switch.loaded = facts.thread_id, True
+        # The window's model and effort carry on. Codex's `thread/start` takes no effort (none was recorded), so
+        # the effort goes on every `turn/start`, as a session started with one does.
+        model = self._wanted.get("model") or facts.model
+        effort = self._wanted.get("effort") or facts.effort
+        self._set_up(switch, facts, model, effort, effort_on_turns=effort is not None)
+
+    def _resumed_in_window(self, switch: _SessionSwitch, reply: Reply) -> None:
+        facts = _thread_facts(reply.result)
+        if facts is None:
+            self._switch_refused(switch, RESUME_REFUSED.format(id=switch.target,
+                                                               message="its thread/resume reply has no thread id"))
+            return
+        switch.loaded = True
+        # The session's own model and effort, as it last had them; nothing asked for at start-up overrides them.
+        self._set_up(switch, facts, facts.model, facts.effort, effort_on_turns=False)
+
+    def _set_up(self, switch: _SessionSwitch, facts: _ThreadFacts, model: str | None, effort: str | None, *,
+                effort_on_turns: bool) -> None:
+        """The thread is started or reopened. In plan, or come back in Codex's plan collaboration mode while the
+        window is in another, one `thread/settings/update` sets the collaboration mode first, as at start-up. Then
+        an opened session reads its history, and the switch is done."""
+        mode = self._wanted.get("mode") or self._mode
+        alive = lambda: self._session_switch is switch  # noqa: E731
+
+        def ready(_: Reply | None = None) -> None:
+            if switch.call == "open_session":
+                self._fetch_history(facts.thread_id, lambda first: self._switch_done(
+                    switch, facts, model, effort, mode, effort_on_turns, first), alive)
+            else:
+                self._switch_done(switch, facts, model, effort, mode, effort_on_turns, None)
+
+        if mode == PLAN or facts.plan:
+            # As at start-up (`_on_thread_started`); on a second thread of the process this was not recorded.
+            collaboration = _collaboration_mode(mode, model, effort)
+            self._call(SETTINGS_UPDATE, {"threadId": facts.thread_id, "collaborationMode": collaboration}, ready,
+                       fail=lambda message: self._switch_refused(switch, message), alive=alive)
+            return
+        ready()
+
+    def _switch_done(self, switch: _SessionSwitch, facts: _ThreadFacts, model: str | None, effort: str | None,
+                     mode: str, effort_on_turns: bool, history: ChatEvent | None) -> None:
+        """The switch is confirmed: what belongs to a session is the new one's from here (see Sessions in one
+        window), `SessionReady` goes out with its id, then its history and lines, then the held lines of the new
+        thread (its usage), and the old thread is left."""
+        if self._session_switch is not switch or self._ended or self._closing:
+            return
+        old = self._thread_id
+        self._session_switch = None
+        self._generation += 1
+        self._thread_id = facts.thread_id
+        self._left.discard(facts.thread_id)  # a session left earlier and opened again is read again (fact 3)
+        if old is not None:
+            self._left.add(old)
+        self._name = facts.name
+        self._model, self._effort, self._mode = model, effort, mode
+        self._wanted = {"model": model, "effort": effort, "mode": mode}
+        self._last_switch.clear()
+        self._effort_on_turns = effort_on_turns
+        self._context_used = self._context_size = None
+        # What a turn leaves is cleared when it ends, and a switch waits for that; cleared here all the same, so
+        # nothing of the old session can reach the new one.
+        self._close_requests(turn_over=True)
+        self._outlived.clear()
+        self._file_changes.clear()
+        self._commands.clear()
+        self._unanswered.clear()
+        self._plan_stage = self._plan_text = self._plan_item = None
+        self._codex_turn_planning = False
+        self._turn_ms = None
+        self._bridge.shut()  # every task of it has ended: a switch is refused while one runs
+        self._old_bridges.append(self._bridge)
+        self._bridge = BridgeTasks(self._emit, lambda call, message: self._emit(CallFailed(call, message)),
+                                   self._cancel_job, self._bridge_state_dir)
+        held = [(method, params) for method, params in switch.lines if params.get("threadId") == facts.thread_id]
+        # MCP servers start per thread (switch.jsonl: each thread reports its own). The new thread's own lines
+        # replace the map; with none yet, the window's servers are the ones it had, as the config is the same.
+        statuses = [(str(params["name"]), _str(params.get("status")) or "") for method, params in held
+                    if method == "mcpServer/startupStatus/updated" and _str(params.get("name"))]
+        if statuses:
+            self._mcp = dict(statuses)
+        self._send_ready()
+        for event in [*([history] if history is not None else []), *switch.after]:
+            self._emit(event)
+        for method, params in held:
+            if method != "mcpServer/startupStatus/updated":
+                try:
+                    self._handle_line(method, params)
+                except Exception as exc:  # one line this adapter cannot handle never stops the session
+                    self._notice(f"could not read a Codex {method} line: {type(exc).__name__}: {exc}", "adapter")
+        if old is not None:
+            self._unsubscribe(old)
+
+    def _switch_refused(self, switch: _SessionSwitch, message: str) -> None:
+        """The switch did not happen: one `CallFailed` with the line, and the window stays in its session. A thread
+        Codex had already loaded for it is left again (a fresh one that never had a turn leaves nothing saved)."""
+        if self._session_switch is not switch or self._ended or self._closing:
+            return
+        self._session_switch = None
+        if switch.loaded and switch.target is not None and switch.target != self._thread_id:
+            self._unsubscribe(switch.target)
+        self._emit(CallFailed(switch.call, message))
+
+    def _unsubscribe(self, thread_id: str) -> None:
+        """Leaves a thread: `thread/unsubscribe`, whose reply is not read. Codex keeps the thread loaded and still
+        sends `thread/status/changed` for it; nothing of it is read from here on (`_left`)."""
+        self._left.add(thread_id)
+        if self._peer is None:
+            return
+        try:
+            self._peer.request(UNSUBSCRIBE, {"threadId": thread_id}, on_reply=lambda reply: None)
+        except RpcClosed:
+            pass  # the process is gone; `on_exit` ends the session
+
     async def close(self) -> None:
         if self._shutdown_task is None:
             self._shutdown_task = asyncio.ensure_future(self._shutdown("closed", None))
@@ -1161,24 +1499,29 @@ class CodexOrchestrator:
     # --- start-up -----------------------------------------------------------------------------
 
     def _call(self, method: str, params: Any, on_reply: Callable[[Reply], Any],
-              on_error: Callable[[Reply], Any] | None = None) -> None:
-        """A start-up request. A failure of any kind (an error reply, a dead process) ends the start, unless
-        `on_error` is given: an error reply then goes to it instead."""
+              on_error: Callable[[Reply], Any] | None = None, *, fail: Callable[[str], None] | None = None,
+              alive: Callable[[], bool] | None = None) -> None:
+        """A start-up request, or one of a switch to another session. A failure of any kind (an error reply, a
+        dead process) ends the start, or is given to `fail` when one is given (a switch: the window stays in its
+        session), unless `on_error` is given: an error reply then goes to it instead. A reply that comes once
+        `alive` says no is dropped (a switch refused meanwhile)."""
         assert self._peer is not None
+        failed = fail or self._fail_start
 
         async def handle(reply: Reply) -> None:
-            if self._ended or self._closing:
+            if self._ended or self._closing or (alive is not None and not alive()):
                 return
             if reply.error is not None and on_error is not None:
                 on_error(reply)
                 return
             if reply.error is not None:
-                self._fail_start(f"Codex refused {method}: {reply.error.message}")
+                failed(f"Codex refused {method}: {reply.error.message}")
                 return
             try:
                 await _maybe(on_reply(reply))
             except Exception as exc:  # the peer would swallow it and leave the start hanging
-                self._fail_start(f"Codex start-up failed at {method}: {type(exc).__name__}: {exc}")
+                failed(f"Codex start-up failed at {method}: {type(exc).__name__}: {exc}" if fail is None
+                       else f"Codex's reply to {method} could not be read: {type(exc).__name__}: {exc}")
 
         try:
             self._peer.request(method, params, on_reply=handle)
@@ -1225,38 +1568,53 @@ class CodexOrchestrator:
         else:
             self._open_thread("thread/start", {})
 
-    def _thread_params(self) -> dict[str, Any]:
-        """What `thread/start` and `thread/resume` both carry: the folder, the mode's approval policy and sandbox,
-        and the model when one was asked for."""
+    def _thread_params(self, *, mode: str | None = None, model: str | None = None) -> dict[str, Any]:
+        """What `thread/start` and `thread/resume` both carry: the session's folder, the mode's approval policy and
+        sandbox (`mode`, or the mode in force), and `model` when one is given."""
         assert self._options is not None
-        mode = MODES[self._mode]
-        params: dict[str, Any] = {"cwd": self._options.cwd, "approvalPolicy": mode.approval_policy,
-                                  "sandbox": mode.sandbox}
-        if self._options.model:
-            params["model"] = self._options.model
+        chosen = MODES[mode or self._mode]
+        params: dict[str, Any] = {"cwd": self._options.cwd, "approvalPolicy": chosen.approval_policy,
+                                  "sandbox": chosen.sandbox}
+        if model:
+            params["model"] = model
         return params
 
-    def _open_thread(self, method: str, extra: dict[str, Any], thread_id: str | None = None) -> None:
-        """Writes `thread/start`, or `thread/resume` for `thread_id`, with the bridge's config. A Codex with no
-        `agent-bridge` server refuses that config, and its error names the setting ("failed to load
-        configuration: invalid transport in `mcp_servers.agent-bridge`"). Only that error is answered by sending
-        the same call again without the config: the bridge's tools are then treated like any other MCP tool
-        (asked about in `ask`, refused where Codex may not ask). Any other error ends the start and is shown."""
-        params = {**extra, **self._thread_params()}
+    def _open_thread(self, method: str, extra: dict[str, Any], thread_id: str | None = None, *,
+                     base: dict[str, Any] | None = None, on_started: Callable[[Reply], Any] | None = None,
+                     fail: Callable[[str], None] | None = None, alive: Callable[[], bool] | None = None) -> None:
+        """Writes `thread/start`, or `thread/resume` for `thread_id`, with the bridge's config. Every `thread/start`
+        and `thread/resume` this adapter writes goes through here, at start-up and for a switch in the window
+        alike, so each carries the same config: a thread opened without it would let the bridge server Codex
+        starts for it use the bridge's real state folder.
+
+        A Codex with no `agent-bridge` server refuses that config, and its error names the setting ("failed to
+        load configuration: invalid transport in `mcp_servers.agent-bridge`"). Only that error is answered by
+        sending the same call again without the config: the bridge's tools are then treated like any other MCP
+        tool (asked about in `ask`, refused where Codex may not ask). Any other error ends the start and is shown,
+        or, for a switch (`fail` given), refuses the switch with the same line.
+
+        `base` is what goes with `extra` (the start-up's `_thread_params` by default); `on_started` reads the
+        reply (`_on_thread_started` by default); `fail` and `alive` are `_call`'s."""
+        assert self._options is not None
+        params = {**extra, **(base if base is not None else self._thread_params(model=self._options.model))}
         without = dict(params)
         params["config"] = bridge_config(env=self._bridge_env)
+        started = on_started or self._on_thread_started
+        failed = fail or self._fail_start
+        in_window = fail is not None
 
-        def fail(reply: Reply) -> None:
-            self._fail_start(_open_refusal(method, thread_id, reply.error.message if reply.error is not None else ""))
+        def refusal(reply: Reply) -> None:
+            failed(_open_refusal(method, thread_id, reply.error.message if reply.error is not None else "",
+                                 in_window=in_window))
 
         def refused(reply: Reply) -> None:
             message = reply.error.message if reply.error is not None else ""
             if BRIDGE_CONFIG_KEY in message:
-                self._call(method, without, self._on_thread_started, on_error=fail)
+                self._call(method, without, started, on_error=refusal, fail=fail, alive=alive)
             else:
-                fail(reply)
+                refusal(reply)
 
-        self._call(method, params, self._on_thread_started, on_error=refused)
+        self._call(method, params, started, on_error=refused, fail=fail, alive=alive)
 
     def _resume(self, thread_id: str, was_in: str | None) -> None:
         """Reopens a saved session with `thread/resume`. `was_in` is the folder it was last used in, when known:
@@ -1271,10 +1629,7 @@ class CodexOrchestrator:
     def _list_threads(self, cursor: str | None, page: int) -> None:
         """`--continue`: the folder's sessions, newest first, a page at a time, until one abc started is found.
         None found (or none in the first `CONTINUE_PAGES` pages): a new session, and one line saying so."""
-        assert self._options is not None
-        params: dict[str, Any] = {"cwd": self._options.cwd, "sortKey": "updated_at", "limit": CONTINUE_PAGE}
-        if cursor:
-            params["cursor"] = cursor
+        params = self._list_params(cursor, CONTINUE_PAGE)
 
         def listed(reply: Reply) -> None:
             result = reply.result if isinstance(reply.result, dict) else {}
@@ -1291,24 +1646,30 @@ class CodexOrchestrator:
             self._after_ready.append(Notice(line))
             self._open_thread("thread/start", {})
 
-        self._call("thread/list", params, listed)
+        self._call(LIST, params, listed)
+
+    def _list_params(self, cursor: str | None, limit: int) -> dict[str, Any]:
+        """`thread/list` for the session's folder, newest first."""
+        assert self._options is not None
+        params: dict[str, Any] = {"cwd": self._options.cwd, "sortKey": "updated_at", "limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        return params
 
     def _on_thread_started(self, reply: Reply) -> None:
-        result = reply.result if isinstance(reply.result, dict) else {}
-        thread = result.get("thread") if isinstance(result.get("thread"), dict) else {}
-        thread_id = _str(thread.get("id"))
-        if not thread_id:
+        facts = _thread_facts(reply.result)
+        if facts is None:
             self._fail_start("Codex reopened no thread: its thread/resume reply has no thread id." if self._resumed
                              else "Codex started no thread: its thread/start reply has no thread id.")
             return
+        thread_id = facts.thread_id
         self._thread_id = thread_id
-        self._model = _str(result.get("model")) or _str(thread.get("model")) or (self._options and self._options.model)
-        self._effort = self._effort_asked or _str(result.get("reasoningEffort")) or _str(thread.get("reasoningEffort"))
-        self._version = _str(thread.get("cliVersion"))
-        self._name = _str(thread.get("name")) or None  # null when never set; a reopened session's own name
+        self._model = facts.model or (self._options and self._options.model)
+        self._effort = self._effort_asked or facts.effort
+        self._version = facts.version
+        self._name = facts.name  # a reopened session's own name
         self._wanted = {"model": self._model, "effort": self._effort, "mode": self._mode}
-        collaboration = result.get("collaborationMode") if isinstance(result.get("collaborationMode"), dict) else {}
-        if self._mode == PLAN or (self._resumed and collaboration.get("mode") == "plan"):
+        if self._mode == PLAN or (self._resumed and facts.plan):
             # `thread/start` has no collaboration mode: plan is entered with one update before anything else is
             # sent, and a refusal ends the start like any other refused start-up call. A reopened thread that
             # comes back in Codex's plan collaboration mode while abc's mode is another one is taken out of it
@@ -1329,28 +1690,41 @@ class CodexOrchestrator:
         """`thread/turns/list` for the newest `HISTORY_TURNS` turns, whole. `SessionReady` waits for its answer, so
         the history comes right after it and no turn can start before it (contract rule 11). An error reply, or
         a reply that cannot be read, is one line instead, and the session goes on."""
-        assert self._peer is not None and self._thread_id is not None
+        assert self._thread_id is not None
+
+        def done(first: ChatEvent | None) -> None:
+            if first is not None:
+                self._after_ready.insert(0, first)
+            self._now_ready()
+
+        self._fetch_history(self._thread_id, done, lambda: not self._ready)
+
+    def _fetch_history(self, thread_id: str, done: Callable[[ChatEvent | None], None],
+                       alive: Callable[[], bool]) -> None:
+        """`thread/turns/list` for the newest `HISTORY_TURNS` turns of `thread_id`, whole, at start-up and for a
+        session opened in the window alike. `done` gets the `SessionHistory` (None when there is nothing to show),
+        or for an error reply or a reply that cannot be read one `Notice` saying so, and the session goes on. A
+        reply that comes once `alive` says no is dropped."""
+        assert self._peer is not None
 
         def got(reply: Reply) -> None:
-            if self._ended or self._closing or self._ready:
+            if self._ended or self._closing or not alive():
                 return
+            event: ChatEvent | None
             try:
                 if reply.error is not None:
                     raise OrchestratorError(reply.error.message or "no reason given")
-                history = history_event(reply.result)
+                event = history_event(reply.result)
             except Exception as exc:  # the peer would swallow it and leave the start hanging
                 why = str(exc) if isinstance(exc, OrchestratorError) else f"{type(exc).__name__}: {exc}"
-                self._after_ready.insert(0, Notice(HISTORY_FAILED.format(why=why)))
-            else:
-                if history is not None:
-                    self._after_ready.insert(0, history)
-            self._now_ready()
+                event = Notice(HISTORY_FAILED.format(why=why))
+            done(event)
 
         try:
-            self._peer.request("thread/turns/list", {"threadId": self._thread_id, "limit": HISTORY_TURNS,
+            self._peer.request("thread/turns/list", {"threadId": thread_id, "limit": HISTORY_TURNS,
                                                      "itemsView": "full"}, on_reply=got)
         except RpcClosed:
-            pass  # the process is gone; `on_exit` reports it as a failed start
+            pass  # the process is gone; `on_exit` reports it
 
     def _now_ready(self) -> None:
         self._ready = True
@@ -1377,7 +1751,7 @@ class CodexOrchestrator:
             capabilities=Capabilities(models=self._models, modes=self._modes(), plan_mode_id=PLAN, switch_model=True,
                                       switch_effort=True, switch_mode=True, images=True, interrupt=True,
                                       resume=True, context_meter=True, background_tasks=True, stop_task=True,
-                                      steer=True, run_command=True),
+                                      steer=True, run_command=True, sessions=True),
             slash_commands=COMMANDS,
             mcp_servers=self._mcp_sent,
             orchestrator=self.name,
@@ -1399,6 +1773,8 @@ class CodexOrchestrator:
         peer = self._require_running()
         if not self._ready or self._thread_id is None:
             raise OrchestratorError("The Codex session is still starting.")
+        if self._session_switch is not None:
+            raise Busy(SWITCHING)  # it would reach the thread the window is leaving
         return peer
 
     def _efforts_of(self, model: str | None) -> tuple[str, ...]:
@@ -1422,9 +1798,7 @@ class CodexOrchestrator:
         the ones last asked for (a switch still unanswered included) and entering or leaving plan changes
         neither. A session whose effort is not known (Codex named none and none was asked for) sends null,
         which Codex's schema allows; what Codex then uses was not captured."""
-        return {"mode": MODES[mode].collaboration,
-                "settings": {"model": self._wanted.get("model"), "reasoning_effort": self._wanted.get("effort"),
-                             "developer_instructions": None}}
+        return _collaboration_mode(mode, self._wanted.get("model"), self._wanted.get("effort"))
 
     def _switch(self, call: str, changes: dict[str, str], *,
                 then: Callable[[str | None], None] | None = None) -> None:
@@ -1451,10 +1825,16 @@ class CodexOrchestrator:
                 tracked.update(model=self._wanted.get("model"), effort=self._wanted.get("effort"))  # type: ignore[arg-type]
         self._switches += 1
         number = self._switches
+        generation = self._generation
         assert self._peer is not None
+
+        def replied(reply: Reply) -> None:
+            if generation != self._generation:
+                return  # an update of a session the window has left: the new one was set up with what was asked
+            self._on_switched(call, number, changes, tracked, reply, then)
+
         try:
-            self._peer.request(SETTINGS_UPDATE, params,
-                               on_reply=lambda reply: self._on_switched(call, number, changes, tracked, reply, then))
+            self._peer.request(SETTINGS_UPDATE, params, on_reply=replied)
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc
         for name, value in tracked.items():
@@ -1497,19 +1877,34 @@ class CodexOrchestrator:
             self._bridge_line_while_closing(method, params)
             return
         params = params if isinstance(params, dict) else {}
+        thread = params.get("threadId")
+        if thread is not None and self._thread_id is not None and thread != self._thread_id:
+            switch = self._session_switch
+            if switch is not None and (switch.target is None or thread == switch.target):
+                # Lines of the thread being switched to (its servers starting, its usage) come before the switch is
+                # done; they are read once it is, and dropped if it is refused. A fresh thread's id is not known
+                # until Codex's reply names it, so every other thread's lines are held meanwhile.
+                if len(switch.lines) < HELD_LINES:
+                    switch.lines.append((method, params))
+                return
+            if thread in self._left:
+                return  # a thread the window has left: Codex still sends some of its lines, and none is read
         try:
-            # These two count from any thread: a sub-agent's request is shown, and so is its diff.
-            if method == "serverRequest/resolved":
-                self._on_resolved(params)
-            elif method in {"item/started", "item/completed"}:
-                self._track_file_change(method, params.get("item"))
-            thread = params.get("threadId")
-            if thread is None or self._thread_id is None or thread == self._thread_id:
-                self._dispatch(method, params)
-            # else a child thread: one of Codex's own sub-agents, whose work is not shown
+            self._handle_line(method, params)
         except Exception as exc:  # one line this adapter cannot handle never stops the session
             self._notice(f"could not read a Codex {method} line: {type(exc).__name__}: {exc}", "adapter")
         await self._settle()
+
+    def _handle_line(self, method: str, params: dict[str, Any]) -> None:
+        # These two count from any thread: a sub-agent's request is shown, and so is its diff.
+        if method == "serverRequest/resolved":
+            self._on_resolved(params)
+        elif method in {"item/started", "item/completed"}:
+            self._track_file_change(method, params.get("item"))
+        thread = params.get("threadId")
+        if thread is None or self._thread_id is None or thread == self._thread_id:
+            self._dispatch(method, params)
+        # else a child thread: one of Codex's own sub-agents, whose work is not shown
 
     def _bridge_line_while_closing(self, method: str, params: Any) -> None:
         """While `close()` waits for the bridge to confirm its cancels, a bridge tool call's item line of the
@@ -1589,6 +1984,13 @@ class CodexOrchestrator:
     async def _on_request(self, request_id: RequestId, method: str, params: Any) -> None:
         assert self._peer is not None
         params = params if isinstance(params, dict) else {}
+        thread = params.get("threadId")
+        if (thread is not None and thread != self._thread_id
+                and (thread in self._left or self._session_switch is not None)):
+            # A request of a thread the window has left, or of one while it switches (no turn runs on either): it
+            # is refused at once and shown nowhere. Shown, it would pass for one of the session's sub-agents.
+            await self._refuse_quietly(request_id, method, params)
+            return
         if method == _QUESTION:
             await self._on_question(request_id, params)
             return
@@ -1614,6 +2016,20 @@ class CodexOrchestrator:
                     self._notice(UNHANDLED_NOTICE.format(method=method), method)
         except Exception:
             pass  # answered already: raising here would make the peer answer a second time
+
+    async def _refuse_quietly(self, wire_id: RequestId, method: str, params: dict[str, Any]) -> None:
+        """Answers a request with the refusal it would get with no turn open, and shows nothing."""
+        assert self._peer is not None
+        kind = "question" if method == _QUESTION else _approval_kind(method, params)
+        try:
+            if kind is not None:
+                await self._peer.respond(wire_id, _refusal(kind))
+            elif method.endswith("/requestApproval"):
+                await self._peer.respond(wire_id, {"decision": "decline"})
+            else:
+                await self._peer.respond_error(wire_id, METHOD_NOT_FOUND, f"abc does not handle {method} yet.")
+        except RpcClosed:
+            pass
 
     async def _on_approval(self, wire_id: RequestId, method: str, kind: str, params: dict[str, Any]) -> None:
         """One of the three approvals: shown inside the open turn, or refused at once when no turn is open."""
@@ -2175,7 +2591,7 @@ class CodexOrchestrator:
 
     async def _shutdown(self, reason: str, error: str | None) -> None:
         if self._ended:
-            await self._bridge.wait_shut()
+            await self._wait_bridges()
             if self._peer is not None:
                 await self._peer.close()
             return
@@ -2187,11 +2603,16 @@ class CodexOrchestrator:
                 # bridge cancels it first. The replies are the bridge's, so they are read while `_closing` is set.
                 await self._bridge.cancel_all(self._close_cancel)
         self._bridge.shut()
-        await self._bridge.wait_shut()
+        await self._wait_bridges()
         if self._peer is not None:
             await self._peer.close()
         code = self._peer.returncode if self._peer is not None and reason == "closed" else None
         self._end(reason, code, error)
+
+    async def _wait_bridges(self) -> None:
+        """Awaits the bridge tasks' watchers: the session's, and those of the sessions the window left."""
+        for bridge in [*self._old_bridges, self._bridge]:
+            await bridge.wait_shut()
 
     def _end(self, reason: str, code: int | None, error: str | None) -> None:
         if self._ended:
@@ -2206,6 +2627,7 @@ class CodexOrchestrator:
         self._owed.clear()  # the process is gone or going: nothing more is written
         self._held.clear()
         self._after_ready.clear()
+        self._session_switch = None  # a switch on its way ends with the session (contract rule 13)
         self._queue.put_nowait(SessionEnded(reason, code, error))
         self._ended = True
         for path in self._temp_files:
@@ -2279,19 +2701,45 @@ def same_folder(a: str, b: str) -> bool:
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
+def _collaboration_mode(mode: str, model: str | None, effort: str | None) -> dict[str, Any]:
+    """`thread/settings/update`'s `collaborationMode` for `mode`, carrying `model` and `effort` (see
+    `CodexOrchestrator._collaboration`)."""
+    return {"mode": MODES[mode].collaboration,
+            "settings": {"model": model, "reasoning_effort": effort, "developer_instructions": None}}
+
+
+def _session_info(entry: Any, current: str | None) -> SessionInfo | None:
+    """One `thread/list` entry as the screen's picker shows it. When it was last used is `recencyAt` (seconds; the
+    list's `updatedAt` also moves when a session is only renamed), else `updatedAt`. `originator` names the client
+    that made the session: `abc` for abc's own."""
+    if not isinstance(entry, dict) or not _str(entry.get("id")):
+        return None
+    used = next((value for value in (entry.get("recencyAt"), entry.get("updatedAt"))
+                 if isinstance(value, (int, float)) and not isinstance(value, bool)), None)
+    session_id = str(entry["id"])
+    return SessionInfo(session_id=session_id, name=_str(entry.get("name")) or None,
+                       preview=_str(entry.get("preview")) or "", used_at=float(used) if used is not None else None,
+                       made_by=_str(entry.get("originator")) or None, current=session_id == current)
+
+
 def _thread_cwd(result: Any) -> str | None:
     """The folder a `thread/read` reply says the thread was last used in."""
     thread = result.get("thread") if isinstance(result, dict) else None
     return _str(thread.get("cwd")) or None if isinstance(thread, dict) else None
 
 
-def _open_refusal(method: str, thread_id: str | None, message: str) -> str:
-    """The line a refused `thread/start` or `thread/resume` ends the start with."""
+def _open_refusal(method: str, thread_id: str | None, message: str, *, in_window: bool = False) -> str:
+    """The line a refused `thread/start` or `thread/resume` ends the start with, or, `in_window`, the line a switch
+    in an open window is refused with: the same `RESUME_REFUSALS` lines, except that the other-window one says
+    to try again and not to start abc again (`HELD_IN_WINDOW`), and for a refused fresh session a line that
+    says so."""
     if method != "thread/resume":
+        if in_window:
+            return NEW_SESSION_REFUSED.format(message=message or "no reason given")
         return f"Codex refused {method}: {message}"
     for words, line in RESUME_REFUSALS:
         if words in message:
-            return line.format(id=thread_id)
+            return (HELD_IN_WINDOW if in_window and words == HELD_ELSEWHERE else line).format(id=thread_id)
     return RESUME_REFUSED.format(id=thread_id, message=message or "no reason given")
 
 
