@@ -24,6 +24,7 @@ from rich.segment import Segment
 from rich.style import Style
 from textual.containers import Vertical, VerticalScroll
 from textual.content import Content
+from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import Markdown, Static
 
@@ -33,6 +34,9 @@ BLOCK_SIZE = 25
 CUT_LINES = 1  # result lines shown under a step while collapsed
 EXPANDED_LINE_CAP = 400  # never build a row taller than this, even expanded
 DIFF_CUT = 12  # diff lines shown while collapsed
+LIVE_LINES = 5  # newest lines of a running command's output shown while collapsed
+LIVE_TAIL_CHARS = 8192  # the most of a running command's output a row keeps: its end, never the whole
+LIVE_REDRAW_SECONDS = 0.1  # a running command's output is redrawn at most once in this long
 
 # --- Small helpers ---------------------------------------------------------------------------------
 
@@ -99,6 +103,42 @@ def short_args(value: dict[str, Any] | str | None, cwd: str | None = None, limit
 
 def plural(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+# Terminal escape sequences: CSI with its parameters, OSC up to BEL or ST, the string escapes, the 8-bit
+# CSI, then any other escape (`ESC ( B` as `tput sgr0` writes it, `ESC 7`, `ESC =`, `ESC c`), so no ESC
+# byte reaches the screen.
+_ESCAPE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|\x1b[PX^_][^\x1b]*(?:\x1b\\)?"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]*[0-Z\\-~]"  # not `[`: a CSI still cut off at the end is left to the pattern below
+)
+# A CSI cut off at the end of the output so far: the rest of it is still on its way.
+_ESCAPE_UNFINISHED = re.compile(r"(?:\x1b\[?|\x9b)[0-?]*[ -/]*\Z")
+
+
+def _overwritten(line: str) -> str:
+    """One line as a terminal leaves it: a carriage return goes back to the line's start, and what follows
+    writes over what was there."""
+    if "\r" not in line:
+        return line
+    shown = ""
+    for part in line.split("\r"):
+        shown = part + shown[len(part):]
+    return shown
+
+
+def live_lines(text: str) -> list[str]:
+    """The lines of a running command's output so far, as a terminal would show them: escape sequences
+    left out (a cut-off one at the end too), carriage returns applied, blank lines at the end dropped.
+    Only a line feed ends a line: a lone carriage return does not."""
+    text = _ESCAPE_UNFINISHED.sub("", _ESCAPE.sub("", text))
+    lines = [_overwritten(line) for line in text.replace("\r\n", "\n").split("\n")]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
 
 
 # --- Diffs -----------------------------------------------------------------------------------------
@@ -387,6 +427,8 @@ class StepRow(Vertical, Row):
         self.summary: str | None = None
         self.diff: list[DiffLine] | None = None
         self.expanded = expanded
+        self.live = ""  # the end of a running command's output as it came, at most LIVE_TAIL_CHARS
+        self._live_timer: Timer | None = None  # the redraw waiting for more output to come in
         self.head = Static(classes="head")
         self.result = Static(classes="result")
         self.diff_view = Static(classes="diff")
@@ -402,11 +444,32 @@ class StepRow(Vertical, Row):
 
     # --- state changes ---
 
+    def add_output(self, text: str) -> None:
+        """More of a running command's output. Pieces do not follow lines, so they are joined first, and
+        only the end of the joined text is kept. A burst of pieces costs one redraw, after it."""
+        if self.state != "running" or not text:
+            return  # a step that has ended shows its result or its reason, which nothing late may change
+        live = self.live + text
+        if len(live) > LIVE_TAIL_CHARS:
+            live = live[-LIVE_TAIL_CHARS:]
+            start = live.find("\n")
+            if 0 <= start < len(live) - 1:
+                live = live[start + 1:]  # from a line's start, so the first line kept is not a fragment
+        self.live = live
+        if self._live_timer is None:
+            self._live_timer = self.set_timer(LIVE_REDRAW_SECONDS, self._redraw_live)
+
+    def _redraw_live(self) -> None:
+        self._live_timer = None
+        if self.state == "running":  # an ended row was drawn by finish() or close(): nothing left to redraw
+            self._draw()
+
     def finish(self, output: str | None, *, failed: bool, exit_code: int | None = None) -> None:
         self.state = "error" if failed else "ok"
         self.output = output
         if failed and exit_code not in (None, 0) and not (output or "").strip():
             self.output = f"Exit code {exit_code}"
+        self.live = ""  # the result's output is the whole of it; the pieces were a lossy preview
         self._draw()
 
     def edited(self, path: str | None, text: str | None, status: str | None, cwd: str | None) -> None:
@@ -434,10 +497,11 @@ class StepRow(Vertical, Row):
                 self.summary = f"{done} {shown} with {plural(adds, 'addition')} and {plural(dels, 'removal')}"
         else:
             self.summary = f"{done} {shown}"
+        self.live = ""
         self._draw()
 
     def close(self, reason: str) -> None:
-        """The turn ended before this step reported a result."""
+        """The turn ended before this step reported a result. Output shown so far stays, the reason under it."""
         if self.state != "running":
             return
         self.state = "closed"
@@ -464,6 +528,13 @@ class StepRow(Vertical, Row):
             return ["(No content)"]
         return text.splitlines()
 
+    def live_shown(self) -> list[str]:
+        """The newest lines of a running or stopped command's output that the row shows; none before any
+        visible output. A result clears the output kept (`finish`), so a finished row has none."""
+        if not self.live:
+            return []
+        return live_lines(self.live)[-(EXPANDED_LINE_CAP if self.expanded else LIVE_LINES):]
+
     def _draw(self) -> None:
         args = f"({self.args})" if self.args else ""
         self.head.update(
@@ -471,7 +542,12 @@ class StepRow(Vertical, Row):
         )
         lines = self.result_lines()
         colour = theme.ERROR if self.state == "error" else theme.DIM
-        if self.expanded:
+        live = self.live_shown()
+        if live:
+            # The tail, in place of "Running…", and a stopped command's reason under it. No count of the
+            # lines above: the kept output is cut and its pieces lossy, so no count would be true.
+            shown, hidden = live + ([self.summary] if self.state == "closed" and self.summary else []), 0
+        elif self.expanded:
             shown, hidden = lines[:EXPANDED_LINE_CAP], max(0, len(lines) - EXPANDED_LINE_CAP)
         else:
             shown, hidden = lines[:CUT_LINES], max(0, len(lines) - CUT_LINES)

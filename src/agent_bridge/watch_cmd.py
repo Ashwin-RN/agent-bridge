@@ -107,9 +107,10 @@ def _usage_text(usage: dict[str, int] | None) -> str:
 
 
 def format_event(event: StreamEvent) -> list[str]:
-    """Readable lines for one event; none for an event that a later one repeats (a text delta)."""
+    """Readable lines for one event; none for an event that a later one repeats (a text delta, a piece of a
+    command's output, whose result prints the end of it)."""
     k = event.kind
-    if k == "message_delta":
+    if k in ("message_delta", "command_output"):
         return []
     if k == "message":
         lines = _lines(event.text) or [""]

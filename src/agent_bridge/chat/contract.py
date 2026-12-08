@@ -30,7 +30,9 @@ Rules every orchestrator keeps:
 5. `tool_call`/`tool_result` and `command`/`command_result` pair by `item_id`. A `file_edit` with
    the `item_id` of an open `tool_call` is that call's result. A step with no result by `TurnEnded`
    is over; the screen closes it. `parent_id` names the tool call of the agent's own sub-agent that
-   the step belongs to.
+   the step belongs to. Between a `command` and its `command_result`, `command_output` events with
+   the same `item_id` may carry the next piece of its output in `text`, as a preview: the
+   `command_result` carries the whole output and replaces what the pieces built.
 6. An `ApprovalRequested` stays open until `answer()` is called for it or `ApprovalClosed` arrives.
    After `interrupt()`, open approvals are closed with reason `cancelled` before `TurnEnded`. A
    request with `questions` asks the user something: it is answered with `answers` and an allowing

@@ -174,6 +174,12 @@ class ActivityPainter:
             failed = status in ("error", "failed", "declined") or (ev.exit_code not in (None, 0))
             step.finish(ev.output, failed=failed, exit_code=ev.exit_code)
             self.settle(step)
+        elif kind == "command_output":
+            # A preview of a running command's output; one for no row on screen, or for a row that has
+            # ended, has nothing to add to and is dropped.
+            step = self.step_for(ev)
+            if step is not None:
+                step.add_output(ev.text or "")
         elif kind == "file_edit":
             step = self.step_for(ev)
             if step is None:

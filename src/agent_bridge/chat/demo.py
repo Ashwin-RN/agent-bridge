@@ -115,6 +115,7 @@ def demo_turns() -> list[list[object]]:
         )
     )
     first.append(_a("command", tool="Bash", text="uv run pytest tests/test_history.py -q", item_id="c6"))
+    first += [_a("command_output", text=piece, item_id="c6") for piece in (".", ".", ".", ".", "\n4 passed in 0.31s\n")]
     first.append(_a("command_result", tool="Bash", output="....\n4 passed in 0.31s", item_id="c6", status="ok", exit_code=0))
     first += [_a("message_delta", text=piece, item_id="m2") for piece in _chunks("Fixed: the history keeps its last 1,000 entries again, and the tests pass.")]
     first.append(UsageUpdated(context_used=46_000, context_size=200_000))

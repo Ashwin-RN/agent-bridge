@@ -44,6 +44,7 @@ EVENT_KINDS = frozenset(
         "tool_call",
         "tool_result",
         "command",
+        "command_output",
         "command_result",
         "file_edit",
         "error",

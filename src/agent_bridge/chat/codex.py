@@ -69,6 +69,22 @@ changes and web searches. `thread/tokenUsage/updated` and `account/rateLimits/up
 `UsageUpdated`; `turn/completed` ends the turn with its status, error, the last token counts and its
 duration. An `error` that Codex will retry is a notice; a final one is left to `TurnEnded.error`.
 
+A command's output while it runs. Codex sends `item/commandExecution/outputDelta {"threadId", "turnId",
+"itemId", "delta"}`, `itemId` being the command item's id and `delta` plain text (not base64). Each one of
+the session's own thread inside an open turn becomes one `command_output` event with the delta as `text`
+and the item's id, in order, between the command's `command` and `command_result`; an empty delta sends
+nothing, and nothing is joined or held back here. The pieces do not follow lines (a command printing `0`
+then `1` a second apart sent `"0"`, `"\\r\\n"`, `"1"`, `"\\r\\n"`, each at the time it was printed), escape
+sequences and lone carriage returns come raw, and non-ASCII text came whole. Under load they are lossy: a
+command printing 600 lines sent 582 pieces in under a second holding 28,841 characters, while the item's
+`aggregatedOutput` held 42,577, whole stretches missing from the pieces and cut in the middle of lines. So
+the pieces are a preview only and the `command_result`'s output is the real one. The pieces of a command
+that outlived its turn are dropped with its other late lines (see Stop).
+
+Tool progress: none arrived in one capture on 0.172.0 with a progress token given. A stand-in MCP tool was
+given a progress token by Codex and reported progress three times, a second apart; Codex sent only the
+item's `item/started` and `item/completed`, no `item/mcpToolCall/progress` line. So nothing is built for it.
+
 Stop. A turn that `turn/completed` ends as `interrupted` gets no `item/completed` for a command that was
 still open. One that was running goes on as a background terminal of the thread (one was seen alive a whole
 turn later); one whose approval was still unanswered never ran and has no terminal. No result is made up
@@ -964,6 +980,13 @@ class CodexOrchestrator:
             # The plan streams like a message, so its row is built as it is written (see `item_events`).
             self._activity(StreamEvent("message_delta", text=_str(params.get("delta")) or "",
                                        item_id=_str(params.get("itemId")), raw_type=method))
+        elif method == "item/commandExecution/outputDelta":
+            # Passed on piece by piece, as it came: the pieces do not follow lines and are lossy under load, so
+            # the screen joins them into a preview and the item's `aggregatedOutput` stays the real output.
+            delta = _str(params.get("delta"))
+            if delta:
+                self._activity(StreamEvent("command_output", text=delta, item_id=_str(params.get("itemId")),
+                                           raw_type=method))
         elif method in {"item/started", "item/completed"}:
             item = params.get("item")
             if isinstance(item, dict):

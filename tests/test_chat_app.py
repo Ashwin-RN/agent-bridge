@@ -770,3 +770,196 @@ async def test_16_settled_rows_leave_the_collector_and_are_released_on_exit() ->
         await wait_until(pilot, lambda: not app.is_running)
     assert gc.get_freeze_count() == 0  # and given back when the app goes
     assert orch.called("close")
+
+
+# --- 17. a running command's output --------------------------------------------------------------
+
+
+def _loud_pieces() -> list[str]:
+    """The output pieces of `loud_output`, a real Codex command printing 600 lines in under a second, then a
+    non-ASCII line, a coloured line, a carriage-return progress line and `last line`."""
+    path = Path(__file__).parent / "fixtures" / "chat" / "codex" / "loud_output.jsonl"
+    steps = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [st["msg"]["params"]["delta"] for st in steps
+            if st["msg"].get("method") == "item/commandExecution/outputDelta"]
+
+
+async def _running_command(pilot, app: ChatApp, orch: ScriptedOrchestrator, item_id: str = "c1") -> StepRow:
+    await started(pilot, app)
+    orch.push(TurnStarted("t1"), act("command", tool="Shell", text="py -u loud.py", item_id=item_id))
+    # The row is on screen a moment before the painter has filed it under its id, which output is matched by.
+    await wait_until(pilot, lambda: isinstance(app.painter.items.get(item_id), StepRow))
+    step = app.painter.items[item_id]
+    assert isinstance(step, StepRow) and step in rows(app, StepRow)
+    return step
+
+
+async def _output(app: ChatApp, item_id: str, *pieces: str) -> None:
+    """Hands the screen each piece in turn, with nothing in between that lets the app run: a burst."""
+    for piece in pieces:
+        await app.handle_event(act("command_output", text=piece, item_id=item_id))
+
+
+def _redrawn(step: StepRow) -> Callable[[], bool]:
+    """Whether the redraw that output schedules has run (none is waiting)."""
+    return lambda: step._live_timer is None
+
+
+async def test_17a_a_running_command_shows_the_newest_lines_of_its_output() -> None:
+    from agent_bridge.chat.transcript import LIVE_LINES
+
+    app, orch = make()
+    async with app.run_test(size=SIZE) as pilot:
+        step = await _running_command(pilot, app, orch)
+        assert plain(step.result) == "  ⎿  Running…"
+        pieces: list[str] = []
+        for n in range(10):
+            pieces += ["li", f"ne {n}", "\r\n"]  # cut inside lines, as Codex sends them
+        await _output(app, "c1", *pieces)
+        await wait_until(pilot, lambda: "line 9" in plain(step.result))
+        assert LIVE_LINES == 5
+        assert plain(step.result) == "  ⎿  line 5\n     line 6\n     line 7\n     line 8\n     line 9"
+        assert step.state == "running"
+
+
+async def test_17b_running_stays_until_the_first_visible_output() -> None:
+    app, orch = make()
+    async with app.run_test(size=SIZE) as pilot:
+        step = await _running_command(pilot, app, orch)
+        await _output(app, "c1", "\r\n", "   \r\n", "\x1b[0m")
+        await wait_until(pilot, _redrawn(step))
+        assert plain(step.result) == "  ⎿  Running…"
+        await _output(app, "c1", "x")
+        await wait_until(pilot, lambda: "Running" not in plain(step.result))
+        assert plain(step.result).splitlines()[-1] == "     x"
+
+
+async def test_17c_expanded_the_running_output_shows_more_lines() -> None:
+    app, orch = make()
+    async with app.run_test(size=SIZE) as pilot:
+        step = await _running_command(pilot, app, orch)
+        await _output(app, "c1", "".join(f"line {n}\r\n" for n in range(30)))
+        await wait_until(pilot, lambda: "line 29" in plain(step.result))
+        assert "line 24" not in plain(step.result)
+        await pilot.press("ctrl+o")
+        await wait_until(pilot, lambda: "line 0" in plain(step.result))
+        assert plain(step.result).splitlines() == ["  ⎿  line 0"] + [f"     line {n}" for n in range(1, 30)]
+        await pilot.press("ctrl+o")
+        await wait_until(pilot, lambda: "line 0" not in plain(step.result))
+        assert len(plain(step.result).splitlines()) == 5
+
+
+async def test_17d_the_running_output_leaves_out_escapes_and_applies_carriage_returns() -> None:
+    app, orch = make()
+    async with app.run_test(size=SIZE) as pilot:
+        step = await _running_command(pilot, app, orch)
+        last = _loud_pieces()[-6:]
+        assert last[1] == "\r\n\x1b[31mred\x1b[0m plain\r\n\rprogress 10%" and last[2:4] == ["\rprogress 50%", "\rprogress 100%"]
+        await _output(app, "c1", *last[:3])
+        await wait_until(pilot, lambda: "progress 50%" in plain(step.result))
+        assert plain(step.result).splitlines()[-3:] == ["     café ☃ 😀 end", "     red plain", "     progress 50%"]
+        await _output(app, "c1", *last[3:])
+        await wait_until(pilot, lambda: "last line" in plain(step.result))
+        assert plain(step.result).splitlines()[-4:] == [
+            "     café ☃ 😀 end", "     red plain", "     progress 100%", "     last line"]
+        await _output(app, "c1", "next \x1b[3")  # an escape cut in two, its end still on its way
+        await wait_until(pilot, lambda: "next" in plain(step.result))
+        assert plain(step.result).splitlines()[-1].rstrip() == "     next"
+        await _output(app, "c1", "1mred")
+        await wait_until(pilot, lambda: plain(step.result).endswith("next red"))
+        assert "\x1b" not in plain(step.result) and "\r" not in plain(step.result)
+        await _output(app, "c1", "\r\n\x1b(Bsgr0 \x1b7saved \x1b=keypad \x1b]0;title\x07done")  # other escapes
+        await wait_until(pilot, lambda: plain(step.result).endswith("done"))
+        assert plain(step.result).splitlines()[-1] == "     sgr0 saved keypad done"
+
+
+async def test_17e_a_running_row_keeps_only_the_end_of_its_output() -> None:
+    from agent_bridge.chat.transcript import LIVE_TAIL_CHARS
+
+    app, orch = make()
+    async with app.run_test(size=SIZE) as pilot:
+        step = await _running_command(pilot, app, orch)
+        whole = "".join(f"line {n} {'y' * 50}\r\n" for n in range(2000))
+        assert len(whole) > 10 * LIVE_TAIL_CHARS
+        await _output(app, "c1", *[whole[i:i + 997] for i in range(0, len(whole), 997)])
+        await wait_until(pilot, lambda: "line 1999" in plain(step.result))
+        assert len(step.live) <= LIVE_TAIL_CHARS
+        assert step.live.startswith("line ") and whole.endswith(step.live)  # cut at a line's start
+        assert plain(step.result).splitlines()[0].startswith("  ⎿  line 1995 ")
+
+
+async def test_17f_a_burst_of_output_is_drawn_once_and_its_last_piece_is_shown() -> None:
+    """All 582 pieces of `loud_output` at once (578 of them came within a tenth of a second): one redraw after
+    the burst, not one per piece, and the end shows the newest lines."""
+    pieces = _loud_pieces()
+    app, orch = make()
+    async with app.run_test(size=SIZE) as pilot:
+        step = await _running_command(pilot, app, orch)
+        draws: list[str] = []
+        draw = step._draw
+
+        def counted() -> None:
+            draws.append(plain(step.result))
+            draw()
+
+        step._draw = counted  # type: ignore[method-assign]
+        await _output(app, "c1", *pieces)
+        await wait_until(pilot, lambda: "last line" in plain(step.result))
+        await wait_until(pilot, _redrawn(step))
+        assert len(pieces) == 582 and 1 <= len(draws) <= 2, len(draws)
+        assert plain(step.result).splitlines()[-4:] == [
+            "     café ☃ 😀 end", "     red plain", "     progress 100%", "     last line"]
+
+
+async def test_17g_the_result_replaces_the_running_output_even_with_a_redraw_pending() -> None:
+    app, orch = make()
+    async with app.run_test(size=SIZE) as pilot:
+        step = await _running_command(pilot, app, orch)
+        await _output(app, "c1", "piece 1\r\n")
+        await wait_until(pilot, lambda: "piece 1" in plain(step.result))
+        await _output(app, "c1", "piece 2\r\n")
+        assert not _redrawn(step)()  # the redraw for piece 2 is still to come
+        await app.handle_event(act("command_result", tool="Shell", output="whole 1\nwhole 2\nwhole 3\n", item_id="c1",
+                                   status="completed", exit_code=0))
+        await wait_until(pilot, _redrawn(step))
+        await pilot.pause()
+        assert step.state == "ok" and step.live == ""
+        assert plain(step.result) == "  ⎿  whole 1 … +2 lines (ctrl+o to expand)"
+
+
+async def test_17h_a_stopped_command_keeps_its_last_output_above_the_reason() -> None:
+    app, orch = make()
+    async with app.run_test(size=SIZE) as pilot:
+        step = await _running_command(pilot, app, orch)
+        await _output(app, "c1", "1\r\n", "2\r\n")
+        await wait_until(pilot, lambda: "2" in plain(step.result))
+        await _output(app, "c1", "3\r\n")
+        assert not _redrawn(step)()  # the redraw for 3 is still to come when the turn is stopped
+        await app.handle_event(TurnEnded("t1", "interrupted"))
+        await wait_until(pilot, _redrawn(step))
+        await pilot.pause()
+        assert step.state == "closed"
+        assert plain(step.result) == "  ⎿  1\n     2\n     3\n     Interrupted"
+
+
+async def test_17i_output_for_no_running_row_is_dropped_without_a_notice() -> None:
+    app, orch = make()
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        orch.push(TurnStarted("t1"), act("command", tool="Shell", text="open", item_id="open"),
+                  act("command", tool="Shell", text="done", item_id="done"),
+                  act("command_result", tool="Shell", output="finished", item_id="done", status="completed",
+                      exit_code=0),
+                  TurnEnded("t1"))
+        await wait_until(pilot, lambda: not app.busy and len(rows(app, StepRow)) == 2)
+        steps = {row.item_id: row for row in rows(app, StepRow)}
+        assert steps["open"].state == "closed" and steps["done"].state == "ok"
+        before = (len(rows(app, NoticeRow)), plain(steps["open"].result), plain(steps["done"].result))
+        await _output(app, "nobody", "stray\r\n")
+        await _output(app, "open", "late\r\n")
+        await _output(app, "done", "late\r\n")
+        for _ in range(2):  # a redraw of every row, expanded and collapsed again
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+        assert (len(rows(app, NoticeRow)), plain(steps["open"].result), plain(steps["done"].result)) == before
+        assert "stray" not in screen_text(app) and "late" not in screen_text(app)

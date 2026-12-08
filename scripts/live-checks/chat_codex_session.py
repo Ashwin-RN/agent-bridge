@@ -27,9 +27,11 @@ folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
    that the file then holds the line, that a `StateChanged` goes back to the mode the step started in
    (`workspace` when the session started in plan), and that no `CallFailed` came. A request Codex makes while
    carrying the plan out is allowed only when it names `notes.txt`;
-6. with `--stop` only (off by default): a turn that runs a long, harmless command (a Python `time.sleep`
-   whose length, `STOP_NUMBER`, is a number found nowhere else), stopped once the command's row has
-   started and its process is seen running. It checks that the turn ends `interrupted`, that no result
+6. with `--stop` only (off by default): a turn that runs a long, harmless command (a Python one-liner that
+   prints `1` and then sleeps, for `STOP_NUMBER` seconds, a number found nowhere else), stopped once the
+   command's row has started, its process is seen running and a `command_output` event for it has come
+   (or after 30 seconds without them). It checks that the output arrived before the stop was sent, that
+   the turn ends `interrupted`, that no result
    is shown for the stopped command then or later, that no `CallFailed` arrives, that a following short turn completes,
    and that a few seconds later no process whose command line holds `STOP_NUMBER` is left. On Windows the
    processes are listed with a PowerShell `Get-CimInstance Win32_Process` query, whose own command line does
@@ -86,9 +88,10 @@ from agent_bridge.chat.contract import (  # noqa: E402
 )
 
 T0 = time.monotonic()
-# The --stop command sleeps this many seconds: a number unlikely to be in any other process's command line.
+# The --stop command prints 1, then sleeps this many seconds: a number unlikely to be in any other process's
+# command line. The 1 is the output that must arrive while the command runs.
 STOP_NUMBER = "4817.29"
-STOP_COMMAND = f'py -c "import time; time.sleep({STOP_NUMBER})"'
+STOP_COMMAND = f'py -c "import time; print(1, flush=True); time.sleep({STOP_NUMBER})"'
 # The line the --plan step asks Codex to plan adding to notes.txt, then carry out.
 PLAN_LINE = "finished 6203"
 
@@ -97,8 +100,8 @@ def show(event: Any) -> None:
     stamp = f"[{time.monotonic() - T0:6.1f}]"
     if isinstance(event, Activity):
         e = event.event
-        if e.kind in {"message_delta", "thinking_delta"}:
-            return
+        if e.kind in {"message_delta", "thinking_delta", "command_output"}:
+            return  # pieces: the whole text or the result follows
         text = e.text or e.output or ""
         print(f"{stamp} activity {e.kind} {e.tool or ''} {str(text)[:160]!r}")
     elif isinstance(event, SessionReady):
@@ -188,16 +191,22 @@ async def stop_check(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, 
             await orch.interrupt()
             await run.until(lambda e: isinstance(e, TurnEnded), 60)
         return
+    def output_seen() -> bool:
+        return any(isinstance(e, Activity) and e.event.kind == "command_output" and e.event.item_id == row.item_id
+                   for e in run.events[first:])
+
     # Codex starts the row before it asks, so a request about the command may still come while it is awaited.
+    # The command prints `1` before it sleeps: its output should come while it runs, before Stop is sent.
     seen, deadline = False, time.monotonic() + 30
-    while not seen and time.monotonic() < deadline:
+    while not (seen and output_seen()) and time.monotonic() < deadline:
         event = await run.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded)), 0.5, quiet=True)
         if isinstance(event, ApprovalRequested):
             await orch.answer(event.request_id, "allow" if STOP_NUMBER in (event.detail or "") else "deny")
         elif isinstance(event, TurnEnded):
             break
-        seen = bool(await asyncio.to_thread(stop_processes))
+        seen = seen or bool(await asyncio.to_thread(stop_processes))
     checks.append(("--stop: the command was running before Stop", seen))
+    checks.append(("--stop: the command's output arrived before Stop", output_seen()))
     await orch.interrupt()
     end = await run.until(lambda e: isinstance(e, TurnEnded), 60)
     checks.append(("--stop: the turn ended interrupted", bool(end and end.status == "interrupted")))

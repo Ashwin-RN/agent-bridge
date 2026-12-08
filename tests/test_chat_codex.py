@@ -2856,3 +2856,57 @@ async def test_a_switch_into_plan_after_a_refused_effort_switch_carries_the_effo
     assert got[-1] == StateChanged(mode="plan")
     assert s.params(SETTINGS)[1]["collaborationMode"] == _collaboration("plan", "xhigh")
     await s.close()
+
+
+# --- A running command's output -------------------------------------------------------------------
+
+OUTPUT_DELTA = "item/commandExecution/outputDelta"
+
+
+def _output_pieces(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [st["msg"]["params"] for st in steps if isinstance(st.get("msg"), dict)
+            and st["msg"].get("method") == OUTPUT_DELTA]
+
+
+async def test_a_running_commands_output_comes_piece_by_piece_between_its_row_and_its_result(tmp_path: Path) -> None:
+    """`loud_output`: a command printing 600 lines and then a few odd ones. Every piece Codex sent is passed on
+    as it came, in order, none joined or held back; the result that follows still carries the whole output,
+    which the pieces were not (fact 3 of build 7: they are lossy under load)."""
+    steps = _steps("loud_output")
+    pieces = _output_pieces(steps)
+    assert len(pieces) == 582 and {p["itemId"] for p in pieces} == {EXEC}
+    s = Session(tmp_path, steps)
+    await s.ready()
+    events = await s.turn("Run this exact command once and wait for it to finish, then reply done: py -u loud.py")
+    assert events[-1].status == "completed" and s.records("mismatch") == []
+    mine = [e for e in _activity(events) if e.item_id == EXEC]
+    assert [e.kind for e in mine] == ["command"] + ["command_output"] * len(pieces) + ["command_result"]
+    assert [e.text for e in mine[1:-1]] == [p["delta"] for p in pieces]
+    assert {e.raw_type for e in mine[1:-1]} == {OUTPUT_DELTA}
+    assert len(mine[-1].output) == 42577 > len("".join(p["delta"] for p in pieces))
+    await s.close()
+
+
+async def test_an_empty_output_piece_sends_nothing(tmp_path: Path) -> None:
+    steps = _steps("command")
+    at = _at(steps, _method(OUTPUT_DELTA))
+    empty = copy.deepcopy(steps[at])
+    empty["msg"]["params"]["delta"] = ""
+    s = Session(tmp_path, steps[:at] + [empty] + steps[at:])
+    await s.ready()
+    events = await s.turn('Run this exact command and tell me what it printed: py -c "print(6*7)"')
+    assert [e.text for e in _activity(events, "command_output")] == [steps[at]["msg"]["params"]["delta"]] == ["42\r\n"]
+    await s.close()
+
+
+async def test_output_of_a_command_of_another_thread_is_not_sent(tmp_path: Path) -> None:
+    """`child`: one of Codex's own sub-agents runs a command, inside the session's turn, on a thread of its own."""
+    steps = _steps("child")
+    pieces = _output_pieces(steps)
+    assert pieces and THREAD not in {p["threadId"] for p in pieces}
+    s = Session(tmp_path, steps)
+    await s.ready()
+    events = await _turn_answering(s, "go", _choose("allow"))
+    assert events[-1].status == "completed"
+    assert _activity(events, "command_output") == []
+    await s.close()
