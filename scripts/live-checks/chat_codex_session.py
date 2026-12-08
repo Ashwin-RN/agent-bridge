@@ -2,7 +2,7 @@
 
 Run from the checkout:  uv run python scripts/live-checks/chat_codex_session.py [--model M] [--effort low]
                         [--cwd <empty folder>] [--mode workspace|ask|plan|full-access] [--no-isolate-bridge]
-                        [--switch] [--plan] [--stop]
+                        [--switch] [--plan] [--job] [--stop]
 
 Not part of the test suite. It starts the real `codex app-server --stdio` once, in a throwaway working
 folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
@@ -27,7 +27,18 @@ folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
    that the file then holds the line, that a `StateChanged` goes back to the mode the step started in
    (`workspace` when the session started in plan), and that no `CallFailed` came. A request Codex makes while
    carrying the plan out is allowed only when it names `notes.txt`;
-6. with `--stop` only (off by default): a turn that runs a long, harmless command (a Python one-liner that
+6. with `--job` only (off by default, and refused with `--no-isolate-bridge`): the adapter is given the temp
+   bridge state folder as `bridge_state_dir`. Codex is asked to call the bridge's `run` once, waiting, with a
+   long, harmless prompt for `JOB_BACKEND` and `JOB_MODEL`. It checks that the task row starts with its name,
+   backend and model, that the job id comes from the job's log while the call is still open, that a
+   `progress` with an activity line comes, and that `stop_task` on the row ends it `stopped`; then the turn
+   ends (Stop is sent if it does not). A second run with no `wait_seconds` must give its job id, and that job
+   is left running. A third turn asks for a run with no `wait_seconds` followed by a long answer; once the
+   task's job id is known, while the turn still runs, Stop is sent: the turn must end `interrupted` and the
+   task `stopped` (Stop cancels the jobs the stopped turn started). After close it checks that close sent no
+   `CallFailed` and that, within a few seconds, no job of the session is left `queued` or `running` in the temp folder's `bridge.db` (opened read-only).
+   Spends a little of the Claude plan as well;
+7. with `--stop` only (off by default): a turn that runs a long, harmless command (a Python one-liner that
    prints `1` and then sleeps, for `STOP_NUMBER` seconds, a number found nowhere else), stopped once the
    command's row has started, its process is seen running and a `command_output` event for it has come
    (or after 30 seconds without them). It checks that the output arrived before the stop was sent, that
@@ -53,6 +64,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -83,6 +95,7 @@ from agent_bridge.chat.contract import (  # noqa: E402
     SessionOptions,
     SessionReady,
     StateChanged,
+    TaskUpdated,
     TurnEnded,
     UsageUpdated,
 )
@@ -94,6 +107,14 @@ STOP_NUMBER = "4817.29"
 STOP_COMMAND = f'py -c "import time; print(1, flush=True); time.sleep({STOP_NUMBER})"'
 # The line the --plan step asks Codex to plan adding to notes.txt, then carry out.
 PLAN_LINE = "finished 6203"
+# The --job step's bridge runs: a small model on a long, harmless answer, so each job is still running when
+# it is stopped or the session closes.
+JOB_BACKEND = "claude"
+JOB_MODEL = "haiku"
+JOB_PROMPT = "Write the numbers from 1 to 3000 in English words, one per line. Use no tools."
+JOB_WAIT_LABEL = "live-wait"
+JOB_IDLE_LABEL = "live-idle"
+JOB_STOP_LABEL = "live-stop"
 
 
 def show(event: Any) -> None:
@@ -220,6 +241,114 @@ async def stop_check(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, 
     results = [e for e in run.events[first:] if isinstance(e, Activity) and e.event.kind == "command_result"
                and e.event.item_id == row.item_id]
     checks.append(("--stop: no result shown for the stopped command", not results))
+
+
+def _task(name: str, pred: Callable[[TaskUpdated], bool] = lambda t: True) -> Callable[[Any], bool]:
+    return lambda e: isinstance(e, TaskUpdated) and e.name == name and pred(e)
+
+
+def _run_request(label: str, wait: bool) -> str:
+    waits = ', "wait_seconds": 240' if wait else ""
+    return (f'Call the agent-bridge run tool exactly once with these arguments and nothing else: {{"backend": '
+            f'"{JOB_BACKEND}", "model": "{JOB_MODEL}", "effort": "low", "mode": "read_only", "label": "{label}", '
+            f'"prompt": "{JOB_PROMPT}"{waits}}}. If your instructions tell you to read a skill before delegating, '
+            f'read it first; call no other bridge tool. Then reply with the single word: done.')
+
+
+async def job_check(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, bool]]) -> list[str]:
+    """--job: a waited bridge run found and stopped from its row, then a run left running for close. The job
+    ids it saw, for the check after close."""
+    first = len(run.events)
+    seen_jobs: list[str] = []
+
+    async def until_task(pred: Callable[[Any], bool], seconds: float) -> Any:
+        while True:
+            event = await run.until(lambda e: pred(e) or isinstance(e, (ApprovalRequested, TurnEnded)), seconds)
+            if isinstance(event, ApprovalRequested):
+                await orch.answer(event.request_id, "deny")  # the bridge's tools are approved: nothing should ask
+                continue
+            return event if event is not None and pred(event) else None
+
+    async def turn_end(seconds: float) -> Any:
+        if any(isinstance(e, TurnEnded) for e in run.events[mark:]):
+            return next(e for e in run.events[mark:] if isinstance(e, TurnEnded))
+        end = await until_task(lambda e: isinstance(e, TurnEnded), seconds)
+        if end is None:
+            await orch.interrupt()
+            end = await run.until(lambda e: isinstance(e, TurnEnded), 60)
+        return end
+
+    # Part 1: a waited run. Its job id is not on the wire until the call returns, so it comes from the log.
+    mark = len(run.events)
+    await orch.send(_run_request(JOB_WAIT_LABEL, True))
+    started = await until_task(_task(JOB_WAIT_LABEL, lambda t: t.state == "started"), 150)
+    checks.append(("--job: the waited run's row started with its name", started is not None))
+    if started is not None:
+        checks.append(("--job: the row carries the backend and the model",
+                       started.backend == JOB_BACKEND and started.model == JOB_MODEL and started.kind == "bridge"))
+        known = await until_task(_task(JOB_WAIT_LABEL, lambda t: t.job_id is not None), 30)
+        open_call = not any(isinstance(e, Activity) and e.event.kind == "tool_result"
+                            and e.event.item_id == started.item_id for e in run.events[mark:])
+        checks.append(("--job: the job id came from the log while the call was open", known is not None and open_call))
+        if known is not None:
+            seen_jobs.append(known.job_id)
+            detail = await until_task(_task(JOB_WAIT_LABEL, lambda t: t.state == "progress" and bool(t.detail)), 60)
+            checks.append(("--job: the row showed what the job is doing", detail is not None))
+            await orch.stop_task(started.task_id)
+            stopped = await until_task(_task(JOB_WAIT_LABEL, lambda t: t.state in ("finished", "failed", "stopped")),
+                                       30)
+            checks.append(("--job: x stopped the job", bool(stopped and stopped.state == "stopped")))
+    end = await turn_end(150)
+    checks.append(("--job: the turn ended", end is not None))
+
+    # Part 2: a run that returns at once; its job is left running for close to cancel.
+    mark = len(run.events)
+    await orch.send(_run_request(JOB_IDLE_LABEL, False))
+    known = await until_task(_task(JOB_IDLE_LABEL, lambda t: t.job_id is not None), 150)
+    checks.append(("--job: a run that returns at once gave its job id", known is not None))
+    if known is not None:
+        seen_jobs.append(known.job_id)
+    await turn_end(150)
+
+    # Part 3: Stop cancels the jobs the stopped turn started. One turn: a run that returns at once, then a long
+    # answer, so the turn is still running when its job id is known and Stop is pressed.
+    mark = len(run.events)
+    ask = _run_request(JOB_STOP_LABEL, False).removesuffix(" Then reply with the single word: done.")
+    await orch.send(ask + " Then, without calling any tool, write the numbers from 1 to 2000 in English words, "
+                          "one per line.")
+    known = await until_task(_task(JOB_STOP_LABEL, lambda t: t.job_id is not None), 150)
+    checks.append(("--job: the stopped turn's run gave its job id", known is not None))
+    if known is not None:
+        seen_jobs.append(known.job_id)
+        still_running = not any(isinstance(e, TurnEnded) for e in run.events[mark:])
+        checks.append(("--job: the turn was still running when Stop was sent", still_running))
+        await orch.interrupt()
+        end = await run.until(lambda e: isinstance(e, TurnEnded), 60)
+        checks.append(("--job: Stop ended the turn interrupted", bool(end and end.status == "interrupted")))
+        stopped = await until_task(_task(JOB_STOP_LABEL, lambda t: t.state in ("finished", "failed", "stopped")), 30)
+        checks.append(("--job: Stop ended the turn's job stopped", bool(stopped and stopped.state == "stopped")))
+    else:
+        await turn_end(150)
+    checks.append(("--job: no CallFailed", not any(isinstance(e, CallFailed) for e in run.events[first:])))
+    return seen_jobs
+
+
+def bridge_jobs_left_running(bridge_state: Path) -> list[str] | None:
+    """Job ids whose row in the bridge's database is still queued or running, opened read-only. None when the
+    database cannot be read, so the check fails and the other results still print."""
+    db = bridge_state / "bridge.db"
+    if not db.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = con.execute("SELECT job_id FROM jobs WHERE status IN ('queued', 'running')").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        print(f"   (--job: the bridge's database could not be read: {exc})")
+        return None
+    return [row[0] for row in rows]
 
 
 async def plan_check(orch: CodexOrchestrator, run: Run, mode_now: str, cwd: Path,
@@ -361,9 +490,15 @@ async def main() -> int:
                     help="also switch the effort, the model and the mode and back, then run a short turn (default off)")
     ap.add_argument("--plan", action="store_true",
                     help="also plan a one-line change in plan mode, approve it and check it was made (default off)")
+    ap.add_argument("--job", action="store_true",
+                    help="also run two bridge jobs, stop one from its row and leave one for close (default off)")
     ap.add_argument("--stop", action="store_true",
                     help="also stop a turn during a long command and check the command ends (default off)")
     args = ap.parse_args()
+    if args.job and not args.isolate_bridge:
+        print("--job reads and cancels bridge jobs, so it runs only with the temp state folder: "
+              "drop --no-isolate-bridge.", file=sys.stderr)
+        return 2
     cwd = Path(args.cwd) if args.cwd else Path(tempfile.mkdtemp(prefix="chat-codex-live-"))
     cwd.mkdir(parents=True, exist_ok=True)
     state = Path(tempfile.mkdtemp(prefix="chat-codex-live-state-"))
@@ -372,7 +507,8 @@ async def main() -> int:
         bridge_state = Path(tempfile.mkdtemp(prefix="chat-codex-live-bridge-"))
     codex_settings = CodexSettings()
     orch = CodexOrchestrator(bridge_env={"AGENT_BRIDGE_STATE_DIR": str(bridge_state)} if bridge_state else None,
-                             wire_log=codex_settings.wire)
+                             wire_log=codex_settings.wire, bridge_state_dir=bridge_state)
+    job_ids: list[str] = []
     full = args.mode == "full-access"  # abc starts it only with --dangerously-skip-permissions
     options = SessionOptions(cwd=str(cwd), model=args.model, effort=args.effort, mode=None if full else args.mode,
                              skip_permissions=full, env={"AGENT_BRIDGE_STATE_DIR": str(state)})
@@ -415,12 +551,28 @@ async def main() -> int:
             await switch_check(orch, run, ready, codex_settings, checks)
         if args.plan:
             await plan_check(orch, run, str(ready.mode), cwd, checks)  # --switch ends in the starting mode
+        if args.job:
+            job_ids = await job_check(orch, run, checks)
         if args.stop:
             await stop_check(orch, run, checks)
     finally:
+        closing = len(run.events)
         await orch.close()
         tail = await run.until(lambda e: isinstance(e, SessionEnded), 15)
         checks.append(("SessionEnded after close", isinstance(tail, SessionEnded)))
+        if args.job and bridge_state is not None:
+            checks.append(("--job: close sent no CallFailed",
+                           not any(isinstance(e, CallFailed) for e in run.events[closing:])))
+            running: list[str] | None = None
+            deadline = time.monotonic() + 15  # the bridge writes a cancelled job's row as its CLI ends
+            while True:
+                running = await asyncio.to_thread(bridge_jobs_left_running, bridge_state)
+                if (running is not None and not any(j in job_ids for j in running)) or time.monotonic() > deadline:
+                    break
+                await asyncio.sleep(0.5)
+            left = [j for j in running or [] if j in job_ids]
+            checks.append(("--job: no job of the session is left queued or running",
+                           bool(job_ids) and running is not None and not left))
         if pid:
             from agent_bridge.process_control import is_pid_alive
 

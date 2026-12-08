@@ -235,7 +235,7 @@ async def test_start_up_writes_exactly_the_handshake_and_session_ready_comes_fir
     assert sol.label == "GPT-6.2-Sol" and sol.description == "Fast, go-to model for coding and everyday work."
     assert sol.efforts == ("low", "medium", "high", "xhigh", "max", "ultra") and sol.default_effort == "low"
     assert caps.images and caps.interrupt and caps.context_meter
-    assert not (caps.resume or caps.slash_passthrough or caps.background_tasks or caps.stop_task)
+    assert not (caps.resume or caps.slash_passthrough)
     await s.close()
 
 
@@ -685,8 +685,6 @@ async def test_images_go_in_as_local_image_items_before_the_text(tmp_path: Path)
 async def test_the_methods_not_built_yet_say_so(tmp_path: Path) -> None:
     s = Session(tmp_path, "stream")
     await s.ready()
-    with pytest.raises(Unsupported):
-        await s.orch.stop_task("x")
     with pytest.raises(OrchestratorError):
         await s.orch.answer("1", "allow")
     await s.close()

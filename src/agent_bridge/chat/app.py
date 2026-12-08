@@ -423,6 +423,7 @@ class ChatApp(App[int]):
             row.name_given = event.name
         if event.kind:
             row.kind = event.kind
+        moved = bool(event.job_id) and row.job_id is not None and event.job_id != row.job_id
         if event.job_id:
             row.job_id = event.job_id
         if event.model:
@@ -435,7 +436,38 @@ class ChatApp(App[int]):
             row.ended = now
         row.draw(now)
         if self.viewing == event.task_id:
-            self._draw_sub_head()
+            if moved:
+                # The route corrected the job (a log taken for another's): the open view follows the row's job.
+                self.run_worker(self._follow_moved_job(event.task_id), group="subswitch", exit_on_error=False)
+            else:
+                self._draw_sub_head()
+
+    async def _follow_moved_job(self, task_id: str) -> None:
+        """The open view's row now names another job: its transcript is cleared and the new job's is followed,
+        with the keyboard left where it is."""
+        row = self.tasks.get(task_id)
+        if row is None or self.viewing != task_id or not row.job_id:
+            return
+        if self.sub_log is not None and self.sub_log.facts.job_id == row.job_id:
+            return
+        try:
+            log = JobLog(self.state_dir, row.job_id)
+        except ValueError:
+            self.flash(f"No transcript to open for {row.title}: {row.job_id!r} is not a job id")
+            self.close_task_view()
+            return
+        self.sub_log = log  # the worker following the old job stops and clears its rows
+        self._sub_wake.set()
+        if self._sub_worker is not None:
+            try:
+                await self._sub_worker.wait()
+            except Exception:  # noqa: BLE001 - it failed or was cancelled; its rows are its own to clear
+                pass
+        if self.viewing != task_id or self.sub_log is not log:
+            return  # closed, or moved again, meanwhile
+        self._sub_wake = asyncio.Event()
+        self._draw_sub_head()
+        self._sub_worker = self.run_worker(self._follow_job(task_id, log), group="subview", exit_on_error=False)
 
     # --- tasks: the keyboard on the rows, stopping one ---
 

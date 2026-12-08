@@ -99,7 +99,8 @@ ended by itself meanwhile. `nextCursor` is not followed; no capture had a second
 A terminated command's `item/completed` (failed, exit code -1) comes right after the `terminate` reply, and
 a command left alone ends with its own; either carries the old turn's id and arrives between turns or in the
 middle of a later turn. Every `item/*` line of a command that outlived its turn, stopped or not, is dropped
-by its item id, whichever turn is open, and the id is forgotten at its `item/completed`.
+by its item id, whichever turn is open, and the id is forgotten at its `item/completed`. Stop also cancels the
+bridge jobs the stopped turn started (see Bridge jobs).
 
 Switching. `set_model`, `set_effort` and `set_mode` each write one `thread/settings/update` with the thread id
 and what changes: `model`, `effort`, or `approvalPolicy` with `sandboxPolicy` (`{"type": "workspaceWrite"}`,
@@ -177,8 +178,55 @@ turn is open: one with no turn open, one of Codex's own sub-agents, one with no 
 reply is the one non-answer Codex was seen to take; an error reply to a question was never captured.
 `isSecret` true and `autoResolutionMs` not null were never captured and have no rule of their own.
 
-Not built yet: resuming a session, slash commands, background tasks, and showing the work of Codex's own
-sub-agents.
+Bridge jobs (`bridge_tasks.py`). Each `agent-bridge` `run` call of the session's own thread is one task:
+`TaskUpdated(task_id=<the call's item id>, kind="bridge", item_id=<the same>, label="agent-bridge/run",
+name=<label argument>, backend=<backend argument>, model=<model argument>)`, `started` at its `item/started`,
+`progress` with the job id as soon as it is known and with `detail` when the job's activity changes (at most
+once a second), then one end, `finished`, `failed` or `stopped`, after which the task never changes. Its
+ordinary `tool_call` and `tool_result` rows are as before. What Codex 0.172.0 and the bridge were seen to do:
+
+- A run with no `wait_seconds` completes at once with a receipt (`job_id`, `status` `queued` or `running`); the
+  job runs on. One with `wait_seconds` stays in progress while the job runs and completes with the job's full
+  detail (`status` `completed`, `failed`, `timed_out` or `cancelled`, `failure_reason`, `usage`). While it is in
+  progress its job id is not on the wire.
+- Codex passes on no progress of a tool call, so a job's activity comes only from its stream log
+  (`<state_dir>/streams/<job_id>.jsonl`), read only when `bridge_state_dir` is given. The log appeared within a
+  quarter second of the call's `item/started`, and its header held the call's `label`, `backend`, `model`,
+  `effort`, `mode` and `prompt`: a waited run is matched to its log by what the bridge writes for the call's
+  arguments (`expected_header`: a review's prompt and default label, a backend shortcut's model, trimming and
+  defaults, nothing the call left out), each log given to one call; calls with the same arguments get theirs
+  by when their jobs started. A job id from the wire replaces one found in the logs, and no two tasks hold the
+  same id. With no state folder a task gets its job id and its end from the wire alone.
+- Seen once and not explained: Codex ended the turn 2.2 s after a waited run started with the call still in
+  progress, and the call's `item/completed` (with the old turn's id) came 6 s later in the middle of the next
+  turn. It ends the task whether a turn is open or not; its tool result is shown only inside a turn, as before.
+  With no state folder the task stays `started` until it comes.
+- The task's end is the first of: the call's result with a job that has ended, a `jobs` or `cancel` result
+  naming the job, the reply to this adapter's own cancel, the log's `end` record. A call that fails (`status`
+  failed, an error, `isError`) or whose result cannot be read, with no job id known, ends the task `failed`.
+- Stop while a waited run is in progress: `turn/completed` `interrupted` came at once with no `item/completed`
+  for the call, and the bridge cancelled the job itself. Such a task ends from its log when one is followed,
+  and else `stopped` at the turn's end (with a state folder, when the search for the log gives up or its log is
+  lost). Codex's own Stop does not touch a job whose run had returned.
+- Stop (`interrupt()`) cancels the bridge jobs the stopped abc turn started that have not ended, as the
+  contract says ("and anything it left running"), when the turn ends `interrupted`: a Stop too late to stop
+  the turn cancels nothing. A job whose log is still looked for is cancelled when it is found; a refusal is
+  one `CallFailed("interrupt")`. Jobs of earlier turns are left alone.
+- `stop_task` writes `mcpServer/tool/call {"threadId", "server": "agent-bridge", "tool": "cancel", "arguments":
+  {"job_id"}}` and returns; the reply came in about 0.1 s, in a turn or not, with the job `cancelled`, and
+  ends the task that holds that job id when it comes. An error reply or `isError` is one
+  `CallFailed("stop_task")` while the task runs, and the task is left as it was. An unknown task, one that has
+  ended, and one whose job id can come only with the call's result raise `OrchestratorError`; one whose log is
+  still looked for is stopped the moment its job id is known.
+- `close()` cancels every job of the session that is known and has not ended in the same way, waits up to
+  `CLOSE_CANCEL_SECONDS` in all for the replies, then stops Codex. While it waits, the bridge's item lines are
+  still read into the tasks (nothing else is handled), and a job learned then is cancelled too. A job not
+  confirmed (no reply in time, or Codex gone first) is one `CallFailed("close")`. Killing Codex at once left the
+  job's row in the bridge's database `running` for ever. A job whose id was never learned cannot be cancelled.
+  When Codex dies by itself nothing can be cancelled, and the tasks are left as they were, as the Claude route
+  leaves its own.
+
+Not built yet: resuming a session, slash commands, and showing the work of Codex's own sub-agents.
 """
 
 from __future__ import annotations
@@ -192,6 +240,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent_bridge.chat.bridge_tasks import BridgeTasks
 from agent_bridge.chat.contract import (
     Activity,
     ApprovalClosed,
@@ -232,6 +281,10 @@ UNHANDLED_NOTICE = "Codex sent {method}; abc does not handle it yet, so it was r
 BRIDGE_SERVER = "agent-bridge"
 BRIDGE_TOOLS: tuple[str, ...] = ("run", "jobs", "cancel", "usage", "backends")
 BRIDGE_CONFIG_KEY = f"mcp_servers.{BRIDGE_SERVER}"  # how a Codex config error names the bridge's settings
+TOOL_CALL = "mcpServer/tool/call"  # the client calling an MCP tool of the thread itself (a bridge `cancel`)
+
+# At close, how long in all to wait for the bridge's replies to the cancels of the jobs still running.
+CLOSE_CANCEL_SECONDS = 5.0
 
 DEFAULT_MODE = "workspace"
 FULL_ACCESS = "full-access"
@@ -420,6 +473,10 @@ class CodexOrchestrator:
     as `-c <value>`. `bridge_env` is added to the environment of the bridge's MCP server as Codex starts it
     (a live check points `AGENT_BRIDGE_STATE_DIR` at a temp folder with it); it goes in `thread/start`'s
     config, in every mode. `wire_log` is called with `("in"|"out", object)` for every JSON line read or written.
+
+    `bridge_state_dir` is the bridge's state folder, whose stream logs give a bridge job's id while Codex waits
+    on it and its activity (see Bridge jobs). Only when it is given is anything read on disk, and nothing there
+    is ever written. `close_cancel_seconds` bounds the wait for the cancels sent at close.
     """
 
     name = "codex"
@@ -434,6 +491,8 @@ class CodexOrchestrator:
         bridge_env: Mapping[str, str] | None = None,
         wire_log: Callable[[str, Any], None] | None = None,
         close_grace_seconds: float = 3.0,
+        bridge_state_dir: Path | None = None,
+        close_cancel_seconds: float = CLOSE_CANCEL_SECONDS,
     ) -> None:
         self._command = list(command) if command else None
         self._codex_bin = codex_bin
@@ -442,6 +501,10 @@ class CodexOrchestrator:
         self._bridge_env = dict(bridge_env) if bridge_env else None
         self._wire_log = wire_log
         self._close_grace = close_grace_seconds
+        self._bridge_state_dir = Path(bridge_state_dir) if bridge_state_dir is not None else None
+        self._close_cancel = close_cancel_seconds
+        self._bridge = BridgeTasks(self._emit, lambda call, message: self._emit(CallFailed(call, message)),
+                                   self._cancel_job, self._bridge_state_dir)
 
         self._queue: asyncio.Queue[ChatEvent] = asyncio.Queue()
         self._peer: RpcPeer | None = None
@@ -602,8 +665,10 @@ class CodexOrchestrator:
             # No Codex turn runs (the plan approval is open, or yes is between its calls), so there is nothing to
             # send `turn/interrupt` for: Codex answers it with an error then. The turn ends here, and the calls
             # still in flight find it ended and go no further.
+            turn = self._turn_id
             self._close_turn("interrupted", usage=self._turn_tokens, duration_s=self._duration())
             await self._settle()  # a sub-agent's refusals owed by the turn's end: no line from Codex may come
+            self._bridge.stop_turn(turn)  # the bridge jobs the turn started (see Bridge jobs)
             return
         self._interrupt()
 
@@ -714,7 +779,21 @@ class CodexOrchestrator:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc
 
     async def stop_task(self, task_id: str) -> None:
-        raise Unsupported("Codex background tasks are not built yet.")
+        """Stops a bridge job Codex started: writes the bridge's `cancel` and returns at once (see Bridge jobs).
+        An unknown task, one that has ended, and one whose job id cannot be known yet raise `OrchestratorError`."""
+        self._require_switchable()
+        self._bridge.stop(task_id)
+
+    def _cancel_job(self, job_id: str, on_reply: Callable[[Reply], None]) -> asyncio.Future[Any]:
+        """Writes the bridge's `cancel` for `job_id` as a tool call of the thread, Codex's own way to call one."""
+        peer = self._peer
+        if peer is None or self._thread_id is None or not peer.running:
+            raise OrchestratorError("The Codex session is not running.")
+        try:
+            return peer.request(TOOL_CALL, {"threadId": self._thread_id, "server": BRIDGE_SERVER, "tool": "cancel",
+                                            "arguments": {"job_id": job_id}}, on_reply=on_reply)
+        except RpcClosed as exc:
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc
 
     async def close(self) -> None:
         if self._shutdown_task is None:
@@ -840,7 +919,7 @@ class CodexOrchestrator:
             cwd=self._options.cwd,
             capabilities=Capabilities(models=self._models, modes=self._modes(), plan_mode_id=PLAN, switch_model=True,
                                       switch_effort=True, switch_mode=True, images=True, interrupt=True,
-                                      context_meter=True),
+                                      context_meter=True, background_tasks=True, stop_task=True),
             mcp_servers=self._mcp_sent,
             orchestrator=self.name,
             version=self._version,
@@ -952,7 +1031,10 @@ class CodexOrchestrator:
     # --- what Codex sends ---------------------------------------------------------------------
 
     async def _on_notification(self, method: str, params: Any) -> None:
-        if self._ended or self._closing:
+        if self._ended:
+            return
+        if self._closing:
+            self._bridge_line_while_closing(method, params)
             return
         params = params if isinstance(params, dict) else {}
         try:
@@ -968,6 +1050,22 @@ class CodexOrchestrator:
         except Exception as exc:  # one line this adapter cannot handle never stops the session
             self._notice(f"could not read a Codex {method} line: {type(exc).__name__}: {exc}", "adapter")
         await self._settle()
+
+    def _bridge_line_while_closing(self, method: str, params: Any) -> None:
+        """While `close()` waits for the bridge to confirm its cancels, a bridge tool call's item line of the
+        session's own thread still reaches the bridge tasks, so a job learned then (a run's receipt) is
+        cancelled too. Nothing else is handled while closing."""
+        if not self._bridge.closing or method not in {"item/started", "item/completed"} or not isinstance(params, dict):
+            return
+        thread = params.get("threadId")
+        item = params.get("item")
+        if thread is not None and self._thread_id is not None and thread != self._thread_id:
+            return
+        if isinstance(item, dict) and item.get("type") == "mcpToolCall" and item.get("server") == BRIDGE_SERVER:
+            try:
+                self._bridge.on_item(method, item, _str(params.get("turnId")))
+            except Exception:  # noqa: BLE001 - nothing more is shown: the session is closing
+                pass
 
     def _dispatch(self, method: str, params: dict[str, Any]) -> None:
         if method.startswith("item/") and self._outlived_line(method, params):
@@ -996,6 +1094,9 @@ class CodexOrchestrator:
                 self._track_plan(method, item)
                 for event in item_events(method, item):
                     self._activity(event)
+                if item.get("type") == "mcpToolCall" and item.get("server") == BRIDGE_SERVER:
+                    # With or without a turn open: a waited run can complete after its turn has ended.
+                    self._bridge.on_item(method, item, _str(params.get("turnId")), self._turn_id)
         elif method == "turn/started":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             self._learn_codex_turn(_str(turn.get("id")))
@@ -1309,9 +1410,10 @@ class CodexOrchestrator:
             pass  # `on_exit` ends the turn
 
     def _on_turn_completed(self, params: dict[str, Any]) -> None:
+        turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+        self._bridge.turn_ended(_str(turn.get("id")), turn.get("status") == "interrupted")
         if self._turn_id is None or self._plan_stage is not None:
             return  # between the two Codex turns of an approved plan no Codex turn of this abc turn runs
-        turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
         error = turn.get("error") if isinstance(turn.get("error"), dict) else {}
         message = _str(error.get("message"))
         status = _TURN_STATUS.get(str(turn.get("status")), "failed" if message else "completed")
@@ -1329,12 +1431,17 @@ class CodexOrchestrator:
         if status == "interrupted":
             left_running = {item_id: unwrap_shell_command(_str(item.get("command")) or "")
                             for item_id, item in self._commands.items() if item_id not in self._unanswered}
+        abc_turn = self._turn_id
         self._close_turn(
             status,
             error=message if status == "failed" else None,
             usage=self._turn_tokens,
             duration_s=self._duration(),
         )
+        if status == "interrupted":
+            # Stop cancels the bridge jobs the turn started; one Stop came too late for (the turn completed by
+            # itself) cancels nothing, as it ends no command (see Bridge jobs).
+            self._bridge.stop_turn(abc_turn)
         if left_running and STOP_ENDS_COMMANDS:
             self._end_commands(left_running)
 
@@ -1568,12 +1675,19 @@ class CodexOrchestrator:
 
     async def _shutdown(self, reason: str, error: str | None) -> None:
         if self._ended:
+            await self._bridge.wait_shut()
             if self._peer is not None:
                 await self._peer.close()
             return
         self._closing = True
         if reason == "closed":
             self._close_turn("interrupted")
+            if self._ready and self._peer is not None and self._peer.running:
+                # Killing Codex would leave a running job's row in the bridge's database `running` for ever: the
+                # bridge cancels it first. The replies are the bridge's, so they are read while `_closing` is set.
+                await self._bridge.cancel_all(self._close_cancel)
+        self._bridge.shut()
+        await self._bridge.wait_shut()
         if self._peer is not None:
             await self._peer.close()
         code = self._peer.returncode if self._peer is not None and reason == "closed" else None
@@ -1585,6 +1699,9 @@ class CodexOrchestrator:
         if self._turn_id is not None:
             self._close_turn("interrupted" if reason == "closed" else "failed", error=error)
         self._close_requests(turn_over=True)
+        # A task still running is left as it is, as the Claude route leaves its tasks when its process dies; its
+        # log is no longer followed.
+        self._bridge.shut()
         self._owed.clear()  # the process is gone or going: nothing more is written
         self._held.clear()
         self._queue.put_nowait(SessionEnded(reason, code, error))

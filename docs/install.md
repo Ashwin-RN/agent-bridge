@@ -318,6 +318,8 @@ Sub-agents and other background tasks are listed under the footer while they run
 
 Only a bridge job has a transcript to open. It is read from the job's stream log under the state folder, so the app and the bridge it talks to must use the same `AGENT_BRIDGE_STATE_DIR`. A log that already holds more than 500 events opens on its newest part; `agent-bridge watch JOB_ID` prints all of it.
 
+With `--orchestrator codex`, each sub-agent Codex starts through the bridge gets a row too. When Codex waits for the job, the row finds the job's log within a second or so, and can be opened and stopped from then on. If the app and the bridge use different state folders, the row only learns the job when Codex's call returns, so until then it shows no activity and `x` asks you to stop the turn instead. Stopping the turn also stops the jobs that turn started and that are still running, whether Codex was waiting for them or not; jobs started by earlier turns go on. Closing the app cancels the sub-agents still running whose job it knows, waiting up to five seconds for the bridge to confirm, so they are not left marked as running. A job whose row never learned its id (the state folders differ and Codex was still waiting for it) is not cancelled.
+
 The tests of the app need the extra too: run `uv sync --extra chat` before `uv run pytest`.
 
 ## Update and uninstall

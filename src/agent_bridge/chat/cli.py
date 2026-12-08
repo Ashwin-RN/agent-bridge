@@ -56,7 +56,17 @@ def load_orchestrator(name: str) -> tuple[Any | None, str | None]:
     factory = getattr(module, attr, None)
     if factory is None:
         return None, f"abc: {module_name} has no {attr}."
-    return factory(), None
+    return factory(**_orchestrator_options(name)), None
+
+
+def _orchestrator_options(name: str) -> dict[str, Any]:
+    """What an orchestrator is built with beyond its defaults. Codex reads the bridge's stream logs (only
+    reads) to show the jobs it starts, so it is told where the bridge keeps them."""
+    if name == "codex":
+        from agent_bridge.config import state_dir_from_env
+
+        return {"bridge_state_dir": state_dir_from_env()}
+    return {}
 
 
 def session_options(args: argparse.Namespace, cwd: str | None = None) -> Any:

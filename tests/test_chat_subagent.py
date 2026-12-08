@@ -607,3 +607,44 @@ async def test_esc_goes_back_at_once_while_the_sub_agents_rows_are_still_being_c
             release.set()  # whatever happened, let the app finish, so a failure here is a failure and not a hang
         await wait_until(pilot, lambda: app.viewing == "k2" and "Searcher text." in screen_text(app))
         assert "Sub-agent text." not in screen_text(app)
+
+
+async def test_a_row_whose_job_id_comes_after_it_started_opens_once_the_id_is_known(state: Path) -> None:
+    """The Codex route's order: the row starts when the call starts, and its job id comes with a later update."""
+    writer = job_log(state, "claude-aa11")
+    writer.out(said("Reading the file.", "m1"))
+    app, orch = make()
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        orch.push(bridge_task(job_id=None))
+        await on_row(pilot, app)
+        await pilot.press("enter")
+        await wait_until(pilot, lambda: plain(app.footer_left).startswith("No transcript to open for"))
+        assert app.viewing is None
+        orch.push(bridge_task(job_id="claude-aa11", state="progress"))
+        await wait_until(pilot, lambda: app.tasks["k1"].job_id == "claude-aa11")
+        await pilot.press("enter")
+        await wait_until(pilot, lambda: app.viewing == "k1")
+        await wait_until(pilot, lambda: "Reading the file." in screen_text(app))
+
+
+async def test_an_open_transcript_follows_its_row_when_the_rows_job_id_changes(state: Path) -> None:
+    """The Codex route can correct a job id it found in the logs: the open view then shows the row's job."""
+    first = job_log(state, "claude-aa11")
+    first.out(said("The other job's words.", "m1"))
+    second = job_log(state, "claude-bb22")
+    second.out(said("This row's own words.", "m2"))
+    app, orch = make()
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        orch.push(bridge_task(job_id="claude-aa11"))
+        await opened(pilot, app)
+        await wait_until(pilot, lambda: "The other job's words." in screen_text(app))
+        orch.push(bridge_task(job_id="claude-bb22", state="progress"))
+        await wait_until(pilot, lambda: "This row's own words." in screen_text(app))
+        assert app.viewing == "k1" and app.sub_log is not None and app.sub_log.facts.job_id == "claude-bb22"
+        assert "The other job's words." not in screen_text(app)
+        first.out(said("Later words of the other job.", "m3"))
+        second.out(said("Later words of this row's job.", "m4"))
+        await wait_until(pilot, lambda: "Later words of this row's job." in screen_text(app))
+        assert "Later words of the other job." not in screen_text(app)
