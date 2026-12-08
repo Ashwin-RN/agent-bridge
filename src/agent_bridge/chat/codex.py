@@ -267,18 +267,20 @@ first item of a Codex turn is its input; each later one is the next steer writte
 has not refused), or `SteerReturned`, always before the `TurnEnded` of its turn and before `SessionEnded`:
 
 - `no_turn` when no turn runs at the call (nothing is written), when Codex refuses it with `no active turn`,
-  and when its turn completes by itself before Codex took it: the message goes out as the next one.
+  and when its turn completes by itself before the steer was written or answered: the message goes out as
+  the next one.
 - `stopped` when its turn ends `interrupted`, Stop or `close()`.
 - `failed` with a line when Codex refuses it otherwise ("Codex did not take the message: ..."; it is not
-  sent again, since another Codex turn may be running by then), when its turn fails, and when the process
-  dies.
+  sent again, since another Codex turn may be running by then), when its turn fails, when the process
+  dies, and when its turn completes by itself after Codex accepted the steer and before its item came (not
+  recorded: if Codex kept the message, sending it again would put it in twice, so the user decides).
 
 A steer is held, not written, while no Codex turn can take it: before Codex names the turn (it is written
 with that id once the `turn/start` reply or `turn/started` gives it), while the plan approval is open or
 yes is between its calls (written into the Codex turn that carries out the plan; returned `no_turn` when
 Keep planning ends the turn), and once Stop is on its way (Codex would take it and drop it; it comes back
 `stopped`). One written into a planning Codex turn and not yet taken when that turn ends into the plan
-approval is returned `no_turn`. A `userMessage` item no waiting steer explains is not shown. Images go as
+approval is returned the same way as at a turn's own end: `no_turn`, or `failed` when Codex had accepted it. A `userMessage` item no waiting steer explains is not shown. Images go as
 `send()` writes them.
 
 The message of a refusal is a steer with no `message_id`: written right after the decline (with No, and stop

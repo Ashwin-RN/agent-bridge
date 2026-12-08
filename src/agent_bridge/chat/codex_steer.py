@@ -30,6 +30,7 @@ from agent_bridge.chat.rpc import Reply, RpcClosed
 STEER = "turn/steer"
 NO_ACTIVE_TURN = "no active turn"  # Codex's refusal when no turn runs: "no active turn to steer"
 TURN_FAILED = "The turn failed before Codex took the message."
+TURN_ENDED_UNSHOWN = "Codex accepted the message, but the turn ended before it showed it."
 SESSION_ENDED = "The session ended before Codex took the message."
 NOTE_SHOWN = "Your note with the refusal: {text}"
 NOTE_LOST = "The refusal was sent, but its note did not reach Codex: {why}"
@@ -47,17 +48,21 @@ class Steer:
     accepted: bool = False
 
 
-def returned_for(status: str) -> tuple[str, str | None]:
+def returned_for(status: str, accepted: bool = False) -> tuple[str, str | None]:
     """The reason (and line) a steer comes back with when its turn ends with `status` before Codex took it.
 
     Stopped: the user pressed Stop (or closed the session), and Codex drops a steer it accepted when it is
     interrupted, so the message goes back to the user. Completed: the turn ended by itself before the message
     could go in, which is the same as no turn running. Failed: the turn's own error is already shown, and the
-    message goes back to the user rather than out again on its own."""
+    message goes back to the user rather than out again on its own.
+
+    One Codex had accepted (`accepted`) when its turn completed by itself is not sent again on its own: no
+    recording shows what Codex does with it then, and if Codex kept it the message would go in twice. It
+    goes back to the user with a line saying so."""
     if status == "interrupted":
         return "stopped", None
     if status == "completed":
-        return "no_turn", None
+        return ("failed", TURN_ENDED_UNSHOWN) if accepted else ("no_turn", None)
     return "failed", TURN_FAILED
 
 
@@ -119,7 +124,7 @@ class Steers:
         into it and not taken can no longer be: it is returned. Held steers stay for the next Codex turn."""
         for steer in list(self.waiting):
             if steer.abc_turn == abc_turn and steer.codex_turn is not None:
-                self._return(steer, *returned_for(status))
+                self._return(steer, *returned_for(status, steer.accepted))
         self._inputs.clear()
         self._items.clear()
 
@@ -127,7 +132,7 @@ class Steers:
         """The abc turn ended with `status`: every steer sent into it that has no outcome yet is returned."""
         for steer in list(self.waiting):
             if steer.abc_turn == abc_turn:
-                self._return(steer, *returned_for(status))
+                self._return(steer, *returned_for(status, steer.accepted))
         self._inputs.clear()
         self._items.clear()
 

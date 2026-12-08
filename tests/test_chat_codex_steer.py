@@ -32,7 +32,7 @@ from test_chat_codex import (
     until,
 )
 
-from agent_bridge.chat.codex_steer import NOTE_LOST, NOTE_SHOWN, STEER, TURN_FAILED
+from agent_bridge.chat.codex_steer import NOTE_LOST, NOTE_SHOWN, STEER, TURN_ENDED_UNSHOWN, TURN_FAILED
 from agent_bridge.chat.contract import (
     Activity,
     ApprovalRequested,
@@ -383,7 +383,7 @@ async def test_a_steer_into_a_planning_turn_is_delivered_and_one_sent_while_the_
 async def test_a_steer_sent_while_the_plan_waits_goes_into_the_turn_that_carries_the_plan_out(tmp_path: Path) -> None:
     """No capture has this: `plan_flow` with one `turn/steer` call and its reply put into the second Codex turn
     right after its `turn/started`. The steer is written with that turn's id once Codex names it; no item comes
-    for it in the capture, so it comes back `no_turn` when the turn completes."""
+    for it in the capture, so it comes back `failed` when the turn completes."""
     p = _plan_flow()
     turn_c = list(p["C"])
     at = next(i for i, st in enumerate(turn_c) if st["dir"] == "in" and st["msg"].get("method") == "turn/started")
@@ -397,7 +397,7 @@ async def test_a_steer_sent_while_the_plan_waits_goes_into_the_turn_that_carries
     events = await s.until(lambda e: isinstance(e, TurnEnded))
     assert s.params(STEER) == [{"threadId": THREAD, "expectedTurnId": TURN_C,
                                 "input": [{"type": "text", "text": "and add a comment"}]}]
-    assert events[-2:] == [SteerReturned("m1", "no_turn"), events[-1]] and events[-1].status == "completed"
+    assert events[-2:] == [SteerReturned("m1", "failed", TURN_ENDED_UNSHOWN), events[-1]] and events[-1].status == "completed"
     assert s.records("mismatch") == []
     await s.close()
 
@@ -516,4 +516,31 @@ async def test_a_sub_agents_request_answered_no_with_a_message_sends_no_steer(tm
     assert _answers(s) == [{"id": 0, "result": {"decision": "decline"}}]
     events = await s.until(lambda e: isinstance(e, TurnEnded))
     assert _wrote(s, STEER) == [] and not _steer_notices(events) and not _of(events, CallFailed)
+    await s.close()
+
+
+async def test_a_steer_codex_accepted_and_never_showed_before_the_turn_completed_is_not_sent_again(tmp_path: Path) -> None:
+    """Not recorded: a turn that completes by itself with an accepted steer not yet shown. Composed from
+    `steer_twice`'s second turn with the interrupt taken out and the turn's end made `completed`. What Codex
+    does with such a message is not known, so it must not come back as `no_turn` (the screen would send it
+    again): it comes back `failed` with a line, for the user to decide."""
+    steps = _steps("steer_twice")
+    turn = copy.deepcopy(_turn(steps, 1))
+    stop = next(st["msg"]["id"] for st in turn if st["dir"] == "out" and st["msg"].get("method") == "turn/interrupt")
+    turn = [st for st in turn
+            if not (st["dir"] == "out" and st["msg"].get("method") == "turn/interrupt")
+            and not (st["dir"] == "in" and st["msg"].get("id") == stop and "method" not in st["msg"])]
+    assert turn[-1]["msg"]["method"] == "turn/completed"
+    turn[-1]["msg"]["params"]["turn"]["status"] = "completed"
+    s = Session(tmp_path, _start(steps) + turn)
+    await s.ready()
+    await s.orch.send("a long list")
+    await _first_piece(s)
+    await s.orch.steer("m1", _steer_text(steps, 2))
+    await s.until(lambda e: isinstance(e, TurnEnded))
+    events = s.events
+    assert not _of(events, SteerDelivered)
+    assert _of(events, SteerReturned) == [SteerReturned("m1", "failed", TURN_ENDED_UNSHOWN)]
+    assert events.index(SteerReturned("m1", "failed", TURN_ENDED_UNSHOWN)) < len(events) - 1
+    assert events[-1].status == "completed" and s.records("mismatch") == []
     await s.close()
