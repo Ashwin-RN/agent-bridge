@@ -256,6 +256,19 @@ async def test_a_one_mebibyte_line_is_read_whole(tmp_path: Path) -> None:
     await play.peer.close()
 
 
+async def test_a_reply_line_of_two_megabytes_is_read_whole(tmp_path: Path) -> None:
+    """A reopened session's history comes as one reply line, and a page of full turns can be large: the reader
+    reads in chunks with no limit on a line."""
+    page = {"data": [{"id": f"turn-{n}", "items": [{"type": "agentMessage", "text": "y" * 4096}] * 25}
+                     for n in range(20)], "nextCursor": None}
+    play = Play(tmp_path, [_out({"id": 1, "method": "thread/turns/list", "params": {}}), _in({"id": 1, "result": page})])
+    await play.start()
+    assert len(json.dumps(page)) > 2_000_000
+    assert await result(play.peer.request("thread/turns/list", {})) == page
+    assert play.unreadable == []
+    await play.peer.close()
+
+
 async def test_non_ascii_text_round_trips_unchanged(tmp_path: Path) -> None:
     text = "I’ll café 日本"
     play = Play(tmp_path, [

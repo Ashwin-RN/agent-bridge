@@ -20,7 +20,7 @@ Rules every orchestrator keeps:
    the orchestrator's own name for the turn; a route's id for it may come later or not at all.
 3. `Activity` and `ApprovalRequested` arrive only inside a turn. A repeated `SessionReady`,
    `ApprovalClosed`, `TaskUpdated`, `UsageUpdated`, `StateChanged`, `CommandsChanged`,
-   `CallFailed`, `SteerDelivered` and `SteerReturned` may arrive at any time.
+   `CallFailed`, `SteerDelivered`, `SteerReturned` and `Notice` may arrive at any time.
 4. Streamed text: `Activity` events of kind `message_delta` (and `thinking_delta`) carry the next
    piece of text for one `item_id`; the `message` (or `thinking`) event with the same `item_id`
    carries the whole text and replaces what the pieces built. A route that does not stream sends
@@ -55,6 +55,15 @@ Rules every orchestrator keeps:
    into when that turn ends first, and always before `SessionEnded`. A route that cannot steer
    raises `Unsupported`. `steer()` with no turn running does not raise: the message comes back as
    `SteerReturned(reason="no_turn")`.
+11. A reopened session (`SessionOptions.resume` or `continue_last`). `SessionHistory` carries its
+   earlier conversation, for display only: the past turns, oldest first, each an ordered list of
+   entries in which a `UserMessage` may stand anywhere among the steps (a message sent into a running
+   turn is one more user message inside it), the steps being whole `StreamEvent`s of the kinds
+   `Activity` carries (no pieces: a `message`, never a `message_delta`), and the turn's ending
+   (`completed`, `interrupted`, or `failed` with its error). `older` says that older turns exist and
+   are not included. It is sent at most once per session start, after the first `SessionReady` and
+   before any `TurnStarted`; a route with nothing to show sends none. It is not a turn: it opens no
+   approval, starts no task, changes no usage, and nothing in it can be answered, stopped or cancelled.
 """
 
 from __future__ import annotations
@@ -311,6 +320,40 @@ class SteerReturned:
 
 
 @dataclass(frozen=True)
+class UserMessage:
+    """A message the user sent, in an earlier turn of a reopened session (rule 11)."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class PastTurn:
+    """One earlier turn of a reopened session (rule 11): what was said and done in it, in order, and how it
+    ended. The steps are whole `StreamEvent`s; a step with no result was left open when the turn ended."""
+
+    entries: tuple[StreamEvent | UserMessage, ...]
+    status: Literal["completed", "interrupted", "failed"] = "completed"
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class SessionHistory:
+    """The earlier conversation of a reopened session, for display only (rule 11): past turns, oldest first."""
+
+    turns: tuple[PastTurn, ...]
+    older: bool = False  # older turns exist and are not included
+
+
+@dataclass(frozen=True)
+class Notice:
+    """One line for the user about the session itself, outside any turn: a reopened session that moved
+    folders, a new session where an earlier one was asked for. It may arrive at any time after the first
+    `SessionReady` (rule 3)."""
+
+    text: str
+
+
+@dataclass(frozen=True)
 class TurnEnded:
     turn_id: str
     status: Literal["completed", "interrupted", "failed"] = "completed"
@@ -339,6 +382,8 @@ ChatEvent = (
     | CallFailed
     | SteerDelivered
     | SteerReturned
+    | SessionHistory
+    | Notice
     | TurnEnded
     | SessionEnded
 )

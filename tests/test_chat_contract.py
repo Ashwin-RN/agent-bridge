@@ -15,10 +15,14 @@ from test_chat_claude import Session, _of, _ready, _steps
 
 from agent_bridge.chat.contract import (
     CallFailed,
+    Notice,
+    PastTurn,
+    SessionHistory,
     SessionOptions,
     StateChanged,
     TurnEnded,
     TurnStarted,
+    UserMessage,
 )
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.chat.transcript import AssistantRow, ErrorRow, NoticeRow, UserRow
@@ -48,6 +52,22 @@ async def test_scripted_turn_started_is_queued_before_send_returns() -> None:
     got = [event async for event in orch.events()]
     assert [type(e).__name__ for e in got] == ["SessionReady", "TurnStarted", "TurnEnded", "SessionEnded"]
     assert got[2] == TurnEnded("t1", "interrupted")
+
+
+async def test_scripted_plays_a_history_and_its_lines_after_session_ready_and_before_any_turn() -> None:
+    """Contract rule 11: the history of a reopened session comes once, after the first `SessionReady` and before
+    any `TurnStarted`; a `Notice` may come at any time after `SessionReady`."""
+    history = SessionHistory((PastTurn((UserMessage("earlier"),)),))
+    turn = [TurnStarted("t1"), TurnEnded("t1")]
+    orch = ScriptedOrchestrator(ready(), [turn], history=history, notices=("moved",))
+    await orch.start(SessionOptions(cwd="/work", resume="s1"))
+    await orch.send("now")
+    await asyncio.sleep(0)
+    await orch.close()
+    got = [event async for event in orch.events()]
+    assert [type(e).__name__ for e in got] == ["SessionReady", "SessionHistory", "Notice", "TurnStarted",
+                                               "TurnEnded", "SessionEnded"]
+    assert got[1] == history and got[2] == Notice("moved")
 
 
 # --- the Claude adapter ---------------------------------------------------------------------------

@@ -235,7 +235,7 @@ async def test_start_up_writes_exactly_the_handshake_and_session_ready_comes_fir
     assert sol.label == "GPT-6.2-Sol" and sol.description == "Fast, go-to model for coding and everyday work."
     assert sol.efforts == ("low", "medium", "high", "xhigh", "max", "ultra") and sol.default_effort == "low"
     assert caps.images and caps.interrupt and caps.context_meter
-    assert not (caps.resume or caps.slash_passthrough)
+    assert caps.resume and not caps.slash_passthrough
     await s.close()
 
 
@@ -278,18 +278,6 @@ async def test_the_child_environment_drops_the_bridge_markers_and_adds_the_sessi
     names = {n.upper() for n in s.records("start")[0]["env_names"]}
     expected = {k.upper() for k in base} - {"AGENT_BRIDGE_PARENT_JOB", "AGENT_BRIDGE_PARENT_OWNER"}
     assert names == expected | {"CHAT_TEST_EXTRA"}
-
-
-async def test_unsupported_options_end_the_session_before_any_process_starts(tmp_path: Path) -> None:
-    cases = {"resume": ({"resume": "x"}, "--resume"), "continue": ({"continue_last": True}, "--continue")}
-    for name, (options, flag) in cases.items():
-        s = Session(tmp_path / name, "stream")
-        await s.start(**options)
-        got = await s.until(lambda e: isinstance(e, SessionEnded))
-        assert got == [SessionEnded("failed_to_start", None, f"{flag} is not supported on Codex yet.")]
-        assert s.records("start") == [] and not s.log.exists()
-        await asyncio.wait_for(s._pump, WAIT)  # type: ignore[arg-type]
-        await s.orch.close()
 
 
 async def test_not_logged_in_is_one_failed_start_and_leaves_no_process(tmp_path: Path) -> None:

@@ -40,8 +40,10 @@ from agent_bridge.chat.contract import (
     CallFailed,
     Capabilities,
     CommandsChanged,
+    Notice,
     OrchestratorError,
     SessionEnded,
+    SessionHistory,
     SessionOptions,
     SessionReady,
     SlashCommand,
@@ -53,11 +55,13 @@ from agent_bridge.chat.contract import (
     TurnStarted,
     Unsupported,
     UsageUpdated,
+    UserMessage,
 )
 from agent_bridge.chat.history import History, default_history_path
 from agent_bridge.chat.subagent import JobLog, JobNote, JobPrompt, collapse
 from agent_bridge.chat.transcript import (
     AssistantRow,
+    DimRow,
     ErrorRow,
     MarkerRow,
     NoticeRow,
@@ -103,6 +107,11 @@ SUB_BATCH = 20  # more new items than this in one read are drawn together, not o
 SUB_TAIL = 500  # opening a log that already holds more than this draws only its newest part
 TASK_HINT = "↑/↓ move · enter open · x stop · esc back"
 STEERING_MARK = " · going into this turn"  # after a message sent into the running turn, until the agent has it
+# A reopened session's earlier conversation: the line above it when older turns are left out, the mark on a turn
+# that was stopped, and the line that sets it apart from what follows.
+OLDER_TURNS = "Older turns of this session are not shown."
+PAST_INTERRUPTED = "Interrupted"
+HISTORY_END = "─── the earlier conversation is above; this session goes on from here ───"
 
 
 class ChatApp(App[int]):
@@ -308,6 +317,10 @@ class ChatApp(App[int]):
             await self._ev_steer_delivered(event)
         elif isinstance(event, SteerReturned):
             await self._ev_steer_returned(event)
+        elif isinstance(event, SessionHistory):
+            await self._ev_history(event)
+        elif isinstance(event, Notice):
+            await self.add_row(DimRow(event.text))
         elif isinstance(event, TurnEnded):
             await self._ev_turn_ended(event)
         elif isinstance(event, SessionEnded):
@@ -462,6 +475,35 @@ class ChatApp(App[int]):
 
     async def _ev_activity(self, ev: StreamEvent) -> None:
         await self.painter.paint(ev)
+
+    async def _ev_history(self, event: SessionHistory) -> None:
+        """A reopened session's earlier conversation (contract rule 11), drawn as ordinary rows mounted together.
+        It is no turn: nothing goes busy, and the prompt stays as it is.
+
+        A painter of its own draws it, its item ids forgotten after each turn: a route may give a new item the
+        id an old one had (Codex numbers its messages per process), and a live step or text must never be drawn
+        into an old row. A step a past turn left open is closed as a live turn's would be."""
+        painter = ActivityPainter(cwd=self._cwd, expanded=lambda: self.expanded)
+        painter.transcript = self.transcript
+        painter.begin_batch()
+        try:
+            if event.older:
+                await painter.add_row(DimRow(OLDER_TURNS))
+            for turn in event.turns:
+                for entry in turn.entries:
+                    if isinstance(entry, UserMessage):
+                        await painter.add_row(UserRow(entry.text))
+                    else:
+                        await painter.paint(entry)
+                await painter.close_open("Interrupted" if turn.status == "interrupted" else "No result")
+                if turn.status == "failed":
+                    await painter.add_row(ErrorRow(turn.error or "The turn failed."))
+                elif turn.status == "interrupted":
+                    await painter.add_row(NoticeRow(PAST_INTERRUPTED))
+                painter.items.clear()
+            await painter.add_row(DimRow(HISTORY_END))
+        finally:
+            await painter.end_batch()  # the transcript follows its end, so the view ends at the bottom
 
     def _cwd(self) -> str:
         return (self.ready.cwd if self.ready else "") or self.options.cwd

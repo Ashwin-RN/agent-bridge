@@ -2,7 +2,7 @@
 
 Run from the checkout:  uv run python scripts/live-checks/chat_codex_session.py [--model M] [--effort low]
                         [--cwd <empty folder>] [--mode workspace|ask|plan|full-access] [--no-isolate-bridge]
-                        [--switch] [--plan] [--job] [--stop] [--steer]
+                        [--switch] [--plan] [--job] [--stop] [--steer] [--reopen]
 
 Not part of the test suite. It starts the real `codex app-server --stdio` once, in a throwaway working
 folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
@@ -59,6 +59,16 @@ folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
    command's approval is answered No with a message asking for the single word `NOTE_WORD`: the reply must
    end with that word, the message must be shown once as a notice, the file must not exist, and no
    `CallFailed` may come in the whole step. Any other approval in the step is answered No.
+9. with `--reopen` only (off by default, and refused with `--no-isolate-bridge`; three more turns): before the
+   first session closes, one more turn asks Codex to remember `RECALL_WORD`. After it is closed, a second
+   orchestrator reopens it with `resume` and the same temp bridge state folder: `SessionReady` must carry the
+   same session id, the `SessionHistory` that follows must hold that turn's message and Codex's reply, and a
+   turn must recall the word. A turn then asks for one call of the bridge's `usage` tool: it must complete
+   with no approval asked, and a new bridge process must have registered itself in the temp folder's
+   `bridge.db` (read-only) since the reopening, which proves the reopened session's bridge got the temp state
+   folder. While the second is open, a third orchestrator asked to reopen the same session must end its
+   start `failed_to_start` with the line saying it is open in another window. After the second is closed, a
+   fourth started with `continue_last` must reopen the same session id, and is closed at once.
 
 `--isolate-bridge` (on by default) gives the bridge server that Codex starts a temp state folder, through the
 adapter's `bridge_env`, so it never opens the real one. When the session lists an `agent-bridge` server, the
@@ -81,6 +91,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +105,7 @@ from agent_bridge.chat.codex import (  # noqa: E402
     DEFAULT_MODE,
     MODES,
     PLAN,
+    RESUME_REFUSALS,
     SANDBOX_POLICY,
     CodexOrchestrator,
     mode_after_plan,
@@ -102,7 +114,9 @@ from agent_bridge.chat.contract import (  # noqa: E402
     Activity,
     ApprovalRequested,
     CallFailed,
+    Notice,
     SessionEnded,
+    SessionHistory,
     SessionOptions,
     SessionReady,
     StateChanged,
@@ -133,6 +147,9 @@ JOB_STOP_LABEL = "live-stop"
 LONG_LIST = "Write a numbered list of 40 short facts about rivers, one per line. Use no tools."
 STEER_WORD = "steered"
 NOTE_WORD = "declined"
+# The --reopen step: a word the first session is asked to remember and the reopened one to recall.
+RECALL_WORD = "marigold"
+REMEMBER = f"Remember the word {RECALL_WORD}. Reply with the single word: noted. Use no tools."
 
 
 def show(event: Any) -> None:
@@ -455,6 +472,111 @@ def bridge_jobs_left_running(bridge_state: Path) -> list[str] | None:
     return [row[0] for row in rows]
 
 
+def bridge_owners_since(bridge_state: Path, since: float) -> int | None:
+    """How many bridge processes registered themselves in the temp folder's database since `since` (a
+    `time.time()`), opened read-only. None when the database cannot be read."""
+    db = bridge_state / "bridge.db"
+    if not db.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)
+        try:
+            (count,) = con.execute("SELECT COUNT(*) FROM owners WHERE started_at >= ?", (since,)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        print(f"   (--reopen: the bridge's database could not be read: {exc})")
+        return None
+    return int(count)
+
+
+async def answer_turn(orch: CodexOrchestrator, run: Run, seconds: float = 150) -> tuple[Any, list[Any]]:
+    """Waits for the turn's end, answering No to anything asked on the way. The `TurnEnded` (None when it did
+    not come) and the approvals asked."""
+    asked: list[Any] = []
+    while True:
+        end = await run.until(lambda e: isinstance(e, (TurnEnded, ApprovalRequested)), seconds)
+        if not isinstance(end, ApprovalRequested):
+            return end, asked
+        asked.append(end)
+        await orch.answer(end.request_id, "deny")
+
+
+async def reopen_check(make: Callable[[], CodexOrchestrator], options: SessionOptions, session_id: str,
+                       bridge_state: Path, checks: list[tuple[str, bool]]) -> None:
+    """--reopen: the first session, closed, is reopened with `resume`, refused while it is open, and found again
+    with `continue_last`."""
+    since = time.time()
+    orch = make()
+    run = Run(orch)
+    pid = None
+    try:
+        await orch.start(replace(options, resume=session_id))
+        pid = orch._peer.pid if orch._peer else None
+        ready = await run.until(lambda e: isinstance(e, (SessionReady, SessionEnded)), 60)
+        checks.append(("--reopen: SessionReady with the same session id",
+                       isinstance(ready, SessionReady) and ready.session_id == session_id))
+        if not isinstance(ready, SessionReady):
+            return
+        history = await run.until(lambda e: isinstance(e, (SessionHistory, Notice)), 30)
+        entries = [x for turn in history.turns for x in turn.entries] if isinstance(history, SessionHistory) else []
+        said = [getattr(x, "text", "") or "" for x in entries]
+        checks.append(("--reopen: the history holds the earlier message and the reply",
+                       REMEMBER in said and any("noted" in t.lower() for t in said if t != REMEMBER)))
+
+        mark = len(run.events)
+        await orch.send("Which word did I ask you to remember earlier in this conversation? Reply with that word "
+                        "only. Use no tools.")
+        end, _ = await answer_turn(orch, run)
+        replies = [e.event.text for e in run.events[mark:] if isinstance(e, Activity) and e.event.kind == "message"]
+        checks.append(("--reopen: the reopened session recalls the word",
+                       bool(end and end.status == "completed" and replies and RECALL_WORD in replies[-1].lower())))
+
+        mark = len(run.events)
+        await orch.send("Call the agent-bridge usage tool once, with no arguments. Then reply with the single "
+                        "word: done.")
+        end, asked = await answer_turn(orch, run)
+        used = [e for e in run.events[mark:] if isinstance(e, Activity) and e.event.kind == "tool_result"
+                and (e.event.tool or "").endswith("usage")]
+        checks.append(("--reopen: the bridge's usage ran with no approval asked",
+                       bool(end and end.status == "completed" and used and not asked)))
+        owners = await asyncio.to_thread(bridge_owners_since, bridge_state, since)
+        checks.append(("--reopen: the reopened session's bridge opened the temp state folder", bool(owners)))
+
+        other = make()
+        other_run = Run(other)
+        try:
+            await other.start(replace(options, resume=session_id))
+            refused = await other_run.until(lambda e: isinstance(e, (SessionReady, SessionEnded)), 60)
+            busy = next(line for key, line in RESUME_REFUSALS if key == "already has an active writer")
+            checks.append(("--reopen: a second window is refused with the other-window line",
+                           isinstance(refused, SessionEnded) and refused.reason == "failed_to_start"
+                           and refused.error == busy.format(id=session_id)))
+        finally:
+            await other.close()
+            await other_run.until(lambda e: isinstance(e, SessionEnded), 15, quiet=True)
+    finally:
+        await orch.close()
+        tail = await run.until(lambda e: isinstance(e, SessionEnded), 15)
+        checks.append(("--reopen: SessionEnded after close", isinstance(tail, SessionEnded)))
+        if pid:
+            from agent_bridge.process_control import is_pid_alive
+
+            checks.append(("--reopen: no process left behind", not is_pid_alive(pid)))
+
+    last = make()
+    last_run = Run(last)
+    try:
+        await last.start(replace(options, continue_last=True))
+        found = await last_run.until(lambda e: isinstance(e, (SessionReady, SessionEnded)), 60)
+        checks.append(("--reopen: continue finds the same session",
+                       isinstance(found, SessionReady) and found.session_id == session_id))
+        await last_run.until(lambda e: isinstance(e, (SessionHistory, Notice)), 30, quiet=True)
+    finally:
+        await last.close()
+        await last_run.until(lambda e: isinstance(e, SessionEnded), 15, quiet=True)
+
+
 async def plan_check(orch: CodexOrchestrator, run: Run, mode_now: str, cwd: Path,
                      checks: list[tuple[str, bool]]) -> None:
     """--plan: plan mode, a plan approved with yes and carried out in the same abc turn."""
@@ -601,9 +723,16 @@ async def main() -> int:
     ap.add_argument("--steer", action="store_true",
                     help="also send messages into running turns and refuse a command with a message, in ask mode "
                          "for that part; three more turns, so it spends a little more Codex quota (default off)")
+    ap.add_argument("--reopen", action="store_true",
+                    help="also reopen the session after close with resume, try a second window, and find it with "
+                         "continue; three more turns (default off)")
     args = ap.parse_args()
     if args.job and not args.isolate_bridge:
         print("--job reads and cancels bridge jobs, so it runs only with the temp state folder: "
+              "drop --no-isolate-bridge.", file=sys.stderr)
+        return 2
+    if args.reopen and not args.isolate_bridge:
+        print("--reopen reads the bridge's database, so it runs only with the temp state folder: "
               "drop --no-isolate-bridge.", file=sys.stderr)
         return 2
     cwd = Path(args.cwd) if args.cwd else Path(tempfile.mkdtemp(prefix="chat-codex-live-"))
@@ -613,8 +742,13 @@ async def main() -> int:
     if args.isolate_bridge:
         bridge_state = Path(tempfile.mkdtemp(prefix="chat-codex-live-bridge-"))
     codex_settings = CodexSettings()
-    orch = CodexOrchestrator(bridge_env={"AGENT_BRIDGE_STATE_DIR": str(bridge_state)} if bridge_state else None,
-                             wire_log=codex_settings.wire, bridge_state_dir=bridge_state)
+
+    def make() -> CodexOrchestrator:
+        return CodexOrchestrator(bridge_env={"AGENT_BRIDGE_STATE_DIR": str(bridge_state)} if bridge_state else None,
+                                 wire_log=codex_settings.wire, bridge_state_dir=bridge_state)
+
+    orch = make()
+    session_id: str | None = None
     job_ids: list[str] = []
     full = args.mode == "full-access"  # abc starts it only with --dangerously-skip-permissions
     options = SessionOptions(cwd=str(cwd), model=args.model, effort=args.effort, mode=None if full else args.mode,
@@ -634,6 +768,7 @@ async def main() -> int:
         checks.append(("models listed", bool(ready.capabilities.models)))
         checks.append(("a session id and a version", bool(ready.session_id and ready.version)))
         checks.append((f"the session is in mode {args.mode}", ready.mode == args.mode))
+        session_id = ready.session_id
 
         await orch.send("Reply with the single word: ok. Use no tools.")
         while True:
@@ -665,6 +800,10 @@ async def main() -> int:
         if args.steer:
             modes = [e.mode for e in run.events if isinstance(e, StateChanged) and e.mode is not None]
             await steer_check(orch, run, modes[-1] if modes else str(ready.mode), checks)
+        if args.reopen:
+            await orch.send(REMEMBER)
+            end, _ = await answer_turn(orch, run)
+            checks.append(("--reopen: the turn to remember completed", bool(end and end.status == "completed")))
     finally:
         closing = len(run.events)
         await orch.close()
@@ -690,6 +829,8 @@ async def main() -> int:
         servers = {server.name for e in run.events if isinstance(e, SessionReady) for server in e.mcp_servers}
         if bridge_state is not None and "agent-bridge" in servers:
             checks.append(("the bridge opened the temp state folder", (bridge_state / "bridge.db").exists()))
+    if args.reopen and session_id and bridge_state is not None:
+        await reopen_check(make, options, session_id, bridge_state, checks)
     failed = 0
     for name, ok in checks:
         print(("PASS " if ok else "FAIL ") + name)

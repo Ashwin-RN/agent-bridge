@@ -20,9 +20,11 @@ Start-up is exactly this, and no other call:
    ask about when it may not ask, and the approval can be given at `thread/start` only, so a session that
    started without it could never switch to a mode that does not ask and keep the bridge. A Codex with no `agent-bridge` server refuses that config with an
    error that names `mcp_servers.agent-bridge`; on that error alone `thread/start` is sent once more
-   without `config`. `ephemeral` is not sent;
+   without `config`. `ephemeral` is not sent. A reopened session sends `thread/resume` here instead (see
+   Reopening);
 5. its reply gives the thread id (the session id), the model, the effort and the CLI version, and
-   `SessionReady` follows. Usage and limits that arrive earlier are held and sent right after it.
+   `SessionReady` follows (for a reopened session, once its history call has been answered). Usage and
+   limits that arrive earlier are held and sent right after it.
    `mcpServer/startupStatus/updated` fills the MCP servers; `SessionReady` is sent again when that set
    has changed and no server is still starting.
 
@@ -288,7 +290,37 @@ the turn, or with any other answer, a message is ignored; a sub-agent's request 
 once, as a notice ("Your note with the refusal: ..."), when its item comes; if it cannot reach Codex, that
 is one `CallFailed("answer")` saying why, and never a `SteerReturned`.
 
-Not built yet: resuming a session, slash commands, and showing the work of Codex's own sub-agents.
+Reopening (`SessionOptions.resume`, `continue_last`, `Capabilities.resume`). What Codex 0.172.0 was seen to do is
+recorded in the Codex section of `docs/internals.md`; what is built on it:
+
+- `resume` (any session, whichever client made it): after the handshake, `thread/read {"threadId",
+  "includeTurns": false}`, only to learn the folder the session was last used in (an error reply is passed
+  over: Codex answers one for a session that does not exist and for one that is not loaded alike), then
+  `thread/resume {"threadId", "excludeTurns": true, "cwd", "approvalPolicy", "sandbox", "config"}` in place of
+  `thread/start`, with `model` only when one was asked for: Codex gives back the model, effort, policy and
+  sandbox the thread last had, and what the request carries wins. The mode is chosen as for a new session, so
+  full access never comes back by itself. The config and its one retry are `thread/start`'s. An effort asked
+  for goes on `turn/start`, as for a new session; `thread/resume` was never recorded with one. A thread that
+  comes back in Codex's plan collaboration mode while the mode is another is taken out of it with one
+  `thread/settings/update` before `SessionReady` (not recorded).
+- Its reply is read as `thread/start`'s. Then `thread/turns/list {"threadId", "limit": HISTORY_TURNS,
+  "itemsView": "full"}`, and only when it is answered `SessionReady` comes, with the history right after it
+  (`codex_history.history_event`, oldest turn first, `older` from `nextCursor`), so `send()` raises "still
+  starting" until both are queued and no turn can come before the history. An error reply or a page that
+  cannot be read is one `Notice` instead, and the session goes on.
+- From a folder other than the one the session was last used in (compared by `same_folder`), Codex moves the
+  session to this one, and one `Notice` names the folder it came from, after the history.
+- `continue_last`: `thread/list {"cwd", "sortKey": "updated_at", "limit": CONTINUE_PAGE, "cursor"}`, newest first,
+  page after page (at most `CONTINUE_PAGES`), until an entry whose `originator` is `CLIENT_NAME`; that session is
+  reopened as above with no `thread/read` (the list is of this folder). None: one `Notice` and a new session
+  through `thread/start`.
+- The refusals of `thread/resume` (`RESUME_REFUSALS`: no such session, not a session id, open in another
+  process) and any other each end the start in one `SessionEnded("failed_to_start")` with a plain line, and no
+  process is left. A `thread/tokenUsage/updated` that comes outside any turn after the reply is usage like any
+  other; `thread/goal/cleared` is not read.
+
+Not built yet: loading turns older than the newest `HISTORY_TURNS`, slash commands, and showing the work of
+Codex's own sub-agents.
 """
 
 from __future__ import annotations
@@ -303,6 +335,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat.bridge_tasks import BridgeTasks
+from agent_bridge.chat.codex_history import HISTORY_TURNS, history_event
 from agent_bridge.chat.codex_steer import NOTE_LOST, STEER, Steer, Steers
 from agent_bridge.chat.contract import (
     Activity,
@@ -317,6 +350,7 @@ from agent_bridge.chat.contract import (
     ImageAttachment,
     McpServer,
     ModelChoice,
+    Notice,
     OrchestratorError,
     Question,
     QuestionOption,
@@ -340,6 +374,24 @@ CLIENT_NAME = "abc"
 NOT_LOGGED_IN = "Codex is not logged in. Run `codex login` in a terminal, then start abc again."
 DECLINED_NOTICE = "Codex asked for approval ({what}); it was declined, because abc does not handle {method} yet."
 UNHANDLED_NOTICE = "Codex sent {method}; abc does not handle it yet, so it was refused."
+
+# Reopening a session (see Reopening). The refusals of `thread/resume`, by the words of Codex's message, and the
+# line each start ends with; any other refusal ends it with Codex's own message.
+RESUME_REFUSALS: tuple[tuple[str, str], ...] = (
+    ("no rollout found", "Codex has no session with the id {id}."),
+    ("invalid session id", "{id} is not a Codex session id."),
+    ("already has an active writer",
+     "Codex session {id} is open in another window. Close it there first, then start abc again."),
+)
+RESUME_REFUSED = "Codex did not reopen session {id}: {message}"
+MOVED = "This session was last used in {was}. It works in {now} now."
+CONTINUE_NONE = "There is no earlier abc session in this folder, so this is a new session."
+CONTINUE_TOO_FAR = ("abc found none of its own sessions among the newest {count} in this folder, so this is a new "
+                    "session.")
+HISTORY_FAILED = "The earlier conversation could not be loaded ({why}). The session goes on from where it was."
+# `--continue` reads the folder's sessions this many at a time, newest first, and stops after this many pages.
+CONTINUE_PAGE = 25
+CONTINUE_PAGES = 8
 
 # The bridge's MCP server as Codex names it, and the tools it registers (`agent_bridge.server`).
 BRIDGE_SERVER = "agent-bridge"
@@ -593,6 +645,8 @@ class CodexOrchestrator:
         self._models: tuple[ModelChoice, ...] = ()
         self._mcp: dict[str, str] = {}
         self._mcp_sent: tuple[McpServer, ...] = ()
+        self._resumed = False  # the thread was reopened with `thread/resume`, not started
+        self._after_ready: list[ChatEvent] = []  # the history and the lines sent right after the first SessionReady
 
         # the turn
         self._turn_id: str | None = None
@@ -638,11 +692,6 @@ class CodexOrchestrator:
         self._started = True
         self._options = options
         self._effort_asked = options.effort
-        unsupported = [flag for flag, on in (("--resume", bool(options.resume)), ("--continue", options.continue_last))
-                       if on]
-        if unsupported:
-            self._end("failed_to_start", None, f"{unsupported[0]} is not supported on Codex yet.")
-            return
         mode = FULL_ACCESS if options.skip_permissions else (options.mode or DEFAULT_MODE)
         if mode not in MODES or (mode == FULL_ACCESS and not options.skip_permissions):
             self._end("failed_to_start", None, mode_problem(mode))
@@ -976,53 +1025,151 @@ class CodexOrchestrator:
         self._models = tuple(_model_choice(m) for m in data if isinstance(m, dict) and m.get("id") and not m.get(
             "hidden")) if isinstance(data, list) else ()
         assert self._options is not None
+        if self._options.resume:
+            # Only to learn the folder the session was last used in; whatever the answer, it is reopened next.
+            # `thread/read` cannot tell a session that does not exist from one that is not loaded: the
+            # refusal of `thread/resume` can.
+            thread_id = self._options.resume
+            self._call("thread/read", {"threadId": thread_id, "includeTurns": False},
+                       lambda reply: self._resume(thread_id, _thread_cwd(reply.result)),
+                       on_error=lambda reply: self._resume(thread_id, None))
+        elif self._options.continue_last:
+            self._list_threads(None, 1)
+        else:
+            self._open_thread("thread/start", {})
+
+    def _thread_params(self) -> dict[str, Any]:
+        """What `thread/start` and `thread/resume` both carry: the folder, the mode's approval policy and sandbox,
+        and the model when one was asked for."""
+        assert self._options is not None
         mode = MODES[self._mode]
         params: dict[str, Any] = {"cwd": self._options.cwd, "approvalPolicy": mode.approval_policy,
                                   "sandbox": mode.sandbox}
         if self._options.model:
             params["model"] = self._options.model
-        # A Codex with no `agent-bridge` server refuses this config, and its error names the setting
-        # ("failed to load configuration: invalid transport in `mcp_servers.agent-bridge`"). Only that
-        # error is answered by starting again without the config: the bridge's tools are then treated
-        # like any other MCP tool (asked about in `ask`, refused where Codex may not ask). Any other error
-        # ends the start and is shown.
+        return params
+
+    def _open_thread(self, method: str, extra: dict[str, Any], thread_id: str | None = None) -> None:
+        """Writes `thread/start`, or `thread/resume` for `thread_id`, with the bridge's config. A Codex with no
+        `agent-bridge` server refuses that config, and its error names the setting ("failed to load
+        configuration: invalid transport in `mcp_servers.agent-bridge`"). Only that error is answered by sending
+        the same call again without the config: the bridge's tools are then treated like any other MCP tool
+        (asked about in `ask`, refused where Codex may not ask). Any other error ends the start and is shown."""
+        params = {**extra, **self._thread_params()}
         without = dict(params)
         params["config"] = bridge_config(env=self._bridge_env)
+
+        def fail(reply: Reply) -> None:
+            self._fail_start(_open_refusal(method, thread_id, reply.error.message if reply.error is not None else ""))
 
         def refused(reply: Reply) -> None:
             message = reply.error.message if reply.error is not None else ""
             if BRIDGE_CONFIG_KEY in message:
-                self._call("thread/start", without, self._on_thread_started)
+                self._call(method, without, self._on_thread_started, on_error=fail)
             else:
-                self._fail_start(f"Codex refused thread/start: {message}")
+                fail(reply)
 
-        self._call("thread/start", params, self._on_thread_started, on_error=refused)
+        self._call(method, params, self._on_thread_started, on_error=refused)
+
+    def _resume(self, thread_id: str, was_in: str | None) -> None:
+        """Reopens a saved session with `thread/resume`. `was_in` is the folder it was last used in, when known:
+        a session reopened from another folder works in this one from now on (Codex moves it), and one line
+        says where it came from."""
+        assert self._options is not None
+        self._resumed = True
+        if was_in and not same_folder(was_in, self._options.cwd):
+            self._after_ready.append(Notice(MOVED.format(was=was_in, now=self._options.cwd)))
+        self._open_thread("thread/resume", {"threadId": thread_id, "excludeTurns": True}, thread_id)
+
+    def _list_threads(self, cursor: str | None, page: int) -> None:
+        """`--continue`: the folder's sessions, newest first, a page at a time, until one abc started is found.
+        None found (or none in the first `CONTINUE_PAGES` pages): a new session, and one line saying so."""
+        assert self._options is not None
+        params: dict[str, Any] = {"cwd": self._options.cwd, "sortKey": "updated_at", "limit": CONTINUE_PAGE}
+        if cursor:
+            params["cursor"] = cursor
+
+        def listed(reply: Reply) -> None:
+            result = reply.result if isinstance(reply.result, dict) else {}
+            data = result.get("data") if isinstance(result.get("data"), list) else []
+            for entry in data:
+                if isinstance(entry, dict) and entry.get("originator") == CLIENT_NAME and _str(entry.get("id")):
+                    self._resume(str(entry["id"]), None)  # listed under this folder: it has not moved
+                    return
+            more = _str(result.get("nextCursor"))
+            if more and page < CONTINUE_PAGES:
+                self._list_threads(more, page + 1)
+                return
+            line = CONTINUE_TOO_FAR.format(count=page * CONTINUE_PAGE) if more else CONTINUE_NONE
+            self._after_ready.append(Notice(line))
+            self._open_thread("thread/start", {})
+
+        self._call("thread/list", params, listed)
 
     def _on_thread_started(self, reply: Reply) -> None:
         result = reply.result if isinstance(reply.result, dict) else {}
         thread = result.get("thread") if isinstance(result.get("thread"), dict) else {}
         thread_id = _str(thread.get("id"))
         if not thread_id:
-            self._fail_start("Codex started no thread: its thread/start reply has no thread id.")
+            self._fail_start("Codex reopened no thread: its thread/resume reply has no thread id." if self._resumed
+                             else "Codex started no thread: its thread/start reply has no thread id.")
             return
         self._thread_id = thread_id
         self._model = _str(result.get("model")) or _str(thread.get("model")) or (self._options and self._options.model)
         self._effort = self._effort_asked or _str(result.get("reasoningEffort")) or _str(thread.get("reasoningEffort"))
         self._version = _str(thread.get("cliVersion"))
         self._wanted = {"model": self._model, "effort": self._effort, "mode": self._mode}
-        if self._mode == PLAN:
+        collaboration = result.get("collaborationMode") if isinstance(result.get("collaborationMode"), dict) else {}
+        if self._mode == PLAN or (self._resumed and collaboration.get("mode") == "plan"):
             # `thread/start` has no collaboration mode: plan is entered with one update before anything else is
-            # sent, and a refusal ends the start like any other refused start-up call.
-            self._call(SETTINGS_UPDATE, {"threadId": thread_id, "collaborationMode": self._collaboration(PLAN)},
-                       lambda reply: self._now_ready())
+            # sent, and a refusal ends the start like any other refused start-up call. A reopened thread that
+            # comes back in Codex's plan collaboration mode while abc's mode is another one is taken out of it
+            # the same way (not recorded: every reopened thread captured came back in `default`).
+            self._call(SETTINGS_UPDATE, {"threadId": thread_id, "collaborationMode": self._collaboration(self._mode)},
+                       lambda reply: self._thread_ready())
             return
-        self._now_ready()
+        self._thread_ready()
+
+    def _thread_ready(self) -> None:
+        """The thread is set up. A new session is ready; a reopened one first reads its earlier conversation."""
+        if self._resumed:
+            self._load_history()
+        else:
+            self._now_ready()
+
+    def _load_history(self) -> None:
+        """`thread/turns/list` for the newest `HISTORY_TURNS` turns, whole. `SessionReady` waits for its answer, so
+        the history comes right after it and no turn can start before it (contract rule 11). An error reply, or
+        a reply that cannot be read, is one line instead, and the session goes on."""
+        assert self._peer is not None and self._thread_id is not None
+
+        def got(reply: Reply) -> None:
+            if self._ended or self._closing or self._ready:
+                return
+            try:
+                if reply.error is not None:
+                    raise OrchestratorError(reply.error.message or "no reason given")
+                history = history_event(reply.result)
+            except Exception as exc:  # the peer would swallow it and leave the start hanging
+                why = str(exc) if isinstance(exc, OrchestratorError) else f"{type(exc).__name__}: {exc}"
+                self._after_ready.insert(0, Notice(HISTORY_FAILED.format(why=why)))
+            else:
+                if history is not None:
+                    self._after_ready.insert(0, history)
+            self._now_ready()
+
+        try:
+            self._peer.request("thread/turns/list", {"threadId": self._thread_id, "limit": HISTORY_TURNS,
+                                                     "itemsView": "full"}, on_reply=got)
+        except RpcClosed:
+            pass  # the process is gone; `on_exit` reports it as a failed start
 
     def _now_ready(self) -> None:
         self._ready = True
         self._send_ready()
+        after, self._after_ready = self._after_ready, []
         held, self._held = self._held, []
-        for event in held:
+        for event in [*after, *held]:
             self._emit(event)
 
     def _fail_start(self, message: str) -> None:
@@ -1041,7 +1188,8 @@ class CodexOrchestrator:
             cwd=self._options.cwd,
             capabilities=Capabilities(models=self._models, modes=self._modes(), plan_mode_id=PLAN, switch_model=True,
                                       switch_effort=True, switch_mode=True, images=True, interrupt=True,
-                                      context_meter=True, background_tasks=True, stop_task=True, steer=True),
+                                      resume=True, context_meter=True, background_tasks=True, stop_task=True,
+                                      steer=True),
             mcp_servers=self._mcp_sent,
             orchestrator=self.name,
             version=self._version,
@@ -1838,6 +1986,7 @@ class CodexOrchestrator:
         self._bridge.shut()
         self._owed.clear()  # the process is gone or going: nothing more is written
         self._held.clear()
+        self._after_ready.clear()
         self._queue.put_nowait(SessionEnded(reason, code, error))
         self._ended = True
         for path in self._temp_files:
@@ -1903,6 +2052,28 @@ def _answer(kind: str, option_id: str) -> dict[str, Any]:
 
 def _refusal(kind: str) -> dict[str, Any]:
     return _NO_ANSWER if kind == "question" else _answer(kind, "deny")
+
+
+def same_folder(a: str, b: str) -> bool:
+    """Whether two folder paths name the same folder, compared the way the system compares paths: on Windows
+    without regard to case and with either slash (Codex lists a folder written either way under one name)."""
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def _thread_cwd(result: Any) -> str | None:
+    """The folder a `thread/read` reply says the thread was last used in."""
+    thread = result.get("thread") if isinstance(result, dict) else None
+    return _str(thread.get("cwd")) or None if isinstance(thread, dict) else None
+
+
+def _open_refusal(method: str, thread_id: str | None, message: str) -> str:
+    """The line a refused `thread/start` or `thread/resume` ends the start with."""
+    if method != "thread/resume":
+        return f"Codex refused {method}: {message}"
+    for words, line in RESUME_REFUSALS:
+        if words in message:
+            return line.format(id=thread_id)
+    return RESUME_REFUSED.format(id=thread_id, message=message or "no reason given")
 
 
 def _question_answer(option_id: str, answers: Mapping[str, Sequence[str]] | None) -> dict[str, Any]:

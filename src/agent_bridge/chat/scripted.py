@@ -19,6 +19,10 @@ waiting in the running turn; a test settles it with `push(SteerDelivered(...))` 
 `push(SteerReturned(...))`. The stand-in keeps contract rule 10 itself: a message still waiting is
 returned `stopped` when the turn is interrupted or the session closed, and `no_turn` just before a
 scripted `TurnEnded`; with no turn running it is returned `no_turn` at once.
+
+A reopened session: `history` (a `SessionHistory`) is queued by `start()` right after `ready`, so it comes
+after the first `SessionReady` and before any turn, once (contract rule 11); `notices` (lines, as `Notice`
+events) follow it.
 """
 
 from __future__ import annotations
@@ -34,8 +38,10 @@ from agent_bridge.chat.contract import (
     Call,
     ChatEvent,
     ImageAttachment,
+    Notice,
     OrchestratorError,
     SessionEnded,
+    SessionHistory,
     SessionOptions,
     SessionReady,
     StateChanged,
@@ -58,11 +64,15 @@ class ScriptedOrchestrator:
         *,
         delay: float = 0.0,
         usage: UsageUpdated | None = None,
+        history: SessionHistory | None = None,
+        notices: Sequence[str] = (),
     ) -> None:
         self.ready = ready
         self.turns = [list(turn) for turn in turns]
         self.delay = delay
         self.usage = usage
+        self.history = history
+        self.notices = tuple(notices)
         self.calls: list[Call] = []
         self._queue: asyncio.Queue[ChatEvent | None] = asyncio.Queue()
         self._turn_task: asyncio.Task[None] | None = None
@@ -76,6 +86,10 @@ class ScriptedOrchestrator:
     async def start(self, options: SessionOptions) -> None:
         self.calls.append(Call("start", (options,)))
         self._queue.put_nowait(self.ready)
+        if self.history is not None:
+            self._queue.put_nowait(self.history)  # contract rule 11: after SessionReady, before any turn
+        for text in self.notices:
+            self._queue.put_nowait(Notice(text))
 
     async def events(self) -> AsyncIterator[ChatEvent]:
         while True:

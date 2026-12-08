@@ -325,6 +325,14 @@ class NoticeRow(Static, Row):
         super().__init__(Content(f"  {theme.RESULT}  {text}"), classes="row nested" if nested else "row")
 
 
+class DimRow(Static, Row):
+    """One quiet line about the session itself: a `Notice`, and the lines around a reopened session's history."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(Content.styled(f"  {text}", theme.DIM), classes="row")
+        self.text = text
+
+
 class ErrorRow(Static, Row):
     def __init__(self, text: str, nested: bool = False) -> None:
         lines = (text or "").splitlines() or [""]

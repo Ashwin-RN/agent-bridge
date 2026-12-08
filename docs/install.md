@@ -293,7 +293,7 @@ With pip, install `agent-bridge[chat]`. Without the extra, `abc` prints one line
 | `--chrome` | Let the agent use the browser extension |
 | `--demo` | Play the built-in script |
 
-`--orchestrator codex` talks to `codex app-server` and needs Codex logged in (`codex login`) or set up with an API-key provider. It does not take `--continue` or `--resume` yet. You can switch the model, the effort and the mode during a session, and each switch counts from the next turn. `full-access` can be switched to only in a session started with `--dangerously-skip-permissions`. abc sets Codex's approval policy and sandbox from the mode:
+`--orchestrator codex` talks to `codex app-server` and needs Codex logged in (`codex login`) or set up with an API-key provider. You can switch the model, the effort and the mode during a session, and each switch counts from the next turn. `full-access` can be switched to only in a session started with `--dangerously-skip-permissions`. abc sets Codex's approval policy and sandbox from the mode:
 
 | Mode | What it means for you |
 |---|---|
@@ -311,6 +311,14 @@ Stopping a Codex turn also ends the command it was running. A command Codex was 
 With Codex you can also add a message when you answer No. Press `m` in the approval dialog, type it and press Enter. Codex is told no, then reads your message next, and a line in the transcript shows it once Codex has it.
 
 With Codex, a message you send while it works goes into the turn it is running. It waits above the prompt marked "going into this turn", and moves into the transcript when Codex takes it in; a reply Codex was writing ends there and the next part starts under your message. If the turn ends by itself first, the message is sent as the next one, unless Codex had already accepted it without showing it: then it goes back into the prompt with a line saying so, so it cannot go in twice. If you stop the turn, or the message cannot be sent, it goes back into the prompt ahead of anything you typed since. With Claude Code a message you send while it works is sent after the turn, as before.
+
+With Codex, `--resume ID` reopens a saved Codex session by its id, whichever Codex client made it, and `--continue` reopens the newest session in the current folder that abc itself started; sessions other Codex clients made in the folder are passed over. A reopened session shows its last 20 turns as they were: what you wrote (messages you sent into a running turn too), Codex's replies and steps, "Interrupted" under a turn that was stopped, and the error under one that failed. When there are older turns a line at the top says they are not shown. A dim line then sets the earlier conversation apart from the new one, and the prompt is ready at once. Nothing in the earlier conversation can be answered or stopped: an old plan is shown with a line saying you approved it when you did, and an old sub-agent job is a plain row, not a task. Codex remembers the whole conversation, the shown part and the older one. The session keeps the model and effort it last had unless you give `--model` or `--effort`. Its mode is the one you give with `--mode`, or `workspace`, as for a new session, so full access never comes back unless you give `--dangerously-skip-permissions` again.
+
+- `--continue` in a folder with no session abc started opens a new session, and one line says so.
+- `--resume ID` from a folder other than the one the session was last used in works: from then on the session works in the folder you started abc in, and one line names the folder it was last used in.
+- `--resume` ends at once with one line when Codex cannot reopen the session: there is no session with that id, the id is not a Codex session id, or the session is open in another window (close it there first). Any other refusal ends the same way with Codex's own words.
+
+With Claude Code, `--resume` and `--continue` are passed to Claude Code and the conversation goes on, but the earlier messages are not shown.
 
 In the app, Enter sends; Shift+Enter, Ctrl+J or a backslash before Enter adds a line. Esc closes a menu or interrupts the agent, Shift+Tab or Alt+M changes the permission mode, Alt+P picks the model, Ctrl+O expands tool output, Ctrl+End jumps to the newest text, and Ctrl+C copies a selection or, pressed twice, exits. Type `/` for the command menu, and `/help` for the full list. The prompt history is kept in `chat/history.jsonl` under the state folder.
 
