@@ -71,10 +71,11 @@ REVIEW_RAN_BARE = "You ran /review."
 _REVIEW_ITEMS = frozenset({"enteredReviewMode", "exitedReviewMode", "agentMessage"})
 
 # The item types shown, each as `item_events` shapes it live. Any other type is skipped. A `subAgentActivity` that
-# started one of Codex's own sub-agents is one step line with its label and model; the sub-agent's own work is in
-# its own thread, and is not read.
+# started one of Codex's own sub-agents is one step line with its label and model, and so is a `collabAgentToolCall`
+# of `spawnAgent` (the older collaboration items, as the NVIDIA route saves them); a `wait`, a `sendInput` and any
+# other tool add nothing. The sub-agent's own work is in its own thread, and is not read.
 _SHOWN = frozenset({"agentMessage", "reasoning", "plan", "commandExecution", "mcpToolCall", "fileChange",
-                    "webSearch", "contextCompaction", "subAgentActivity"})
+                    "webSearch", "contextCompaction", "subAgentActivity", "collabAgentToolCall"})
 # Steps that have a start and a result: one still in progress is shown as started, and the screen closes it
 # with its turn, as it closes a step a live turn left open.
 _OPEN_WHILE_IN_PROGRESS = frozenset({"commandExecution", "mcpToolCall", "webSearch"})
@@ -219,7 +220,7 @@ def _entries(items: list[dict[str, Any]], after_plan: bool) -> list[StreamEvent 
                 entries.append(UserMessage(text))
             first_user = False
             continue
-        if itype not in _SHOWN:
+        if itype not in _SHOWN or (itype == "collabAgentToolCall" and item.get("tool") != "spawnAgent"):
             continue
         if itype == "contextCompaction":
             entries.append(StreamEvent("notice", text=COMPACTED, item_id=_text(item.get("id")),

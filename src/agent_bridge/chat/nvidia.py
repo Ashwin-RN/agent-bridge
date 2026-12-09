@@ -6,7 +6,7 @@ home of its own.
 starts `codex app-server --stdio` as the Codex route does, with the bridge's own NVIDIA settings (`Settings` in
 `config.py`, the helpers in `backends/nvidia.py`): the model, the effort, the API key's variable, the base URL and
 the Codex home. Everything the Codex route does it does here, as its docstring says; only what differs is said
-below. Codex's own sub-agents on NVIDIA and the docs come later.
+below. The docs come later.
 
 What Codex 0.172.0 was seen to do, recorded with the bridge's NVIDIA flags, a temp Codex home and a temp bridge
 state folder (`tests/fixtures/chat/nvidia/`):
@@ -65,6 +65,34 @@ NVIDIA jobs (`codex exec`, run by the bridge in the same home):
   (`status` notLoaded), `thread/read` reads it, and `thread/resume` is refused with -32600 "thread <id> already
   has an active writer", the words Codex uses for a session another window holds. The job went on and ended
   normally.
+
+Codex's own sub-agents, recorded the same way (`kids*.jsonl`):
+
+- The main thread has no `subAgentActivity` items. It has one `collabAgentToolCall` item per tool the main agent
+  calls: `spawnAgent`, `wait` and `sendInput`. A `spawnAgent`'s `item/started` names no thread and no model; its
+  `item/completed` has the sub-agent's thread in `receiverThreadIds`, its task in `prompt`, the model and
+  `agentsStates`, and no `agentPath` and no name the main agent gives it. The sub-agent's own lines come on its
+  thread right after: `turn/started`, its task as a `userMessage`, its items, messages with `phase` null (never
+  `final_answer`), `turn/completed`.
+- Its nickname: `thread/read` at the `spawnAgent` item was refused ("failed to read thread: thread-store internal
+  error ..."); at the sub-agent's `turn/started` it gives `agentNickname`, with `agentPath` null. The main agent
+  knows its sub-agents by these nicknames.
+- `sendInput` names the thread in `receiverThreadIds` from its `item/started`, with the new task in `prompt`, and a
+  new turn of the sub-agent's thread follows. `wait` names the threads waited for.
+- Stop: the sub-agents go on after the main turn's interrupt; `turn/interrupt` of a sub-agent's own turn ends it
+  `interrupted` with its command still running, which `thread/backgroundTerminals/list` lists and `terminate`
+  ends. Told with a steer that the user stopped one ("The user stopped the sub-agent <its thread id>. ..."), the
+  main agent took it, did not start that one again, and its wait for the other completed. One not waited for
+  runs on after the main turn and ends with its own `turn/completed`, with nothing on the main thread.
+- Sub-agents are not in `thread/list`. A reopened session's saved turn holds the `spawnAgent` and `wait` items.
+- Handed the bridge's tools, the model often starts its helpers with the bridge's `run` instead: those are bridge
+  job rows. The recordings asked for Codex's own tool by name.
+
+So the sub-agents are the Codex route's, read from these items (`codex_children.py`, keyed on the item's shape and
+not on the route): a `spawnAgent` makes one known, labelled with its task's first line; its nickname is asked for
+at its first turn; a message with no phase is its run's answer; a `sendInput` gives it its next run; the step line
+is "Started a sub-agent: ..." live and in a reopened session; x tells the main agent its thread id in the recorded
+words. Stop, x, the counting at a switch and the rows are the Codex route's.
 
 What is built on it (`NvidiaOrchestrator`, a `CodexOrchestrator`):
 

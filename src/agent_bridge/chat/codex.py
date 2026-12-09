@@ -421,23 +421,29 @@ turns and items, and no `thread/started`; its nickname is only in `thread/read`,
 the sub-agent's turn has started; `turn/interrupt` of the main turn
 leaves it running, and of its own turn leaves its command running until `thread/backgroundTerminals/terminate`;
 one not waited for outlives the turn and starts no main turn when it ends; told with a steer that the user stopped
-one, the main agent did not start it again, and not told, it did. What is built:
+one, the main agent did not start it again, and not told, it did. The older collaboration items are read too: on
+the NVIDIA route (`nvidia.py`) Codex names its sub-agents with `collabAgentToolCall` items (`spawnAgent`, `sendInput`
+and `wait`) and never with `subAgentActivity`, and `codex_children.py` says how each is read. What is built:
 - Each sub-agent is one task, its thread id the task id, its rows and work as `codex_children.py` says: a
   `TaskUpdated` with `activity`, the label, the model and `kind` `agent`; its work as `TaskActivity`, never
   `Activity`; one `TaskAnswer` for a run that ends with a final answer; with or without a turn open. Its usage
   never reaches the context meter. The main turn shows one step line per sub-agent started, and nothing for a
-  `wait` or the other two kinds.
-- Its nickname is asked for once, with `thread/read`, as soon as the main thread's item makes it known; the reply
-  puts the name on its row while it runs, and on the answers and stop lines that follow. A failed or missing
-  reply leaves the label and is not asked again.
+  `wait` or the other two kinds. A `spawnAgent` that started one is one step line too (`SUB_AGENT_SPAWNED`, its
+  task's first line and its model), and a `sendInput` or a `wait` is none.
+- Its nickname is asked for once, with `thread/read`, as soon as the main thread's item makes it known (for one a
+  `spawnAgent` started, at its first `turn/started`); the reply puts the name on its row while it runs, and on
+  the answers and stop lines that follow. A failed or missing reply leaves the label and is not asked again.
 - Stop ends the abc turn as before, then each sub-agent the turn started or last gave work to that still runs:
   `turn/interrupt` of its turn, then at its end `thread/backgroundTerminals/list` and `terminate` of the commands
-  its run left open. `stop_task` on one does the same and then tells the main agent in one line (`TELL_STOPPED`),
-  a steer of the adapter's own whose outcome is shown as a line in the turn (`TOLD`) or a `Notice`; with no turn
-  open, or in a compaction or a review, nothing is sent and a `Notice` says so.
+  its run left open. `stop_task` on one does the same and then tells the main agent in one line (`TELL_STOPPED`,
+  or `TELL_STOPPED_THREAD` with its thread id for one a `spawnAgent` started), a steer of the adapter's own whose
+  outcome is shown as a line in the turn (`TOLD`) or a `Notice`; with no turn open, or in a compaction or a
+  review, nothing is sent and a `Notice` says so.
 - Not recorded, so nothing is built on them: a sub-agent of a sub-agent, a sub-agent whose turn fails, other
-  collaboration tools than `wait`, a steer while the main agent is not waiting, a switch or `/review` with one
-  running (refused), and reading a sub-agent's history in a reopened session (not done).
+  collaboration tools than `wait` on this route (`spawnAgent` and `sendInput` were recorded on the NVIDIA route
+  only, and a `sendInput` naming a thread abc does not know was not recorded), a steer while the main agent is not
+  waiting, a switch or `/review` with one running (refused), and reading a sub-agent's history in a reopened
+  session (not done).
 
 Not built yet: loading turns older than the newest `HISTORY_TURNS`, a `/review` of a commit or with instructions
 of the user's own, and searching the saved sessions.
@@ -455,7 +461,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat.bridge_tasks import BridgeTasks
-from agent_bridge.chat.codex_children import Child, Children, label_of
+from agent_bridge.chat.codex_children import Child, Children, label_of, task_label
 from agent_bridge.chat.codex_history import HISTORY_TURNS, history_event
 from agent_bridge.chat.codex_review import CHECK_SECONDS, REVIEW, REVIEW_REFUSED, REVIEW_WAIT, ReviewText
 from agent_bridge.chat.codex_review import check as review_check
@@ -604,10 +610,13 @@ PLAN = "plan"
 SUB_AGENT = "Sub-agent: "
 
 # Codex's own sub-agents (see Sub-agents). The step line a `subAgentActivity` that started one is, live and in a
-# reopened session's history alike; the line written into the running turn when the user stops one with x on its
-# row (the words a recording showed Codex follow), and the lines that say what became of it.
+# reopened session's history alike, and the one a `spawnAgent` is; the line written into the running turn when the
+# user stops one with x on its row (the words a recording showed Codex follow; with the thread id for one a
+# `spawnAgent` started, as recorded on NVIDIA), and the lines that say what became of it.
 SUB_AGENT_STARTED = "Started the sub-agent {label}"
+SUB_AGENT_SPAWNED = "Started a sub-agent: {label}"
 TELL_STOPPED = "The user stopped the sub-agent at {path}. Do not start it again or send it anything more."
+TELL_STOPPED_THREAD = "The user stopped the sub-agent {thread}. Do not start it again or send it anything more."
 TOLD = "abc told Codex: {text}"
 NOT_TOLD_NO_TURN = "Stopped {title}. No turn was open, so nothing was sent to Codex."
 NOT_TOLD_TAKES_NONE = "Stopped {title}. The running turn takes no message, so nothing was sent to Codex."
@@ -833,8 +842,16 @@ def item_events(method: str, item: dict[str, Any]) -> list[StreamEvent]:
         model = _str(item.get("model"))
         text = SUB_AGENT_STARTED.format(label=label_of(item.get("agentPath"))) + (f" ({model})" if model else "")
         return [StreamEvent("notice", text=text, item_id=item_id, raw_type=raw)]
-    if itype == "collabAgentToolCall" and item.get("tool") == "wait":
-        return []  # the main agent waiting for its sub-agents: their rows show that they run
+    if itype == "collabAgentToolCall" and item.get("tool") in ("wait", "sendInput"):
+        return []  # the main agent waiting for its sub-agents, or giving one more work: their rows show it
+    if itype == "collabAgentToolCall" and item.get("tool") == "spawnAgent":
+        # One step line for each sub-agent started, once its thread is named; its work is its task's.
+        receivers = item.get("receiverThreadIds")
+        if not completed or not (isinstance(receivers, list) and any(isinstance(t, str) and t for t in receivers)):
+            return []
+        model = _str(item.get("model")) or None
+        text = SUB_AGENT_SPAWNED.format(label=task_label(item.get("prompt"))) + (f" ({model})" if model else "")
+        return [StreamEvent("notice", text=text, item_id=item_id, raw_type=raw)]
     if not completed:
         return []
     if itype == "contextCompaction":
@@ -1290,7 +1307,8 @@ class CodexOrchestrator:
         if self._compacting or self._review is not None:
             self._emit(Notice(NOT_TOLD_TAKES_NONE.format(title=title)))
             return
-        text = TELL_STOPPED.format(path=child.path or child.label)
+        text = TELL_STOPPED_THREAD.format(thread=child.thread_id) if child.collab else \
+            TELL_STOPPED.format(path=child.path or child.label)
 
         def lost(why: str) -> None:
             self._emit(Notice(NOT_TOLD.format(title=title, why=why)))
@@ -2114,9 +2132,12 @@ class CodexOrchestrator:
                     self._review_item(item)
                 self._track_command(method, item)
                 self._track_plan(method, item)
-                if item.get("type") == "subAgentActivity":
+                if item.get("type") in ("subAgentActivity", "collabAgentToolCall"):
                     # With or without a turn open: a sub-agent can outlive the turn that started it.
-                    named = self._children.on_main_item(method, item, self._turn_id)
+                    if item.get("type") == "subAgentActivity":
+                        named = self._children.on_main_item(method, item, self._turn_id)
+                    else:
+                        named = self._children.on_tool_call(method, item, self._turn_id)
                     if named is not None:
                         self._left.discard(named)  # one of a session left and opened again, given work again
                 for event in item_events(method, item):

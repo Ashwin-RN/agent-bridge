@@ -1,25 +1,39 @@
-"""Codex's own sub-agents on the Codex route: the child threads Codex starts by itself inside a turn.
+"""Codex's own sub-agents on the Codex and NVIDIA routes: the child threads Codex starts by itself inside a turn.
 
-`CodexOrchestrator` owns one `Children` per session. It gives it the `subAgentActivity` items of the session's own
-thread and every line of a thread that is neither the session's nor one the window has left, and it sends what
-comes back. What Codex 0.172.0 was seen to do is in the "Sub-agents" part of `codex.py`'s docstring and in the
-Codex section of `docs/internals.md`; what is built here:
+`CodexOrchestrator` owns one `Children` per session. It gives it the `subAgentActivity` and `collabAgentToolCall`
+items of the session's own thread and every line of a thread that is neither the session's nor one the window has
+left, and it sends what comes back. What Codex 0.172.0 was seen to do is in the "Sub-agents" part of `codex.py`'s
+docstring, in the Codex section of `docs/internals.md` and, for the NVIDIA route, in `nvidia.py`'s docstring; what
+is built here:
 
 - A sub-agent is known by its thread id, which is also its task id. The main thread's `subAgentActivity` item
   (`started`, or `interacted` for one not known yet) makes it known: one `TaskUpdated` with `activity` set, the
   label (the last part of `agentPath`), the model, `kind` `agent` and `backend` `codex`. A thread whose lines come
   before any item names it is held, a few lines at most, and read once one does; one no item ever names is never
-  shown.
+  shown. A thread already known is not made known again, whichever item names it.
+- The older collaboration items are read too: Codex names its sub-agents with them on the NVIDIA route
+  (`nvidia.py`), and never with `subAgentActivity` there. A `collabAgentToolCall` of `spawnAgent` whose
+  `item/completed` has a thread in `receiverThreadIds` makes it known as a `started` does, the label the first
+  line of its task (`prompt`, `task_label`) and the model the item's; its `item/started`, with no thread yet,
+  does nothing. A `sendInput` naming a known thread is what an `interacted` is: the abc turn that gave the work
+  becomes the sub-agent's, and its next `turn/started` opens a new run. A `sendInput` naming a thread abc does
+  not know makes nothing known; a `wait` and any other tool do nothing. Each item's two lines are read once.
+  Such a sub-agent carries `Child.collab`, and only these differ for it: its nickname is asked for at its first
+  `turn/started`, a message with `phase` null counts as its run's answer as a `final_answer` does, it is
+  `the sub-agent "{label}"` in the stop lines until its nickname is known, and the main agent is told of a stop
+  with its thread id (`codex.py`).
 - Each run of it is one turn of its thread: its `turn/started` opens a run (a sub-agent that had ended runs again,
   as does one the main agent `interacted` with) and its `turn/completed` ends it, `finished`, `stopped` or `failed`.
   Its items and their pieces become `TaskActivity` events in the shapes `item_events` gives the session's own,
   never `Activity`. The row's `detail` follows the command it runs and the message it writes. A run that completes
-  with a message of phase `final_answer` has that text sent as one `TaskAnswer` before its end. Lines that come for
-  a run that has ended are dropped, and so are the late lines of a command a run left open, whichever run is open.
+  with a message of phase `final_answer` (or, for a `collab` one, of phase null) has the last such text sent as
+  one `TaskAnswer` before its end. Lines that come for a run that has ended are dropped, and so are the late lines
+  of a command a run left open, whichever run is open.
 - Its usage, status and servers are not read: they never move the conversation's context meter.
 - Its nickname exists only in `thread/read` (`thread.agentNickname`). It is asked for once, as soon as the item
   makes the sub-agent known: Codex gives it then, before the sub-agent's turn has started (read by hand; `child`
-  holds the call and a reply cut from that later capture).
+  holds the call and a reply cut from that later capture). For a `collab` one it is asked for at its first
+  `turn/started` instead: on NVIDIA Codex refused it at the `spawnAgent` item and gave it at that point.
   When the reply comes the row gets the name with one `TaskUpdated` in the state it is in then; a `TaskAnswer`
   sent after the reply carries the name, one sent before it the label alone, and `Child.title` (the stop lines)
   uses the name once known. A failed or missing reply changes nothing else and is not asked again.
@@ -46,6 +60,7 @@ BACKEND = "codex"
 PENDING_THREADS = 8  # at most this many threads no item has named yet are held, the oldest dropped first
 PENDING_LINES = 200  # and at most this many lines of each
 DETAIL_CHARS = 120
+LABEL_CHARS = 60  # a `collab` sub-agent's label: the first line of its task, at most this long
 STOPPED = {"interrupted": "stopped", "completed": "finished", "failed": "failed"}
 
 Emit = Callable[[ChatEvent], None]
@@ -58,6 +73,16 @@ def label_of(path: Any) -> str:
     text = path if isinstance(path, str) else ""
     parts = [part for part in text.split("/") if part]
     return parts[-1] if parts else (text or "sub-agent")
+
+
+def task_label(prompt: Any) -> str:
+    """The task label of a sub-agent a `spawnAgent` started: the first non-empty line of its task, cut to
+    `LABEL_CHARS` characters with "…"."""
+    text = prompt if isinstance(prompt, str) else ""
+    line = next((part.strip() for part in text.splitlines() if part.strip()), "")
+    if not line:
+        return "sub-agent"
+    return line if len(line) <= LABEL_CHARS else line[: LABEL_CHARS - 1] + "…"
 
 
 @dataclass
@@ -80,10 +105,13 @@ class Child:
     stopping: str | None = None  # "interrupt" (Stop) or "stop_task" (x on its row): a stop asked for this run
     interrupt_sent: bool = False
     nickname_asked: bool = False
+    collab: bool = False  # made known by a `collabAgentToolCall`, not a `subAgentActivity` (see the module docstring)
 
     @property
     def title(self) -> str:
-        return f"{self.nickname} ({self.label})" if self.nickname else f"the sub-agent {self.label}"
+        if self.nickname:
+            return f"{self.nickname} ({self.label})"
+        return f'the sub-agent "{self.label}"' if self.collab else f"the sub-agent {self.label}"
 
 
 class Children:
@@ -97,7 +125,7 @@ class Children:
         self._tell = tell
         self.children: dict[str, Child] = {}
         self._pending: dict[str, list[tuple[str, dict[str, Any]]]] = {}
-        self._items: set[str] = set()  # the main thread's `subAgentActivity` items already read (two lines each)
+        self._items: set[str] = set()  # the main thread's items already read (two lines each)
         self._shut = False
 
     def running(self) -> int:
@@ -144,6 +172,40 @@ class Children:
             self._run(child, "progress")
         return thread
 
+    def on_tool_call(self, method: str, item: dict[str, Any], abc_turn: str | None) -> str | None:
+        """A `collabAgentToolCall` item of the session's own thread. Returns the thread it acted on, if any."""
+        tool = item.get("tool")
+        if self._shut or tool not in ("spawnAgent", "sendInput"):
+            return None  # `wait`, and any other tool: the rows show what runs
+        receivers = item.get("receiverThreadIds")
+        threads = [t for t in receivers if isinstance(t, str) and t] if isinstance(receivers, list) else []
+        acted: str | None = None
+        for thread in threads:
+            key = f"{item.get('id')}|{tool}|{thread}"
+            if key in self._items:
+                continue  # the item's other line
+            child = self.children.get(thread)
+            if tool == "spawnAgent":
+                if method != "item/completed":
+                    continue
+                self._items.add(key)
+                acted = thread
+                if child is not None:
+                    continue  # one sub-agent, one task
+                child = Child(thread, "", task_label(item.get("prompt")), model=_str(item.get("model")) or None,
+                              collab=True)
+                self.children[thread] = child
+                child.abc_turn = abc_turn
+                self._run(child, "started")
+                for line in self._pending.pop(thread, []):
+                    self._line(child, *line)
+            elif child is not None:  # `sendInput`: its next turn opens a new run
+                self._items.add(key)
+                acted = thread
+                if abc_turn is not None:
+                    child.abc_turn = abc_turn
+        return acted
+
     def on_line(self, method: str, params: dict[str, Any]) -> None:
         """A line of another thread than the session's, not one the window left."""
         thread = _str(params.get("threadId"))
@@ -166,6 +228,8 @@ class Children:
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             if not child.running:
                 self._run(child, "progress")  # it runs again: its turn came before the main thread's item
+            if child.collab:
+                self._ask_nickname(child)  # at its first turn: on NVIDIA Codex refused it at the item
             child.codex_turn = _str(turn.get("id")) or child.codex_turn
             if child.stopping is not None and not child.interrupt_sent:
                 self._send_interrupt(child)
@@ -213,7 +277,8 @@ class Children:
                 detail = line
         elif itype == "agentMessage" and completed:
             text = _str(item.get("text")) or ""
-            if item.get("phase") == "final_answer" and text.strip():
+            answer = item.get("phase") == "final_answer" or (child.collab and item.get("phase") is None)
+            if answer and text.strip():
                 child.answer = text
             detail = _first_line(text)
         for event in item_events(method, item):
