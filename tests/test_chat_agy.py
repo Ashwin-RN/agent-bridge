@@ -26,7 +26,6 @@ from test_chat_codex import STANDIN, WAIT, Session, _activity, _next_if_queued, 
 from agent_bridge import __version__
 from agent_bridge.chat import cli
 from agent_bridge.chat.agy import (
-    NO_REOPEN,
     SKIPPING,
     AgyOrchestrator,
 )
@@ -52,6 +51,7 @@ from agent_bridge.chat.contract import (
     UsageUpdated,
 )
 from agent_bridge.chat.transcript import AssistantRow, StepRow
+from agent_bridge.config import state_dir_from_env
 from agent_bridge.process_control import is_pid_alive
 
 FIXTURES = Path(__file__).parent / "fixtures" / "chat" / "agy"
@@ -237,8 +237,8 @@ async def test_the_models_take_their_levels_from_the_flat_ids_and_the_modes_are_
     assert caps.modes[3].description == "Plan carefully before executing a task." and caps.plan_mode_id == "plan"
     assert caps.switch_model and caps.switch_effort and caps.switch_mode and caps.steer and caps.context_meter
     assert caps.interrupt
-    assert not (caps.images or caps.resume or caps.slash_passthrough or caps.run_command or caps.sessions
-                or caps.background_tasks or caps.stop_task)
+    assert caps.resume and caps.sessions
+    assert not (caps.images or caps.slash_passthrough or caps.run_command or caps.background_tasks or caps.stop_task)
     await s.close()
 
 
@@ -330,17 +330,6 @@ async def test_usage_and_a_name_that_come_before_session_ready_are_applied_and_s
     assert [type(e) for e in got] == [SessionReady, UsageUpdated]
     assert got[0].name == "Run Shell Command Hello-5531" and got[1] == UsageUpdated(context_used=5, context_size=99)
     await s.close()
-
-
-@pytest.mark.parametrize("option", [{"resume": SESSION}, {"continue_last": True}])
-async def test_resume_and_continue_end_the_start_before_agy_is_started(tmp_path: Path, option: dict[str, Any]) -> None:
-    s = AgySession(tmp_path, "tools")
-    await s.start(**option)
-    got = await s.until(lambda e: isinstance(e, SessionEnded))
-    assert got == [SessionEnded("failed_to_start", None, NO_REOPEN)]
-    assert NO_REOPEN == "abc cannot reopen an agy session yet: --resume and --continue come in a later part."
-    assert not s.log.exists()
-    await s.orch.close()
 
 
 async def test_a_missing_agy_is_a_failed_start(tmp_path: Path) -> None:
@@ -872,19 +861,18 @@ async def test_images_and_the_later_parts_raise_unsupported(tmp_path: Path) -> N
         await s.orch.send("look", [image])
     with pytest.raises(Unsupported):
         await s.orch.steer("m1", "look", [image])
-    for call in (s.orch.refresh_usage(), s.orch.stop_task("x"), s.orch.run_command("goal"), s.orch.new_session(),
-                 s.orch.list_sessions(), s.orch.open_session("x")):
+    for call in (s.orch.refresh_usage(), s.orch.stop_task("x"), s.orch.run_command("goal")):
         with pytest.raises(Unsupported):
             await call
     await s.close()
     assert s.params("session/prompt") == []
 
 
-async def test_abc_offers_the_agy_route_and_builds_it_with_nothing(tmp_path: Path) -> None:
+async def test_abc_offers_the_agy_route_and_builds_it_with_the_bridges_state_folder(tmp_path: Path) -> None:
     assert cli.build_parser().parse_args(["--orchestrator", "agy"]).orchestrator == "agy"
     orch, problem = cli.load_orchestrator("agy")
     assert problem is None and isinstance(orch, AgyOrchestrator) and orch.name == "agy"
-    assert cli._orchestrator_options("agy") == {}
+    assert cli._orchestrator_options("agy") == {"bridge_state_dir": state_dir_from_env()}
 
 
 # --- on the screen ------------------------------------------------------------------------------------------------

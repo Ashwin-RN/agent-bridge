@@ -13,6 +13,9 @@ How it behaves:
 
 - `request()` writes its line at once and gives back a future for the result. There is no timeout: a
   request stays pending until its reply comes, the peer closes or the process exits.
+- `notify_now()` and `respond_now()` write their line at once and wait for nothing, so lines written so one
+  after another go in that order even when the process does not read; `drain()` waits for the pipe to take
+  them, as long as that takes, so its caller bounds it.
 - One reader handles every line in the order it arrives. A reply's `on_reply` callback runs (and is
   awaited) before the next line is read and before whoever awaits the future can run. Notification
   and server request handlers are awaited the same way, so they see the wire order.
@@ -259,6 +262,24 @@ class RpcPeer:
 
     async def respond(self, request_id: RequestId, result: Any) -> None:
         await self._write({"id": request_id, "result": result})
+
+    def notify_now(self, method: str, params: Any = None) -> None:
+        """Writes a notification at once, without waiting for the pipe: lines written so one after another, with
+        no await between them, go in that order whatever the pipe does. Raises `RpcClosed` when not running.
+        `drain()` waits until they are taken."""
+        msg: dict[str, Any] = {"method": method}
+        if params is not None:
+            msg["params"] = params
+        self._send(msg)
+
+    def respond_now(self, request_id: RequestId, result: Any) -> None:
+        """Writes a response at once, as `notify_now` writes a notification."""
+        self._send({"id": request_id, "result": result})
+
+    async def drain(self) -> None:
+        """Waits until what was written is taken by the pipe. It waits as long as the process does not read, so a
+        caller bounds it. Raises `RpcClosed` when the pipe is gone."""
+        await self._drain()
 
     async def respond_error(self, request_id: RequestId, code: int, message: str, data: Any = None) -> None:
         error: dict[str, Any] = {"code": code, "message": message}
