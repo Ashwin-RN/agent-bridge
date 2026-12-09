@@ -329,7 +329,7 @@ AGENT_BRIDGE_DEFAULT_TIMEOUT = "900"
 | `AGENT_BRIDGE_MODELS_TTL_SECONDS` | `900` | How long the `agy` model list is cached. At least 30 |
 | `AGENT_BRIDGE_QUOTA_TTL_SECONDS` | `120` | How long a quota reading is cached. At least 10 |
 | `AGENT_BRIDGE_STATE_DIR` | `~/.agent-bridge` | Where the database, model cache, reply files and worktrees live |
-| `AGENT_BRIDGE_AGY_BIN` | found on `PATH` | The full path to `agy` |
+| `AGENT_BRIDGE_AGY_BIN` | found on `PATH` | The full path to `agy`, shared by the `agy` backend and abc on the agy route |
 | `AGENT_BRIDGE_CODEX_BIN` | found on `PATH` | The full path to `codex`, shared by the `codex` and `nvidia` backends |
 | `AGENT_BRIDGE_CLAUDE_BIN` | found on `PATH` | The full path to `claude` |
 | `AGENT_BRIDGE_DEFAULT_CWD` | where the bridge starts | The folder used when a call gives no `cwd` |
