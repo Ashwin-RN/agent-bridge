@@ -1,5 +1,16 @@
 # agent-bridge: rules for agents
 
+## The bar for the whole build
+
+This holds for every part of the build, not one step. The aim is to be the best, not passable; it is reached over a few iterations.
+
+- **Fast:** as fast as any other harness, or faster.
+- **Functional:** more capable than any other CLI integration, on every route and model the build supports.
+- **Open-ended:** adding or removing a model or a route is easy.
+- **Safe to host:** nothing leaves the local repo. A cloud model's provider sees what it sees, its own traces included, but the build adds no tracing or telemetry of its own and sends nothing anywhere else.
+- **Easy to install:** anyone can download it and set it up easily.
+- **One roof:** jobs and sub-agents can be compared directly, with windows that open on each, and everything else planned, all in one app.
+
 ## Prod craft
 
 - **Targeted check:** `uv run pytest tests/<file> -k <name>`. **Full check:** `uv run pytest` (about eight minutes, no quota; run nothing beside it, the speed tests are sensitive to load).
