@@ -94,6 +94,21 @@ at its first turn; a message with no phase is its run's answer; a `sendInput` gi
 is "Started a sub-agent: ..." live and in a reopened session; x tells the main agent its thread id in the recorded
 words. Stop, x, the counting at a switch and the rows are the Codex route's.
 
+The plan approval, seen live the same way (the flow abc writes for it on this route is recorded in
+`plan_approved.jsonl`):
+
+- On the Codex route yes to a plan is three calls: `thread/prepareApprovedPlan` with the plan, whose reply is the
+  prompt "Implement the plan."; one `thread/settings/update` leaving plan; `turn/start` with that prompt. Here that
+  `turn/start` failed at once with NVIDIA's 400 "Failed to deserialize the JSON body into the target type: data did
+  not match any variant of untagged enum InputItemWire", and so did every later turn of the session, also once it
+  was reopened in a new process. A fresh session was not affected.
+- `thread/prepareApprovedPlan` saves an item in the thread's history: a `function_call_output` named
+  `proposed_plan` in namespace `agent`, holding the plan, with no `call_id`. Codex sends the whole history with
+  every request; OpenAI's server takes that item, NVIDIA's does not.
+- Without it (leave plan, then `turn/start` with "Implement the plan.") the model carried out the plan, the turn
+  after it completed, and no `proposed_plan` item was saved. A plain turn after a plan turn, in plan or after
+  leaving it, completes too.
+
 What is built on it (`NvidiaOrchestrator`, a `CodexOrchestrator`):
 
 - Settings. The constructor reads nothing, writes nothing and never raises (`cli.load_orchestrator` builds the
@@ -148,12 +163,19 @@ What is built on it (`NvidiaOrchestrator`, a `CodexOrchestrator`):
 - A session in use elsewhere: a `thread/resume` refused with "already has an active writer" may be a bridge job
   still running in it, so the line says so (`IN_USE` for a switch in the window, as `CallFailed("open_session")`;
   `IN_USE_AT_START` for `--resume`). The job is not touched. Every other refusal is the Codex route's line.
+- Yes to a plan writes no `thread/prepareApprovedPlan` (`_plan_prompt`): the prompt is `IMPLEMENT_PLAN`, the one
+  Codex gives, taken at once, so a reopened session still shows "You approved the plan." for the turn that
+  carries it out. The rest is the Codex route's: the leaving update, then `turn/start` with that prompt, in the
+  same abc turn, with its failure lines and its Stop. As no call waits for the prompt, the leaving update is
+  already written when `answer` returns: a Stop right after yes ends the turn at once with no `turn/start`, and
+  the session leaves plan when Codex confirms the update, as a Stop while leaving does on the Codex route. A
+  session an earlier approval broke is not repaired and gets no line of its own.
 """
 
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, get_args
@@ -173,6 +195,7 @@ from agent_bridge.chat.codex import (
     CodexOrchestrator,
     child_env,
 )
+from agent_bridge.chat.codex_history import IMPLEMENT_PLAN
 from agent_bridge.chat.contract import (
     Capabilities,
     ImageAttachment,
@@ -181,7 +204,7 @@ from agent_bridge.chat.contract import (
     SessionOptions,
     Unsupported,
 )
-from agent_bridge.chat.rpc import Reply
+from agent_bridge.chat.rpc import Reply, RpcPeer
 from agent_bridge.config import EffortLevel, Settings
 from agent_bridge.hosts import WANTED_TIMEOUT_SECONDS
 from agent_bridge.nesting import ENV_PARENT_JOB, ENV_PARENT_OWNER
@@ -344,6 +367,12 @@ class NvidiaOrchestrator(CodexOrchestrator):
 
     def _capabilities(self) -> Capabilities:
         return replace(super()._capabilities(), images=False)
+
+    def _plan_prompt(self, peer: RpcPeer, plan: str, on_reply: Callable[[Reply], None]) -> None:
+        """Writes nothing: `thread/prepareApprovedPlan` saves an item NVIDIA's server refuses, and every later turn
+        of the session would fail (see the docstring). The prompt is the one Codex gives, so a reopened session
+        reads the turn that carries it out as the approved plan's."""
+        on_reply(Reply(result={"prompt": IMPLEMENT_PLAN}))
 
     # --- new sessions, warnings, the bridge's start ---------------------------------------------
 

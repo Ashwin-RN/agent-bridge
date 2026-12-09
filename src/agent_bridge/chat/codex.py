@@ -2585,8 +2585,9 @@ class CodexOrchestrator:
 
     def _approve_plan(self, text: str) -> None:
         """Yes, in three calls, each written on the reply to the one before: `thread/prepareApprovedPlan` with the
-        plan, which answers with the prompt to carry it out; one `thread/settings/update` leaving plan for
-        `mode_after_plan`; `turn/start` with that prompt. The second Codex turn belongs to the same abc turn.
+        plan, which answers with the prompt to carry it out (`_plan_prompt`); one `thread/settings/update` leaving
+        plan for `mode_after_plan`; `turn/start` with that prompt. The second Codex turn belongs to the same abc
+        turn.
 
         A refused call ends the turn `failed` with the session in plan. A Stop before `turn/start` is written
         ends the turn at once (see `interrupt`); each reply then finds the turn ended and goes no further, except
@@ -2641,9 +2642,15 @@ class CodexOrchestrator:
         try:
             if peer is None:
                 raise RpcClosed("Codex is not running.")
-            peer.request(PREPARE_PLAN, {"threadId": self._thread_id, "markdown": text}, on_reply=prepared)
+            self._plan_prompt(peer, text, prepared)
         except RpcClosed:
             pass  # `on_exit` ends the turn and the session
+
+    def _plan_prompt(self, peer: RpcPeer, plan: str, on_reply: Callable[[Reply], None]) -> None:
+        """Gets the prompt that carries out an approved plan: `thread/prepareApprovedPlan` with the plan's
+        Markdown, whose reply goes to `on_reply` (a result holding `prompt`, or an error). A route built on this
+        one may call `on_reply` at once instead; it checks the approval's stage either way."""
+        peer.request(PREPARE_PLAN, {"threadId": self._thread_id, "markdown": plan}, on_reply=on_reply)
 
     def _end_commands(self, commands: dict[str, str]) -> None:
         """Asks Codex for the thread's background terminals and ends those of `commands` (item id: command
