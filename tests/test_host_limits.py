@@ -278,3 +278,43 @@ def test_home_guard() -> None:
     # Red when the guard allows a real-home path. The audit probe performs no file read.
     with pytest.raises(AssertionError, match="real home"):
         install_cmd._audit(REAL_HOME / ".codex/config.toml")
+
+
+HOST_LIMIT = "AGENT_BRIDGE_HOST_LIMIT_SECONDS"
+
+
+def test_a_host_limit_from_the_environment_wins_over_the_host_s_config_and_over_claude_code(
+        roots: Roots, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Red when the variable is not read, or read only after the claude-code return or the host's config.
+    codex_config(roots, "tool_timeout_sec = 247.5\n")
+    monkeypatch.setenv(HOST_LIMIT, "600")
+    assert host_limits.tool_call_limit_seconds(get_host("codex"), roots) == 600
+    assert host_limits.wait_cap_seconds(get_host("codex"), roots) == 590
+    assert host_limits.tool_call_limit_seconds(get_host("claude-code"), roots) == 600
+    monkeypatch.setenv(HOST_LIMIT, " 42.5 ")
+    assert host_limits.tool_call_limit_seconds(get_host("codex"), roots) == 42.5
+
+
+@pytest.mark.parametrize("value", ["", "   ", "soon", "0", "-5", "inf", "-inf", "nan"])
+def test_an_unusable_host_limit_from_the_environment_is_ignored(
+        roots: Roots, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    # Red when an empty, non-numeric, zero, negative or non-finite value is taken as the limit.
+    codex_config(roots, "tool_timeout_sec = 247.5\n")
+    monkeypatch.setenv(HOST_LIMIT, value)
+    assert host_limits.tool_call_limit_seconds(get_host("codex"), roots) == 247.5
+    assert host_limits.tool_call_limit_seconds(get_host("claude-code"), roots) is None
+
+
+def test_the_host_limit_from_the_environment_is_read_on_every_call_and_never_cached(
+        roots: Roots, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Red when the variable is read once, or only when the cache has no entry for the host.
+    codex_config(roots, "tool_timeout_sec = 247.5\n")
+    host = get_host("codex")
+    monkeypatch.delenv(HOST_LIMIT, raising=False)
+    assert host_limits.tool_call_limit_seconds(host, roots) == 247.5  # the config's, now cached
+    monkeypatch.setenv(HOST_LIMIT, "900")
+    assert host_limits.tool_call_limit_seconds(host, roots) == 900
+    monkeypatch.setenv(HOST_LIMIT, "450")
+    assert host_limits.tool_call_limit_seconds(host, roots) == 450
+    monkeypatch.delenv(HOST_LIMIT)
+    assert host_limits.tool_call_limit_seconds(host, roots) == 247.5

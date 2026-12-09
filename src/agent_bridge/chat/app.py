@@ -163,6 +163,11 @@ def ago(then: float | None, now: float) -> str:
     return "just now"
 
 
+def _whose(name: str | None, label: str) -> str:
+    """Whose a sub-agent's answer is: its name with its label, or whichever of the two it has."""
+    return f"{name} ({label})" if name and label and name != label else (name or label)
+
+
 class ChatApp(App[int]):
     CSS = theme.CSS
     TITLE = "abc"
@@ -756,8 +761,12 @@ class ChatApp(App[int]):
                 self._feed(event.task_id, RunEnded(RUN_ENDED.get(event.state, event.state)))
         if event.label:
             row.label = event.label
-        if event.name:
+        if event.name and event.name != row.name_given:
             row.name_given = event.name
+            # An answer posted before the name came (a late nickname) says whose it is with the name from here.
+            for answer in self.query(TaskAnswerRow):
+                if answer.task_id == event.task_id and not answer.named:
+                    answer.renamed(f"{answer.kind} {_whose(event.name, answer.label)}")
         if event.kind:
             row.kind = event.kind
         moved = bool(event.job_id) and row.job_id is not None and event.job_id != row.job_id
@@ -886,10 +895,10 @@ class ChatApp(App[int]):
         row = self.tasks.get(event.task_id)
         name = event.name or (row.name_given if row is not None else None)
         label = event.label or (row.label if row is not None else event.task_id)
-        who = f"{name} ({label})" if name and label and name != label else (name or label)
         kind = row.kind_word if row is not None else "Sub-agent"
         colour = row.colour if row is not None else theme.TASK_COLOURS[0]
-        await self.add_row(TaskAnswerRow(f"{kind} {who}", event.text, colour))
+        await self.add_row(TaskAnswerRow(f"{kind} {_whose(name, label)}", event.text, colour, task_id=event.task_id,
+                                         kind=kind, label=label, named=bool(name)))
 
     async def _follow_events(self, task_id: str, first: list[FeedItem], queue: asyncio.Queue[FeedItem | None]) -> None:
         """An open transcript of a task whose work comes as events: what was kept, then each item as it comes,

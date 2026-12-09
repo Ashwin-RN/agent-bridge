@@ -115,6 +115,8 @@ What is built on it (`NvidiaOrchestrator`, a `CodexOrchestrator`):
   object before anything is shown). It takes an optional `Settings` and the Codex route's own arguments; with
   none given, `Settings.from_env()` is read in `start()`, and a failure there ends the session `failed_to_start`
   with its message. The model is `resolve_nvidia_model(settings, None)`, the effort `default_nvidia_effort`.
+  The Codex started is `codex_bin` when given, else the settings' (`AGENT_BRIDGE_CODEX_BIN`), else the one on
+  `PATH`, as for the bridge's own NVIDIA jobs.
   All this is done once the Codex route has checked the mode (`_before_launch`): a start with a mode that does
   not exist, or `full-access` without the flag that allows it, ends with the Codex route's line, reads no
   settings, makes no home and starts no process.
@@ -128,23 +130,29 @@ What is built on it (`NvidiaOrchestrator`, a `CodexOrchestrator`):
   `mcp_servers` at launch.
 - The bridge, handed over whole (`bridge_server_config`). Every `thread/start` and `thread/resume` carries the
   whole server: the bridge's own command (`install_cmd.default_command()`, unless one is passed), its `env`
-  (every AGENT_BRIDGE_* variable of the child's environment but the two bridge-job markers, with which the
-  bridge would refuse every run as nested, and the key variable should it be named so; then `bridge_env`), the
+  (every AGENT_BRIDGE_* variable of the child's environment, the settings' state folder where that names none,
+  `AGENT_BRIDGE_HOST_LIMIT_SECONDS` set to the same 600 in place of any value the environment gives, then
+  `bridge_env`; out of all of them the two bridge-job markers, with which the bridge would refuse every run
+  as nested, and the key variable should it be named so), the
   key variable in `env_vars`, `tool_timeout_sec` 600 (`hosts.WANTED_TIMEOUT_SECONDS`) and every bridge tool
-  approved. So the bridge Codex starts reads the settings abc read. A refused `thread/start` or `thread/resume`
+  approved. So the bridge Codex starts reads the settings abc read, and keeps its waits within the limit Codex
+  is given, which it cannot read from the NVIDIA home. A refused `thread/start` or `thread/resume`
   is never sent again without the config: the start ends with Codex's message, a switch in the window is
   refused.
 - A bridge that does not start: when `agent-bridge` goes to `failed`, one `Notice` (`BRIDGE_FAILED`) with
-  Codex's error, outside any turn; before the first `SessionReady` it comes right after it. Once per failure and
-  once per session, never for another server. A session /clear starts reports its own failure after the switch
-  is done, so the line comes as above. One opened in the window reports it while the switch is on its way: the
-  Codex route holds those lines and folds them into the server list, and the line comes once the switch is done,
-  right after its `SessionReady` and its history (`_held_server_lines`), read from that session's own lines and
-  never from the old session's servers. A bridge started late, inside a turn, says nothing unless it fails; a
-  failure there would come as above, but none was recorded.
+  Codex's error, outside any turn; before the first `SessionReady` it comes right after it. Once per session
+  opened (`_bridge_told`, reset at each switch done), never for another server: a later starting and failed of
+  the same thread says nothing more, and the old session's failure never hides the new one's. A session /clear
+  starts reports its own failure after the switch is done, so the line comes as above. One opened in the window
+  reports it while the switch is on its way: the Codex route holds those lines and folds them into the server
+  list, and the line comes once the switch is done, right after its `SessionReady` and its history
+  (`_held_server_lines`), read from that session's own lines and never from the old session's servers. A bridge
+  started late, inside a turn, says nothing unless it fails; a failure there would come as above, but none was
+  recorded.
 - The model list is one model, the configured one, with the bridge's efforts (low, medium, high, xhigh) and the
   configured effort as its default; Codex's OpenAI list is not offered. A model it does not have is sent as asked
-  and takes any effort, as on the Codex route.
+  and takes any effort, as on the Codex route. So `model/list` is written at start-up as on the Codex route, but
+  its reply is not waited for (`_ask_models`): `thread/start` follows the `account/read` reply alone.
 - Defaults only on a new session. A new session's `thread/start` (a plain start, `--continue` that finds none,
   /clear) names the model asked for, else the window's, else the configured one; at start-up its turns carry the
   effort asked for, else the configured one, which `SessionReady` reports. A reopened session gets only what was
@@ -155,7 +163,8 @@ What is built on it (`NvidiaOrchestrator`, a `CodexOrchestrator`):
 - No images: `Capabilities.images` is False, and `send` or `steer` with an image raises `Unsupported`
   (`NO_IMAGES`). Everything else in `Capabilities` is the Codex route's.
 - Rate limits: nothing of its own. The all-null `account/rateLimits/updated` shows no limit, and `refresh_usage`,
-  refused, gives the context meter only, as on the Codex route.
+  refused, gives the context meter only, as on the Codex route. The screen still asks after each turn; nothing
+  waits on that read, so it costs a turn no time.
 - The picker lists the bridge's jobs: `list_sessions` sends `thread/list` with `sourceKinds` (`SOURCE_KINDS`)
   along with what the Codex route sends, and a job's row names the app Codex gives (`codex_exec`). `--continue`
   keeps the Codex route's list with no `sourceKinds`, so the jobs never fill its pages; it reopens only abc's own.
@@ -204,8 +213,9 @@ from agent_bridge.chat.contract import (
     SessionOptions,
     Unsupported,
 )
-from agent_bridge.chat.rpc import Reply, RpcPeer
+from agent_bridge.chat.rpc import Reply, RpcClosed, RpcPeer
 from agent_bridge.config import EffortLevel, Settings
+from agent_bridge.host_limits import HOST_LIMIT_VAR
 from agent_bridge.hosts import WANTED_TIMEOUT_SECONDS
 from agent_bridge.nesting import ENV_PARENT_JOB, ENV_PARENT_OWNER
 
@@ -226,6 +236,7 @@ SUPPRESS_UNSTABLE = "suppress_unstable_features_warning=true"
 # The bridge's own efforts, the same for any NVIDIA model.
 EFFORTS: tuple[str, ...] = get_args(EffortLevel)
 BRIDGE_PREFIX = "AGENT_BRIDGE_"
+STATE_DIR_VAR = "AGENT_BRIDGE_STATE_DIR"
 MODEL_DESCRIPTION = "NVIDIA's hosted model, as the bridge's settings name it"
 
 
@@ -252,20 +263,25 @@ def launch(settings: Settings, base: Sequence[str], *, environ: Mapping[str, str
     return argv, env
 
 
-def handed_env(environ: Mapping[str, str], key_env: str, bridge_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The environment of the bridge Codex starts for a thread: every AGENT_BRIDGE_* variable of `environ` but the
-    two bridge-job markers (with them the bridge would refuse every run as nested) and the key variable (it goes
-    by `env_vars`, so its value is never written), then `bridge_env`."""
-    markers = {ENV_PARENT_JOB, ENV_PARENT_OWNER}
-    env: dict[str, str] = {}
-    for name, value in environ.items():
-        if not env_name_matches(name[:len(BRIDGE_PREFIX)], BRIDGE_PREFIX):
-            continue
-        if any(env_name_matches(name, marker) for marker in markers) or env_name_matches(name, key_env):
-            continue
+def handed_env(environ: Mapping[str, str], key_env: str, bridge_env: Mapping[str, str] | None = None,
+               state_dir: Path | None = None) -> dict[str, str]:
+    """The environment of the bridge Codex starts for a thread: every AGENT_BRIDGE_* variable of `environ`, then
+    `state_dir` as the state folder where `environ` names none (so the bridge and abc's watch of its jobs read one
+    folder), then `bridge_env`. Last the two bridge-job markers (with them the bridge would refuse every run as
+    nested) and the key variable (it goes by `env_vars`, so its value is never written) are taken out, whichever
+    of these gave them. Before `bridge_env`, `AGENT_BRIDGE_HOST_LIMIT_SECONDS` is set to the `tool_timeout_sec`
+    Codex is given, whatever `environ` says: the bridge cannot see the NVIDIA home's config, and would else read
+    the limit of Codex's own home."""
+    env = {name: value for name, value in environ.items() if env_name_matches(name[:len(BRIDGE_PREFIX)], BRIDGE_PREFIX)}
+    if state_dir is not None and not any(env_name_matches(name, STATE_DIR_VAR) for name in env):
+        env[STATE_DIR_VAR] = str(state_dir)
+    strip_env_var(env, HOST_LIMIT_VAR)
+    env[HOST_LIMIT_VAR] = str(WANTED_TIMEOUT_SECONDS)
+    for name, value in (bridge_env or {}).items():
+        strip_env_var(env, name)
         env[name] = value
-    if bridge_env:
-        env.update(bridge_env)
+    for name in (ENV_PARENT_JOB, ENV_PARENT_OWNER, key_env):
+        strip_env_var(env, name)
     return env
 
 
@@ -276,7 +292,7 @@ def bridge_server_config(settings: Settings, *, command: Sequence[str], environ:
     server: dict[str, Any] = {
         "command": command[0],
         "args": list(command[1:]),
-        "env": handed_env(environ, settings.nvidia_key_env, bridge_env),
+        "env": handed_env(environ, settings.nvidia_key_env, bridge_env, settings.state_dir),
         "env_vars": [settings.nvidia_key_env],
         "tool_timeout_sec": WANTED_TIMEOUT_SECONDS,
         "tools": {name: {"approval_mode": "approve"} for name in BRIDGE_TOOLS},
@@ -303,6 +319,7 @@ class NvidiaOrchestrator(CodexOrchestrator):
         self._nvidia_effort: str | None = None
         self._handed: dict[str, Any] | None = None
         self._warned: set[tuple[int, str]] = set()  # (the switch count, the text) of each warning shown
+        self._bridge_told = False  # the session opened last has had its line for a bridge that did not start
 
     def _before_launch(self, options: SessionOptions) -> str | None:
         """Once the Codex route has checked the mode, so a start with a mode that cannot be had makes nothing."""
@@ -351,6 +368,10 @@ class NvidiaOrchestrator(CodexOrchestrator):
 
     # --- the Codex route's hooks ----------------------------------------------------------------
 
+    def _configured_codex_bin(self) -> str | None:
+        """`codex_bin` when given, else the settings' (`AGENT_BRIDGE_CODEX_BIN`), read at the start."""
+        return self._codex_bin or (self._nvidia_settings.codex_bin if self._nvidia_settings is not None else None)
+
     def _launch(self, base: list[str], options: SessionOptions) -> tuple[list[str], dict[str, str]]:
         assert self._nvidia_settings is not None
         return launch(self._nvidia_settings, base, environ=child_env(self._base_env, options.env),
@@ -359,6 +380,16 @@ class NvidiaOrchestrator(CodexOrchestrator):
     def _bridge_config(self) -> dict[str, Any]:
         assert self._handed is not None
         return copy.deepcopy(self._handed)
+
+    def _ask_models(self) -> None:
+        """`model/list` is written as on the Codex route, so the start-up is the one recorded, but not waited for:
+        the list is OpenAI's and none of it is offered (`_offered_models`). Its reply, an error too, is let go."""
+        self._model_list = {}
+        assert self._peer is not None
+        try:
+            self._peer.request("model/list", {}, on_reply=lambda reply: None)
+        except RpcClosed:
+            pass  # the process is gone; `on_exit` reports it as a failed start
 
     def _offered_models(self, model_list: dict[str, Any]) -> tuple[ModelChoice, ...]:
         model = self._nvidia_model or resolve_nvidia_model(self._nvidia_settings, None)
@@ -405,11 +436,10 @@ class NvidiaOrchestrator(CodexOrchestrator):
         super()._dispatch(method, params)
 
     def _on_mcp_status(self, params: dict[str, Any]) -> None:
-        name = params.get("name")
-        was = self._mcp.get(name) if isinstance(name, str) else None
         super()._on_mcp_status(params)
-        if name != BRIDGE_SERVER or params.get("status") != "failed" or was == "failed":
+        if params.get("name") != BRIDGE_SERVER or params.get("status") != "failed" or self._bridge_told:
             return
+        self._bridge_told = True
         notice = _failed_notice(params)
         if self._ready:
             self._emit(notice)
@@ -417,17 +447,14 @@ class NvidiaOrchestrator(CodexOrchestrator):
             self._after_ready.append(notice)  # right after the first SessionReady
 
     def _held_server_lines(self, lines: list[dict[str, Any]]) -> None:
-        """A session opened in the window whose bridge failed while the switch was on its way: the same line as
-        at start-up, right after its `SessionReady` and its history. Read from its own lines only, never from the
-        old session's servers, so each session gets its own line."""
-        was: Any = None
+        """A session switched to is opened here, so it gets its own line: once, from its own lines only, never from
+        the old session's servers. One whose bridge failed while the switch was on its way has it right after its
+        `SessionReady` and its history; a later failure of its thread has it as it comes (`_on_mcp_status`)."""
+        self._bridge_told = False
         for params in lines:
-            if params.get("name") != BRIDGE_SERVER:
-                continue
-            status = params.get("status")
-            if status == "failed" and was != "failed":
+            if params.get("name") == BRIDGE_SERVER and params.get("status") == "failed":
+                self._bridge_told = True
                 self._emit(_failed_notice(params))
-            was = status
 
     # --- sessions -------------------------------------------------------------------------------
 

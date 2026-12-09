@@ -30,8 +30,11 @@ from test_chat_codex_resume import _call, _not_loaded, _read_piece
 
 from agent_bridge.chat.codex import (
     HELD_IN_WINDOW,
+    HELD_LINES,
+    MODE_SWITCHING,
     MODES,
     NEW_SESSION_REFUSED,
+    NOT_REPORTED,
     SAME_SESSION,
     SETTINGS_UPDATE,
     SESSIONS_PAGE,
@@ -60,6 +63,7 @@ FRESH = "00000000-0000-7000-8000-000000000018"  # the thread `picker` starts
 SAVED = "00000000-0000-7000-8000-000000000002"  # the saved session `picker` reopens
 HELD = "00000000-0000-7000-8000-000000000003"  # the session another process holds in `picker`
 MISSING = "00000000-0000-7000-8000-000000000098"  # no session has this id
+ELSEWHERE = "00000000-0000-7000-8000-000000000099"  # a thread the window does not have
 LIST_CURSOR = "2026-12-08T11:35:25.886Z|00000000-0000-7000-8000-000000000007"  # `picker`'s recorded nextCursor
 OTHER_WINDOW = HELD_IN_WINDOW
 
@@ -263,6 +267,30 @@ async def test_a_fresh_session_in_plan_sets_the_plan_collaboration_mode_before_i
     assert s.params(SETTINGS_UPDATE)[1] == {"threadId": B, "collaborationMode": {
         "mode": MODES["plan"].collaboration,
         "settings": {"model": first.model, "reasoning_effort": first.effort, "developer_instructions": None}}}
+    await s.close()
+
+
+async def test_lines_of_other_threads_held_before_the_fresh_thread_is_named_leave_room_for_its_own(
+        tmp_path: Path) -> None:
+    """Composed: as for a fresh session in plan, with as many status lines of a thread the window does not have as a
+    switch holds (a `thread/status/changed` of A, made that thread's) before B's `thread/start` reply, and B's
+    context reading of its turn (`thread/tokenUsage/updated`) after the reply, before the plan update's reply: once
+    the reply names B, the other threads' lines are let go and B's own is read when the switch is done."""
+    plan = _steps("plan_flow")
+    update = _nth(plan, SETTINGS_UPDATE, 0, "out")
+    sw = Switch()
+    other = _as_thread([next(st for st in sw.start if st["msg"].get("method") == "thread/status/changed")], A,
+                       ELSEWHERE)[0]
+    usage = copy.deepcopy(next(st for st in sw.turn_b if st["msg"].get("method") == "thread/tokenUsage/updated"))
+    fresh = sw.fresh[:1] + [copy.deepcopy(other) for _ in range(HELD_LINES)] + sw.fresh[1:] + [usage]
+    s = Session(tmp_path, _cut(plan, 0, update + 2) + fresh + _cut(plan, update, update + 2) + sw.unsubscribe)
+    await s.ready(mode="plan")
+    await s.orch.new_session()
+    ready = (await s.until(_is_ready(B)))[-1]
+    await s.until(lambda e: isinstance(e, UsageUpdated) and e.context_used is not None)
+    read = [e for e in s.events if isinstance(e, UsageUpdated) and e.context_used is not None]
+    assert [e.context_used for e in read] == [usage["msg"]["params"]["tokenUsage"]["last"]["totalTokens"]]
+    assert s.events.index(ready) < s.events.index(read[0])
     await s.close()
 
 
@@ -509,6 +537,57 @@ async def test_while_a_switch_is_on_its_way_a_message_is_refused(tmp_path: Path)
     with pytest.raises(Busy, match=SWITCHING):
         await s.orch.new_session()
     assert "turn/start" not in _methods(s)
+    await s.close()
+
+
+async def test_while_a_mode_switch_is_unanswered_each_switch_is_refused_then_clear_starts_in_the_mode_in_force(
+        tmp_path: Path) -> None:
+    """Composed: `switch` start-up and turn on A, a switch to ask answered with an error after a pause (written
+    here: no capture has a refused update), then B's `thread/start` and the unsubscribe of A. A fresh session
+    started meanwhile would be started in the mode asked for and reported in the one Codex left in force."""
+    sw = Switch()
+    ask = {"dir": "out", "msg": {"id": 901, "method": SETTINGS_UPDATE, "params": {}}}
+    refused = [ask, {"dir": "sleep", "s": 0.3},
+               {"dir": "in", "msg": {"id": 901, "error": {"code": -32600, "message": "not now"}}}]
+    s = Session(tmp_path, sw.start + refused + sw.fresh + sw.unsubscribe)
+    first = await s.ready()
+    await s.turn("Reply with the single word alpha.")
+    await s.orch.set_mode("ask")
+    before = len(s.written())
+    for call in (s.orch.new_session(), s.orch.list_sessions(), s.orch.open_session(B)):
+        with pytest.raises(Busy, match=MODE_SWITCHING):
+            await call
+    assert len(s.written()) == before
+    await s.until(lambda e: isinstance(e, CallFailed) and e.call == "set_mode")
+    await s.orch.new_session()
+    fresh = (await s.until(_is_ready(B)))[-1]
+    assert fresh.mode == first.mode != "ask"
+    started = s.params("thread/start")[1]
+    assert (started["approvalPolicy"], started["sandbox"]) == (MODES[fresh.mode].approval_policy,
+                                                               MODES[fresh.mode].sandbox)
+    assert s.records("mismatch") == []
+    await s.close()
+
+
+async def test_a_fresh_session_s_servers_are_not_reported_until_its_own_thread_reports_them(tmp_path: Path) -> None:
+    """Composed: `switch` start-up and turn on A, B's `thread/start` and its lines, the unsubscribe of A, then the
+    turn on B. A reports its three servers ready; B reports only server-b and server-c, starting after its
+    `thread/start` reply and ready during its turn, and never agent-bridge."""
+    sw = Switch()
+    s = Session(tmp_path, sw.start + sw.fresh + sw.unsubscribe + sw.turn_b)
+    await s.ready()
+    await s.turn("Reply with the single word alpha.")
+    servers = lambda ready: [(server.name, server.status) for server in ready.mcp_servers]  # noqa: E731
+    before = [e for e in s.events if isinstance(e, SessionReady)][-1]
+    assert servers(before) == [("server-b", "ready"), ("agent-bridge", "ready"), ("server-c", "ready")]
+    await s.orch.new_session()
+    fresh = (await s.until(_is_ready(B)))[-1]
+    assert servers(fresh) == [("server-b", NOT_REPORTED), ("agent-bridge", NOT_REPORTED), ("server-c", NOT_REPORTED)]
+    events = await s.turn("Which single word did I ask you for earlier?")
+    later = [e for e in events if isinstance(e, SessionReady)]
+    assert [servers(e) for e in later] == [[("server-b", "ready"), ("agent-bridge", NOT_REPORTED),
+                                            ("server-c", "ready")]]
+    assert s.records("mismatch") == []
     await s.close()
 
 

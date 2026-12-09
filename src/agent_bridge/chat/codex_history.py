@@ -19,6 +19,11 @@ What Codex 0.172.0 was seen to give (see the Codex section of `docs/internals.md
 - A compaction (`thread/compact/start`) is a turn of its own holding only a `contextCompaction` item, with no
   text. It is shown as the one line `COMPACTED`.
 
+Sub-agents. A sub-agent's start is one step line, the first item that names its thread (`spawn_line_shown`): a
+thread named by both a `spawnAgent` and a `subAgentActivity` is not shown twice. `saved_sub_agents` reads the
+same page for each sub-agent's label and model, so `codex_children.py` can give one its row when it is given work
+again; a sub-agent started in a turn older than the page is not read.
+
 Reviews. Codex saves one review (`review/start`) as two turns, the first followed by the second, where the
 second turn's id is the id `review/start` answered with and both name it as `rootTurnId`. The first holds the
 prompt Codex wrote itself as a `userMessage`, then the reviewer's steps, and is `interrupted` even when the review
@@ -47,8 +52,10 @@ the newest entries make the limit.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
+from agent_bridge.chat.codex_children import Saved, label_of, spawn_line_shown, spawn_threads, task_label
 from agent_bridge.chat.contract import PastTurn, SessionHistory, UserMessage
 from agent_bridge.stream_events import StreamEvent
 
@@ -93,6 +100,7 @@ def history_event(result: Any) -> SessionHistory | None:
     raw_turns.reverse()  # Codex lists the newest first
     turns: list[PastTurn] = []
     after_plan = False  # the turn before this one, in the page, ended its planning with a plan item
+    spawned: dict[str, str] = {}  # the sub-agents whose step line is shown, as `spawn_line_shown` keeps them
     index = 0
     while index < len(raw_turns):
         raw = raw_turns[index]
@@ -103,7 +111,7 @@ def history_event(result: Any) -> SessionHistory | None:
             index += 2
             continue
         items = _items(raw)
-        entries = _entries(items, after_plan)
+        entries = _entries(items, after_plan, spawned)
         status, error = _ending(raw)
         if entries or status != "completed":
             turns.append(PastTurn(tuple(entries), status, error))  # type: ignore[arg-type]
@@ -203,10 +211,39 @@ def _review_turn(first: dict[str, Any], second: dict[str, Any]) -> PastTurn:
     return PastTurn(tuple(entries), status, error)  # type: ignore[arg-type]
 
 
-def _entries(items: list[dict[str, Any]], after_plan: bool) -> list[StreamEvent | UserMessage]:
+def saved_sub_agents(result: Any) -> dict[str, Saved]:
+    """The sub-agents the saved turns of one `thread/turns/list` reply started, by thread: each one's path, label
+    and model as the item that started it names them, a `subAgentActivity`'s over a `spawnAgent`'s when both name
+    one (it keeps `null_answers` then: NVIDIA's model writes its answer with phase null). The page's turns only,
+    whether or not they are shown. Raises nothing for a reply of an unexpected shape."""
+    data = result.get("data") if isinstance(result, dict) else None
+    saved: dict[str, Saved] = {}
+    for raw in data if isinstance(data, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        for item in _items(raw):
+            named = spawn_threads(item)
+            if named is None:
+                continue
+            shape, threads = named
+            for thread in threads:
+                if shape == "native":
+                    path = _text(item.get("agentPath")) or ""
+                    spawned = thread in saved and (saved[thread].collab or saved[thread].null_answers)
+                    saved[thread] = Saved(path, label_of(path), _text(item.get("model")), False, spawned)
+                elif thread not in saved:
+                    saved[thread] = Saved("", task_label(item.get("prompt")), _text(item.get("model")) or None, True)
+                elif not saved[thread].collab:
+                    saved[thread] = replace(saved[thread], null_answers=True)  # the native item came first
+    return saved
+
+
+def _entries(items: list[dict[str, Any]], after_plan: bool,
+             spawned: dict[str, str] | None = None) -> list[StreamEvent | UserMessage]:
     from agent_bridge.chat.codex import item_events  # codex.py imports this module
 
     entries: list[StreamEvent | UserMessage] = []
+    spawned = {} if spawned is None else spawned
     first_user = True
     for item in items:
         itype = item.get("type")
@@ -227,7 +264,10 @@ def _entries(items: list[dict[str, Any]], after_plan: bool) -> list[StreamEvent 
                                        raw_type="history:compacted"))
             continue
         started = itype in _OPEN_WHILE_IN_PROGRESS and item.get("status") == "inProgress"
-        entries.extend(item_events("item/started" if started else "item/completed", item))
+        events = item_events("item/started" if started else "item/completed", item)
+        if events and not spawn_line_shown(spawned, item):
+            continue  # its sub-agent's step line came from the other shape of item already, as live
+        entries.extend(events)
     return entries
 
 

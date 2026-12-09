@@ -337,15 +337,28 @@ class TaskAnswerRow(Static, Row):
     """The answer a run of a sub-agent ended with (contract rule 14), in the conversation: a line naming whose it
     is, in its row's colour, then its text under a bar, so it is never read as the agent's own message."""
 
-    def __init__(self, who: str, text: str, colour: str) -> None:
+    def __init__(self, who: str, text: str, colour: str, *, task_id: str | None = None, kind: str = "",
+                 label: str = "", named: bool = True) -> None:
         super().__init__(classes="row")
-        self.who = who
         self.text = text
-        lines = text.splitlines() or [""]
-        parts: list[tuple[str, str] | str] = [(f"{theme.BULLET} ", colour), (f"{who} answered", theme.TEXT)]
+        self.colour = colour
+        self.task_id = task_id
+        self.kind, self.label = kind, label  # what `who` was made of, for a name that comes later (`renamed`)
+        self.named = named  # whether `who` carries the sub-agent's name
+        self._draw(who)
+
+    def _draw(self, who: str) -> None:
+        self.who = who
+        lines = self.text.splitlines() or [""]
+        parts: list[tuple[str, str] | str] = [(f"{theme.BULLET} ", self.colour), (f"{who} answered", theme.TEXT)]
         for line in lines:
-            parts += ["\n", ("  │ ", colour), line]
+            parts += ["\n", ("  │ ", self.colour), line]
         self.update(Content.assemble(*parts))
+
+    def renamed(self, who: str) -> None:
+        """The sub-agent's name came after this answer was posted: the line naming whose it is now has it."""
+        self.named = True
+        self._draw(who)
 
 
 class ErrorRow(Static, Row):

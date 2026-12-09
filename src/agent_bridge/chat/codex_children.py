@@ -10,18 +10,32 @@ is built here:
   (`started`, or `interacted` for one not known yet) makes it known: one `TaskUpdated` with `activity` set, the
   label (the last part of `agentPath`), the model, `kind` `agent` and `backend` `codex`. A thread whose lines come
   before any item names it is held, a few lines at most, and read once one does; one no item ever names is never
-  shown. A thread already known is not made known again, whichever item names it.
+  shown. A thread already known is not made known again, whichever item names it. When a `subAgentActivity` names
+  one a `spawnAgent` made known, its path, label and model replace those of the `spawnAgent` and it is no longer
+  `collab` (its nickname is asked for then).
+- `abc_turn`, given with each item, is the abc turn that holds the item's Codex turn (`codex.py`), which may have
+  ended: a sub-agent made known or given work by a turn that was stopped (`stop_turn`) is stopped at once, or, when
+  its run has not started yet, as it starts (`Child.held_stop`).
+- A reopened session's saved turns are read for the sub-agents they started (`remember`, `Saved`): one of them
+  that a `sendInput` names is made known then, with its saved label and model, and runs. A `subAgentActivity`
+  makes one known with its own metadata, and the saved model where its own is null (an `interacted` names none).
+- Only an `interacted` opens a run of a sub-agent already known: a `started` that comes again after its run ended
+  opens none.
 - The older collaboration items are read too: Codex names its sub-agents with them on the NVIDIA route
   (`nvidia.py`), and never with `subAgentActivity` there. A `collabAgentToolCall` of `spawnAgent` whose
   `item/completed` has a thread in `receiverThreadIds` makes it known as a `started` does, the label the first
   line of its task (`prompt`, `task_label`) and the model the item's; its `item/started`, with no thread yet,
   does nothing. A `sendInput` naming a known thread is what an `interacted` is: the abc turn that gave the work
-  becomes the sub-agent's, and its next `turn/started` opens a new run. A `sendInput` naming a thread abc does
-  not know makes nothing known; a `wait` and any other tool do nothing. Each item's two lines are read once.
+  becomes the sub-agent's, and its next `turn/started` opens a new run; until then it is `waiting`, and a stop
+  asked meanwhile is held for that run. A `sendInput` naming a thread abc neither knows nor remembers makes
+  nothing known; a `wait` and any other tool do nothing. Each item's two lines are read once. A `spawnAgent` or
+  `sendInput` whose `item/completed` has the status `failed` makes nothing known and gives no work (written by
+  hand: no recording has one). `on_tool_call` returns every thread it acted on.
   Such a sub-agent carries `Child.collab`, and only these differ for it: its nickname is asked for at its first
-  `turn/started`, a message with `phase` null counts as its run's answer as a `final_answer` does, it is
-  `the sub-agent "{label}"` in the stop lines until its nickname is known, and the main agent is told of a stop
-  with its thread id (`codex.py`).
+  `turn/started`, a message with `phase` null counts as its run's answer as a `final_answer` does
+  (`Child.null_answers`, which stays when a `subAgentActivity` later names it: NVIDIA's model still writes its
+  answer that way), it is `the sub-agent "{label}"` in the stop lines until its nickname is known, and the main
+  agent is told of a stop with its thread id (`codex.py`).
 - Each run of it is one turn of its thread: its `turn/started` opens a run (a sub-agent that had ended runs again,
   as does one the main agent `interacted` with) and its `turn/completed` ends it, `finished`, `stopped` or `failed`.
   Its items and their pieces become `TaskActivity` events in the shapes `item_events` gives the session's own,
@@ -35,14 +49,23 @@ is built here:
   holds the call and a reply cut from that later capture). For a `collab` one it is asked for at its first
   `turn/started` instead: on NVIDIA Codex refused it at the `spawnAgent` item and gave it at that point.
   When the reply comes the row gets the name with one `TaskUpdated` in the state it is in then; a `TaskAnswer`
-  sent after the reply carries the name, one sent before it the label alone, and `Child.title` (the stop lines)
-  uses the name once known. A failed or missing reply changes nothing else and is not asked again.
+  sent after the reply carries the name, one sent before it the label alone (the screen then names it on that
+  answer too, by its task id), and `Child.title` (the stop lines) uses the name once known. A failed or missing
+  reply changes nothing else and is not asked again.
 - Stop (`stop_turn`): each sub-agent the stopped turn started or last gave work to that still runs is sent
   `turn/interrupt` with its own thread and turn ids (held until its turn id is known). At the end of its run,
   `thread/backgroundTerminals/list` of its thread, and `terminate` of each listed terminal whose item is one of the
   commands the run left open. `stop(task_id)` (x on its row) does the same for one sub-agent, then, when its run
   ended `stopped`, calls `tell`, so the adapter can tell the main agent; one that ended by itself first is told
-  nothing about. A failure is one `CallFailed` (`interrupt` or `stop_task`).
+  nothing about. The abc turn open when x was pressed is kept with that stop (`Child.tell_turn`, taken at the
+  run's end): the adapter tells only that turn, even when the sub-agent is given work and stopped again before the
+  first stop's commands are dealt with. A failure is one `CallFailed` (`interrupt` or `stop_task`).
+- What holds a switch of session back is counted in `codex_holds.Holds`: each stopped run's command calls until
+  all are answered (`cleaning()`, per run), and each sub-agent given work whose run has not started (`waiting()`,
+  which holds a stop asked meanwhile). Both are waits for Codex, each bounded: past the bound the cleanup says in
+  one `CallFailed` that the commands may still be running (`CLEANUP_LATE`) and then tells as if answered, and the
+  waiting work says in one `Notice` that /clear and /resume no longer wait for it (`WORK_NOT_STARTED`); a reply
+  that comes later is dropped. A run itself (`running()`) is work, not a wait, and has no bound.
 """
 
 from __future__ import annotations
@@ -51,7 +74,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from agent_bridge.chat.contract import ChatEvent, OrchestratorError, TaskActivity, TaskAnswer, TaskUpdated
+from agent_bridge.chat.codex_holds import CLEANUP, SECONDS, WAITING, Holds
+from agent_bridge.chat.contract import ChatEvent, Notice, OrchestratorError, TaskActivity, TaskAnswer, TaskUpdated
 from agent_bridge.chat.rpc import Reply, RpcClosed
 from agent_bridge.stream_events import StreamEvent, unwrap_shell_command
 
@@ -62,6 +86,10 @@ PENDING_LINES = 200  # and at most this many lines of each
 DETAIL_CHARS = 120
 LABEL_CHARS = 60  # a `collab` sub-agent's label: the first line of its task, at most this long
 STOPPED = {"interrupted": "stopped", "completed": "finished", "failed": "failed"}
+# Past the bound (`codex_holds.py`): a stopped run's command calls with no reply, and work given that never started.
+CLEANUP_LATE = ("Codex did not confirm that the commands {title} left running were ended, so they may still be "
+                "running.")
+WORK_NOT_STARTED = "{title} has not started the work it was given, so /clear and /resume no longer wait for it."
 
 Emit = Callable[[ChatEvent], None]
 Failed = Callable[[str, str], None]  # (call, message): one CallFailed
@@ -73,6 +101,34 @@ def label_of(path: Any) -> str:
     text = path if isinstance(path, str) else ""
     parts = [part for part in text.split("/") if part]
     return parts[-1] if parts else (text or "sub-agent")
+
+
+def spawn_threads(item: dict[str, Any]) -> tuple[str, list[str]] | None:
+    """The threads an item says were started, with the item's shape: `native` for a `subAgentActivity` of kind
+    `started`, `collab` for a `collabAgentToolCall` of `spawnAgent`. None for any other item."""
+    if item.get("type") == "subAgentActivity" and item.get("kind") == "started":
+        thread = _str(item.get("agentThreadId"))
+        return "native", [thread] if thread else []
+    if item.get("type") == "collabAgentToolCall" and item.get("tool") == "spawnAgent":
+        receivers = item.get("receiverThreadIds")
+        return "collab", [t for t in receivers if isinstance(t, str) and t] if isinstance(receivers, list) else []
+    return None
+
+
+def spawn_line_shown(shown: dict[str, str], item: dict[str, Any]) -> bool:
+    """Whether the step line of an item that started a sub-agent is shown, live and in a history alike: not when
+    every thread it names had its line already from an item of the other shape (a `spawnAgent` and a
+    `subAgentActivity` for one sub-agent), so the first line stands. Two items of one shape are left as they are.
+    `shown` keeps each thread's shape across calls."""
+    named = spawn_threads(item)
+    if named is None or not named[1]:
+        return True
+    shape, threads = named
+    if all(shown.get(thread, shape) != shape for thread in threads):
+        return False
+    for thread in threads:
+        shown.setdefault(thread, shape)
+    return True
 
 
 def task_label(prompt: Any) -> str:
@@ -106,6 +162,11 @@ class Child:
     interrupt_sent: bool = False
     nickname_asked: bool = False
     collab: bool = False  # made known by a `collabAgentToolCall`, not a `subAgentActivity` (see the module docstring)
+    null_answers: bool = False  # a message with phase null is its run's answer: made known by a `collabAgentToolCall`
+    waiting: bool = False  # a `sendInput` gave it work while no run was open, and that run has not started yet
+    held_stop: str | None = None  # a stop asked for while it was waiting: its next run is stopped as it starts
+    tell_turn: str | None = None  # the abc turn open when x was pressed on its row in this run: the one told
+    runs: int = 0  # how many runs it has had: a stopped run's cleanup is counted by it
 
     @property
     def title(self) -> str:
@@ -114,22 +175,55 @@ class Child:
         return f'the sub-agent "{self.label}"' if self.collab else f"the sub-agent {self.label}"
 
 
-class Children:
-    """The sub-agents of one Codex session. `tell(child)` is called once a sub-agent stopped with `stop` has ended
-    and its commands have been dealt with."""
+@dataclass(frozen=True)
+class Saved:
+    """A sub-agent a saved turn of a reopened session started, as the history page names it: what its row gets if
+    the main agent gives it work again (see the module docstring)."""
 
-    def __init__(self, emit: Emit, failed: Failed, write: Write, tell: Callable[[Child], None]) -> None:
+    path: str
+    label: str
+    model: str | None
+    collab: bool
+    null_answers: bool = False  # a `spawnAgent` named it too: its message with phase null is its answer
+
+
+class Children:
+    """The sub-agents of one Codex session. `tell(child, turn)` is called once a sub-agent stopped with `stop` has
+    ended and its commands have been dealt with, `turn` the abc turn open when that stop was asked for. `seconds`
+    bounds each wait for Codex that holds a switch of session back (`codex_holds.py`)."""
+
+    def __init__(self, emit: Emit, failed: Failed, write: Write, tell: Callable[[Child, str | None], None],
+                 seconds: float = SECONDS) -> None:
         self._emit = emit
         self._failed = failed
         self._write = write
         self._tell = tell
+        self._holds = Holds(seconds)
         self.children: dict[str, Child] = {}
         self._pending: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         self._items: set[str] = set()  # the main thread's items already read (two lines each)
+        self._stopped_turns: set[str] = set()  # the abc turns Stop ended: work they give later is stopped too
+        self._saved: dict[str, Saved] = {}  # the sub-agents a reopened session's history page names
         self._shut = False
 
     def running(self) -> int:
+        """The sub-agents that run: they hold a switch of session back until they end or are stopped."""
         return sum(1 for child in self.children.values() if child.running)
+
+    def cleaning(self) -> int:
+        """The stopped runs whose commands are still being listed or ended, within the bound: a switch would drop
+        the replies, and the commands would run on."""
+        return self._holds.count(CLEANUP)
+
+    def waiting(self) -> int:
+        """The sub-agents given work whose run has not started, within the bound: a switch would drop the stop held
+        for that run, and the run would go unseen."""
+        return self._holds.count(WAITING)
+
+    def remember(self, saved: dict[str, Saved]) -> None:
+        """The sub-agents a reopened session's history page names (`codex_history.saved_sub_agents`). One of them
+        given work again gets its row then, as one just started would."""
+        self._saved.update(saved)
 
     def threads(self) -> set[str]:
         return set(self.children)
@@ -138,6 +232,7 @@ class Children:
         """Nothing more is read or sent: the session ended or the window left it. Rows are left as they are."""
         self._shut = True
         self._pending.clear()
+        self._holds.clear()
 
     # --- what Codex sends -------------------------------------------------------------------------
 
@@ -158,53 +253,125 @@ class Children:
         child = self.children.get(thread)
         if child is None:
             path = _str(item.get("agentPath")) or ""
-            child = Child(thread, path, label_of(path), model=_str(item.get("model")))
+            saved = self._saved.pop(thread, None)  # one of a reopened session's saved turns: its model if none given
+            child = Child(thread, path or (saved.path if saved else ""),
+                          label_of(path) if path or saved is None else saved.label,
+                          model=_str(item.get("model")) or (saved.model if saved else None),
+                          null_answers=(saved.collab or saved.null_answers) if saved else False)
             self.children[thread] = child
             child.abc_turn = abc_turn
             self._run(child, "started")
             self._ask_nickname(child)  # at once: Codex has given it one by the time the item names it
+            self._stop_if_turn_stopped(child)
             for line in self._pending.pop(thread, []):
                 self._line(child, *line)
             return thread
-        if abc_turn is not None:
-            child.abc_turn = abc_turn
-        if not child.running:
-            self._run(child, "progress")
+        native = child.collab and bool(_str(item.get("agentPath")))
+        if native:
+            # A `spawnAgent` made it known and now a `subAgentActivity` names it: the native item's metadata wins
+            # (its path, the label and model from it), and it is read as one named that way from here.
+            child.collab = False
+            child.path = _str(item.get("agentPath")) or ""
+            child.label = label_of(child.path)
+            child.model = _str(item.get("model")) or child.model
+        if kind == "started":
+            # Named as started again: no new work (a late copy after its run ended opens no run).
+            if native and child.running:
+                self._update(child, "progress")
+        else:
+            if abc_turn is not None:
+                child.abc_turn = abc_turn
+                child.held_stop = None  # its work is that turn's now
+            if not child.running:
+                self._run(child, "progress")
+            elif native:
+                self._update(child, "progress")
+        if native:
+            self._ask_nickname(child)
+        self._stop_if_turn_stopped(child)
         return thread
 
-    def on_tool_call(self, method: str, item: dict[str, Any], abc_turn: str | None) -> str | None:
-        """A `collabAgentToolCall` item of the session's own thread. Returns the thread it acted on, if any."""
+    def on_tool_call(self, method: str, item: dict[str, Any], abc_turn: str | None) -> list[str]:
+        """A `collabAgentToolCall` item of the session's own thread. Returns every thread it acted on."""
         tool = item.get("tool")
         if self._shut or tool not in ("spawnAgent", "sendInput"):
-            return None  # `wait`, and any other tool: the rows show what runs
+            return []  # `wait`, and any other tool: the rows show what runs
         receivers = item.get("receiverThreadIds")
         threads = [t for t in receivers if isinstance(t, str) and t] if isinstance(receivers, list) else []
-        acted: str | None = None
+        failed = method == "item/completed" and item.get("status") == "failed"
+        acted: list[str] = []
         for thread in threads:
             key = f"{item.get('id')}|{tool}|{thread}"
-            if key in self._items:
-                continue  # the item's other line
+            seen = key in self._items  # the item's other line
             child = self.children.get(thread)
             if tool == "spawnAgent":
-                if method != "item/completed":
+                if seen or method != "item/completed":
                     continue
                 self._items.add(key)
-                acted = thread
+                if failed:
+                    continue  # no sub-agent was started
+                acted.append(thread)
                 if child is not None:
                     continue  # one sub-agent, one task
-                child = Child(thread, "", task_label(item.get("prompt")), model=_str(item.get("model")) or None,
-                              collab=True)
-                self.children[thread] = child
-                child.abc_turn = abc_turn
-                self._run(child, "started")
-                for line in self._pending.pop(thread, []):
-                    self._line(child, *line)
+                self._make_known(Saved("", task_label(item.get("prompt")), _str(item.get("model")) or None, True),
+                                 thread, abc_turn)
             elif child is not None:  # `sendInput`: its next turn opens a new run
+                if seen:
+                    if failed:
+                        self._not_given(child)
+                    continue
                 self._items.add(key)
-                acted = thread
+                acted.append(thread)
+                if failed:
+                    continue
                 if abc_turn is not None:
                     child.abc_turn = abc_turn
+                    child.held_stop = None  # its work is that turn's now
+                if not child.running:
+                    self._wait(child)
+                self._stop_if_turn_stopped(child)
+            elif thread in self._saved and method == "item/completed":
+                if seen:
+                    continue
+                self._items.add(key)
+                if failed:
+                    continue  # no work was given: it stays remembered
+                # One a saved turn of this reopened session started, given work again: its row starts now.
+                acted.append(thread)
+                self._make_known(self._saved.pop(thread), thread, abc_turn)
         return acted
+
+    def _wait(self, child: Child) -> None:
+        """Work was given to `child` while no run was open: a switch of session waits for its run to start, within
+        the bound."""
+        child.waiting = True
+
+        def late() -> None:
+            if not self._shut and child.waiting and not child.running:
+                self._emit(Notice(WORK_NOT_STARTED.format(title=_capital(child.title))))
+
+        self._holds.hold(WAITING, child.thread_id, late)
+
+    def _not_given(self, child: Child) -> None:
+        """The `sendInput` that gave `child` work failed: no run is waited for, and no stop is held for one."""
+        if child.waiting and not child.running:
+            child.waiting = False
+            child.held_stop = None
+            self._holds.release(WAITING, child.thread_id)
+
+    def _make_known(self, saved: Saved, thread: str, abc_turn: str | None) -> None:
+        """A sub-agent a `spawnAgent` started, or one of a saved turn given work again: its row, running, with the
+        lines its thread sent before the item named it."""
+        child = Child(thread, saved.path, saved.label, model=saved.model, collab=saved.collab,
+                      null_answers=saved.collab or saved.null_answers)
+        self.children[thread] = child
+        child.abc_turn = abc_turn
+        self._run(child, "started")
+        if not child.collab:
+            self._ask_nickname(child)
+        self._stop_if_turn_stopped(child)
+        for line in self._pending.pop(thread, []):
+            self._line(child, *line)
 
     def on_line(self, method: str, params: dict[str, Any]) -> None:
         """A line of another thread than the session's, not one the window left."""
@@ -277,7 +444,7 @@ class Children:
                 detail = line
         elif itype == "agentMessage" and completed:
             text = _str(item.get("text")) or ""
-            answer = item.get("phase") == "final_answer" or (child.collab and item.get("phase") is None)
+            answer = item.get("phase") == "final_answer" or (child.null_answers and item.get("phase") is None)
             if answer and text.strip():
                 child.answer = text
             detail = _first_line(text)
@@ -294,9 +461,12 @@ class Children:
 
     def _run(self, child: Child, state: str) -> None:
         child.running = True
+        child.runs += 1
+        self._holds.release(WAITING, child.thread_id)
         child.codex_turn = None
         child.answer = None
-        child.stopping = None
+        child.stopping, child.held_stop = child.held_stop, None  # a stop asked for while it waited holds for this run
+        child.waiting = False
         child.interrupt_sent = False
         self._update(child, state)
 
@@ -307,11 +477,13 @@ class Children:
         child.commands.clear()
         child.running = False
         stopping, child.stopping = child.stopping, None
+        tell_turn, child.tell_turn = child.tell_turn, None  # this stop's: a stop of a later run keeps its own
         if state == "finished" and child.answer:
             self._emit(TaskAnswer(child.thread_id, child.answer, child.nickname, child.label))
         self._update(child, state, error if state == "failed" else None)
         if stopping is not None and state == "stopped":
-            self._end_commands(child, left, stopping)  # first, as recorded: its commands are still running
+            # first, as recorded: its commands are still running
+            self._end_commands(child, left, stopping, tell_turn, child.runs)
         # A run that ended by itself before the stop reached it was not stopped: the main agent is told nothing.
 
     def _update(self, child: Child, state: str, detail: str | None = None) -> None:
@@ -346,13 +518,27 @@ class Children:
         stopped, with the commands its run left open. Nothing is told to the main agent: its turn has ended."""
         if abc_turn is None or self._shut:
             return
+        self._stopped_turns.add(abc_turn)
         for child in self.children.values():
-            if child.running and child.abc_turn == abc_turn and child.stopping is None:
-                self._stop(child, "interrupt")
+            if child.abc_turn == abc_turn:
+                self._stop_if_turn_stopped(child)
 
-    def stop(self, task_id: str) -> None:
-        """stop_task: stops one sub-agent and the commands its run left open, then `tell`. Returns at once; an
-        unknown task or one that has ended raises `OrchestratorError`."""
+    def _stop_if_turn_stopped(self, child: Child) -> None:
+        """A sub-agent whose work comes from an abc turn Stop ended is stopped: at once while it runs, else as its
+        waiting run starts. So is one that work reaches after that turn's end, as an item can come late: the
+        adapter names the turn by the item's own Codex turn id (`codex.py`)."""
+        if child.abc_turn is None or child.abc_turn not in self._stopped_turns:
+            return
+        if child.running:
+            if child.stopping is None:
+                self._stop(child, "interrupt")
+        elif child.waiting and child.held_stop is None:
+            child.held_stop = "interrupt"
+
+    def stop(self, task_id: str, abc_turn: str | None = None) -> None:
+        """stop_task: stops one sub-agent and the commands its run left open, then `tell`. `abc_turn` is the abc turn
+        open when it was asked for, the only one the main agent may be told in. Returns at once; an unknown task or
+        one that has ended raises `OrchestratorError`."""
         child = self.children.get(task_id)
         if child is None or self._shut:
             raise OrchestratorError(f"There is no task {task_id}.")
@@ -360,6 +546,7 @@ class Children:
             raise OrchestratorError(f"{_capital(child.title)} has already ended.")
         if child.stopping == "stop_task":
             return
+        child.tell_turn = abc_turn
         self._stop(child, "stop_task")
 
     def _stop(self, child: Child, call: str) -> None:
@@ -384,23 +571,37 @@ class Children:
         except RpcClosed:
             pass
 
-    def _end_commands(self, child: Child, commands: dict[str, str], call: str) -> None:
+    def _end_commands(self, child: Child, commands: dict[str, str], call: str, tell_turn: str | None,
+                      run: int) -> None:
         """The stopped run's open commands: `thread/backgroundTerminals/list` of its thread, then `terminate` of each
-        listed one of them, none awaited. Then, for x on its row, `tell`."""
+        listed one of them, none awaited. Then, for x on its row, `tell` with the turn of that stop. Until every
+        reply has come, within the bound, the run's cleanup holds a switch of session back (`cleaning`)."""
         thread = child.thread_id
         if not commands:
-            self._stopped(child, call)
+            self._stopped(child, call, tell_turn)
             return
+        key = (thread, run)
+
+        def finish() -> None:
+            if self._holds.release(CLEANUP, key):
+                self._stopped(child, call, tell_turn)
+
+        def late() -> None:
+            if not self._shut:
+                self._failed(call, CLEANUP_LATE.format(title=child.title))
+                self._stopped(child, call, tell_turn)
+
+        self._holds.hold(CLEANUP, key, late)
 
         def listed(reply: Reply) -> None:
-            if self._shut:
-                return
+            if self._shut or not self._holds.held(CLEANUP, key):
+                return  # given up on: the line was said
             data = reply.result.get("data") if isinstance(reply.result, dict) else None
             if reply.error is not None or not isinstance(data, list):
                 why = reply.error.message if reply.error is not None else "its reply had no list"
                 self._failed(call, f"Codex could not list the commands {child.title} left running, so they may "
                                    f"still be running: {why}")
-                self._stopped(child, call)
+                finish()
                 return
             targets: list[tuple[str, Any, str]] = []
             for terminal in data:
@@ -415,37 +616,38 @@ class Children:
                 targets.append((item_id, process, commands[item_id]))
             left = [len(targets)]
             if not targets:
-                self._stopped(child, call)
+                finish()
                 return
             for item_id, process, text in targets:
-                self._terminate(child, item_id, process, text, call, left)
+                self._terminate(child, item_id, process, text, call, left, key, finish)
 
         try:
             self._write("thread/backgroundTerminals/list", {"threadId": thread}, listed)
         except RpcClosed:
-            pass
+            self._holds.release(CLEANUP, key)  # the process is gone
 
-    def _terminate(self, child: Child, item_id: str, process: Any, text: str, call: str, left: list[int]) -> None:
+    def _terminate(self, child: Child, item_id: str, process: Any, text: str, call: str, left: list[int],
+                   key: tuple[str, int], finish: Callable[[], None]) -> None:
         def done(reply: Reply) -> None:
-            if self._shut:
-                return
+            if self._shut or not self._holds.held(CLEANUP, key):
+                return  # given up on: the line was said
             ok = reply.error is None and isinstance(reply.result, dict) and reply.result.get("terminated") is True
             if not ok and item_id in child.outlived:
                 why = reply.error.message if reply.error is not None else "Codex said it was not stopped"
                 self._failed(call, f"Codex could not stop a command {child.title} left running ({text}): {why}")
             left[0] -= 1
             if left[0] == 0:
-                self._stopped(child, call)
+                finish()
 
         try:
             self._write("thread/backgroundTerminals/terminate", {"threadId": child.thread_id, "processId": process},
                         done)
         except RpcClosed:
-            pass
+            self._holds.release(CLEANUP, key)  # the process is gone
 
-    def _stopped(self, child: Child, call: str) -> None:
+    def _stopped(self, child: Child, call: str, tell_turn: str | None) -> None:
         if call == "stop_task" and not self._shut:
-            self._tell(child)
+            self._tell(child, tell_turn)
 
 
 def _first_line(text: str) -> str | None:

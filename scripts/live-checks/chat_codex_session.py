@@ -135,17 +135,19 @@ same session and steps on the NVIDIA route (`NvidiaOrchestrator`), which spends 
   the bridge abc hands over gets, through `bridge_env`, the temp state folder, that home, and
   `AGENT_BRIDGE_CODEX_BIN`, `AGENT_BRIDGE_CLAUDE_BIN` and `AGENT_BRIDGE_AGY_BIN` pointing at paths that do not
   exist, so a job the model starts fails at once and never loads a real CLI's config. The adapter starts nothing
-  unless the config it will hand over carries all five (`GatedNvidia`). Every `thread/start` and `thread/resume`
-  written is checked for them on the wire, never printed: if the first lacks one, the session is closed and the
-  run ends with a FAIL before any message is sent, and once any lacks one nothing more is sent.
+  unless the config it will hand over carries all five (`GatedNvidia`). Every `thread/start` and `thread/resume` is
+  checked for them just before it is written, never printed: one that lacks one is not written at all (the start,
+  or the switch, fails with the guard's line), and once one was held back nothing more is sent. The wire is
+  checked for them as well, after the write.
 - Before the session, a start whose settings name a key variable that is not set must end `failed_to_start` with
   the line naming it and start no process.
 - At start-up, one model must be listed, the configured NVIDIA model; images must not be offered, and a message
   with an image must be refused with `Unsupported` before anything is written; the session must list
   `agent-bridge` and it must reach `ready`.
 - The first turn is checked as on the Codex route, and Codex's warning that it has no data for the model must be
-  shown at most once in it. A second turn asks for the bridge's `usage` tool: it must run with no approval asked,
-  the bridge's database must be in the temp state folder, and the warning must not be shown again.
+  shown at most once in it. A second turn asks for the bridge's `usage` tool: `agent-bridge.usage` must complete
+  with the tool's own reply (a failed call does not count) and no approval asked, the bridge's database must be
+  in the temp state folder with the bridge registered in it, and the warning must not be shown again.
 - The steps given run as on the Codex route, with what differs handled in the step: `--switch` has one model, so
   the model is not switched; `--reopen`'s second window must be refused with this route's line
   (`IN_USE_AT_START`); `--sub-agents` asks for Codex's own sub-agents by tool name (`NV_SPAWN`), since the model
@@ -158,9 +160,19 @@ same session and steps on the NVIDIA route (`NvidiaOrchestrator`), which spends 
   starts one (`NV_TURN_COMMANDS`), waits until `NV_PACE` seconds after the last turn ended, and `--plan` waits as
   long before it says yes, since yes starts a new Codex turn at once; what is sent into a running turn goes at once.
 - Last, every `thread/start` and `thread/resume` must have carried the isolation variables, and the real homes
-  must be as they were at the start: the modification time of `~/.agent-bridge/bridge.db` (the file is never
-  opened), the names of the `rollout-*.jsonl` files under `~/.codex/sessions` (never read), and the real NVIDIA
-  home's folder time and whether its `config.toml` exists.
+  must be as they were at the start (`RealHomes`, read before any temp folder is made). Each home is read at its
+  default place (`~/.agent-bridge`, `~/.codex`, `~/.codex-nvidia`) and, when it differs, where this environment
+  sets it (the bridge's state folder as `Settings.from_env()` gives it, `CODEX_HOME`, the NVIDIA home as
+  `Settings.from_env()` gives it): the size and modification time of `bridge.db` and of its `-wal`, `-shm` and
+  `-journal` files, whether each exists (none is opened), the names, sizes and times of the `rollout-*.jsonl` files
+  under the `sessions` folder of every Codex and NVIDIA home (never read), and each NVIDIA home's folder time and
+  its `config.toml`'s. A failed check says which of them changed (a count for the session files; a default
+  folder's files by name, any other's by full path). Only a file that is not there counts as absent: a home that
+  cannot be read at the start is one FAIL line and nothing starts, and one that cannot be read at the end is a
+  FAIL line too. A run that ends early still compares them: one that ends with an exception prints them and the
+  exception goes on, and one that returns early exits with 1 when one failed. Another
+  session of the bridge, or of Codex, running meanwhile changes these files too: a FAIL then needs a look at what
+  else ran.
 
 It prints the adapter's events only. It never prints the wire, the `account/read` reply (it holds the
 account's email) or any environment variable. Prints PASS or FAIL for each check and exits 1 on a
@@ -171,6 +183,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import fnmatch
+import json
 import os
 import sqlite3
 import subprocess
@@ -353,6 +367,10 @@ def sub_ask(text: str) -> str:
     return f"{NV_SPAWN}{text[0].lower()}{text[1:]} {NV_AS_WRITTEN}" if NV is not None else text
 
 
+THREAD_CALLS = ("thread/start", "thread/resume")
+HELD_BACK = "live check: a thread call lacked an isolation variable, so it was not written"
+
+
 class StopRun(Exception):
     """Ends the steps at once; the session is closed and the checks so far are printed."""
 
@@ -385,8 +403,20 @@ class GatedNvidia(NvidiaOrchestrator):
         if wait > 0:
             await asyncio.sleep(wait)
 
+    def _call(self, method: str, params: Any, on_reply: Any, on_error: Any = None, **kwargs: Any) -> None:
+        """Every `thread/start` and `thread/resume` the adapter writes, the resend without the config included, goes
+        through here last before it is written: one that does not hand the bridge every isolation variable is held
+        back, never written, and the start or the switch fails with `HELD_BACK`."""
+        if method in THREAD_CALLS:
+            config = params.get("config") if isinstance(params, dict) else None
+            if NV is None or not NV.isolates(config):
+                self._threads.held_back += 1
+                (kwargs.get("fail") or self._fail_start)(HELD_BACK)
+                return
+        super()._call(method, params, on_reply, on_error, **kwargs)
+
     def _gate(self) -> None:
-        if not self._threads.isolated or not all(self._threads.isolated):
+        if self._threads.held_back or not self._threads.isolated or not all(self._threads.isolated):
             raise StopRun("--nvidia: a thread/start or thread/resume lacked an isolation variable, so nothing more "
                           "is sent")
 
@@ -406,34 +436,102 @@ class GatedNvidia(NvidiaOrchestrator):
         await super().run_command(name, argument)
 
 
+Stat = tuple[int, int] | None  # a file's size and modification time, None when it is not there
+
+
+def _stat(path: Path) -> Stat:
+    """A file's size and modification time. None only when it is not there: any other error (a folder that cannot
+    be read, a name the system refuses, an I/O error) goes on, so the guard fails rather than take it for absence."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return (info.st_size, info.st_mtime_ns)
+
+
+def _raise(error: OSError) -> None:
+    raise error
+
+
+def _rollouts(sessions: Path) -> dict[str, Stat]:
+    """Every `rollout-*.jsonl` under a home's `sessions` folder, by its full path, with `_stat`. Nothing when the folder
+    is not there; a folder that cannot be listed, at any depth, raises."""
+    if _stat(sessions) is None:
+        return {}
+    found: dict[str, Stat] = {}
+    for folder, _, files in os.walk(sessions, onerror=_raise):
+        for name in files:
+            if fnmatch.fnmatch(name, "rollout-*.jsonl"):
+                found[str(Path(folder) / name)] = _stat(Path(folder) / name)
+    return found
+
+
+def _distinct(folders: list[Path]) -> list[Path]:
+    """`folders` with each folder once, the first naming of it kept (case aside on Windows)."""
+    seen: set[str] = set()
+    kept = []
+    for folder in folders:
+        key = os.path.normcase(os.path.abspath(folder))
+        if key not in seen:
+            seen.add(key)
+            kept.append(folder)
+    return kept
+
+
 class RealHomes:
-    """--nvidia: the real bridge database's time, the names of Codex's real session files and the real NVIDIA
-    home's folder time and `config.toml`, read at the start and again at the end. No file is opened."""
+    """--nvidia: what the run must leave as it was, read at the start and again at the end with `os.stat` only (no
+    file is opened). Each home is read where it is by default under the home folder and, when it differs, where this
+    environment sets it: the bridge's state folder (`Settings.from_env().state_dir`), Codex's home (`CODEX_HOME`)
+    and the NVIDIA home (`Settings.from_env().nvidia_codex_home`). In them: the bridge database and its SQLite side
+    files, the session files of the Codex and NVIDIA homes, and the NVIDIA home's folder and `config.toml`. A
+    default folder's files are named bare in a failed check, any other's by full path. Only a file that is not there
+    counts as absent: any other error reading one raises `OSError`."""
+
+    DB_FILES = ("bridge.db", "bridge.db-wal", "bridge.db-shm", "bridge.db-journal")
 
     def __init__(self) -> None:
-        self.db = Path.home() / ".agent-bridge" / "bridge.db"
-        self.sessions = Path.home() / ".codex" / "sessions"
-        self.nv_home = Path(default_nvidia_codex_home()).expanduser()
-        self.db_time, self.rollouts, self.home = self.read()
+        home = Path.home()
+        settings = Settings.from_env()
+        codex_home = os.environ.get("CODEX_HOME", "").strip()
+        self.defaults = {home / ".agent-bridge", home / ".codex", Path(default_nvidia_codex_home()).expanduser()}
+        self.bridge_homes = _distinct([home / ".agent-bridge", settings.state_dir])
+        self.codex_homes = _distinct([home / ".codex", Path(codex_home).expanduser() if codex_home else home / ".codex"])
+        self.nv_homes = _distinct([Path(default_nvidia_codex_home()).expanduser(),
+                                   Path(settings.nvidia_codex_home).expanduser()])
+        self.compared = False  # set once `checks` has read them again: `main` compares in its `finally` only when not
+        self.db, self.rollouts, self.home = self.read()
+
+    def _name(self, folder: Path, name: str) -> str:
+        return name if folder in self.defaults else str(folder / name)
+
+    def read(self) -> tuple[dict[str, Stat], dict[str, Stat], dict[str, Stat]]:
+        db = {self._name(folder, name): _stat(folder / name) for folder in self.bridge_homes for name in self.DB_FILES}
+        rollouts: dict[str, Stat] = {}
+        for folder in [*self.codex_homes, *self.nv_homes]:
+            rollouts.update(_rollouts(folder / "sessions"))
+        home: dict[str, Stat] = {}
+        for folder in self.nv_homes:
+            stat = _stat(folder)  # the folder's time only: a file made or removed in it moves it
+            home["the folder" if folder in self.defaults else str(folder)] = None if stat is None else (0, stat[1])
+            home[self._name(folder, "config.toml")] = _stat(folder / "config.toml")
+        return db, rollouts, home
 
     @staticmethod
-    def _mtime(path: Path) -> int | None:
-        try:
-            return path.stat().st_mtime_ns
-        except OSError:
-            return None
-
-    def read(self) -> tuple[int | None, set[str], tuple[int | None, bool]]:
-        rollouts = ({str(p.relative_to(self.sessions)) for p in self.sessions.rglob("rollout-*.jsonl")}
-                    if self.sessions.is_dir() else set())
-        return (self._mtime(self.db), rollouts,
-                (self._mtime(self.nv_home), (self.nv_home / "config.toml").exists()))
+    def _changed(before: dict[str, Stat], after: dict[str, Stat]) -> list[str]:
+        return sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
 
     def checks(self) -> list[tuple[str, bool]]:
-        db_time, rollouts, home = self.read()
-        return [("--nvidia guard: the real bridge database's time did not change", db_time == self.db_time),
-                ("--nvidia guard: no new Codex session file under the real Codex home", not (rollouts - self.rollouts)),
-                ("--nvidia guard: the real NVIDIA home did not change", home == self.home)]
+        db, rollouts, home = self.read()
+        self.compared = True  # only once they were read: a read that fails leaves them to `main`'s compare
+        moved_db = self._changed(self.db, db)
+        moved_rollouts = self._changed(self.rollouts, rollouts)
+        moved_home = self._changed(self.home, home)
+        return [("--nvidia guard: the real bridge database and its side files did not change"
+                 + (f" (changed: {', '.join(moved_db)})" if moved_db else ""), not moved_db),
+                ("--nvidia guard: no session file under the real Codex and NVIDIA homes was made or written"
+                 + (f" ({len(moved_rollouts)} changed)" if moved_rollouts else ""), not moved_rollouts),
+                ("--nvidia guard: the real NVIDIA home did not change"
+                 + (f" (changed: {', '.join(moved_home)})" if moved_home else ""), not moved_home)]
 
 
 def show(event: Any) -> None:
@@ -946,9 +1044,10 @@ def bridge_jobs_left_running(bridge_state: Path) -> list[str] | None:
     return [row[0] for row in rows]
 
 
-def bridge_owners_since(bridge_state: Path, since: float) -> int | None:
+def bridge_owners_since(bridge_state: Path, since: float, step: str = "--reopen") -> int | None:
     """How many bridge processes registered themselves in the temp folder's database since `since` (a
-    `time.time()`), opened read-only. None when the database cannot be read."""
+    `time.time()`), opened read-only. None when the database cannot be read; `step` names the step in that
+    line."""
     db = bridge_state / "bridge.db"
     if not db.exists():
         return None
@@ -959,7 +1058,7 @@ def bridge_owners_since(bridge_state: Path, since: float) -> int | None:
         finally:
             con.close()
     except sqlite3.Error as exc:
-        print(f"   (--reopen: the bridge's database could not be read: {exc})")
+        print(f"   ({step}: the bridge's database could not be read: {exc})")
         return None
     return int(count)
 
@@ -1060,6 +1159,7 @@ class ThreadCalls:
         self.written = 0
         self.with_config = 0
         self.isolated: list[bool] = []  # --nvidia: for each call in order, whether it carried every isolation variable
+        self.held_back = 0  # --nvidia: the calls `GatedNvidia` did not write, for want of one
 
     def wire(self, direction: str, obj: Any) -> None:
         if direction != "out" or not isinstance(obj, dict) or obj.get("method") not in ("thread/start", "thread/resume"):
@@ -1414,12 +1514,14 @@ async def switch_check(orch: CodexOrchestrator, run: Run, ready: SessionReady, c
 
 async def nvidia_no_key_check(nv: NvidiaRun, cwd: Path, checks: list[tuple[str, bool]]) -> None:
     """--nvidia: a start whose settings name a key variable that is not set ends at once with the line naming it,
-    and starts no process. Spends nothing."""
+    and starts no process. Spends nothing. It is built as the main run is, with the temp bridge variables, and with
+    a Codex that does not exist: a key check that broke would end the start with another line and start nothing."""
     unset = not any(name.upper() == NV_NO_KEY_VAR for name in os.environ)
     checks.append((f"--nvidia no key: {NV_NO_KEY_VAR} is not set", unset))
     if not unset:
         return
-    orch = NvidiaOrchestrator(settings=replace(nv.settings, nvidia_key_env=NV_NO_KEY_VAR))
+    orch = NvidiaOrchestrator(settings=replace(nv.settings, nvidia_key_env=NV_NO_KEY_VAR), bridge_env=nv.want,
+                              codex_bin=str(cwd / "no-such-codex.exe"))
     run = Run(orch)
     try:
         await orch.start(SessionOptions(cwd=str(cwd)))
@@ -1462,24 +1564,68 @@ def _metadata_warnings(run: Run, first: int) -> int:
                and (e.event.text or "").startswith(NV_METADATA))
 
 
+def usage_ran(events: list[Any]) -> bool:
+    """Whether the events hold a completed call of the bridge's `usage` tool with the tool's own reply: a JSON
+    object with its `totals`. A failed call, or one whose reply is an error, does not count."""
+    for event in events:
+        if not (isinstance(event, Activity) and event.event.kind == "tool_result"
+                and event.event.tool == "agent-bridge.usage" and event.event.status == "completed"):
+            continue
+        try:
+            reply = json.loads(event.event.output or "")
+        except ValueError:
+            continue
+        if isinstance(reply, dict) and "totals" in reply:
+            return True
+    return False
+
+
 async def nvidia_usage_turn(orch: CodexOrchestrator, run: Run, bridge_state: Path,
                             checks: list[tuple[str, bool]]) -> None:
-    """--nvidia: a turn that calls the bridge's `usage` tool runs it with no approval asked, the bridge's database
-    is in the temp state folder, and the metadata warning is not shown again in the session."""
+    """--nvidia: a turn that calls the bridge's `usage` tool runs it to its own reply with no approval asked, the
+    bridge's database is in the temp state folder with the bridge registered in it, and the metadata warning is
+    not shown again in the session."""
     mark = len(run.events)
     await orch.send(USAGE_ASK)
     end, asked = await answer_turn(orch, run)
-    used = [e for e in run.events[mark:] if isinstance(e, Activity) and e.event.kind == "tool_result"
-            and (e.event.tool or "").endswith("usage")]
-    checks.append(("--nvidia: the bridge's usage ran with no approval asked",
-                   bool(end and end.status == "completed" and used and not asked)))
-    checks.append(("--nvidia: the bridge's database is in the temp state folder",
-                   (bridge_state / "bridge.db").exists()))
+    checks.append(("--nvidia: the bridge's usage ran to its own reply with no approval asked",
+                   bool(end and end.status == "completed" and usage_ran(run.events[mark:]) and not asked)))
+    owners = await asyncio.to_thread(bridge_owners_since, bridge_state, 0.0, "--nvidia")
+    checks.append(("--nvidia: the bridge's database is in the temp state folder and the bridge is registered there",
+                   (bridge_state / "bridge.db").exists() and bool(owners)))
     checks.append(("--nvidia: the metadata warning is not shown again in the session's second turn",
                    _metadata_warnings(run, mark) == 0))
 
 
 async def main() -> int:
+    """Runs the checks (`run_checks`). With --nvidia the real homes are compared here too when the run did not get
+    to it: a run that ends with an exception still prints the guard's results and the exception goes on, and one
+    that returns early exits with 1 when the guard fails."""
+    homes: list[RealHomes] = []
+    try:
+        code = await run_checks(homes)
+    except BaseException:
+        compare_left(homes)
+        raise
+    return code if compare_left(homes) else (code or 1)
+
+
+def compare_left(homes: list[RealHomes]) -> bool:
+    """Prints the guard's results when the run did not compare the real homes itself. False when one failed; a home
+    that cannot be read again is a failure, never an exception, so it cannot hide the run's own."""
+    if not homes or homes[0].compared:
+        return True
+    try:
+        results = homes[0].checks()
+    except OSError as exc:
+        results = [(f"--nvidia guard: the real homes could not be read again ({exc})", False)]
+    for name, ok in results:
+        print(("PASS " if ok else "FAIL ") + name)
+    return all(ok for _, ok in results)
+
+
+async def run_checks(homes: list[RealHomes]) -> int:
+    """The run. With --nvidia the guard of the real homes is put in `homes` before anything starts."""
     global NV
     ap = argparse.ArgumentParser()
     ap.add_argument("--model")
@@ -1540,6 +1686,14 @@ async def main() -> int:
         print("--sessions checks that every new thread got the temp state folder, so it runs only with it: "
               "drop --no-isolate-bridge.", file=sys.stderr)
         return 2
+    real: RealHomes | None = None
+    if args.nvidia:
+        try:
+            real = RealHomes()  # first, before any folder is made or anything starts
+        except OSError as exc:
+            print(f"FAIL --nvidia guard: the real homes could not be read ({exc})")
+            return 1
+        homes.append(real)
     cwd = Path(args.cwd) if args.cwd else Path(tempfile.mkdtemp(prefix="chat-codex-live-"))
     cwd.mkdir(parents=True, exist_ok=True)
     state = Path(tempfile.mkdtemp(prefix="chat-codex-live-state-"))
@@ -1551,10 +1705,8 @@ async def main() -> int:
         if problem:
             print(problem, file=sys.stderr)
             return 1
-    real: RealHomes | None = None
     if args.nvidia:
         assert bridge_state is not None
-        real = RealHomes()  # first, before anything starts
         home = Path(tempfile.mkdtemp(prefix="chat-codex-live-nvidia-home-"))
         missing = Path(tempfile.mkdtemp(prefix="chat-codex-live-nvidia-")) / "missing"
         want = {"AGENT_BRIDGE_STATE_DIR": str(bridge_state), "AGENT_BRIDGE_NVIDIA_CODEX_HOME": str(home),
@@ -1712,7 +1864,7 @@ async def main() -> int:
             checks.append((str(exc), False))
     if NV is not None and real is not None:  # last: every thread call isolated, and the real homes untouched
         checks.append(("--nvidia: every thread/start and thread/resume handed the bridge every isolation variable",
-                       bool(threads.isolated) and all(threads.isolated)))
+                       bool(threads.isolated) and all(threads.isolated) and not threads.held_back))
         await asyncio.sleep(2)  # a bridge that was ending has a moment to have touched anything it would
         checks.extend(real.checks())
     failed = 0

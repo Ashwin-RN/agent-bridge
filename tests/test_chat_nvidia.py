@@ -34,6 +34,7 @@ from agent_bridge.chat.contract import (
     SessionEnded,
     SessionOptions,
     SessionReady,
+    TurnEnded,
     TurnStarted,
     Unsupported,
     UsageUpdated,
@@ -44,6 +45,7 @@ from agent_bridge.chat.nvidia import (
     NO_IMAGES,
     NO_KEY,
     NvidiaOrchestrator,
+    bridge_server_config,
     launch,
 )
 from agent_bridge.chat.transcript import AssistantRow, ErrorRow, NoticeRow
@@ -247,7 +249,8 @@ async def test_every_thread_carries_the_whole_bridge_and_its_tools_run_unasked(t
     config = {"mcp_servers": {"agent-bridge": {
         "command": bridge[0], "args": ["-m", "agent_bridge"],
         "env": {"AGENT_BRIDGE_STATE_DIR": str(tmp_path / "state"),
-                "AGENT_BRIDGE_NVIDIA_CODEX_HOME": str(tmp_path / "codex-nvidia"), "ABC_MARK": "thread"},
+                "AGENT_BRIDGE_NVIDIA_CODEX_HOME": str(tmp_path / "codex-nvidia"),
+                "AGENT_BRIDGE_HOST_LIMIT_SECONDS": "600", "ABC_MARK": "thread"},
         "env_vars": ["NVIDIA_API_KEY"], "tool_timeout_sec": 600, "tools": TOOLS}}}
     s = NvSession(tmp_path / "new", "turns", base_env=base, bridge_command=bridge, bridge_env={"ABC_MARK": "thread"})
     await s.ready(cwd=str(tmp_path))
@@ -275,6 +278,48 @@ async def test_every_thread_carries_the_whole_bridge_and_its_tools_run_unasked(t
     await own.close()
     for each in (s, reopened, own):
         assert each.records("mismatch") == []
+
+
+def test_the_key_and_the_job_markers_stay_out_of_the_handed_bridge_whatever_names_them(tmp_path: Path) -> None:
+    # Taken out after `bridge_env` is added, so a caller's extra variables cannot put the key's value in the config.
+    config = bridge_server_config(_settings(tmp_path), command=["bridge.exe"], environ={},
+                                  bridge_env={"NVIDIA_API_KEY": KEY, "AGENT_BRIDGE_PARENT_JOB": "codex-1",
+                                              "AGENT_BRIDGE_PARENT_OWNER": "owner", "ABC_MARK": "kept"})
+    env = config["mcp_servers"]["agent-bridge"]["env"]
+    assert {n.upper() for n in env} >= {"ABC_MARK"}
+    assert not {n.upper() for n in env} & {"NVIDIA_API_KEY", "AGENT_BRIDGE_PARENT_JOB", "AGENT_BRIDGE_PARENT_OWNER"}
+    assert KEY not in json.dumps(config)
+    assert config["mcp_servers"]["agent-bridge"]["env_vars"] == ["NVIDIA_API_KEY"]
+
+
+def test_the_handed_bridge_is_told_the_settings_state_folder_when_the_environment_names_none(tmp_path: Path) -> None:
+    # So the bridge Codex starts and abc's watch of its jobs read one folder, whatever the child's home resolves to.
+    config = bridge_server_config(_settings(tmp_path), command=["bridge.exe"], environ={"PATH": "x"})
+    assert config["mcp_servers"]["agent-bridge"]["env"] == {"AGENT_BRIDGE_STATE_DIR": str(tmp_path / "state"),
+                                                            "AGENT_BRIDGE_HOST_LIMIT_SECONDS": "600"}
+
+
+def test_the_handed_bridge_is_told_the_tool_limit_codex_is_given_whatever_the_environment_says(
+        tmp_path: Path) -> None:
+    # The bridge Codex starts cannot see the NVIDIA home's config, so it is told the limit abc gives Codex
+    # (`tool_timeout_sec`). Red when it is not set, when the environment's value (in any case on Windows) is kept,
+    # or when `bridge_env` can no longer override it.
+    def env_of(environ: dict[str, str], bridge_env: dict[str, str] | None = None) -> dict[str, str]:
+        config = bridge_server_config(_settings(tmp_path), command=["bridge.exe"], environ=environ,
+                                      bridge_env=bridge_env)
+        server = config["mcp_servers"]["agent-bridge"]
+        assert server["tool_timeout_sec"] == 600
+        return server["env"]
+
+    state = str(tmp_path / "state")
+    assert env_of({"PATH": "x"}) == {"AGENT_BRIDGE_STATE_DIR": state, "AGENT_BRIDGE_HOST_LIMIT_SECONDS": "600"}
+    assert env_of({"AGENT_BRIDGE_HOST_LIMIT_SECONDS": "60"}) == {
+        "AGENT_BRIDGE_STATE_DIR": state, "AGENT_BRIDGE_HOST_LIMIT_SECONDS": "600"}
+    if os.name == "nt":
+        assert env_of({"agent_bridge_host_limit_seconds": "60"}) == {
+            "AGENT_BRIDGE_STATE_DIR": state, "AGENT_BRIDGE_HOST_LIMIT_SECONDS": "600"}
+    assert env_of({"AGENT_BRIDGE_HOST_LIMIT_SECONDS": "60"}, {"AGENT_BRIDGE_HOST_LIMIT_SECONDS": "1200"}) == {
+        "AGENT_BRIDGE_STATE_DIR": state, "AGENT_BRIDGE_HOST_LIMIT_SECONDS": "1200"}
 
 
 # --- 5. no silent retry -------------------------------------------------------------------------------------------
@@ -331,6 +376,33 @@ async def test_the_model_list_is_the_configured_model_with_the_bridges_efforts(t
     with pytest.raises(Unsupported):
         await s.orch.set_effort("max")  # Codex's own lists offer it; the bridge's efforts do not
     assert not s.params("thread/settings/update")
+    await s.close()
+
+
+async def test_the_start_writes_the_model_list_call_and_does_not_wait_for_its_reply(tmp_path: Path) -> None:
+    """`turns` with the `model/list` reply moved after the `thread/start` reply: the list is OpenAI's and none of it
+    is offered, so the session is ready without it, and the late reply changes nothing."""
+    steps = _steps("turns")
+    listed = next(st for st in steps if st["dir"] == "in" and st["msg"].get("id") == steps[_at(steps, "model/list")]
+                  ["msg"]["id"] and "method" not in st["msg"])
+    steps.remove(listed)
+    started = _at(steps, "thread/start")
+    reply = next(i for i in range(started, len(steps)) if steps[i]["dir"] == "in" and "method" not in steps[i]["msg"])
+    steps.insert(reply + 1, listed)
+    s = NvSession(tmp_path, steps)
+    await s.start()
+    got = await s.until(lambda e: isinstance(e, (SessionReady, SessionEnded)), timeout=3.0)
+    assert got and isinstance(got[-1], SessionReady), "no SessionReady before the model list's reply"
+    ready = got[-1]
+    assert [m.get("method") for m in s.written()][:5] == ["initialize", "initialized", "account/read", "model/list",
+                                                           "thread/start"]
+    assert ready.capabilities.models == (
+        ModelChoice(MODEL, MODEL, MODEL_DESCRIPTION, ("low", "medium", "high", "xhigh"), "high"),)
+    events = await s.turn("Reply with the single word: hello. Use no tools.")
+    assert _of(events, TurnEnded)[-1].status == "completed"
+    assert not _of(s.events, CallFailed) and not _of(s.events, SessionEnded)
+    assert {e.capabilities.models for e in _of(s.events, SessionReady)} == {ready.capabilities.models}
+    assert s.records("mismatch") == []
     await s.close()
 
 

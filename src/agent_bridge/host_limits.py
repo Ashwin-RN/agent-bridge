@@ -17,6 +17,9 @@ _CACHE_SECONDS = 60
 _UNKNOWN_LIMIT_SECONDS = 30  # The shortest documented host default in the table.
 _LAUNCHER_PROCESSES = frozenset({"agent-bridge", "node", "python", "python3", "pythonw", "uv", "uvx"})
 _CONFIG_ERRORS = (Unsafe, OSError, ValueError, OverflowError, RuntimeError, KeyError)
+# Set to a number of seconds, the host's tool-call limit, ahead of anything read from its config: for a host whose
+# config the bridge cannot see (abc's NVIDIA route hands the bridge Codex starts the limit it gives Codex).
+HOST_LIMIT_VAR = "AGENT_BRIDGE_HOST_LIMIT_SECONDS"
 _limit_cache: dict[tuple[str, Roots], tuple[float, float | None]] = {}
 _cache_lock = Lock()
 
@@ -89,8 +92,22 @@ def clear_limit_cache() -> None:
         _limit_cache.clear()
 
 
+def _limit_from_env() -> float | None:
+    """`AGENT_BRIDGE_HOST_LIMIT_SECONDS` when it is a positive, finite number; else None (unset, empty or not one)."""
+    raw = os.environ.get(HOST_LIMIT_VAR, "").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
 def tool_call_limit_seconds(host: Host, roots: Roots | None = None) -> float | None:
-    """Read the host's effective tool limit, caching defaults and overrides for 60 seconds."""
+    """Read the host's effective tool limit, caching defaults and overrides for 60 seconds. A usable
+    `AGENT_BRIDGE_HOST_LIMIT_SECONDS` comes first, for any host, and is read again on every call."""
+    from_env = _limit_from_env()
+    if from_env is not None:
+        return from_env
     if host.name == "claude-code":
         # The table's 100,000-second default has no practical effect on stdio tool waits.
         return None

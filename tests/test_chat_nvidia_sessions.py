@@ -13,11 +13,12 @@ the window (its `thread/read` names that folder) also gets the line saying it mo
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
 
-from test_chat_codex import _activity, _of
+from test_chat_codex import _activity, _of, until
 from test_chat_nvidia import (
     BRIDGE_ERROR,
     METADATA,
@@ -31,7 +32,7 @@ from test_chat_nvidia import (
     _steps,
 )
 
-from agent_bridge.chat.codex import CONTINUE_NONE, SESSIONS_PAGE, mode_problem
+from agent_bridge.chat.codex import CONTINUE_NONE, HELD_LINES, NOT_REPORTED, SESSIONS_PAGE, mode_problem
 from agent_bridge.chat.contract import (
     CallFailed,
     Notice,
@@ -75,9 +76,26 @@ def _messages(events: list[Any]) -> list[str]:
     return [e.text for e in _activity(events, "message")]
 
 
-async def _settle(s: NvSession) -> None:
-    """Lets every line still on its way be read."""
-    await s.until(lambda e: False, timeout=0.5)
+def _replied(s: NvSession, method: str) -> bool:
+    """Whether the reply to abc's last `method` call has been read. The adapter handles lines in the order they
+    come, so every line played before that reply has been handled by then."""
+    asks = [m["id"] for d, m in s.wire if d == "out" and m.get("method") == method and "id" in m]
+    return bool(asks) and any(d == "in" and "method" not in m and m.get("id") == asks[-1] for d, m in s.wire)
+
+
+def _played(s: NvSession, steps: list[dict[str, Any]]) -> bool:
+    """Whether abc has read every line `steps` plays, and so handled all of them."""
+    return sum(1 for d, _ in s.wire if d == "in") == sum(1 for st in steps if st["dir"] == "in")
+
+
+def _servers(ready: Any) -> list[tuple[str, str]]:
+    return [(server.name, server.status) for server in ready.mcp_servers]
+
+
+def _statuses(steps: list[dict[str, Any]], thread: str) -> list[dict[str, Any]]:
+    """The MCP server state lines of `thread` in `steps`."""
+    return [st for st in steps if st["dir"] == "in" and st["msg"].get("method") == "mcpServer/startupStatus/updated"
+            and st["msg"]["params"]["threadId"] == thread]
 
 
 # `sessions` up to a point, the way abc drives it: start-up, a turn on A, the picker's list, /clear to B, a turn on
@@ -237,13 +255,14 @@ async def test_a_bridge_that_fails_in_the_session_clear_starts_is_one_line_again
     fresh = "00000000-0000-7000-8000-000000000003"
     await s.until(_is_ready(fresh))
     await s.until(lambda e: isinstance(e, Notice))
-    await _settle(s)
-    assert _of(s.events, Notice) == [Notice(FAILED_LINE), Notice(FAILED_LINE)]  # one per session
-    at = next(i for i, e in enumerate(s.events) if _is_ready(fresh)(e))
-    assert s.events.index(Notice(FAILED_LINE), at) > at  # the new session's line comes after its SessionReady
-    assert s.events[-1] == Notice(FAILED_LINE)
-    assert [server.status for server in s.events[-2].mcp_servers] == ["failed"]
+    await until(lambda: _replied(s, "thread/unsubscribe"))  # the recording's last line: all before it is read
     await s.close()
+    events = s.events[:-1]  # up to SessionEnded
+    assert _of(events, Notice) == [Notice(FAILED_LINE), Notice(FAILED_LINE)]  # one per session
+    at = next(i for i, e in enumerate(events) if _is_ready(fresh)(e))
+    assert events.index(Notice(FAILED_LINE), at) > at  # the new session's line comes after its SessionReady
+    assert events[-1] == Notice(FAILED_LINE)
+    assert [server.status for server in events[-2].mcp_servers] == ["failed"]
     assert s.records("mismatch") == []
 
 
@@ -257,8 +276,9 @@ async def test_a_bridge_that_fails_in_a_session_opened_in_the_window_is_one_line
     await s.orch.open_session(opened)
     await s.until(lambda e: isinstance(e, SessionHistory))
     await s.until(lambda e: isinstance(e, Notice) and e.text == FAILED_LINE, timeout=3.0)
-    await _settle(s)
-    switched = s.events[seen:]
+    await until(lambda: _replied(s, "thread/unsubscribe"))  # the recording's last line: all before it is read
+    await s.close()
+    switched = s.events[seen:-1]  # up to SessionEnded
     ready = switched[0]
     assert isinstance(ready, SessionReady) and ready.session_id == opened
     assert [(server.name, server.status) for server in ready.mcp_servers] == [("agent-bridge", "failed")]
@@ -266,7 +286,94 @@ async def test_a_bridge_that_fails_in_a_session_opened_in_the_window_is_one_line
     lines = [i for i, e in enumerate(switched) if isinstance(e, Notice) and e.text == FAILED_LINE]
     assert len(lines) == 1 and lines[0] > 1  # once, after its SessionReady and its history
     assert [e.text for e in _of(s.events, Notice)].count(FAILED_LINE) == 2  # one per session
+    assert s.records("mismatch") == []
+
+
+FRESH = "00000000-0000-7000-8000-000000000003"  # the thread /clear starts in `switch_bridge_failed`
+ELSEWHERE = "00000000-0000-7000-8000-000000000099"  # a thread the window does not have
+
+
+async def test_a_bridge_that_fails_again_in_a_session_opened_in_the_window_is_still_one_line(tmp_path: Path) -> None:
+    """Composed: `resume_bridge_failed`, then the opened session's two bridge lines (starting, failed) played again
+    after its history, as live lines of its thread (copied here)."""
+    steps = _steps("resume_bridge_failed")
+    steps += copy.deepcopy(_statuses(steps, FRESH))
+    s = NvSession(tmp_path, steps)
+    await s.ready()
+    await s.until(lambda e: isinstance(e, Notice))
+    await s.orch.open_session(FRESH)
+    await s.until(lambda e: isinstance(e, SessionHistory))
+    await until(lambda: _played(s, steps))
     await s.close()
+    assert [e.text for e in _of(s.events, Notice)].count(FAILED_LINE) == 2  # one per session
+    assert s.records("mismatch") == []
+
+
+async def test_a_failed_bridge_of_the_old_session_does_not_hide_the_new_session_s_line(tmp_path: Path) -> None:
+    """Composed: `switch_bridge_failed` without the new thread's `starting` line, so the first word of it on the
+    bridge is `failed`, as the old session's last one was."""
+    steps = _steps("switch_bridge_failed")
+    steps.remove(next(st for st in _statuses(steps, FRESH) if st["msg"]["params"]["status"] == "starting"))
+    s = NvSession(tmp_path, steps)
+    await s.ready()
+    await s.until(lambda e: isinstance(e, Notice))
+    await s.orch.new_session()
+    await s.until(_is_ready(FRESH))
+    await until(lambda: _replied(s, "thread/unsubscribe"))  # the recording's last line: all before it is read
+    await s.close()
+    assert _of(s.events, Notice) == [Notice(FAILED_LINE), Notice(FAILED_LINE)]  # one per session
+    assert s.records("mismatch") == []
+
+
+async def test_the_bridge_failure_of_the_session_clear_starts_is_kept_behind_many_lines_of_other_threads(
+        tmp_path: Path) -> None:
+    """Composed: `switch_bridge_failed` with the new thread's two bridge lines moved before its `thread/start`
+    reply, and ahead of them as many status lines of a thread the window does not have as a switch holds (a
+    `thread/status/changed` of `resume_bridge_failed`, made that thread's). Until the reply names the new thread,
+    every other thread's lines are held."""
+    steps = _steps("switch_bridge_failed")
+    mine = _statuses(steps, FRESH)
+    for st in mine:
+        steps.remove(st)
+    other = next(st for st in _steps("resume_bridge_failed") if st["msg"].get("method") == "thread/status/changed")
+    other["msg"]["params"]["threadId"] = ELSEWHERE
+    asked = _at(steps, "thread/start", 1)
+    steps[asked + 1:asked + 1] = [copy.deepcopy(other) for _ in range(HELD_LINES)] + mine
+    s = NvSession(tmp_path, steps)
+    await s.ready()
+    await s.until(lambda e: isinstance(e, Notice))
+    await s.orch.new_session()
+    fresh = (await s.until(_is_ready(FRESH)))[-1]
+    await until(lambda: _replied(s, "thread/unsubscribe"))  # the recording's last line: all before it is read
+    await s.close()
+    assert _servers(fresh) == [("agent-bridge", "failed")]
+    events = s.events[s.events.index(fresh):]
+    assert _of(events, Notice) == [Notice(FAILED_LINE)]  # the new session's own line, after its SessionReady
+    assert s.records("mismatch") == []
+
+
+async def test_a_line_of_an_earlier_subscription_of_a_session_being_reopened_is_not_read(tmp_path: Path) -> None:
+    """Composed: `switch_bridge_lazy` with a bridge `failed` line of A (copied from `switch_bridge_failed`, whose
+    first thread has A's id) between the `thread/read` that reopens A and its reply: a line of the subscription
+    the window left, still on its way before A is resumed."""
+    steps = _steps("switch_bridge_lazy")
+    failed = next(st for st in _statuses(_steps("switch_bridge_failed"), A)
+                  if st["msg"]["params"]["status"] == "failed")
+    read = _at(steps, "thread/read")
+    steps.insert(read + 1, failed)
+    s = NvSession(tmp_path, steps)
+    await s.ready()
+    await s.turn(USAGE)
+    await s.orch.new_session()
+    await s.until(_is_ready("00000000-0000-7000-8000-000000000006"))
+    await s.turn(USAGE)
+    await s.orch.open_session(A)
+    opened = (await s.until(_is_ready(A)))[-1]
+    await s.until(lambda e: isinstance(e, SessionHistory))
+    await s.turn(USAGE)  # the recording's last line ends it: all before it is read
+    await s.close()
+    assert _servers(opened) == [("agent-bridge", NOT_REPORTED)]
+    assert Notice(FAILED_LINE) not in s.events and not any("did not start" in text for text in _notices(s.events))
     assert s.records("mismatch") == []
 
 
@@ -274,25 +381,35 @@ async def test_a_bridge_that_fails_in_a_session_opened_in_the_window_is_one_line
 
 
 async def test_a_bridge_started_late_in_a_later_session_shows_no_line_and_its_tools_work(tmp_path: Path) -> None:
+    """The bridge is not reported for a session switched to until its own thread reports it, at the first tool call:
+    never the old session's state."""
     s = NvSession(tmp_path, "switch_bridge_lazy")
     await s.ready()
     usage = [("tool_call", "agent-bridge.usage", "inProgress"), ("tool_result", "agent-bridge.usage", "completed")]
     first = await s.turn(USAGE)
     await s.orch.new_session()
-    await s.until(_is_ready("00000000-0000-7000-8000-000000000006"))
+    fresh = (await s.until(_is_ready("00000000-0000-7000-8000-000000000006")))[-1]
     second = await s.turn(USAGE)
     await s.orch.open_session(A)
+    opened = (await s.until(_is_ready(A)))[-1]
     await s.until(lambda e: isinstance(e, SessionHistory))
-    third = await s.turn(USAGE)
-    await _settle(s)
+    third = await s.turn(USAGE)  # the recording's last line ends it: all before it is read
+    await s.close()
     for events in (first, second, third):
         assert _calls(events) == usage and _messages(events) == ["done"]
         assert _of(events, TurnEnded)[-1].status == "completed"
+    assert _servers(fresh) == _servers(opened) == [("agent-bridge", NOT_REPORTED)]
+    for events in (second, third):
+        # the late start: starting, then ready, inside the turn and right before the call
+        late, = _of(events, SessionReady)
+        assert _servers(late) == [("agent-bridge", "ready")]
+        call = next(e for e in events if getattr(e, "event", None) is not None and e.event.kind == "tool_call")
+        assert events.index(late) < events.index(call)
+    assert len(_of(s.events, SessionHistory)) == 1  # one history, for the session reopened
     assert not any("did not start" in e.text for e in _of(s.events, Notice))
     assert not any("did not start" in text for text in _notices(s.events))
     last = [e for e in s.events if isinstance(e, SessionReady)][-1]
     assert [(server.name, server.status) for server in last.mcp_servers] == [("agent-bridge", "ready")]
-    await s.close()
     assert s.records("mismatch") == []
 
 

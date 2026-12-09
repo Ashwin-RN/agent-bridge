@@ -375,10 +375,21 @@ Codex also starts sub-agents of its own, without the bridge. Each one gets a row
 - Sessions are kept in the NVIDIA home. `/resume` lists abc's own sessions of this folder there and the bridge's own NVIDIA jobs run in this folder, each row marked with the app that made it (`codex_exec` for a job). A job that ran in a worktree is not listed, since its folder is the worktree. A job's session opens like any other, in the window or with `--resume ID`, and keeps its own model and effort. A job still running cannot be opened: the line says the session may be in use by a bridge job and to try again when it is done. `--continue` opens only abc's own sessions. The line printed on exit is `abc --orchestrator nvidia --resume <id>`.
 - When abc opens a folder on this route, Codex marks the folder trusted in the NVIDIA home's `config.toml` (`[projects.'<folder>']` with `trust_level = "trusted"`), unless that file already says otherwise. abc leaves Codex's line as it is. The bridge's NVIDIA jobs in a trusted folder then load its `.codex/config.toml` too, and start the MCP servers it names. To keep a folder untrusted, write `trust_level = "untrusted"` for it in that file first; Codex keeps it.
 - Codex's own sub-agents work as on the Codex route: their rows, their answers in the conversation, Stop and `x`. Each row's label is the first line of its task, and the name Codex gives the sub-agent comes once its first turn has started. With the bridge's tools at hand the model often starts its helpers with the bridge's `run` instead: those are bridge job rows.
-- What is not there. No images: a message with one is refused before it is sent. No usage limits show, only the context: NVIDIA reports no plan or quota for an API key. Its free tier does refuse requests that come too close together, which ends a turn with "429 Too Many Requests"; a lighter model is refused far less, see [Known limits](known-limits.md). The context size is Codex's fallback for a model it has no data for (258,400 tokens), since NVIDIA's models are unknown to it. Codex's warning that it has no data for the model is shown once per session. `/status` names the route `nvidia` with Codex's own version.
-- In a session started later in the same window, until the model first calls a bridge tool, `/mcp` shows the bridge as the session before had it, though Codex has not started it yet for this one.
+- What is not there. No images: a message with one is refused before it is sent. No usage limits show, only the context: NVIDIA reports no plan or quota for an API key. Its free tier does refuse requests that come too close together, which ends a turn with "429 Too Many Requests"; a lighter model passed where the default model was refused, see [Known limits](known-limits.md). The context size is Codex's fallback for a model it has no data for (258,400 tokens), since NVIDIA's models are unknown to it. Codex's warning that it has no data for the model is shown once per session. `/status` names the route `nvidia` with Codex's own version.
+- In a session started later in the same window, until the model first calls a bridge tool, `/mcp` shows the bridge as "not reported yet", since Codex has not started it yet for this one.
 
 The tests of the app need the extra too: run `uv sync --extra chat` before `uv run pytest`.
+
+### Chat with NVIDIA only
+
+To chat with NVIDIA's hosted model in abc, with no host set up:
+
+1. Install Codex, so the `codex` command runs, and get a key at [build.nvidia.com](https://build.nvidia.com/).
+2. In this checkout, install the chat extra: `uv sync --extra chat`.
+3. Set the key in the terminal you will start abc from. In PowerShell: `$env:NVIDIA_API_KEY = "<your-api-key>"`. In Bash or Zsh: `export NVIDIA_API_KEY='<your-api-key>'`. `setx`, and the steps in the README's [Set up the key](../README.md#set-up-the-key), reach only terminals opened after them, not the one already open.
+4. Run `uv run abc --orchestrator nvidia`.
+
+The key is Codex's: abc starts Codex with it, and Codex sends it to NVIDIA. abc hands Codex the bridge itself, with its tools approved, so you do not need `agent-bridge install` or any host for this. The sessions are kept in `~/.codex-nvidia` by default, apart from your usual Codex home. The rest of what this route does is above.
 
 ## Update and uninstall
 

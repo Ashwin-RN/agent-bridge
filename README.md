@@ -124,7 +124,8 @@ Follow Setup on the new machine. Here's what's shared and what stays local:
 
 This backend uses a key to run the CLI against an API compatible with the OpenAI
 Responses API. Pass a model ID the endpoint serves as `model` to override the default.
-To chat with it in abc, see `abc --orchestrator nvidia` under [Chat app](docs/install.md#chat-app).
+To chat with it in abc, see `abc --orchestrator nvidia` under [Chat app](docs/install.md#chat-app);
+to chat with it with no host set up, follow [Chat with NVIDIA only](docs/install.md#chat-with-nvidia-only).
 
 ### Set up the key
 
@@ -166,6 +167,7 @@ To chat with it in abc, see `abc --orchestrator nvidia` under [Chat app](docs/in
 | `AGENT_BRIDGE_NVIDIA_KEY_ENV` | `NVIDIA_API_KEY` | Name of the variable holding the key. An invalid name stops the whole bridge from starting. Use letters, digits and underscores, starting with a letter or underscore |
 | `AGENT_BRIDGE_NVIDIA_BASE_URL` | `https://integrate.api.nvidia.com/v1` | Base URL for the Responses API |
 | `AGENT_BRIDGE_NVIDIA_CODEX_HOME` | `~/.codex-nvidia` | Separate home folder for this backend's CLI config, profiles and sessions. Keep it separate from your usual `CODEX_HOME` |
+| `AGENT_BRIDGE_HOST_LIMIT_SECONDS` | unset | The host's tool-call limit in seconds, used instead of the one read from the host's config. A value that is not a positive number is ignored. `abc --orchestrator nvidia` sets it to 600 for the bridge it starts, since that bridge cannot see the NVIDIA home's config |
 
 The bridge server sends the key only to `nvidia` job CLI processes. It leaves
 it out of other jobs and health probes. The CLI leaves it out of the

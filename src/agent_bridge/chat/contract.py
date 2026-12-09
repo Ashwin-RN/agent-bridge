@@ -46,7 +46,8 @@ Rules every orchestrator keeps:
 8. No method blocks on the agent's reply. Results come back as events. A call the route can tell is
    impossible raises at once (`Unsupported`, `Busy`, `OrchestratorError`); a call the agent turns
    down afterwards (a model it will not switch to, a mode it will not enter) comes back as
-   `CallFailed`, and nothing has changed unless a `StateChanged` says so.
+   `CallFailed`, and nothing has changed unless a `StateChanged` says so. So does one the agent never
+   answers, once the route stops waiting for it: the line says it is not confirmed.
 9. `SessionEnded` is the last event, whichever way the session stopped, and `events()` then ends.
    A turn still running is ended first: `ApprovalClosed` for what is open, then `TurnEnded`.
 10. Steering. `steer(message_id, text)` sends a message into the running turn and returns at once
@@ -87,15 +88,19 @@ Rules every orchestrator keeps:
    for commands of its own (`/clear`, `/resume`), not route commands (rule 12). Each returns at once (rule
    8). None is allowed while a turn runs: each then raises `Busy` and nothing changes. A route may refuse a
    switch, or the list that leads to one, at the call for reasons of its own too (work of the session still
-   running), raising `Busy` with a line fit to show. `new_session()` and `open_session()` are the two switches; while one is on its way,
+   running, a permission mode switch still unanswered, a stopped task's cleanup not yet done), raising
+   `Busy` with a line fit to show. A reason that waits on the agent's reply ends within a bound the route
+   picks, with one line, so a reply that never comes does not refuse switches for good.
+   `new_session()` and `open_session()` are the two switches; while one is on its way,
    `send()`, `run_command()`, the `set_*` calls and the three calls raise `Busy`. Every switch that did not
    raise ends in exactly one of two outcomes:
    - the switch: a repeated `SessionReady` with the new session's id, then, for an opened session with an
      earlier conversation, its `SessionHistory` (rule 11), then any `Notice` about it (a session that moved
      folders). From that `SessionReady` on, everything is the new session's: its name, its model and effort,
      its usage (the context meter starts again; rate limits belong to the account and carry on), its tasks
-     (no `TaskUpdated` of the old session comes after it) and its turns. The permission mode is the one the
-     window was in. The old session is left as it was saved; nothing more of it arrives.
+     (no `TaskUpdated` of the old session comes after it), its turns and its MCP servers' states (one the new
+     session has not reported yet is said so, never carried from the old one). The permission mode is the one
+     the window was in. The old session is left as it was saved; nothing more of it arrives.
    - `CallFailed(call="new_session")` or `CallFailed(call="open_session")`, with a line saying why: the
      session is the one it was, and nothing about it changed.
    `list_sessions()` ends in exactly one `SessionList` with the `cursor` it was called with, or
@@ -328,7 +333,8 @@ class TaskActivity:
 @dataclass(frozen=True)
 class TaskAnswer:
     """The answer a run of a task ended with (rule 14), for the conversation. It is the task's, not the
-    agent's own message: `name` and `label` say whose it is, as the task's row names it."""
+    agent's own message: `name` and `label` say whose it is, as the task's row names it. One sent with no `name`
+    takes the name a later `TaskUpdated` of the same task gives (the screen redraws whose it is)."""
 
     task_id: str
     text: str
