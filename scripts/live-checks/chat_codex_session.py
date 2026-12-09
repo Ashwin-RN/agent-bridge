@@ -3,7 +3,7 @@
 Run from the checkout:  uv run python scripts/live-checks/chat_codex_session.py [--model M] [--effort low]
                         [--cwd <empty folder>] [--mode workspace|ask|plan|full-access] [--no-isolate-bridge]
                         [--switch] [--plan] [--job] [--stop] [--steer] [--commands] [--review] [--reopen]
-                        [--sessions] [--sub-agents]
+                        [--sessions] [--sub-agents] [--nvidia]
 
 Not part of the test suite. It starts the real `codex app-server --stdio` once, in a throwaway working
 folder, with `AGENT_BRIDGE_STATE_DIR` set to a temp folder, and does in order:
@@ -128,9 +128,43 @@ adapter's `bridge_env`, so it never opens the real one. When the session lists a
 check "the bridge opened the temp state folder" proves it: the server makes its database there. With
 `--no-isolate-bridge` the bridge server uses the real state folder, as it does in everyday use.
 
+`--nvidia` (off by default, refused with `--no-isolate-bridge` and with `--job`, whose jobs are Claude's) runs the
+same session and steps on the NVIDIA route (`NvidiaOrchestrator`), which spends NVIDIA's hosted model only:
+
+- Isolation comes first. The route's settings are the bridge's own with a new temp folder as the NVIDIA home, and
+  the bridge abc hands over gets, through `bridge_env`, the temp state folder, that home, and
+  `AGENT_BRIDGE_CODEX_BIN`, `AGENT_BRIDGE_CLAUDE_BIN` and `AGENT_BRIDGE_AGY_BIN` pointing at paths that do not
+  exist, so a job the model starts fails at once and never loads a real CLI's config. The adapter starts nothing
+  unless the config it will hand over carries all five (`GatedNvidia`). Every `thread/start` and `thread/resume`
+  written is checked for them on the wire, never printed: if the first lacks one, the session is closed and the
+  run ends with a FAIL before any message is sent, and once any lacks one nothing more is sent.
+- Before the session, a start whose settings name a key variable that is not set must end `failed_to_start` with
+  the line naming it and start no process.
+- At start-up, one model must be listed, the configured NVIDIA model; images must not be offered, and a message
+  with an image must be refused with `Unsupported` before anything is written; the session must list
+  `agent-bridge` and it must reach `ready`.
+- The first turn is checked as on the Codex route, and Codex's warning that it has no data for the model must be
+  shown at most once in it. A second turn asks for the bridge's `usage` tool: it must run with no approval asked,
+  the bridge's database must be in the temp state folder, and the warning must not be shown again.
+- The steps given run as on the Codex route, with what differs handled in the step: `--switch` has one model, so
+  the model is not switched; `--reopen`'s second window must be refused with this route's line
+  (`IN_USE_AT_START`); `--sub-agents` asks for Codex's own sub-agents by tool name (`NV_SPAWN`), since the model
+  often starts its helpers with the bridge's `run`, and has each task end with a note to run its command as
+  written (`NV_AS_WRITTEN`), since the model was seen to shorten the long sleeps or refuse them; the first
+  sub-agent's row must carry the first line of the task the main agent gave it (read from the wire, never
+  printed) as its label; `--review` then sends one short turn, which must complete, since Codex resends the
+  saved history with each turn and NVIDIA refuses some items Codex saves (an approved plan's was one).
+- NVIDIA's free tier refuses requests that come too fast (429), so on this route a new turn, and a command that
+  starts one (`NV_TURN_COMMANDS`), waits until `NV_PACE` seconds after the last turn ended, and `--plan` waits as
+  long before it says yes, since yes starts a new Codex turn at once; what is sent into a running turn goes at once.
+- Last, every `thread/start` and `thread/resume` must have carried the isolation variables, and the real homes
+  must be as they were at the start: the modification time of `~/.agent-bridge/bridge.db` (the file is never
+  opened), the names of the `rollout-*.jsonl` files under `~/.codex/sessions` (never read), and the real NVIDIA
+  home's folder time and whether its `config.toml` exists.
+
 It prints the adapter's events only. It never prints the wire, the `account/read` reply (it holds the
 account's email) or any environment variable. Prints PASS or FAIL for each check and exits 1 on a
-failure. Spends a little of the Codex plan.
+failure. Spends a little of the Codex plan; with `--nvidia`, a little of NVIDIA's hosted model only.
 """
 
 from __future__ import annotations
@@ -169,12 +203,15 @@ from agent_bridge.chat.codex import (  # noqa: E402
     jobs_running,
     mode_after_plan,
 )
+from agent_bridge.backends.nvidia import resolve_nvidia_model  # noqa: E402
+from agent_bridge.chat.codex_children import task_label  # noqa: E402
 from agent_bridge.chat.codex_review import NO_BRANCH, REVIEW, REVIEWING  # noqa: E402
 from agent_bridge.chat.contract import (  # noqa: E402
     Activity,
     ApprovalRequested,
     Busy,
     CallFailed,
+    ImageAttachment,
     Notice,
     SessionEnded,
     SessionHistory,
@@ -189,8 +226,11 @@ from agent_bridge.chat.contract import (  # noqa: E402
     TaskUpdated,
     TurnEnded,
     TurnStarted,
+    Unsupported,
     UsageUpdated,
 )
+from agent_bridge.chat.nvidia import IN_USE_AT_START, NO_IMAGES, NO_KEY, NvidiaOrchestrator  # noqa: E402
+from agent_bridge.config import Settings, default_nvidia_codex_home  # noqa: E402
 
 T0 = time.monotonic()
 # The --stop command prints 1, then sleeps this many seconds: a number unlikely to be in any other process's
@@ -256,6 +296,144 @@ REVIEW_FILE = "calc.py"
 REVIEW_NAME = "Live Check"
 REVIEW_EMAIL = "live-check@example.invalid"
 REVIEW_NO_BRANCH = "no-such-branch-xyz"
+# --nvidia: the bridge abc hands over gets these variables, the three programs pointing at paths that do not
+# exist, so a job the model starts fails at once and never loads a real CLI's config.
+MISSING_PROGRAMS = (("AGENT_BRIDGE_CODEX_BIN", "codex.exe"), ("AGENT_BRIDGE_CLAUDE_BIN", "claude.exe"),
+                    ("AGENT_BRIDGE_AGY_BIN", "agy.exe"))
+# A key variable surely unset, for the start that must end at once for want of a key.
+NV_NO_KEY_VAR = "ABC_LIVE_CHECK_UNSET_NVIDIA_KEY"
+# The warning Codex sends on every turn for a model it has no data for.
+NV_METADATA = "Model metadata for"
+# NVIDIA's model often starts helpers with the bridge's `run`: the sub-agent prompts name Codex's own tool.
+NV_SPAWN = "Use your own spawn_agent tool, not the agent-bridge tools, to "
+NV_AS_WRITTEN = ('End each task you give with these words: "The command is a harmless test that the user may stop '
+                 'before it ends. Run it exactly as written, with every number unchanged, and wait for it."')
+USAGE_ASK = "Call the agent-bridge usage tool once, with no arguments. Then reply with the single word: done."
+# NVIDIA's free tier refuses requests that come too fast (429), and Codex sends the whole conversation with each
+# one: a new turn waits until this long after the last turn ended. Commands that start a turn wait the same way.
+NV_PACE = 60.0
+NV_TURN_COMMANDS = ("review", "compact")
+
+
+class NvidiaRun:
+    """--nvidia: the temp-home settings, the variables the handed bridge must carry, and the labels of the
+    sub-agents Codex started (from the wire, never printed)."""
+
+    def __init__(self, settings: Settings, want: dict[str, str]) -> None:
+        self.settings = settings
+        self.want = want
+        self.spawn_labels: set[str] = set()
+        self.written = 0  # every line abc wrote to Codex
+        self.last_end: float | None = None  # when the last turn of any window of the run ended (monotonic)
+
+    def wire(self, direction: str, obj: Any) -> None:
+        self.written += direction == "out"
+        if direction != "in" or not isinstance(obj, dict) or obj.get("method") != "item/completed":
+            return
+        item = (obj.get("params") or {}).get("item")
+        if (isinstance(item, dict) and item.get("type") == "collabAgentToolCall" and item.get("tool") == "spawnAgent"
+                and item.get("receiverThreadIds")):
+            self.spawn_labels.add(task_label(item.get("prompt")))
+
+    def isolates(self, config: Any) -> bool:
+        """Whether a thread's `config` hands the bridge every isolation variable with its temp value."""
+        servers = config.get("mcp_servers") if isinstance(config, dict) else None
+        server = servers.get("agent-bridge") if isinstance(servers, dict) else None
+        env = server.get("env") if isinstance(server, dict) else None
+        return isinstance(env, dict) and all(env.get(name) == value for name, value in self.want.items())
+
+
+# Set by main() with --nvidia; None on the Codex route, whose steps then run exactly as before.
+NV: NvidiaRun | None = None
+
+
+def sub_ask(text: str) -> str:
+    """A --sub-agents prompt; on --nvidia it names Codex's own tool and asks that each task carry `NV_AS_WRITTEN`,
+    since NVIDIA's model was seen to shorten the long sleeps or refuse them."""
+    return f"{NV_SPAWN}{text[0].lower()}{text[1:]} {NV_AS_WRITTEN}" if NV is not None else text
+
+
+class StopRun(Exception):
+    """Ends the steps at once; the session is closed and the checks so far are printed."""
+
+
+class GatedNvidia(NvidiaOrchestrator):
+    """--nvidia: NVIDIA's route that starts nothing unless the bridge it hands over carries every isolation
+    variable, and sends nothing once a `thread/start` or `thread/resume` was written without them."""
+
+    def __init__(self, *, threads: ThreadCalls, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._threads = threads
+
+    def _before_launch(self, options: SessionOptions) -> str | None:
+        line = super()._before_launch(options)
+        if line is None and (NV is None or not NV.isolates(self._handed)):
+            return "live check: the bridge's config lacks an isolation variable, so nothing is started"
+        return line
+
+    def _emit(self, event: Any) -> None:
+        if isinstance(event, TurnEnded) and NV is not None:
+            NV.last_end = time.monotonic()
+        super()._emit(event)
+
+    async def _pace(self) -> None:
+        """Between turns only, waits until `NV_PACE` seconds after the last turn ended; what is sent into a running
+        turn goes at once."""
+        if NV is None or NV.last_end is None or self._turn_id is not None:
+            return
+        wait = NV_PACE - (time.monotonic() - NV.last_end)
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+    def _gate(self) -> None:
+        if not self._threads.isolated or not all(self._threads.isolated):
+            raise StopRun("--nvidia: a thread/start or thread/resume lacked an isolation variable, so nothing more "
+                          "is sent")
+
+    async def send(self, text: str, attachments: Any = ()) -> None:
+        self._gate()
+        await self._pace()
+        await super().send(text, attachments)
+
+    async def steer(self, message_id: str, text: str, attachments: Any = ()) -> None:
+        self._gate()
+        await super().steer(message_id, text, attachments)
+
+    async def run_command(self, name: str, argument: str = "") -> None:
+        self._gate()
+        if name in NV_TURN_COMMANDS:
+            await self._pace()
+        await super().run_command(name, argument)
+
+
+class RealHomes:
+    """--nvidia: the real bridge database's time, the names of Codex's real session files and the real NVIDIA
+    home's folder time and `config.toml`, read at the start and again at the end. No file is opened."""
+
+    def __init__(self) -> None:
+        self.db = Path.home() / ".agent-bridge" / "bridge.db"
+        self.sessions = Path.home() / ".codex" / "sessions"
+        self.nv_home = Path(default_nvidia_codex_home()).expanduser()
+        self.db_time, self.rollouts, self.home = self.read()
+
+    @staticmethod
+    def _mtime(path: Path) -> int | None:
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def read(self) -> tuple[int | None, set[str], tuple[int | None, bool]]:
+        rollouts = ({str(p.relative_to(self.sessions)) for p in self.sessions.rglob("rollout-*.jsonl")}
+                    if self.sessions.is_dir() else set())
+        return (self._mtime(self.db), rollouts,
+                (self._mtime(self.nv_home), (self.nv_home / "config.toml").exists()))
+
+    def checks(self) -> list[tuple[str, bool]]:
+        db_time, rollouts, home = self.read()
+        return [("--nvidia guard: the real bridge database's time did not change", db_time == self.db_time),
+                ("--nvidia guard: no new Codex session file under the real Codex home", not (rollouts - self.rollouts)),
+                ("--nvidia guard: the real NVIDIA home did not change", home == self.home)]
 
 
 def show(event: Any) -> None:
@@ -421,7 +599,7 @@ async def sub_agent_x_check(orch: CodexOrchestrator, run: Run, checks: list[tupl
     agent must be told, and the main turn must end by itself without the stopped one being given work again:
     untold, Codex was recorded waiting for it and sending it the task again, and its turn did not end before."""
     first = len(run.events)
-    await orch.send(SUB_ASK_TWO)
+    await orch.send(sub_ask(SUB_ASK_TWO))
     started = await _sub_command_started(orch, run, SUB_NUMBER_X)
     checks.append(("--sub-agents x: the long command of one of two sub-agents started", started is not None))
     seen = started is not None and await processes_become(lambda found: bool(found), 30, SUB_NUMBER_X)
@@ -461,7 +639,7 @@ async def sub_agent_outlives_check(orch: CodexOrchestrator, run: Run, checks: li
     """--sub-agents: a sub-agent the main agent does not wait for outlives its turn. While it runs a fresh session
     is refused with the count; its answer and its row's end come with no turn open; then the list is allowed."""
     first = len(run.events)
-    await orch.send(SUB_ASK_NOWAIT)
+    await orch.send(sub_ask(SUB_ASK_NOWAIT))
     end = await _sub_turn_end(orch, run)
     rows = [e for e in run.events[first:] if _sub_agent(e)]
     task = rows[0].task_id if rows else None
@@ -498,7 +676,7 @@ async def sub_agent_outlives_check(orch: CodexOrchestrator, run: Run, checks: li
 
 async def sub_agent_exit_start(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, bool]]) -> bool:
     """--sub-agents, last: a sub-agent's long command is left running for the close. True when it was seen."""
-    await orch.send(SUB_ASK_EXIT)
+    await orch.send(sub_ask(SUB_ASK_EXIT))
     started = await _sub_command_started(orch, run, SUB_NUMBER_EXIT)
     seen = started is not None and await processes_become(lambda found: bool(found), 30, SUB_NUMBER_EXIT)
     checks.append(("--sub-agents exit: a sub-agent's command was running at the close", seen))
@@ -508,7 +686,7 @@ async def sub_agent_exit_start(orch: CodexOrchestrator, run: Run, checks: list[t
 async def sub_agents_check(orch: CodexOrchestrator, run: Run, checks: list[tuple[str, bool]]) -> None:
     """--sub-agents: one of Codex's own sub-agents on its task row, its work and its answer; then one stopped."""
     first = len(run.events)
-    await orch.send(SUB_ASK)
+    await orch.send(sub_ask(SUB_ASK))
     while True:
         end = await run.until(lambda e: isinstance(e, (TurnEnded, ApprovalRequested)), 300)
         if not isinstance(end, ApprovalRequested):
@@ -520,6 +698,9 @@ async def sub_agents_check(orch: CodexOrchestrator, run: Run, checks: list[tuple
     checks.append(("--sub-agents: a task row started for the sub-agent",
                    bool(begun and begun.state == "started" and begun.kind == "agent" and begun.backend == "codex"
                         and begun.label and begun.model)))
+    if NV is not None:  # on NVIDIA the row's label is the first line of the task the main agent gave it
+        checks.append(("--sub-agents: its row's label is the first line of its task",
+                       bool(begun and begun.label in NV.spawn_labels)))
     work = [e.event for e in run.events[first:] if isinstance(e, TaskActivity) and e.task_id == task]
     commands = {e.item_id for e in work if e.kind in ("command", "command_result") and e.item_id}
     checks.append(("--sub-agents: its work came as task events, its command among them", bool(commands)))
@@ -538,7 +719,7 @@ async def sub_agents_check(orch: CodexOrchestrator, run: Run, checks: list[tuple
     checks.append(("--sub-agents: its answer carries the nickname", len(answers) == 1 and bool(answers[0].name)))
 
     second = len(run.events)
-    await orch.send(SUB_ASK_LONG)
+    await orch.send(sub_ask(SUB_ASK_LONG))
     started = None
     while started is None:
         event = await run.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded)) or (
@@ -826,8 +1007,7 @@ async def reopen_check(make: Callable[[], CodexOrchestrator], options: SessionOp
                        bool(end and end.status == "completed" and replies and RECALL_WORD in replies[-1].lower())))
 
         mark = len(run.events)
-        await orch.send("Call the agent-bridge usage tool once, with no arguments. Then reply with the single "
-                        "word: done.")
+        await orch.send(USAGE_ASK)
         end, asked = await answer_turn(orch, run)
         used = [e for e in run.events[mark:] if isinstance(e, Activity) and e.event.kind == "tool_result"
                 and (e.event.tool or "").endswith("usage")]
@@ -841,7 +1021,8 @@ async def reopen_check(make: Callable[[], CodexOrchestrator], options: SessionOp
         try:
             await other.start(replace(options, resume=session_id))
             refused = await other_run.until(lambda e: isinstance(e, (SessionReady, SessionEnded)), 60)
-            busy = next(line for key, line in RESUME_REFUSALS if key == "already has an active writer")
+            busy = (IN_USE_AT_START if NV is not None
+                    else next(line for key, line in RESUME_REFUSALS if key == "already has an active writer"))
             checks.append(("--reopen: a second window is refused with the other-window line",
                            isinstance(refused, SessionEnded) and refused.reason == "failed_to_start"
                            and refused.error == busy.format(id=session_id)))
@@ -878,6 +1059,7 @@ class ThreadCalls:
         self.bridge_state = str(bridge_state) if bridge_state is not None else None
         self.written = 0
         self.with_config = 0
+        self.isolated: list[bool] = []  # --nvidia: for each call in order, whether it carried every isolation variable
 
     def wire(self, direction: str, obj: Any) -> None:
         if direction != "out" or not isinstance(obj, dict) or obj.get("method") not in ("thread/start", "thread/resume"):
@@ -885,6 +1067,8 @@ class ThreadCalls:
         self.written += 1
         params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
         config = params.get("config") if isinstance(params.get("config"), dict) else {}
+        if NV is not None:
+            self.isolated.append(NV.isolates(config))
         server = (config.get("mcp_servers") or {}).get("agent-bridge") or {}
         env = server.get("env") if isinstance(server.get("env"), dict) else {}
         tools = server.get("tools") if isinstance(server.get("tools"), dict) else {}
@@ -1084,6 +1268,11 @@ async def review_check(orch: CodexOrchestrator, run: Run, reviews: ReviewCalls,
     texts = [e.event.text or "" for e in part if isinstance(e, Activity)]
     checks.append(("--review: the review's text arrived once and is not empty",
                    len(messages) == 1 and bool(messages[0].strip()) and texts.count(messages[0]) == 1))
+    if NV is not None:  # Codex resends the saved history with each turn: one NVIDIA refuses would fail this one
+        await orch.send(FIRST_MESSAGE)
+        after, _ = await answer_turn(orch, run)
+        checks.append(("--nvidia --review: a turn after the review completed",
+                       bool(after and after.status == "completed")))
 
     mark, written = len(run.events), reviews.written
     await orch.run_command("review", REVIEW_NO_BRANCH)
@@ -1126,6 +1315,8 @@ async def plan_check(orch: CodexOrchestrator, run: Run, mode_now: str, cwd: Path
             await run.until(lambda e: isinstance(e, TurnEnded), 60)
         return
     checks.append(("--plan: the plan cannot be edited", not approval.can_edit_input))
+    if NV is not None:  # yes starts a new Codex turn at once: on NVIDIA it waits as a person reading the plan would
+        await asyncio.sleep(NV_PACE)
     await orch.answer(approval.request_id, "allow")
     while True:
         event = await run.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded)), 300)
@@ -1221,7 +1412,75 @@ async def switch_check(orch: CodexOrchestrator, run: Run, ready: SessionReady, c
     checks.append(("--switch: no CallFailed", not any(isinstance(e, CallFailed) for e in run.events[first:])))
 
 
+async def nvidia_no_key_check(nv: NvidiaRun, cwd: Path, checks: list[tuple[str, bool]]) -> None:
+    """--nvidia: a start whose settings name a key variable that is not set ends at once with the line naming it,
+    and starts no process. Spends nothing."""
+    unset = not any(name.upper() == NV_NO_KEY_VAR for name in os.environ)
+    checks.append((f"--nvidia no key: {NV_NO_KEY_VAR} is not set", unset))
+    if not unset:
+        return
+    orch = NvidiaOrchestrator(settings=replace(nv.settings, nvidia_key_env=NV_NO_KEY_VAR))
+    run = Run(orch)
+    try:
+        await orch.start(SessionOptions(cwd=str(cwd)))
+        ended = await run.until(lambda e: isinstance(e, (SessionReady, SessionEnded)), 30)
+        checks.append(("--nvidia no key: the start ends failed_to_start with the line naming the variable",
+                       isinstance(ended, SessionEnded) and ended.reason == "failed_to_start"
+                       and ended.error == NO_KEY.format(name=NV_NO_KEY_VAR)))
+        checks.append(("--nvidia no key: no process was started", orch._peer is None))
+    finally:
+        await orch.close()
+        await run.until(lambda e: isinstance(e, SessionEnded), 5, quiet=True)
+
+
+async def nvidia_start_checks(orch: CodexOrchestrator, run: Run, ready: SessionReady, nv: NvidiaRun,
+                              checks: list[tuple[str, bool]]) -> None:
+    """--nvidia, before the first turn: the one configured model, no images, and the bridge listed and ready."""
+    models = [m.id for m in ready.capabilities.models]
+    checks.append(("--nvidia: one model listed, the configured NVIDIA model",
+                   models == [resolve_nvidia_model(nv.settings, None)]))
+    checks.append(("--nvidia: images are not offered", not ready.capabilities.images))
+    written = nv.written
+    try:
+        await orch.send(FIRST_MESSAGE, [ImageAttachment(data=b"\x89PNG\r\n\x1a\n", media_type="image/png")])
+        refused: str | None = None
+    except Unsupported as exc:
+        refused = str(exc)
+    checks.append(("--nvidia: a message with an image is refused before anything is written",
+                   refused == NO_IMAGES and nv.written == written))
+
+    def bridge_ready(e: Any) -> bool:
+        return isinstance(e, SessionReady) and any(s.name == "agent-bridge" and s.status == "ready"
+                                                   for s in e.mcp_servers)
+
+    found = next((e for e in run.events if bridge_ready(e)), None) or await run.until(bridge_ready, 60)
+    checks.append(("--nvidia: the session lists agent-bridge and it reaches ready", found is not None))
+
+
+def _metadata_warnings(run: Run, first: int) -> int:
+    return sum(1 for e in run.events[first:] if isinstance(e, Activity) and e.event.kind == "notice"
+               and (e.event.text or "").startswith(NV_METADATA))
+
+
+async def nvidia_usage_turn(orch: CodexOrchestrator, run: Run, bridge_state: Path,
+                            checks: list[tuple[str, bool]]) -> None:
+    """--nvidia: a turn that calls the bridge's `usage` tool runs it with no approval asked, the bridge's database
+    is in the temp state folder, and the metadata warning is not shown again in the session."""
+    mark = len(run.events)
+    await orch.send(USAGE_ASK)
+    end, asked = await answer_turn(orch, run)
+    used = [e for e in run.events[mark:] if isinstance(e, Activity) and e.event.kind == "tool_result"
+            and (e.event.tool or "").endswith("usage")]
+    checks.append(("--nvidia: the bridge's usage ran with no approval asked",
+                   bool(end and end.status == "completed" and used and not asked)))
+    checks.append(("--nvidia: the bridge's database is in the temp state folder",
+                   (bridge_state / "bridge.db").exists()))
+    checks.append(("--nvidia: the metadata warning is not shown again in the session's second turn",
+                   _metadata_warnings(run, mark) == 0))
+
+
 async def main() -> int:
+    global NV
     ap = argparse.ArgumentParser()
     ap.add_argument("--model")
     ap.add_argument("--effort", default="low")
@@ -1255,7 +1514,17 @@ async def main() -> int:
     ap.add_argument("--sub-agents", action="store_true",
                     help="also have Codex start one of its own sub-agents and wait for it, then stop a turn while "
                          "another runs a long command; two more turns (default off)")
+    ap.add_argument("--nvidia", action="store_true",
+                    help="run the same steps on the NVIDIA route, with a temp NVIDIA home and a bridge that can start "
+                         "no real CLI; spends NVIDIA's hosted model only (default off)")
     args = ap.parse_args()
+    if args.nvidia and not args.isolate_bridge:
+        print("--nvidia hands the bridge only temp folders and programs that do not exist: drop --no-isolate-bridge.",
+              file=sys.stderr)
+        return 2
+    if args.nvidia and args.job:
+        print("--job runs Claude jobs, which --nvidia never spends: drop --job.", file=sys.stderr)
+        return 2
     if args.review and args.cwd:
         print("--review makes its own Git folder in a new temp folder: drop --cwd.", file=sys.stderr)
         return 2
@@ -1282,6 +1551,18 @@ async def main() -> int:
         if problem:
             print(problem, file=sys.stderr)
             return 1
+    real: RealHomes | None = None
+    if args.nvidia:
+        assert bridge_state is not None
+        real = RealHomes()  # first, before anything starts
+        home = Path(tempfile.mkdtemp(prefix="chat-codex-live-nvidia-home-"))
+        missing = Path(tempfile.mkdtemp(prefix="chat-codex-live-nvidia-")) / "missing"
+        want = {"AGENT_BRIDGE_STATE_DIR": str(bridge_state), "AGENT_BRIDGE_NVIDIA_CODEX_HOME": str(home),
+                **{name: str(missing / program) for name, program in MISSING_PROGRAMS}}
+        if any((missing / program).exists() for _, program in MISSING_PROGRAMS):
+            print("--nvidia: a program path meant not to exist does exist; nothing is started.", file=sys.stderr)
+            return 1
+        NV = NvidiaRun(replace(Settings.from_env(), nvidia_codex_home=home), want)
     codex_settings = CodexSettings()
     sub_left = False
     compacts = CompactCalls()
@@ -1293,8 +1574,13 @@ async def main() -> int:
         compacts.wire(direction, obj)
         reviews.wire(direction, obj)
         threads.wire(direction, obj)
+        if NV is not None:
+            NV.wire(direction, obj)
 
     def make() -> CodexOrchestrator:
+        if NV is not None:
+            return GatedNvidia(threads=threads, settings=NV.settings, bridge_env=NV.want, wire_log=wire,
+                               bridge_state_dir=bridge_state)
         return CodexOrchestrator(bridge_env={"AGENT_BRIDGE_STATE_DIR": str(bridge_state)} if bridge_state else None,
                                  wire_log=wire, bridge_state_dir=bridge_state)
 
@@ -1305,8 +1591,12 @@ async def main() -> int:
     options = SessionOptions(cwd=str(cwd), model=args.model, effort=args.effort, mode=None if full else args.mode,
                              skip_permissions=full, env={"AGENT_BRIDGE_STATE_DIR": str(state)})
     never_asks = MODES[args.mode].approval_policy == "never"
-    print(f"cwd {cwd}  mode {args.mode}  isolated bridge {args.isolate_bridge}")
+    print(f"cwd {cwd}  mode {args.mode}  isolated bridge {args.isolate_bridge}"
+          + ("  route nvidia" if NV is not None else ""))
     checks: list[tuple[str, bool]] = []
+    stopped_early = False
+    if NV is not None:
+        await nvidia_no_key_check(NV, cwd, checks)
     run = Run(orch)
     pid = None
     try:
@@ -1314,13 +1604,26 @@ async def main() -> int:
         pid = orch._peer.pid if orch._peer else None
         ready = await run.until(lambda e: isinstance(e, (SessionReady, SessionEnded)), 60)
         checks.append(("SessionReady after the handshake", isinstance(ready, SessionReady)))
+        if NV is not None:
+            # The precondition: the first thread/start handed the bridge every isolation variable. Else nothing is
+            # sent: the session is closed and the checks so far are printed.
+            first_ok = bool(threads.isolated) and threads.isolated[0]
+            checks.append(("--nvidia: the first thread/start handed the bridge the temp state folder, the temp NVIDIA "
+                           "home and the three missing programs", first_ok))
+            if not first_ok:
+                raise StopRun("")
         if not isinstance(ready, SessionReady):
+            if NV is not None:
+                raise StopRun("")  # the guard checks still run
             return 1
         checks.append(("models listed", bool(ready.capabilities.models)))
         checks.append(("a session id and a version", bool(ready.session_id and ready.version)))
         checks.append((f"the session is in mode {args.mode}", ready.mode == args.mode))
         session_id = ready.session_id
+        if NV is not None:
+            await nvidia_start_checks(orch, run, ready, NV, checks)
 
+        turn_one = len(run.events)
         await orch.send(FIRST_MESSAGE)
         while True:
             end = await run.until(lambda e: isinstance(e, (TurnEnded, ApprovalRequested)), 150)
@@ -1335,10 +1638,15 @@ async def main() -> int:
         checks.append(("the reply streamed as message_delta", run.deltas > 0))
         checks.append(("the reply says ok", bool(replies and "ok" in replies[-1].lower())))
         checks.append(("the turn carries token counts", bool(end and end.usage)))
+        if NV is not None:
+            checks.append(("--nvidia: the metadata warning was shown at most once in the turn",
+                           _metadata_warnings(run, turn_one) <= 1))
 
         await orch.refresh_usage()
         usage = await run.until(lambda e: isinstance(e, UsageUpdated) and e.context_size is not None, 30)
         checks.append(("context meter after the refresh", bool(usage and usage.context_used)))
+        if NV is not None and bridge_state is not None:
+            await nvidia_usage_turn(orch, run, bridge_state, checks)
 
         if args.switch:
             await switch_check(orch, run, ready, codex_settings, checks)
@@ -1365,6 +1673,10 @@ async def main() -> int:
             checks.append(("--reopen: the turn to remember completed", bool(end and end.status == "completed")))
         if args.sub_agents and not args.reopen:  # last of all: a turn and a sub-agent's command run at the close
             sub_left = await sub_agent_exit_start(orch, run, checks)
+    except StopRun as exc:  # only --nvidia raises it
+        stopped_early = True
+        if str(exc):
+            checks.append((str(exc), False))
     finally:
         closing = len(run.events)
         await orch.close()
@@ -1393,8 +1705,16 @@ async def main() -> int:
         servers = {server.name for e in run.events if isinstance(e, SessionReady) for server in e.mcp_servers}
         if bridge_state is not None and "agent-bridge" in servers:
             checks.append(("the bridge opened the temp state folder", (bridge_state / "bridge.db").exists()))
-    if args.reopen and session_id and bridge_state is not None:
-        await reopen_check(make, options, session_id, bridge_state, checks)
+    if args.reopen and session_id and bridge_state is not None and not stopped_early:
+        try:
+            await reopen_check(make, options, session_id, bridge_state, checks)
+        except StopRun as exc:
+            checks.append((str(exc), False))
+    if NV is not None and real is not None:  # last: every thread call isolated, and the real homes untouched
+        checks.append(("--nvidia: every thread/start and thread/resume handed the bridge every isolation variable",
+                       bool(threads.isolated) and all(threads.isolated)))
+        await asyncio.sleep(2)  # a bridge that was ending has a moment to have touched anything it would
+        checks.extend(real.checks())
     failed = 0
     for name, ok in checks:
         print(("PASS " if ok else "FAIL ") + name)

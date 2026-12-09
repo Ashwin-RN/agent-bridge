@@ -124,6 +124,7 @@ Follow Setup on the new machine. Here's what's shared and what stays local:
 
 This backend uses a key to run the CLI against an API compatible with the OpenAI
 Responses API. Pass a model ID the endpoint serves as `model` to override the default.
+To chat with it in abc, see `abc --orchestrator nvidia` under [Chat app](docs/install.md#chat-app).
 
 ### Set up the key
 
