@@ -36,6 +36,14 @@ def _not_inside_a_bridge_job(monkeypatch: pytest.MonkeyPatch, _external_bridge_p
         )
 
 
+@pytest.fixture(autouse=True)
+def _own_state_folder(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Give every test its own bridge state folder, not yet made, so nothing a test does reaches the real
+    `~/.agent-bridge`: the chat screen's prompt history went there before. A test that needs another folder, or
+    none, sets or removes `AGENT_BRIDGE_STATE_DIR` itself."""
+    monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path_factory.mktemp("own") / "state"))
+
+
 @pytest.fixture
 def plain_host_env(tmp_path: Path, _external_bridge_pids: set[int]) -> dict[str, str]:
     """For stdio tests that need a plain host, mask only bridges above the test process."""
