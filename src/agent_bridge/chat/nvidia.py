@@ -6,7 +6,7 @@ home of its own.
 starts `codex app-server --stdio` as the Codex route does, with the bridge's own NVIDIA settings (`Settings` in
 `config.py`, the helpers in `backends/nvidia.py`): the model, the effort, the API key's variable, the base URL and
 the Codex home. Everything the Codex route does it does here, as its docstring says; only what differs is said
-below. Sessions listed from the bridge's jobs, Codex's own sub-agents on NVIDIA and the docs come later.
+below. Codex's own sub-agents on NVIDIA and the docs come later.
 
 What Codex 0.172.0 was seen to do, recorded with the bridge's NVIDIA flags, a temp Codex home and a temp bridge
 state folder (`tests/fixtures/chat/nvidia/`):
@@ -42,12 +42,39 @@ state folder (`tests/fixtures/chat/nvidia/`):
 - With no key variable the start succeeds and the first turn fails ("Missing environment variable:
   `NVIDIA_API_KEY`."). A wrong key: five retries, then the turn fails with 401.
 
+Sessions, recorded the same way with abc's exact wire for this route, in a home that also held the bridge's own
+NVIDIA jobs (`codex exec`, run by the bridge in the same home):
+
+- A bridge job's session has `originator` "codex_exec" and `source` "exec"; abc's own have "abc" and "vscode".
+  `thread/list` for the folder with no `sourceKinds` leaves the jobs out (it lists interactive sources only); with
+  `sourceKinds` ["cli", "vscode", "exec", "appServer"] it lists them with abc's own, newest first. A job run in a
+  worktree has the worktree as its folder, so the project folder's list does not hold it, and it is left out.
+- A job's session reopened with `thread/resume` and no model comes back with its own model and effort ("low"
+  in the recording), its history reads with `thread/turns/list`, and a turn in it recalls the job's reply.
+- In one process, `thread/start` for /clear (model named, the bridge's whole server) and `thread/resume` in the
+  window (no model, the same server) both work, and the metadata warning comes again on the new session's turns.
+- The bridge in a later session of the same process: Codex starts it for the first thread at once (starting, then
+  ready, before any turn). For a thread /clear starts, and for one reopened in the window, it sends no status at
+  `thread/start` or `thread/resume`: it starts the bridge only when the model first calls one of its tools, and
+  starting and ready come inside that turn, right before the call. The tools work. A session that never calls one
+  gets no status at all.
+- A bridge that fails is reported at once for each thread (starting, then failed): for the thread /clear starts,
+  after the `thread/start` reply; for a saved session opened in the window, before the `thread/resume` reply,
+  while the switch is still under way.
+- A bridge job still running (a `codex exec` in the same home): the list shows its session like any other
+  (`status` notLoaded), `thread/read` reads it, and `thread/resume` is refused with -32600 "thread <id> already
+  has an active writer", the words Codex uses for a session another window holds. The job went on and ended
+  normally.
+
 What is built on it (`NvidiaOrchestrator`, a `CodexOrchestrator`):
 
 - Settings. The constructor reads nothing, writes nothing and never raises (`cli.load_orchestrator` builds the
   object before anything is shown). It takes an optional `Settings` and the Codex route's own arguments; with
   none given, `Settings.from_env()` is read in `start()`, and a failure there ends the session `failed_to_start`
   with its message. The model is `resolve_nvidia_model(settings, None)`, the effort `default_nvidia_effort`.
+  All this is done once the Codex route has checked the mode (`_before_launch`): a start with a mode that does
+  not exist, or `full-access` without the flag that allows it, ends with the Codex route's line, reads no
+  settings, makes no home and starts no process.
 - The key, before anything starts. The key variable is looked for in the environment the child would get (the
   `base_env` given, else this process's, with the session's env on top). None: the session ends
   `failed_to_start` with one line (`NO_KEY`) and no process is started. The key's value is never written in a
@@ -65,9 +92,13 @@ What is built on it (`NvidiaOrchestrator`, a `CodexOrchestrator`):
   is never sent again without the config: the start ends with Codex's message, a switch in the window is
   refused.
 - A bridge that does not start: when `agent-bridge` goes to `failed`, one `Notice` (`BRIDGE_FAILED`) with
-  Codex's error, outside any turn; before the first `SessionReady` it comes right after it. Once per failure,
-  never for another server. Only the session's own thread is read for it: a failure Codex reports for a session
-  being switched to in the window is folded into the server list as on the Codex route.
+  Codex's error, outside any turn; before the first `SessionReady` it comes right after it. Once per failure and
+  once per session, never for another server. A session /clear starts reports its own failure after the switch
+  is done, so the line comes as above. One opened in the window reports it while the switch is on its way: the
+  Codex route holds those lines and folds them into the server list, and the line comes once the switch is done,
+  right after its `SessionReady` and its history (`_held_server_lines`), read from that session's own lines and
+  never from the old session's servers. A bridge started late, inside a turn, says nothing unless it fails; a
+  failure there would come as above, but none was recorded.
 - The model list is one model, the configured one, with the bridge's efforts (low, medium, high, xhigh) and the
   configured effort as its default; Codex's OpenAI list is not offered. A model it does not have is sent as asked
   and takes any effort, as on the Codex route.
@@ -82,6 +113,13 @@ What is built on it (`NvidiaOrchestrator`, a `CodexOrchestrator`):
   (`NO_IMAGES`). Everything else in `Capabilities` is the Codex route's.
 - Rate limits: nothing of its own. The all-null `account/rateLimits/updated` shows no limit, and `refresh_usage`,
   refused, gives the context meter only, as on the Codex route.
+- The picker lists the bridge's jobs: `list_sessions` sends `thread/list` with `sourceKinds` (`SOURCE_KINDS`)
+  along with what the Codex route sends, and a job's row names the app Codex gives (`codex_exec`). `--continue`
+  keeps the Codex route's list with no `sourceKinds`, so the jobs never fill its pages; it reopens only abc's own.
+  A job's session opens like any other, in the window and with `--resume`, with no model and no effort.
+- A session in use elsewhere: a `thread/resume` refused with "already has an active writer" may be a bridge job
+  still running in it, so the line says so (`IN_USE` for a switch in the window, as `CallFailed("open_session")`;
+  `IN_USE_AT_START` for `--resume`). The job is not touched. Every other refusal is the Codex route's line.
 """
 
 from __future__ import annotations
@@ -102,6 +140,7 @@ from agent_bridge.backends.nvidia import (
 from agent_bridge.chat.codex import (
     BRIDGE_SERVER,
     BRIDGE_TOOLS,
+    HELD_ELSEWHERE,
     ROUTE_ARGS,
     CodexOrchestrator,
     child_env,
@@ -111,7 +150,6 @@ from agent_bridge.chat.contract import (
     ImageAttachment,
     ModelChoice,
     Notice,
-    OrchestratorError,
     SessionOptions,
     Unsupported,
 )
@@ -124,6 +162,13 @@ NO_KEY = ("The NVIDIA route needs an API key in the environment variable {name},
           "terminal that starts abc, then start abc again.")
 BRIDGE_FAILED = "The bridge did not start, so its tools are missing from this session. Codex says: {error}"
 NO_IMAGES = "NVIDIA's server takes no images, so this message cannot carry one. Send it without the image."
+IN_USE = ("Codex session {id} is in use elsewhere: a bridge job may still be running in it, or another window has it "
+          "open. Try again when it is done.")
+IN_USE_AT_START = ("Codex session {id} is in use elsewhere: a bridge job may still be running in it, or another "
+                   "window has it open. Wait until it is done, then start abc again.")
+
+# The kinds of session the picker lists: Codex's default leaves out `exec`, the bridge's own jobs.
+SOURCE_KINDS: tuple[str, ...] = ("cli", "vscode", "exec", "appServer")
 
 # Codex warns of its features still being built at every `thread/start` unless told not to.
 SUPPRESS_UNSTABLE = "suppress_unstable_features_warning=true"
@@ -208,16 +253,9 @@ class NvidiaOrchestrator(CodexOrchestrator):
         self._handed: dict[str, Any] | None = None
         self._warned: set[tuple[int, str]] = set()  # (the switch count, the text) of each warning shown
 
-    async def start(self, options: SessionOptions) -> None:
-        if self._started:
-            raise OrchestratorError("This session was already started.")
-        problem = self._prepare(options)
-        if problem is not None:
-            self._started = True
-            self._options = options
-            self._end("failed_to_start", None, problem)
-            return
-        await super().start(options)
+    def _before_launch(self, options: SessionOptions) -> str | None:
+        """Once the Codex route has checked the mode, so a start with a mode that cannot be had makes nothing."""
+        return self._prepare(options)
 
     def _prepare(self, options: SessionOptions) -> str | None:
         """Reads the settings, checks the key and makes the NVIDIA home: the line the start ends with, or None."""
@@ -315,9 +353,40 @@ class NvidiaOrchestrator(CodexOrchestrator):
         super()._on_mcp_status(params)
         if name != BRIDGE_SERVER or params.get("status") != "failed" or was == "failed":
             return
-        error = params.get("error")
-        notice = Notice(BRIDGE_FAILED.format(error=error if isinstance(error, str) and error else "no reason given"))
+        notice = _failed_notice(params)
         if self._ready:
             self._emit(notice)
         else:
             self._after_ready.append(notice)  # right after the first SessionReady
+
+    def _held_server_lines(self, lines: list[dict[str, Any]]) -> None:
+        """A session opened in the window whose bridge failed while the switch was on its way: the same line as
+        at start-up, right after its `SessionReady` and its history. Read from its own lines only, never from the
+        old session's servers, so each session gets its own line."""
+        was: Any = None
+        for params in lines:
+            if params.get("name") != BRIDGE_SERVER:
+                continue
+            status = params.get("status")
+            if status == "failed" and was != "failed":
+                self._emit(_failed_notice(params))
+            was = status
+
+    # --- sessions -------------------------------------------------------------------------------
+
+    def _picker_params(self, cursor: str | None) -> dict[str, Any]:
+        """The picker lists the bridge's own jobs too: Codex lists only interactive sessions unless told the
+        kinds. `--continue` keeps the Codex route's list, so the jobs never fill its pages."""
+        return {**super()._picker_params(cursor), "sourceKinds": list(SOURCE_KINDS)}
+
+    def _open_refusal_line(self, method: str, thread_id: str | None, message: str, *, in_window: bool) -> str:
+        """A session held by another writer may be a bridge job still running in it, so the line says so."""
+        if method == "thread/resume" and HELD_ELSEWHERE in message:
+            return (IN_USE if in_window else IN_USE_AT_START).format(id=thread_id)
+        return super()._open_refusal_line(method, thread_id, message, in_window=in_window)
+
+
+def _failed_notice(params: dict[str, Any]) -> Notice:
+    """The line for a bridge that did not start, with Codex's error."""
+    error = params.get("error")
+    return Notice(BRIDGE_FAILED.format(error=error if isinstance(error, str) and error else "no reason given"))

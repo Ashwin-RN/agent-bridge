@@ -982,6 +982,10 @@ class CodexOrchestrator:
             self._end("failed_to_start", None, mode_problem(mode))
             return
         self._mode = mode
+        problem = self._before_launch(options)
+        if problem is not None:
+            self._end("failed_to_start", None, problem)
+            return
         argv: list[str] = list(self._command or [self._codex_bin or "codex"])
         try:
             if self._command:
@@ -1014,6 +1018,11 @@ class CodexOrchestrator:
             "clientInfo": {"name": CLIENT_NAME, "title": CLIENT_NAME, "version": __version__},
             "capabilities": {"experimentalApi": True},
         }, self._on_initialized)
+
+    def _before_launch(self, options: SessionOptions) -> str | None:
+        """What a route built on this one does once the mode is checked and before Codex is looked for or started
+        (`nvidia.py` reads its settings and makes its home): the line the start ends with, or None to go on."""
+        return None
 
     def _launch(self, base: list[str], options: SessionOptions) -> tuple[list[str], dict[str, str]]:
         """The argv and the environment Codex is started with: `base`, the route's arguments, each of
@@ -1482,9 +1491,14 @@ class CodexOrchestrator:
             self._emit(page)
 
         try:
-            peer.request(LIST, self._list_params(cursor, SESSIONS_PAGE), on_reply=listed)
+            peer.request(LIST, self._picker_params(cursor), on_reply=listed)
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc
+
+    def _picker_params(self, cursor: str | None) -> dict[str, Any]:
+        """`thread/list` for one page of the picker (`list_sessions`), not for `--continue`. A route built on this
+        one may list more kinds of session."""
+        return self._list_params(cursor, SESSIONS_PAGE)
 
     def _resume_in_window(self, switch: _SessionSwitch, was_in: str | None) -> None:
         """`thread/resume` of the session to open, as at start-up but with the window's mode and no model: the
@@ -1593,6 +1607,7 @@ class CodexOrchestrator:
         self._send_ready()
         for event in [*([history] if history is not None else []), *switch.after]:
             self._emit(event)
+        self._held_server_lines([params for method, params in held if method == "mcpServer/startupStatus/updated"])
         for method, params in held:
             if method != "mcpServer/startupStatus/updated":
                 try:
@@ -1601,6 +1616,11 @@ class CodexOrchestrator:
                     self._notice(f"could not read a Codex {method} line: {type(exc).__name__}: {exc}", "adapter")
         if old is not None:
             self._unsubscribe(old)
+
+    def _held_server_lines(self, lines: list[dict[str, Any]]) -> None:
+        """The `mcpServer/startupStatus/updated` lines of the session switched to that came while the switch was on
+        its way, in order, already folded into the server list. Called once the switch is done, right after its
+        `SessionReady`, its history and its notices. A route built on this one may say more of them."""
 
     def _switch_refused(self, switch: _SessionSwitch, message: str) -> None:
         """The switch did not happen: one `CallFailed` with the line, and the window stays in its session. A thread
@@ -1746,8 +1766,8 @@ class CodexOrchestrator:
         in_window = fail is not None
 
         def refusal(reply: Reply) -> None:
-            failed(_open_refusal(method, thread_id, reply.error.message if reply.error is not None else "",
-                                 in_window=in_window))
+            failed(self._open_refusal_line(method, thread_id, reply.error.message if reply.error is not None else "",
+                                           in_window=in_window))
 
         def refused(reply: Reply) -> None:
             message = reply.error.message if reply.error is not None else ""
@@ -1757,6 +1777,11 @@ class CodexOrchestrator:
                 refusal(reply)
 
         self._call(method, params, started, on_error=refused, fail=fail, alive=alive)
+
+    def _open_refusal_line(self, method: str, thread_id: str | None, message: str, *, in_window: bool) -> str:
+        """The line a refused `thread/start` or `thread/resume` is shown with (`_open_refusal`). A route built on
+        this one may say more of a refusal."""
+        return _open_refusal(method, thread_id, message, in_window=in_window)
 
     def _resume(self, thread_id: str, was_in: str | None) -> None:
         """Reopens a saved session with `thread/resume`. `was_in` is the folder it was last used in, when known:
