@@ -16,6 +16,7 @@ INSTALL_HINT = "abc needs the chat extra: run `uv sync --extra chat` in the agen
 ORCHESTRATORS = {
     "claude": "agent_bridge.chat.claude:ClaudeOrchestrator",
     "codex": "agent_bridge.chat.codex:CodexOrchestrator",
+    "nvidia": "agent_bridge.chat.nvidia:NvidiaOrchestrator",
 }
 
 
@@ -61,9 +62,9 @@ def load_orchestrator(name: str) -> tuple[Any | None, str | None]:
 
 
 def _orchestrator_options(name: str) -> dict[str, Any]:
-    """What an orchestrator is built with beyond its defaults. Codex reads the bridge's stream logs (only
-    reads) to show the jobs it starts, so it is told where the bridge keeps them."""
-    if name == "codex":
+    """What an orchestrator is built with beyond its defaults. Codex, and NVIDIA's route over Codex, read the
+    bridge's stream logs (only read) to show the jobs they start, so each is told where the bridge keeps them."""
+    if name in {"codex", "nvidia"}:
         from agent_bridge.config import state_dir_from_env
 
         return {"bridge_state_dir": state_dir_from_env()}

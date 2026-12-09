@@ -860,6 +860,10 @@ class CodexOrchestrator:
     """
 
     name = "codex"
+    # A `thread/start` or `thread/resume` refused for the bridge's config is sent once more without it (see
+    # `_open_thread`). A route that hands the bridge's server over whole turns this off: without the config its
+    # session would have no bridge, silently.
+    _retry_without_config = True
 
     def __init__(
         self,
@@ -986,9 +990,7 @@ class CodexOrchestrator:
                 from agent_bridge.backends.codex import resolve_codex_command
 
                 base = resolve_codex_command(self._codex_bin)
-            overrides = [part for value in self._config_overrides for part in ("-c", value)]
-            argv = [*base, *ROUTE_ARGS, *overrides, *options.extra_args]
-            env = child_env(self._base_env, options.env)
+            argv, env = self._launch(base, options)
         except Exception as exc:  # no codex on PATH, a configured binary that does not exist
             self._end("failed_to_start", None, f"could not start {argv[0]}: {type(exc).__name__}: {exc}")
             return
@@ -1012,6 +1014,13 @@ class CodexOrchestrator:
             "clientInfo": {"name": CLIENT_NAME, "title": CLIENT_NAME, "version": __version__},
             "capabilities": {"experimentalApi": True},
         }, self._on_initialized)
+
+    def _launch(self, base: list[str], options: SessionOptions) -> tuple[list[str], dict[str, str]]:
+        """The argv and the environment Codex is started with: `base`, the route's arguments, each of
+        `config_overrides` as `-c <value>`, then the session's extra arguments; and `child_env`. A route built on
+        this one (`nvidia.py`) gives its own."""
+        overrides = [part for value in self._config_overrides for part in ("-c", value)]
+        return [*base, *ROUTE_ARGS, *overrides, *options.extra_args], child_env(self._base_env, options.env)
 
     async def events(self) -> AsyncIterator[ChatEvent]:
         while True:
@@ -1674,9 +1683,7 @@ class CodexOrchestrator:
         if self._account.get("account") is None and self._account.get("requiresOpenaiAuth") is True:
             self._fail_start(NOT_LOGGED_IN)
             return
-        data = self._model_list.get("data")
-        self._models = tuple(_model_choice(m) for m in data if isinstance(m, dict) and m.get("id") and not m.get(
-            "hidden")) if isinstance(data, list) else ()
+        self._models = self._offered_models(self._model_list)
         assert self._options is not None
         if self._options.resume:
             # Only to learn the folder the session was last used in; whatever the answer, it is reopened next.
@@ -1690,6 +1697,18 @@ class CodexOrchestrator:
             self._list_threads(None, 1)
         else:
             self._open_thread("thread/start", {})
+
+    def _offered_models(self, model_list: dict[str, Any]) -> tuple[ModelChoice, ...]:
+        """The models `SessionReady` offers: those of the `model/list` reply that are not hidden. A route built on
+        this one may offer others."""
+        data = model_list.get("data")
+        return tuple(_model_choice(m) for m in data if isinstance(m, dict) and m.get("id") and not m.get(
+            "hidden")) if isinstance(data, list) else ()
+
+    def _bridge_config(self) -> dict[str, Any]:
+        """The `config` every `thread/start` and `thread/resume` carries (see `_open_thread`). A route built on this
+        one may hand over the bridge's server whole."""
+        return bridge_config(env=self._bridge_env)
 
     def _thread_params(self, *, mode: str | None = None, model: str | None = None) -> dict[str, Any]:
         """What `thread/start` and `thread/resume` both carry: the session's folder, the mode's approval policy and
@@ -1721,7 +1740,7 @@ class CodexOrchestrator:
         assert self._options is not None
         params = {**extra, **(base if base is not None else self._thread_params(model=self._options.model))}
         without = dict(params)
-        params["config"] = bridge_config(env=self._bridge_env)
+        params["config"] = self._bridge_config()
         started = on_started or self._on_thread_started
         failed = fail or self._fail_start
         in_window = fail is not None
@@ -1732,7 +1751,7 @@ class CodexOrchestrator:
 
         def refused(reply: Reply) -> None:
             message = reply.error.message if reply.error is not None else ""
-            if BRIDGE_CONFIG_KEY in message:
+            if self._retry_without_config and BRIDGE_CONFIG_KEY in message:
                 self._call(method, without, started, on_error=refusal, fail=fail, alive=alive)
             else:
                 refusal(reply)
@@ -1871,16 +1890,20 @@ class CodexOrchestrator:
             effort=self._effort,
             mode=self._mode,
             cwd=self._options.cwd,
-            capabilities=Capabilities(models=self._models, modes=self._modes(), plan_mode_id=PLAN, switch_model=True,
-                                      switch_effort=True, switch_mode=True, images=True, interrupt=True,
-                                      resume=True, context_meter=True, background_tasks=True, stop_task=True,
-                                      steer=True, run_command=True, sessions=True),
+            capabilities=self._capabilities(),
             slash_commands=COMMANDS,
             mcp_servers=self._mcp_sent,
             orchestrator=self.name,
             version=self._version,
             name=self._name,
         ))
+
+    def _capabilities(self) -> Capabilities:
+        """What `SessionReady` says the route can do. A route built on this one may take something away."""
+        return Capabilities(models=self._models, modes=self._modes(), plan_mode_id=PLAN, switch_model=True,
+                            switch_effort=True, switch_mode=True, images=True, interrupt=True,
+                            resume=True, context_meter=True, background_tasks=True, stop_task=True,
+                            steer=True, run_command=True, sessions=True)
 
     def _mcp_servers(self) -> tuple[McpServer, ...]:
         return tuple(McpServer(name, status) for name, status in self._mcp.items())
