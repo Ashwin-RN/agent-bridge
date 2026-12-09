@@ -1,0 +1,1394 @@
+"""agy as a chat orchestrator: one `agy acp` process kept running for the whole session, over the Agent Client
+Protocol (ACP).
+
+    abc --orchestrator agy
+
+The route, as recorded against agy 1.5.26 (the sanitised recordings are in `tests/fixtures/chat/agy/`):
+
+    agy acp --disable-telemetry [--dangerously-skip-permissions] [agy_args ...] [extra args]
+
+Both flags are agy's own. JSON-RPC 2.0 goes both ways, one object per line, with `"jsonrpc": "2.0"` on every line
+(`rpc.RpcPeer` with `jsonrpc_field`).
+
+Start-up. agy is started and its session asked for at once; nothing else is looked up or awaited first:
+
+1. request `initialize` with `protocolVersion` 1, `clientCapabilities` with `fs.readTextFile`, `fs.writeTextFile`
+   and `terminal` all false (so agy runs its own tools and asks abc for no file or terminal), and `clientInfo`
+   naming abc. The reply carries `protocolVersion` 1, `agentCapabilities` (kept for later parts: `loadSession`,
+   `promptCapabilities.image`, `sessionCapabilities`) and `agentInfo.version`, which is `SessionReady.version`. A
+   reply with another protocol version ends the start with one line;
+2. on its reply, request `session/new` with `cwd` and `mcpServers` empty: agy's own config starts its MCP servers,
+   the bridge's included. The first one took about 4 s (agy warming up); every other call at start was instant.
+   Its reply has `sessionId`, `models` (`availableModels`, twenty flat ids such as `gemini-4-hydrogen-low` with a
+   `name`, and `currentModelId`), `modes` (`currentModeId`, and `availableModes` default, accept-edits, auto and
+   plan, each with `id`, `name` and `description`) and `configOptions`: `model` (eight base values such as
+   `gemini-4-hydrogen`, each with a `name`), `thought_level` (low, medium, high and xhigh, named Low, Medium, High
+   and Extra) and `mode`, each with its `currentValue`. An error reply ends the start;
+3. then the start options, each written once the call before it is answered: the model asked for as
+   `session/set_config_option {"sessionId", "configId": "model", "value": <base>}` (a flat id is its base value
+   and a level), the effort as `configId` `thought_level`, the mode as `session/set_mode {"sessionId", "modeId"}`.
+   A value abc can tell agy does not offer is not written, and one agy refuses is left as agy has it; either way
+   the start goes on, and one `CallFailed` per problem follows `SessionReady`. A value already in force is not
+   written again;
+4. `SessionReady`. `available_commands_update` and `usage_update` notifications may come before it, and before or
+   after the later replies: they are applied to abc's state, and the last context reading goes out as one
+   `UsageUpdated` right after `SessionReady`. With `--dangerously-skip-permissions` agy asks nothing and still
+   reports mode `default`, so a `Notice` right after `SessionReady` says it runs every tool without asking.
+
+agy missing, exiting before the session is ready, or refusing a step is the single event
+`SessionEnded("failed_to_start")`, and no process is left. `--resume` and `--continue` end the start before agy is
+started: reopening a session comes in a later part.
+
+What the route offers. One model per value of the `model` option, in agy's order. Its levels are read from the flat
+ids: for base `B`, each flat id `B-<level>` that is not itself a base value (`gemini-pro-orchestrator-neon` starts
+with `gemini-pro-orchestrator-` and is a base value of its own), in the order the `thought_level` option lists
+them, any others after in agy's order. Gemini 4 Neon and Hydrogen offered low to xhigh, Gemini 4 Carbon and Claude
+Opus and Sonnet low to high, the three Orchestrators none. The modes are agy's, and plan is plan mode.
+
+Switches. `set_model` and `set_effort` write `session/set_config_option` (`model`, `thought_level`) and
+`set_mode` writes `session/set_mode`; agy took each during a turn too, answered at once, and the turn went on. A
+value abc can tell is not offered (a model agy does not list, a level the model does not offer, any level on an
+Orchestrator, a mode agy does not list) raises at once and nothing is written. `set_model(model, effort)` writes
+the model, then on its reply the effort when one was given and the reply did not already set it. A
+`set_config_option` reply carries the whole `configOptions`, and it is the truth: after a model switch agy picks
+the level itself (Claude came back at high, Hydrogen once at medium and once at high), and on an Orchestrator the
+`thought_level` option is absent, so the effort is none. `session/set_mode` is answered with `{}`, and the mode
+asked for is then the mode. agy also pushes `config_option_update` (the whole `configOptions`) and
+`current_mode_update` after each switch, but late and out of order: a push saying `low` came after the reply that
+set `xhigh` (it was the echo of the switch before), and a push between a `thought_level` write and its reply still
+said the old level. agy never changed a setting by itself in any recording. So pushes change nothing: the state is
+what the replies said, and what changed goes out once, on the reply, as `StateChanged`. The screen cannot clear an
+effort with `StateChanged`, so a switch that leaves the session with no effort sends `SessionReady` again with the
+current facts instead. An error reply (`-32602 Unknown model ID: ...`, `Thinking level "low" is not offered for
+model "Orchestrator (Carbon)"`) is one `CallFailed` with agy's message, and nothing changes.
+
+A turn. `send()` opens it (its `TurnStarted` queued before it returns) and writes `session/prompt {"sessionId",
+"prompt": [{"type": "text", "text"}]}`. The prompt's reply ends it: `{"stopReason", "usage"}` with `stopReason`
+`end_turn` (completed), `cancelled` (interrupted) or another (completed, with one notice naming it), or an error
+(failed, with agy's message: `-32002 Session not found` was recorded). `TurnEnded.usage` is the integer counts of
+`usage` (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`),
+summed over every prompt reply of the turn (see Steering).
+
+Updates are `session/update {"sessionId", "update": {"sessionUpdate": <kind>, ...}}`:
+
+- `agent_message_chunk {"content": {"type": "text", "text"}}` is the next piece of the agent's text, and
+  `agent_thought_chunk` the next piece of its thinking. agy gives no message id, so abc gives each text an item id
+  of its own and sends each piece as `message_delta` (or `thinking_delta`) with it, then the whole text as
+  `message` (or `thinking`) with the same id when the text ends: at the next tool step shown, a piece of the other
+  kind, a `SteerDelivered`, a notice, or the end of the turn. A `usage_update` between pieces does not end it (agy
+  sent several in the middle of a long reply). Thinking is not always sent: at medium agy counted thought tokens
+  and sent no pieces; in plan mode it did.
+- `usage_update {"used", "size"}` is `UsageUpdated(context_used, context_size)`, at any time.
+- `session_info_update {"title"}` names the session: `SessionReady` goes out again with the name when it changes.
+- `tool_call` and `tool_call_update` are tool steps (below).
+- Nothing is shown for `available_commands_update` (kept for a later part), `current_mode_update` and
+  `config_option_update` (see Switches), `user_message_chunk` (agy sent one 80 ms after a Stop, echoing the text
+  of a steer the Stop cancelled; the screen had already given that message back), or any other kind.
+- Updates that come with no turn open change the usage, the name and the state as above and show nothing else.
+
+Tool steps. A call is named by `toolCallId`; its fields are ACP's `kind` (execute, read, edit, ...), `title`,
+`status` (pending, in_progress, completed, failed), `rawInput`, `rawOutput`, `content` and `locations`, and agy
+adds `name` (its own tool: `run_command`, `read_file`, `edit_file`, `write_file`, `call_mcp_tool`, ...) and `args`
+(the same as `rawInput`). A call first comes as `tool_call` (in_progress, or pending), then `tool_call_update`s that
+repeat the fields; `pending` means it waits for the user's approval. The first sight of a call is its start event,
+its first `completed` or `failed` is its result, and the updates in between show nothing. The step's `item_id` is
+the `toolCallId` and its `status` the ACP status. By `name` first, then `kind`:
+
+- `run_command` (`rawInput.CommandLine`): `command`, then `command_result` with `exit_code` from
+  `rawOutput.exit_code`. `rawOutput.output` reads `[Duration: 12s\\n]Command exited with code 0.\\n\\nCommand
+  output:\\n<the output>`, or `Command was terminated by signal or canceled.\\n\\nCommand output:\\n<what there
+  was>` after a Stop: the output is the part after `Command output:`, else the whole text. A refused command has
+  `rawOutput` as a string (agy's denial) and status failed: that string is the output.
+- `call_mcp_tool` (`rawInput` `{"ServerName", "ToolName", "Arguments"}`, the bridge's tools among them):
+  `tool_call` and `tool_result` with `tool` `<ServerName>.<ToolName>` and `input` the arguments.
+- kind `edit` (`edit_file` changes a file, `write_file` writes a whole one): `tool_call`, then one `file_edit`
+  per `content` entry of type `diff` (`path`, `oldText`, `newText`) with a unified diff of the two; a new file has
+  no `oldText` and its diff is against nothing. One diff keeps the call's item id, so it is the call's result;
+  several get `<id>:1`, `<id>:2`. A failed edit, or one with no diff, is a `tool_result` with its text.
+- anything else (reads and agy's other tools): `tool_call` and `tool_result` with `tool` the `name` (else the
+  `kind`).
+
+A result's output is the text of its `content`, else `rawOutput` (a string as it is, else as JSON). Paths came both
+as `C:\\...` and as `/C:/...`; a path abc shows drops the slash before a drive letter.
+
+Approvals. agy asks with the server request `session/request_permission {"sessionId", "toolCall": <the whole call,
+status pending>, "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny",
+"name": "Deny", "kind": "reject_once"}]}`. Commands and MCP tools asked; reads did not, and edits never did in the
+recordings, even outside the work folder (the user's own agy settings decide), so an edit approval is built from
+the call it carries with nothing assumed of its shape. It becomes `ApprovalRequested` with abc's own request id,
+the call's id as `item_id`, a note allowed with No, and no edited input. agy's options keep their ids: allow_once
+is "Yes", allow_always "Yes, always", reject_once and reject_always "No", any other its own name; abc adds "No, and
+stop the turn" (`stop`). An option is answered with `{"outcome": {"outcome": "selected", "optionId"}}`; `stop`
+closes the approval as answered and stops the turn as Stop does. A request that comes with no turn open, or once
+Stop is on its way, is answered `{"outcome": {"outcome": "cancelled"}}` at once and not shown.
+
+Stop. `interrupt()` writes the notification `session/cancel {"sessionId"}`, then answers every open permission
+request `cancelled` (ACP's order) and closes each as cancelled. agy then fails the running call (`Command was
+terminated by signal or canceled.`; the command's process was gone 4 s later) and replies `cancelled` to every
+prompt of the turn at once, also when an approval was still open: the last reply ends the turn, interrupted.
+`close()` with a turn open does the same first, then ends the turn and the session (contract rule 9) and ends the
+process tree (`RpcPeer.close`: stdin first, the tree after the grace). agy exiting by itself ends an open turn
+failed, then the session, `exited` for code 0 and `crashed` otherwise, with the code and the end of its stderr.
+
+Steering. agy takes a second `session/prompt` written while a turn runs as a steer: the running prompt replies
+`end_turn` at once, the agent goes on from where it was with the new message in hand (the text it was streaming
+goes on, a command it was running keeps running), and the new prompt's reply ends the work. So one abc turn is a
+chain of prompts, and it ends once every prompt written in it has replied. What is built on that:
+
+- `steer()` with no turn open is `SteerReturned(no_turn)` at once, and during a Stop `SteerReturned(stopped)`.
+  Otherwise the message is written now, or held (below).
+- Delivered: when a prompt of the chain replies with anything but `cancelled` or an error, the prompt written next
+  after it is delivered (the text streaming is closed first, then `SteerDelivered`). A steer whose own reply comes
+  before that is delivered then, so `SteerDelivered` always comes before `TurnEnded`.
+- After Stop every prompt replies `cancelled` (a steer's reply has no usage): each steer not delivered is
+  `SteerReturned(stopped)` before `TurnEnded`. Steers still held come back at the Stop.
+- Held: agy refuses a prompt while a permission request waits for its answer, with -32603 "Can't add this prompt
+  to session <id>: the running prompt is waiting for a permission or question answer; answer it or send
+  session/cancel, then send this prompt again". It refused one written right after the answer too; one written
+  once the answered call's next update had come (in_progress, or failed after a deny) was taken. So every steer
+  is held while any call of the turn waits, from a `pending` status or a permission request until that call's
+  next update with another status, and held steers are written in order once none waits. A steer written while
+  agy's pending update was on its way is refused so (-32603 with "waiting for a permission" in the message, both
+  checked): it is held again and written once nothing waits, up to three refusals, after which it comes back
+  `SteerReturned(failed)` with agy's message. Any other error to a steer not yet delivered is
+  `SteerReturned(failed)` too. When the last prompt replies with steers still held, each is
+  `SteerReturned(no_turn)` before `TurnEnded`.
+- The note with No: `answer(request_id, <a No option>, message=note)` answers No, then sends the note as a steer
+  of abc's own by the same path (held until the refused call's next update). Delivered, it is one notice, "Your
+  note with the refusal: ..."; when it cannot go, one notice saying why. It sends no `SteerDelivered` or
+  `SteerReturned`, since the screen gave it no id.
+
+Plan mode. `set_mode("plan")`, then agy plans: it reads, writes `implementation_plan.md` into its own home
+(`antigravity-cli/brain/<conversation id>/`) with a file tool, and asks in its text for a reply to approve. There
+is no plan approval request: a plain reply ("Approved. Go ahead.") carried the plan out in the same mode, and agy
+stayed in plan and wrote `walkthrough.md` beside the plan. So abc shows plan as a mode and does nothing of its own.
+
+Not built yet: images, reopening sessions, agy's own slash commands, bridge jobs as task rows, sub-agents and usage
+limits. `send()` and `steer()` with images raise `Unsupported`, and so do `refresh_usage` (the screen takes that
+quietly), `stop_task`, `run_command` and the session calls.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import inspect
+import json
+import re
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from agent_bridge.chat.codex import child_env
+from agent_bridge.chat.contract import (
+    Activity,
+    ApprovalClosed,
+    ApprovalOption,
+    ApprovalRequested,
+    Busy,
+    CallFailed,
+    Capabilities,
+    ChatEvent,
+    Choice,
+    ImageAttachment,
+    ModelChoice,
+    Notice,
+    OrchestratorError,
+    SessionEnded,
+    SessionOptions,
+    SessionReady,
+    StateChanged,
+    SteerDelivered,
+    SteerReturned,
+    TurnEnded,
+    TurnStarted,
+    Unsupported,
+    UsageUpdated,
+)
+from agent_bridge.chat.rpc import METHOD_NOT_FOUND, Reply, RequestId, RpcClosed, RpcError, RpcPeer, RpcStartError
+from agent_bridge.stream_events import StreamEvent
+
+ROUTE_ARGS: tuple[str, ...] = ("acp", "--disable-telemetry")
+SKIP_PERMISSIONS = "--dangerously-skip-permissions"
+PROTOCOL_VERSION = 1
+CLIENT_NAME = "abc"
+PLAN = "plan"
+
+INITIALIZE = "initialize"
+NEW_SESSION = "session/new"
+PROMPT = "session/prompt"
+CANCEL = "session/cancel"
+SET_OPTION = "session/set_config_option"
+SET_MODE = "session/set_mode"
+PERMISSION = "session/request_permission"
+UPDATE = "session/update"
+MODEL_OPTION = "model"
+LEVEL_OPTION = "thought_level"
+CANCELLED = {"outcome": {"outcome": "cancelled"}}
+STOP = "stop"  # abc's own option: No, and stop the turn
+
+NO_REOPEN = "abc cannot reopen an agy session yet: --resume and --continue come in a later part."
+SESSION_REFUSED = "agy could not start a session: {message}"
+OTHER_PROTOCOL = "agy speaks version {version} of the Agent Client Protocol; abc speaks version 1."
+SKIPPING = "agy runs every tool without asking (--dangerously-skip-permissions)."
+STARTING = "The agy session is still starting."
+NOT_RUNNING = "The agy session is not running."
+NO_IMAGES = "abc cannot send images to agy yet."
+NOT_YET = "abc cannot do that on agy yet."
+NO_MODEL = "agy offers no model {model}."
+NO_LEVEL = "{label} offers no thinking level {effort}."
+NO_LEVELS = "{label} has no thinking levels."
+NO_MODE = "agy has no mode {mode}."
+SWITCH_REFUSED = "agy refused the {what}: {message}"
+STOP_REASON = "agy ended the turn: {reason}."
+STEER_REFUSED = "agy did not take the message: {message}"
+TURN_FAILED = "The turn failed before agy took the message."
+NOTE_SHOWN = "Your note with the refusal: {text}"
+NOTE_LOST = "The refusal was sent, but its note did not reach agy: {why}"
+NOTE_TURN_ENDED = "the turn ended first."
+NOTE_STOPPED = "the turn was stopped."
+NOTE_FAILED = "the turn failed."
+
+# agy's refusal of a prompt written while a permission request waits (see Steering): both are checked.
+WAITING_CODE = -32603
+WAITING_TEXT = "waiting for a permission"
+REFUSALS = 3  # a steer refused so this many times comes back failed
+
+_OPTION_LABELS = {
+    "allow_once": ("Yes", "allow_once"),
+    "allow_always": ("Yes, always", "allow_always"),
+    "reject_once": ("No", "deny"),
+    "reject_always": ("No", "deny"),
+}
+_OUTPUT_RE = re.compile(r"(?:\A|\n)Command output:\n(.*)\Z", re.S)
+_DRIVE_RE = re.compile(r"^/([A-Za-z]:)")
+
+
+@dataclass(eq=False)
+class _Prompt:
+    """One `session/prompt` of a turn: the message that opened it, a steer, or the note of a refusal."""
+
+    text: str
+    kind: str = "steer"  # "send", "steer" or "note"
+    message_id: str | None = None  # the screen's id for a steer; None for the others
+    order: int = 0  # when steer() or the note asked for it: held prompts are written in this order
+    answered: bool = False  # its reply came
+    delivered: bool = False  # agy has it (the message that opened the turn has it from the start)
+    settled: bool = False  # its one outcome was given
+    reason: str | None = None  # the `stopReason` of its reply
+    error: str | None = None  # the error its reply carried, once it was delivered
+    refusals: int = 0  # times agy refused it while a permission request waited
+
+
+@dataclass
+class _Request:
+    """A permission request shown to the user, until it is answered on the wire."""
+
+    request_id: str  # abc's own id
+    wire_id: RequestId  # agy's id, sent back unchanged
+    item_id: str | None
+    options: tuple[ApprovalOption, ...]
+    shown: bool = True  # open on the screen: no ApprovalClosed yet
+
+
+@dataclass
+class _Text:
+    """The text being streamed: its kind ("message" or "thinking"), abc's item id for it, its pieces."""
+
+    kind: str
+    item_id: str
+    pieces: list[str] = field(default_factory=list)
+
+
+class AgyOrchestrator:
+    """`Orchestrator` for agy over `agy acp`. See the module docstring.
+
+    `command` is the argv that starts agy (a test passes a stand-in script); the route's arguments are added after
+    it. By default agy is found the way the bridge finds it, or from `agy_bin`. `base_env` replaces this process's
+    environment as the base of the child's. `agy_args` are more agy flags, written after the route's own and before
+    the session's `extra_args` (a live check passes `--gemini-dir <temp>`). `wire_log` is called with
+    `("in"|"out", object)` for every JSON line read or written. Nothing is read or started at construction.
+    """
+
+    name = "agy"
+
+    def __init__(
+        self,
+        *,
+        command: Sequence[str] | None = None,
+        agy_bin: str | None = None,
+        base_env: Mapping[str, str] | None = None,
+        agy_args: Sequence[str] = (),
+        wire_log: Callable[[str, Any], None] | None = None,
+        close_grace_seconds: float = 3.0,
+    ) -> None:
+        self._command = list(command) if command else None
+        self._agy_bin = agy_bin
+        self._base_env = base_env
+        self._agy_args = tuple(agy_args)
+        self._wire_log = wire_log
+        self._close_grace = close_grace_seconds
+
+        self._queue: asyncio.Queue[ChatEvent] = asyncio.Queue()
+        self._peer: RpcPeer | None = None
+        self._options: SessionOptions | None = None
+        self._started = False
+        self._closing = False
+        self._ended = False
+        self._shutdown_task: asyncio.Task[None] | None = None
+
+        # the session
+        self._ready = False
+        self._session_id: str | None = None
+        self._version: str | None = None
+        self._agent_capabilities: dict[str, Any] = {}  # kept for later parts
+        self._models: tuple[ModelChoice, ...] = ()
+        self._flat: dict[str, tuple[str, str]] = {}  # a flat model id -> its base value and level
+        self._modes: tuple[Choice, ...] = ()
+        self._model: str | None = None
+        self._effort: str | None = None
+        self._mode: str | None = None
+        self._name: str | None = None
+        self._wanted_model: str | None = None  # the model last asked for, while its reply is on its way
+        self._context: tuple[int, int] | None = None  # the last context reading: used, size
+        self._start_problems: list[ChatEvent] = []  # sent right after the first SessionReady
+
+        # the turn
+        self._turn_id: str | None = None
+        self._turn_count = 0
+        self._stopping = False
+        self._chain: list[_Prompt] = []  # the prompts written in the turn, in the order written
+        self._held: list[_Prompt] = []  # steers and notes not written yet, in the order asked
+        self._orders = 0
+        self._tokens: dict[str, int] | None = None
+        self._text: _Text | None = None
+        self._texts = 0
+        self._calls: dict[str, dict[str, Any]] = {}  # the turn's tool calls by id, their fields merged
+        self._shown: set[str] = set()  # calls whose start event went out
+        self._done: set[str] = set()  # calls whose result went out
+        self._waiting: set[str] = set()  # calls that wait for the user's approval: steers are held meanwhile
+        self._requests: dict[str, _Request] = {}
+        self._request_count = 0
+
+    # --- the Orchestrator methods -------------------------------------------------------------
+
+    async def start(self, options: SessionOptions) -> None:
+        if self._started:
+            raise OrchestratorError("This session was already started.")
+        self._started = True
+        self._options = options
+        if options.resume or options.continue_last:
+            self._end("failed_to_start", None, NO_REOPEN)
+            return
+        name = self._agy_bin or "agy"
+        try:
+            if self._command:
+                base = list(self._command)
+            else:
+                from agent_bridge.backends.agy import resolve_agy_command
+
+                base = resolve_agy_command(self._agy_bin)
+        except Exception as exc:  # no agy on PATH, a configured binary that does not exist
+            self._end("failed_to_start", None, f"could not start {name}: {type(exc).__name__}: {exc}")
+            return
+        skip = [SKIP_PERMISSIONS] if options.skip_permissions else []
+        argv = [*base, *ROUTE_ARGS, *skip, *self._agy_args, *options.extra_args]
+        self._peer = RpcPeer(
+            name="agy",
+            jsonrpc_field=True,
+            on_notification=self._on_notification,
+            on_request=self._on_request,
+            on_unreadable=self._on_unreadable,
+            on_exit=self._on_exit,
+            wire_log=self._wire_log,
+            close_grace_seconds=self._close_grace,
+        )
+        try:
+            await self._peer.start(argv, cwd=options.cwd, env=child_env(self._base_env, options.env))
+        except RpcStartError as exc:
+            self._end("failed_to_start", None, str(exc))
+            return
+        from agent_bridge import __version__
+
+        self._call(INITIALIZE, {
+            "protocolVersion": PROTOCOL_VERSION,
+            "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+            "clientInfo": {"name": CLIENT_NAME, "title": CLIENT_NAME, "version": __version__},
+        }, self._on_initialized)
+
+    async def events(self) -> AsyncIterator[ChatEvent]:
+        while True:
+            event = await self._queue.get()
+            yield event
+            if isinstance(event, SessionEnded):
+                return
+
+    async def send(self, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
+        if attachments:
+            raise Unsupported(NO_IMAGES)
+        self._require_ready()
+        if self._turn_id is not None:
+            raise Busy("A turn is still running.")
+        self._turn_count += 1
+        turn = f"t{self._turn_count}"
+        self._turn_id = turn
+        self._stopping = False
+        self._tokens = None
+        self._emit(TurnStarted(turn, "user"))
+        try:
+            self._write_prompt(_Prompt(text, kind="send", delivered=True, settled=True))
+        except RpcClosed as exc:
+            raise OrchestratorError(f"agy is not running: {exc}") from exc  # on_exit ends the turn
+
+    async def steer(self, message_id: str, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
+        """Sends a message into the running turn and returns at once (see Steering): written now, or held while
+        a call of the turn waits for the user's approval."""
+        if attachments:
+            raise Unsupported(NO_IMAGES)
+        self._require_ready()
+        if self._turn_id is None:
+            self._emit(SteerReturned(message_id, "no_turn"))
+            return
+        if self._stopping:
+            self._emit(SteerReturned(message_id, "stopped"))
+            return
+        self._add_prompt(_Prompt(text, message_id=message_id))
+
+    async def interrupt(self) -> None:
+        if self._turn_id is None or self._stopping or self._ended or self._closing:
+            return
+        await self._stop()
+
+    async def answer(
+        self,
+        request_id: str,
+        option_id: str,
+        *,
+        edited_input: dict[str, Any] | str | None = None,
+        message: str | None = None,
+        answers: Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
+        """Answers an open approval with one of agy's options, or `stop` (No, and stop the turn). agy takes no
+        edited input and asks no questions, so `edited_input` and `answers` are not sent. A `message` with a No
+        option is the note of the refusal (see Steering); with any other option it is not sent."""
+        request = self._requests.get(request_id)
+        if request is None or not request.shown:
+            raise OrchestratorError(f"No open approval {request_id}.")
+        option = next((o for o in request.options if o.id == option_id), None)
+        if option is None:
+            raise OrchestratorError(f"Approval {request_id} has no option {option_id!r}.")
+        request.shown = False
+        self._emit(ApprovalClosed(request_id, "answered"))  # before any await: the turn may end meanwhile
+        if option_id == STOP:
+            if self._turn_id is not None and not self._stopping:
+                await self._stop()  # it answers this request `cancelled` with the others
+            return
+        self._requests.pop(request_id, None)
+        peer = self._peer
+        try:
+            if peer is None:
+                raise RpcClosed("agy is not running.")
+            await peer.respond(request.wire_id, {"outcome": {"outcome": "selected", "optionId": option_id}})
+        except RpcClosed as exc:
+            raise OrchestratorError(f"agy is not running: {exc}") from exc
+        note = message.strip() if isinstance(message, str) else ""
+        if note and option.kind == "deny":
+            self._send_note(note)
+
+    async def set_model(self, model: str, effort: str | None = None) -> None:
+        """Switches the model; with an `effort`, that level on the reply. A flat id (`gemini-4-hydrogen-low`) is
+        its base model and its level, unless `effort` names another. Raises for a model agy does not list or a
+        level the model does not offer, and writes nothing."""
+        self._require_ready()
+        base, level = self._split_model(model)
+        if base is None:
+            raise OrchestratorError(NO_MODEL.format(model=model))
+        effort = effort or level
+        if effort is not None:
+            self._check_effort(effort, base)
+        then = (lambda: self._write_effort(effort)) if effort is not None else None
+        self._wanted_model = base
+        self._write_option("set_model", MODEL_OPTION, base, then)
+
+    async def set_effort(self, effort: str) -> None:
+        """Switches the thinking level, checked against the levels of the model last asked for."""
+        self._require_ready()
+        self._check_effort(effort, self._wanted_model or self._model)
+        self._write_option("set_effort", LEVEL_OPTION, effort)
+
+    async def set_mode(self, mode: str) -> None:
+        self._require_ready()
+        if not any(choice.id == mode for choice in self._modes):
+            raise OrchestratorError(NO_MODE.format(mode=mode))
+        self._write_mode(mode)
+
+    async def refresh_usage(self) -> None:
+        raise Unsupported("agy reports its usage limits to abc in a later part.")
+
+    async def stop_task(self, task_id: str) -> None:
+        raise Unsupported(NOT_YET)
+
+    async def run_command(self, name: str, argument: str = "") -> None:
+        raise Unsupported(NOT_YET)
+
+    async def new_session(self) -> None:
+        raise Unsupported(NOT_YET)
+
+    async def list_sessions(self, cursor: str | None = None) -> None:
+        raise Unsupported(NOT_YET)
+
+    async def open_session(self, session_id: str) -> None:
+        raise Unsupported(NOT_YET)
+
+    async def close(self) -> None:
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.ensure_future(self._shutdown("closed", None))
+        await asyncio.shield(self._shutdown_task)
+
+    # --- start-up -----------------------------------------------------------------------------
+
+    def _call(self, method: str, params: Any, on_reply: Callable[[Reply], Any],
+              on_error: Callable[[RpcError], Any] | None = None) -> None:
+        """A start-up request. An error reply goes to `on_error`, or ends the start; so does a reply that cannot
+        be read, since the peer would swallow the exception and leave the start hanging."""
+        assert self._peer is not None
+
+        async def handle(reply: Reply) -> None:
+            if self._ended or self._closing:
+                return
+            try:
+                if reply.error is not None:
+                    if on_error is None:
+                        self._fail_start(f"agy refused {method}: {reply.error.message}")
+                        return
+                    await _maybe(on_error(reply.error))
+                    return
+                await _maybe(on_reply(reply))
+            except Exception as exc:
+                self._fail_start(f"agy start-up failed at {method}: {type(exc).__name__}: {exc}")
+
+        try:
+            self._peer.request(method, params, on_reply=handle)
+        except RpcClosed:
+            pass  # the process is gone; `on_exit` reports it as a failed start
+
+    def _on_initialized(self, reply: Reply) -> None:
+        result = reply.result if isinstance(reply.result, dict) else {}
+        version = result.get("protocolVersion")
+        if version != PROTOCOL_VERSION:
+            self._fail_start(OTHER_PROTOCOL.format(version=version))
+            return
+        capabilities = result.get("agentCapabilities")
+        self._agent_capabilities = capabilities if isinstance(capabilities, dict) else {}
+        info = result.get("agentInfo") if isinstance(result.get("agentInfo"), dict) else {}
+        self._version = _str(info.get("version"))
+        assert self._options is not None
+        self._call(NEW_SESSION, {"cwd": self._options.cwd, "mcpServers": []}, self._on_session,
+                   on_error=lambda error: self._fail_start(SESSION_REFUSED.format(message=error.message)))
+
+    def _on_session(self, reply: Reply) -> None:
+        result = reply.result if isinstance(reply.result, dict) else {}
+        session_id = _str(result.get("sessionId"))
+        if not session_id:
+            self._fail_start(SESSION_REFUSED.format(message="its reply named no session."))
+            return
+        self._session_id = session_id
+        config = _list(result.get("configOptions"))
+        models = result.get("models") if isinstance(result.get("models"), dict) else {}
+        self._models, self._flat = _model_choices(config, _list(models.get("availableModels")))
+        modes = result.get("modes") if isinstance(result.get("modes"), dict) else {}
+        self._modes = tuple(
+            Choice(str(m["id"]), _str(m.get("name")) or str(m["id"]), _str(m.get("description")) or "")
+            for m in _list(modes.get("availableModes")) if m.get("id"))
+        self._mode = _str(modes.get("currentModeId")) or _current(config, "mode")
+        self._model, self._effort = _current(config, MODEL_OPTION), _current(config, LEVEL_OPTION)
+        self._start_model()
+
+    def _start_model(self) -> None:
+        """The model asked for at start, then the effort, then the mode, each once the one before is answered."""
+        assert self._options is not None
+        asked = self._options.model
+        if not asked:
+            self._start_effort(self._options.effort)
+            return
+        base, level = self._split_model(asked)
+        effort = self._options.effort or level
+        if base is None:
+            self._start_problems.append(CallFailed("set_model", NO_MODEL.format(model=asked)))
+            self._start_effort(self._options.effort)
+            return
+        if base == self._model:
+            self._start_effort(effort)
+            return
+
+        def refused(error: RpcError) -> None:
+            self._start_problems.append(CallFailed("set_model", SWITCH_REFUSED.format(what="model",
+                                                                                      message=error.message)))
+            self._start_effort(effort)
+
+        def done(reply: Reply) -> None:
+            self._apply(reply)
+            self._start_effort(effort)
+
+        self._call(SET_OPTION, self._option_params(MODEL_OPTION, base), done, refused)
+
+    def _start_effort(self, effort: str | None) -> None:
+        if not effort or effort == self._effort:
+            self._start_mode()
+            return
+        problem = self._effort_problem(effort, self._model)
+        if problem is not None:
+            self._start_problems.append(CallFailed("set_effort", problem))
+            self._start_mode()
+            return
+
+        def refused(error: RpcError) -> None:
+            self._start_problems.append(CallFailed("set_effort", SWITCH_REFUSED.format(what="thinking level",
+                                                                                       message=error.message)))
+            self._start_mode()
+
+        def done(reply: Reply) -> None:
+            self._apply(reply)
+            self._start_mode()
+
+        self._call(SET_OPTION, self._option_params(LEVEL_OPTION, effort), done, refused)
+
+    def _start_mode(self) -> None:
+        assert self._options is not None
+        mode = self._options.mode
+        if not mode or mode == self._mode:
+            self._now_ready()
+            return
+        if not any(choice.id == mode for choice in self._modes):
+            self._start_problems.append(CallFailed("set_mode", NO_MODE.format(mode=mode)))
+            self._now_ready()
+            return
+
+        def refused(error: RpcError) -> None:
+            self._start_problems.append(CallFailed("set_mode", SWITCH_REFUSED.format(what="mode",
+                                                                                     message=error.message)))
+            self._now_ready()
+
+        def done(reply: Reply) -> None:
+            self._mode = mode
+            self._now_ready()
+
+        self._call(SET_MODE, {"sessionId": self._session_id, "modeId": mode}, done, refused)
+
+    def _now_ready(self) -> None:
+        assert self._options is not None
+        self._ready = True
+        self._send_ready()
+        if self._context is not None:
+            self._emit(UsageUpdated(context_used=self._context[0], context_size=self._context[1]))
+        problems, self._start_problems = self._start_problems, []
+        for event in problems:
+            self._emit(event)
+        if self._options.skip_permissions:
+            self._emit(Notice(SKIPPING))
+
+    def _fail_start(self, message: str) -> None:
+        if self._shutdown_task is None and not self._ended:
+            self._closing = True  # nothing more is handled; the task closes the process, then ends the session
+            self._shutdown_task = asyncio.ensure_future(self._shutdown("failed_to_start", message))
+
+    def _send_ready(self) -> None:
+        assert self._options is not None
+        self._emit(SessionReady(
+            session_id=self._session_id,
+            model=self._model,
+            effort=self._effort,
+            mode=self._mode,
+            cwd=self._options.cwd,
+            capabilities=self._capabilities(),
+            orchestrator=self.name,
+            version=self._version,
+            name=self._name,
+        ))
+
+    def _capabilities(self) -> Capabilities:
+        # `efforts` stays empty: it is for models that list none, and the Orchestrators offer no level at all.
+        return Capabilities(
+            models=self._models, modes=self._modes,
+            plan_mode_id=PLAN if any(m.id == PLAN for m in self._modes) else None,
+            switch_model=True, switch_effort=True, switch_mode=True, images=False, interrupt=True, resume=False,
+            context_meter=True, slash_passthrough=False, background_tasks=False, stop_task=False, steer=True,
+            run_command=False, sessions=False,
+        )
+
+    # --- switching ----------------------------------------------------------------------------
+
+    def _split_model(self, model: str) -> tuple[str | None, str | None]:
+        """A model asked for as a base value, or as a flat id (its base value and level); (None, None) when agy
+        offers neither."""
+        if any(choice.id == model for choice in self._models):
+            return model, None
+        if model in self._flat:
+            return self._flat[model]
+        return None, None
+
+    def _efforts_of(self, model: str | None) -> tuple[str, ...]:
+        choice = next((m for m in self._models if m.id == model), None)
+        return choice.efforts if choice is not None else ()
+
+    def _effort_problem(self, effort: str, model: str | None) -> str | None:
+        offered = self._efforts_of(model)
+        if effort in offered:
+            return None
+        label = next((m.label for m in self._models if m.id == model), model or "This model")
+        return NO_LEVEL.format(label=label, effort=effort) if offered else NO_LEVELS.format(label=label)
+
+    def _check_effort(self, effort: str, model: str | None) -> None:
+        problem = self._effort_problem(effort, model)
+        if problem is not None:
+            raise OrchestratorError(problem)
+
+    def _option_params(self, config_id: str, value: str) -> dict[str, Any]:
+        return {"sessionId": self._session_id, "configId": config_id, "value": value}
+
+    def _write_option(self, call: str, config_id: str, value: str, then: Callable[[], None] | None = None) -> None:
+        peer = self._require_ready()
+        what = "model" if config_id == MODEL_OPTION else "thinking level"
+
+        def on_reply(reply: Reply) -> None:
+            if self._ended or self._closing:
+                return
+            if reply.error is not None:
+                if config_id == MODEL_OPTION:
+                    self._wanted_model = None
+                self._emit(CallFailed(call, SWITCH_REFUSED.format(what=what, message=reply.error.message)))
+                return
+            if config_id == MODEL_OPTION:
+                self._wanted_model = None
+            self._apply(reply)
+            if then is not None:
+                then()
+
+        try:
+            peer.request(SET_OPTION, self._option_params(config_id, value), on_reply=on_reply)
+        except RpcClosed as exc:
+            raise OrchestratorError(f"agy is not running: {exc}") from exc
+
+    def _write_effort(self, effort: str) -> None:
+        """The effort `set_model` was given, written on the model's reply unless that reply already set it."""
+        if effort == self._effort or self._effort_problem(effort, self._model) is not None:
+            return
+        try:
+            self._write_option("set_effort", LEVEL_OPTION, effort)
+        except OrchestratorError:
+            pass  # agy is gone: `on_exit` reports it
+
+    def _write_mode(self, mode: str) -> None:
+        peer = self._require_ready()
+
+        def on_reply(reply: Reply) -> None:
+            if self._ended or self._closing:
+                return
+            if reply.error is not None:
+                self._emit(CallFailed("set_mode", SWITCH_REFUSED.format(what="mode", message=reply.error.message)))
+                return
+            if mode != self._mode:
+                self._mode = mode
+                self._emit(StateChanged(mode=mode))
+
+        try:
+            peer.request(SET_MODE, {"sessionId": self._session_id, "modeId": mode}, on_reply=on_reply)
+        except RpcClosed as exc:
+            raise OrchestratorError(f"agy is not running: {exc}") from exc
+
+    def _apply(self, reply: Reply) -> None:
+        """A `set_config_option` reply: its `configOptions` are the truth. What changed goes out once, as
+        `StateChanged`, or as `SessionReady` again when the session is left with no effort."""
+        result = reply.result if isinstance(reply.result, dict) else {}
+        config = _list(result.get("configOptions"))
+        if not config:
+            return
+        model = _current(config, MODEL_OPTION) or self._model
+        effort = _current(config, LEVEL_OPTION)
+        model_changed, effort_changed = model != self._model, effort != self._effort
+        self._model, self._effort = model, effort
+        if not self._ready or not (model_changed or effort_changed):
+            return
+        if effort is None:
+            self._send_ready()
+        else:
+            self._emit(StateChanged(model=model if model_changed else None, effort=effort if effort_changed else None))
+
+    # --- updates ------------------------------------------------------------------------------
+
+    async def _on_notification(self, method: str, params: Any) -> None:
+        if self._ended or self._closing or method != UPDATE or not isinstance(params, dict):
+            return
+        session_id = params.get("sessionId")
+        if self._session_id is not None and session_id is not None and session_id != self._session_id:
+            return
+        update = params.get("update")
+        if not isinstance(update, dict):
+            return
+        try:
+            self._on_update(update)
+        except Exception as exc:  # the peer would swallow it: say so, so nothing goes missing unseen
+            self._notice(f"abc could not read a line from agy: {type(exc).__name__}: {exc}", "adapter")
+
+    def _on_update(self, update: dict[str, Any]) -> None:
+        kind = update.get("sessionUpdate")
+        if kind == "agent_message_chunk":
+            self._piece("message", update)
+        elif kind == "agent_thought_chunk":
+            self._piece("thinking", update)
+        elif kind == "usage_update":
+            used, size = _int(update.get("used")), _int(update.get("size"))
+            if used is not None and size is not None:
+                self._context = (used, size)
+                if self._ready:
+                    self._emit(UsageUpdated(context_used=used, context_size=size))
+        elif kind == "session_info_update":
+            title = _str(update.get("title"))
+            if title and title != self._name:
+                self._name = title
+                if self._ready:
+                    self._send_ready()
+        elif kind in ("tool_call", "tool_call_update"):
+            self._on_tool(update)
+
+    def _piece(self, kind: str, update: dict[str, Any]) -> None:
+        if self._turn_id is None:
+            return
+        content = update.get("content")
+        text = content.get("text") if isinstance(content, dict) else None
+        if not isinstance(text, str) or not text:
+            return
+        if self._text is None or self._text.kind != kind:
+            self._close_text()
+            self._texts += 1
+            self._text = _Text(kind, f"text:{self._texts}")
+        self._text.pieces.append(text)
+        self._activity(StreamEvent(f"{kind}_delta", text=text, item_id=self._text.item_id,
+                                   raw_type=f"{UPDATE}:{update.get('sessionUpdate')}"))
+
+    def _close_text(self) -> None:
+        """Ends the text being streamed: its whole text, with the id its pieces had."""
+        text, self._text = self._text, None
+        if text is not None and self._turn_id is not None:
+            self._emit(Activity(StreamEvent(text.kind, text="".join(text.pieces), item_id=text.item_id,
+                                            raw_type=f"{UPDATE}:agent_{text.kind}_chunk")))
+
+    def _on_tool(self, update: dict[str, Any]) -> None:
+        call_id = _str(update.get("toolCallId"))
+        if not call_id or self._turn_id is None:
+            return
+        fields = self._calls.setdefault(call_id, {})
+        fields.update({k: v for k, v in update.items() if k != "sessionUpdate"})
+        status = _str(update.get("status"))
+        released = False
+        if status == "pending":
+            self._waiting.add(call_id)
+        elif status is not None and call_id in self._waiting:
+            self._waiting.discard(call_id)
+            released = True
+        events = self._step_events(call_id, fields, f"{UPDATE}:{update.get('sessionUpdate')}")
+        if events:
+            self._close_text()
+            for event in events:
+                self._activity(event)
+        if released:
+            self._flush()
+
+    def _step_events(self, call_id: str, call: dict[str, Any], raw: str) -> list[StreamEvent]:
+        """The start event of a call seen for the first time, and the result of one that just ended."""
+        events: list[StreamEvent] = []
+        if call_id not in self._shown:
+            self._shown.add(call_id)
+            events.append(_start_event(call_id, call, raw))
+        if call.get("status") in ("completed", "failed") and call_id not in self._done:
+            self._done.add(call_id)
+            events += _result_events(call_id, call, raw)
+        return events
+
+    # --- approvals ----------------------------------------------------------------------------
+
+    async def _on_request(self, request_id: RequestId, method: str, params: Any) -> None:
+        peer = self._peer
+        if peer is None or self._ended or self._closing:
+            return
+        if method != PERMISSION or not isinstance(params, dict):
+            await peer.respond_error(request_id, METHOD_NOT_FOUND, f"abc does not handle {method}.")
+            return
+        call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+        if self._turn_id is None or self._stopping:
+            await peer.respond(request_id, CANCELLED)
+            return
+        call_id = _str(call.get("toolCallId"))
+        if call_id:
+            self._waiting.add(call_id)
+            fields = self._calls.setdefault(call_id, {})
+            fields.update({k: v for k, v in call.items() if k != "sessionUpdate"})
+            call = fields
+            events = self._step_events(call_id, fields, PERMISSION)
+            if events:
+                self._close_text()
+                for event in events:
+                    self._activity(event)
+        self._request_count += 1
+        ours = f"agy:{self._request_count}"
+        options = _options(params.get("options"))
+        self._requests[ours] = _Request(ours, request_id, call_id, options)
+        self._close_text()
+        self._emit(_approval_event(ours, call, call_id, options))
+
+    async def _stop(self) -> None:
+        """Stop: `session/cancel`, then every open permission request answered `cancelled`. Everything the screen
+        is told happens before the first await, since agy's replies may end the turn while a line is written."""
+        self._stopping = True
+        owed = [request.wire_id for request in self._requests.values()]
+        for request in self._requests.values():
+            if request.shown:
+                request.shown = False
+                self._emit(ApprovalClosed(request.request_id, "cancelled"))
+        self._requests.clear()
+        held, self._held = self._held, []
+        for prompt in held:
+            self._return(prompt, "stopped")
+        peer = self._peer
+        if peer is None:
+            return
+        try:
+            await peer.notify(CANCEL, {"sessionId": self._session_id})
+            for wire_id in owed:
+                await peer.respond(wire_id, CANCELLED)
+        except RpcClosed:
+            pass  # agy is gone: `on_exit` ends the turn
+
+    # --- prompts and steering -----------------------------------------------------------------
+
+    def _write_prompt(self, prompt: _Prompt) -> None:
+        if self._peer is None:
+            raise RpcClosed("agy is not running.")
+        turn = self._turn_id
+        prompt.answered = False
+        self._peer.request(PROMPT, {"sessionId": self._session_id, "prompt": [{"type": "text", "text": prompt.text}]},
+                           on_reply=lambda reply: self._on_prompt_reply(turn, prompt, reply))
+        self._chain.append(prompt)
+
+    def _add_prompt(self, prompt: _Prompt) -> None:
+        self._orders += 1
+        prompt.order = self._orders
+        self._held.append(prompt)
+        self._flush()
+
+    def _flush(self) -> None:
+        """Writes the held prompts in order, once no call of the turn waits for an approval."""
+        if self._turn_id is None or self._stopping or self._waiting:
+            return
+        while self._held:
+            prompt = self._held[0]
+            try:
+                self._write_prompt(prompt)
+            except RpcClosed:
+                return  # agy is gone: `on_exit` returns what is held
+            self._held.pop(0)
+
+    def _send_note(self, note: str) -> None:
+        """The note of a refusal, sent as a steer of abc's own once the refused call has moved on."""
+        if self._turn_id is None or self._stopping:
+            why = NOTE_STOPPED if self._stopping else NOTE_TURN_ENDED
+            self._emit(Notice(NOTE_LOST.format(why=why)))
+            return
+        self._add_prompt(_Prompt(note, kind="note"))
+
+    def _on_prompt_reply(self, turn: str | None, prompt: _Prompt, reply: Reply) -> None:
+        if self._ended or self._closing or turn is None or self._turn_id != turn:
+            return
+        prompt.answered = True
+        if reply.error is not None:
+            self._on_prompt_error(prompt, reply.error)
+        else:
+            result = reply.result if isinstance(reply.result, dict) else {}
+            counts = _counts(result.get("usage"))
+            if counts:
+                self._tokens = self._tokens or {}
+                for key, value in counts.items():
+                    self._tokens[key] = self._tokens.get(key, 0) + value
+            prompt.reason = _str(result.get("stopReason")) or "end_turn"
+            if prompt.reason != "cancelled":
+                self._deliver(prompt)
+                later = self._chain.index(prompt) + 1
+                if later < len(self._chain):
+                    self._deliver(self._chain[later])
+                if prompt.reason != "end_turn":
+                    self._close_text()
+                    self._notice(STOP_REASON.format(reason=prompt.reason), PROMPT)
+        if self._turn_id == turn and all(p.answered for p in self._chain):
+            self._end_turn()
+
+    def _on_prompt_error(self, prompt: _Prompt, error: RpcError) -> None:
+        if prompt.delivered:
+            prompt.error = error.message or "agy refused the message."
+            return
+        # A steer or a note agy did not take: it leaves the chain.
+        self._chain.remove(prompt)
+        prompt.refusals += 1
+        waiting = error.code == WAITING_CODE and WAITING_TEXT in (error.message or "")
+        if waiting and prompt.refusals < REFUSALS and not self._stopping:
+            self._held.append(prompt)
+            self._held.sort(key=lambda p: p.order)
+            self._flush()
+            return
+        message = error.message or "no reason given"
+        self._return(prompt, "failed", error=STEER_REFUSED.format(message=message), why=message)
+
+    def _deliver(self, prompt: _Prompt) -> None:
+        if prompt.delivered:
+            return
+        prompt.delivered = prompt.settled = True
+        self._close_text()  # what agy wrote after it is a new text
+        if prompt.kind == "note":
+            self._notice(NOTE_SHOWN.format(text=prompt.text), PROMPT)
+        elif prompt.message_id is not None:
+            self._emit(SteerDelivered(prompt.message_id))
+
+    def _return(self, prompt: _Prompt, reason: str, *, error: str | None = None, why: str | None = None) -> None:
+        """A steer's or a note's one outcome when agy did not take it: for a steer `SteerReturned` (with `error`
+        when it failed), for a note one notice saying why."""
+        if prompt.settled:
+            return
+        prompt.settled = True
+        if prompt.kind == "note":
+            text = NOTE_LOST.format(why=why or (NOTE_STOPPED if reason == "stopped" else NOTE_TURN_ENDED))
+            if self._turn_id is not None:
+                self._notice(text, PROMPT)
+            else:
+                self._emit(Notice(text))
+        elif prompt.message_id is not None:
+            error = error if reason == "failed" else None
+            self._emit(SteerReturned(prompt.message_id, reason, error))  # type: ignore[arg-type]
+
+    def _end_turn(self) -> None:
+        """Every prompt written in the turn has replied: the last one written says how it ended."""
+        status, error = "completed", None
+        for prompt in reversed(self._chain):
+            if prompt.error is not None:
+                status, error = "failed", prompt.error
+                break
+            if prompt.reason is not None:
+                status = "interrupted" if prompt.reason == "cancelled" else "completed"
+                break
+        self._close_turn(status, error=error)
+
+    def _close_turn(self, status: str, *, error: str | None = None) -> None:
+        if self._turn_id is None:
+            return
+        self._close_text()
+        # contract rule 10: each steer and note not taken comes back before TurnEnded
+        for prompt in sorted([*self._chain, *self._held], key=lambda p: p.order):
+            if prompt.settled:
+                continue
+            if status == "interrupted" or prompt.reason == "cancelled":
+                self._return(prompt, "stopped")
+            elif status == "failed":
+                self._return(prompt, "failed", error=TURN_FAILED, why=NOTE_FAILED)
+            else:
+                self._return(prompt, "no_turn")
+        # contract rule 6: ApprovalClosed for what is still open, before TurnEnded
+        for request in self._requests.values():
+            if request.shown:
+                request.shown = False
+                self._emit(ApprovalClosed(request.request_id, "cancelled"))
+        turn, self._turn_id = self._turn_id, None
+        self._requests.clear()
+        self._chain.clear()
+        self._held.clear()
+        self._calls.clear()
+        self._shown.clear()
+        self._done.clear()
+        self._waiting.clear()
+        self._stopping = False
+        tokens, self._tokens = self._tokens, None
+        self._emit(TurnEnded(turn, status, error, tokens))  # type: ignore[arg-type]
+
+    # --- the end ------------------------------------------------------------------------------
+
+    def _on_unreadable(self, text: str, why: str) -> None:
+        if not (self._ended or self._closing):
+            self._notice(f"unreadable line from agy ({why}): {text[:300]}", "adapter")
+
+    async def _on_exit(self, code: int | None, stderr_tail: str) -> None:
+        if self._ended or self._closing:
+            return
+        error = f"agy exited with code {code}" + (f": {stderr_tail}" if stderr_tail else "")
+        if not self._ready:
+            self._end("failed_to_start", code, error)
+        else:
+            self._end("exited" if code == 0 else "crashed", code, error)
+
+    async def _shutdown(self, reason: str, error: str | None) -> None:
+        if self._ended:
+            if self._peer is not None:
+                await self._peer.close()
+            return
+        if reason == "closed" and self._turn_id is not None and not self._stopping and self._peer is not None \
+                and self._peer.running:
+            await self._stop()  # agy is told, as Stop tells it, before it is ended
+        self._closing = True
+        if reason == "closed":
+            self._close_turn("interrupted")
+        if self._peer is not None:
+            await self._peer.close()
+        code = self._peer.returncode if self._peer is not None and reason == "closed" else None
+        self._end(reason, code, error)
+
+    def _end(self, reason: str, code: int | None, error: str | None) -> None:
+        if self._ended:
+            return
+        if self._turn_id is not None:
+            self._close_turn("interrupted" if reason == "closed" else "failed", error=error)
+        self._queue.put_nowait(SessionEnded(reason, code, error))
+        self._ended = True
+
+    # --- events -------------------------------------------------------------------------------
+
+    def _require_running(self) -> RpcPeer:
+        if self._peer is None or self._ended or self._closing or not self._peer.running:
+            raise OrchestratorError(NOT_RUNNING)
+        return self._peer
+
+    def _require_ready(self) -> RpcPeer:
+        peer = self._require_running()
+        if not self._ready:
+            raise OrchestratorError(STARTING)
+        return peer
+
+    def _emit(self, event: ChatEvent) -> None:
+        if not self._ended:
+            self._queue.put_nowait(event)
+
+    def _activity(self, event: StreamEvent) -> None:
+        if self._turn_id is not None:
+            self._emit(Activity(event))
+
+    def _notice(self, text: str, raw_type: str) -> None:
+        self._close_text()
+        self._activity(StreamEvent("notice", text=text, raw_type=raw_type))
+
+
+# --- helpers ------------------------------------------------------------------------------------
+
+
+def _model_choices(config: list[dict[str, Any]], available: list[dict[str, Any]],
+                   ) -> tuple[tuple[ModelChoice, ...], dict[str, tuple[str, str]]]:
+    """The models agy offers, from the `model` option's values, each with the levels its flat ids give; and every
+    flat id that is a base value and a level, by that id."""
+    bases = [(str(o["value"]), _str(o.get("name")) or str(o["value"]))
+             for o in _option_values(config, MODEL_OPTION) if o.get("value")]
+    values = {value for value, _ in bases}
+    order = [str(o["value"]) for o in _option_values(config, LEVEL_OPTION) if o.get("value")]
+    flat: dict[str, tuple[str, str]] = {}
+    for entry in available:
+        model_id = _str(entry.get("modelId"))
+        if not model_id or model_id in values:
+            continue
+        owners = [value for value in values if model_id.startswith(value + "-")]
+        if owners:
+            owner = max(owners, key=len)  # a base value that is a longer name of another owns its own ids
+            flat[model_id] = (owner, model_id[len(owner) + 1:])
+    choices = []
+    for value, label in bases:
+        levels = [level for owner, level in flat.values() if owner == value]
+        ordered = [level for level in order if level in levels] + [level for level in levels if level not in order]
+        choices.append(ModelChoice(value, label, efforts=tuple(ordered)))
+    return tuple(choices), flat
+
+
+def _option_values(config: list[dict[str, Any]], option_id: str) -> list[dict[str, Any]]:
+    option = next((o for o in config if o.get("id") == option_id), None)
+    return _list(option.get("options")) if option is not None else []
+
+
+def _current(config: list[dict[str, Any]], option_id: str) -> str | None:
+    """The `currentValue` of one config option; None when the option is absent (no `thought_level` on an
+    Orchestrator)."""
+    option = next((o for o in config if o.get("id") == option_id), None)
+    return _str(option.get("currentValue")) if option is not None else None
+
+
+def _options(raw: Any) -> tuple[ApprovalOption, ...]:
+    """agy's options as the screen shows them, each keeping agy's id, then abc's own No, and stop the turn."""
+    options = []
+    for entry in _list(raw):
+        option_id = _str(entry.get("optionId"))
+        if not option_id:
+            continue
+        label, kind = _OPTION_LABELS.get(str(entry.get("kind")), (_str(entry.get("name")) or option_id, "other"))
+        options.append(ApprovalOption(option_id, label, kind))  # type: ignore[arg-type]
+    options.append(ApprovalOption(STOP, "No, and stop the turn", "other"))
+    return tuple(options)
+
+
+def _approval_event(request_id: str, call: dict[str, Any], call_id: str | None,
+                    options: tuple[ApprovalOption, ...]) -> ApprovalRequested:
+    name, kind = _str(call.get("name")), _str(call.get("kind"))
+    raw_input = call.get("rawInput")
+    raw_input = raw_input if isinstance(raw_input, (dict, str)) else None
+    common: dict[str, Any] = dict(options=options, can_add_message=True, can_edit_input=False, item_id=call_id)
+    if name == "run_command":
+        line = _str(raw_input.get("CommandLine")) if isinstance(raw_input, dict) else None
+        return ApprovalRequested(request_id, "command", "Run this command?", tool="run_command", input=raw_input,
+                                 detail=line or _str(call.get("title")), **common)
+    if name == "call_mcp_tool":
+        server, tool, args = _mcp_parts(raw_input)
+        return ApprovalRequested(request_id, "mcp", f"Allow the {server} MCP server to run tool '{tool}'?",
+                                 tool=f"{server}.{tool}", input=args, detail=_as_json(args), **common)
+    if kind == "edit":
+        diffs = _diffs(call)
+        path = diffs[0][0] if diffs else _call_path(call)
+        detail = "\n".join(text for _, text in diffs) or None
+        return ApprovalRequested(request_id, "edit", f"Change {path or 'a file'}?", tool=name or kind, input=raw_input,
+                                 detail=detail, **common)
+    title = _str(call.get("title")) or name or kind or "this tool call"
+    return ApprovalRequested(request_id, "tool", f"Allow {title}?", tool=name or kind, input=raw_input,
+                             detail=_as_json(raw_input) if raw_input is not None else None, **common)
+
+
+def _start_event(call_id: str, call: dict[str, Any], raw: str) -> StreamEvent:
+    name, kind, status = _str(call.get("name")), _str(call.get("kind")), _str(call.get("status"))
+    raw_input = call.get("rawInput")
+    raw_input = raw_input if isinstance(raw_input, (dict, str)) else None
+    if name == "run_command":
+        line = _str(raw_input.get("CommandLine")) if isinstance(raw_input, dict) else None
+        return StreamEvent("command", text=line or _str(call.get("title")), tool="run_command", input=raw_input,
+                           item_id=call_id, status=status, raw_type=raw)
+    if name == "call_mcp_tool":
+        server, tool, args = _mcp_parts(raw_input)
+        return StreamEvent("tool_call", tool=f"{server}.{tool}", input=args, item_id=call_id, status=status,
+                           raw_type=raw)
+    return StreamEvent("tool_call", tool=name or kind, input=raw_input, item_id=call_id, status=status, raw_type=raw)
+
+
+def _result_events(call_id: str, call: dict[str, Any], raw: str) -> list[StreamEvent]:
+    name, kind, status = _str(call.get("name")), _str(call.get("kind")), _str(call.get("status"))
+    raw_input = call.get("rawInput")
+    raw_input = raw_input if isinstance(raw_input, (dict, str)) else None
+    if name == "run_command":
+        line = _str(raw_input.get("CommandLine")) if isinstance(raw_input, dict) else None
+        output, exit_code = _command_output(call)
+        return [StreamEvent("command_result", text=line or _str(call.get("title")), tool="run_command",
+                            input=raw_input, output=output, exit_code=exit_code, item_id=call_id, status=status,
+                            raw_type=raw)]
+    if name == "call_mcp_tool":
+        server, tool, args = _mcp_parts(raw_input)
+        return [StreamEvent("tool_result", tool=f"{server}.{tool}", input=args, output=_output(call),
+                            item_id=call_id, status=status, raw_type=raw)]
+    if kind == "edit" and status == "completed":
+        diffs = _diffs(call)
+        if diffs:
+            return [StreamEvent("file_edit", path=path, text=text, tool=name or kind,
+                                item_id=call_id if len(diffs) == 1 else f"{call_id}:{n}", status=status,
+                                raw_type=raw)
+                    for n, (path, text) in enumerate(diffs, start=1)]
+    return [StreamEvent("tool_result", tool=name or kind, input=raw_input, output=_output(call), item_id=call_id,
+                        status=status, raw_type=raw)]
+
+
+def _command_output(call: dict[str, Any]) -> tuple[str | None, int | None]:
+    """A command's output and exit code. agy's `rawOutput.output` holds a line or two about how it ended, then
+    `Command output:` and the output; a refused command's `rawOutput` is agy's denial as a string."""
+    raw = call.get("rawOutput")
+    if isinstance(raw, str):
+        return raw, None
+    if isinstance(raw, dict):
+        text = raw.get("output")
+        exit_code = _int(raw.get("exit_code"))
+        if isinstance(text, str):
+            found = _OUTPUT_RE.search(text)
+            return (found.group(1) if found else text), exit_code
+        return _content_text(call), exit_code
+    return _content_text(call), None
+
+
+def _output(call: dict[str, Any]) -> str | None:
+    """A tool's output: the text of its `content`, else its `rawOutput` (a string as it is, else as JSON)."""
+    text = _content_text(call)
+    if text is not None:
+        return text
+    raw = call.get("rawOutput")
+    if raw is None or raw == {}:
+        return None
+    return raw if isinstance(raw, str) else _as_json(raw)
+
+
+def _content_text(call: dict[str, Any]) -> str | None:
+    texts = []
+    for entry in _list(call.get("content")):
+        inner = entry.get("content")
+        if entry.get("type") == "content" and isinstance(inner, dict) and isinstance(inner.get("text"), str):
+            texts.append(inner["text"])
+    return "\n".join(texts) if texts else None
+
+
+def _diffs(call: dict[str, Any]) -> list[tuple[str, str]]:
+    """Each `diff` entry of a call's `content`: its path as shown, and a unified diff of its old and new text (a new
+    file has no old text, and its diff is against nothing)."""
+    out = []
+    for entry in _list(call.get("content")):
+        if entry.get("type") != "diff" or not isinstance(entry.get("newText"), str):
+            continue
+        path = _path(_str(entry.get("path")) or _call_path(call) or "")
+        old = entry.get("oldText") if isinstance(entry.get("oldText"), str) else None
+        lines = difflib.unified_diff((old or "").splitlines(), entry["newText"].splitlines(),
+                                     fromfile=path if old is not None else "/dev/null", tofile=path, lineterm="")
+        out.append((path, "\n".join(lines)))
+    return out
+
+
+def _call_path(call: dict[str, Any]) -> str | None:
+    for entry in _list(call.get("locations")):
+        if isinstance(entry.get("path"), str):
+            return _path(entry["path"])
+    raw_input = call.get("rawInput")
+    if isinstance(raw_input, dict):
+        for key in ("Path", "TargetFile", "AbsolutePath", "path"):
+            if isinstance(raw_input.get(key), str):
+                return _path(raw_input[key])
+    return None
+
+
+def _path(path: str) -> str:
+    """A path as abc shows it: agy wrote some as `/C:/...`, and the slash before a drive letter is dropped."""
+    return _DRIVE_RE.sub(r"\1", path)
+
+
+def _mcp_parts(raw_input: Any) -> tuple[str, str, dict[str, Any] | str | None]:
+    raw_input = raw_input if isinstance(raw_input, dict) else {}
+    args = raw_input.get("Arguments")
+    return (_str(raw_input.get("ServerName")) or "?", _str(raw_input.get("ToolName")) or "?",
+            args if isinstance(args, (dict, str)) else None)
+
+
+def _as_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def _list(value: Any) -> list[dict[str, Any]]:
+    return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
+
+
+def _str(value: Any) -> str | None:
+    if value is None:
+        return None
+    return value if isinstance(value, str) else str(value)
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _counts(raw: Any) -> dict[str, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    out = {str(k): v for k, v in raw.items() if isinstance(v, int) and not isinstance(v, bool)}
+    return out or None
+
+
+async def _maybe(value: Any) -> None:
+    if inspect.isawaitable(value):
+        await value

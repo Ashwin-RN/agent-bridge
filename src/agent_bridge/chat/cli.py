@@ -14,6 +14,7 @@ INSTALL_HINT = "abc needs the chat extra: run `uv sync --extra chat` in the agen
 
 # Orchestrators by name, loaded only when asked for.
 ORCHESTRATORS = {
+    "agy": "agent_bridge.chat.agy:AgyOrchestrator",
     "claude": "agent_bridge.chat.claude:ClaudeOrchestrator",
     "codex": "agent_bridge.chat.codex:CodexOrchestrator",
     "nvidia": "agent_bridge.chat.nvidia:NvidiaOrchestrator",
@@ -63,7 +64,8 @@ def load_orchestrator(name: str) -> tuple[Any | None, str | None]:
 
 def _orchestrator_options(name: str) -> dict[str, Any]:
     """What an orchestrator is built with beyond its defaults. Codex, and NVIDIA's route over Codex, read the
-    bridge's stream logs (only read) to show the jobs they start, so each is told where the bridge keeps them."""
+    bridge's stream logs (only read) to show the jobs they start, so each is told where the bridge keeps them. agy is
+    built with nothing yet."""
     if name in {"codex", "nvidia"}:
         from agent_bridge.config import state_dir_from_env
 
