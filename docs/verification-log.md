@@ -54,3 +54,7 @@ In one test, seven Opus reading jobs through `agy` took 45% of the `agy_claude_g
 ## abc on agy, hand checks (2026-12-09)
 
 The adapter was driven against the real agy, in a temp agy home with a bridge whose programs point at paths that do not exist, by two hand checks. The first part's (start, a command asked and allowed, a steer while a reply streams, Stop during a command, an effort switch during a turn, a switch to an Orchestrator and back, close) passed 18 of 18. The second part's (a turn, the folder's list, `/clear`, `/resume` of the first session with its history and a word recalled, `--continue`, `--resume`, and `--resume` of an id agy does not have) passed 15 of 15. Both left the real agy log, conversations and home folder unchanged and no agy process behind. They ran before the review fixes that were committed with the second part, and were not run again after them because agy's quota was out. The full suite passed alone after the fixes (1380).
+
+## abc on agy, hand checks after the review fixes (2026-12-10)
+
+Both hand checks above were run again against the real agy after the fixes of both reviews of the sessions part, with Claude Sonnet 5.5 at effort low through agy's Claude pool (agy's Gemini pool was out): 18 of 18 and 15 of 15, with the real agy home unchanged and no agy process behind. The adapter is driven the same way whatever the model. The later part that carries an unanswered `/mode` to a new session was not hand checked; the full suite passed alone after it (1410).
