@@ -117,23 +117,37 @@ class CtrlC:
     before the run a press raises KeyboardInterrupt (the command line gives 130); while the run runs a press is given
     to it; after the run a press is let go, so the code decided and the reopen line stand. (`asyncio.run` sets its
     own handler only over Python's default one, so it leaves this one in place; its own would raise KeyboardInterrupt
-    at a second press and cut the close short.) Off the main thread it sets nothing."""
+    at a second press and cut the close short.) Off the main thread it sets nothing, and when whoever started abc
+    made it ignore Ctrl+C (a shell does for `abc -p ... &`) it leaves that as it is. The handler it replaced is put
+    back at the end."""
 
     def __init__(self) -> None:
         self.presses = 0
         self._on_press: Any = None
         self._over = False
         self._previous: Any = None
+        self._set = False
 
     def __enter__(self) -> CtrlC:
-        if threading.current_thread() is threading.main_thread():
-            self._previous = signal.signal(signal.SIGINT, self._handler)
+        if threading.current_thread() is not threading.main_thread():
+            return self
+        if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+            return self
+        # Marked set first: a press that lands as the handler goes in still has it put back (`print_main` holds the
+        # whole `with`, so that press is 130 and no traceback).
+        self._previous, self._set = signal.getsignal(signal.SIGINT), True
+        try:
+            signal.signal(signal.SIGINT, self._handler)
+        except BaseException:
+            self.__exit__()
+            raise
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        if self._previous is not None:
-            signal.signal(signal.SIGINT, self._previous)
-            self._previous = None
+        if self._set:
+            # None: a handler not set from Python, which cannot be set back from it; Python's own is the nearest.
+            signal.signal(signal.SIGINT, self._previous if self._previous is not None else signal.default_int_handler)
+            self._set = False
 
     def attach(self, on_press: Any) -> None:
         self._on_press = on_press

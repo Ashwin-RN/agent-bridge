@@ -224,19 +224,19 @@ def print_main(args: argparse.Namespace) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
         except Exception:  # noqa: BLE001 - a stream that cannot be reconfigured is written as it is
             pass
-    with printmode.CtrlC() as ctrl_c:
-        return _print_run(args, ctrl_c)
+    try:
+        with printmode.CtrlC() as ctrl_c:
+            return _print_run(args, ctrl_c)
+    except KeyboardInterrupt:  # a press before the run took it (the handler set, the message read, the route loaded)
+        return printmode.EXIT_INTERRUPTED
 
 
 def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
     from agent_bridge.chat import printmode
 
     message = args.message
-    try:
-        if message is None and sys.stdin is not None and not sys.stdin.isatty():
-            message = read_stdin_message(sys.stdin)
-    except KeyboardInterrupt:  # Ctrl+C while the message was read: nothing was sent
-        return printmode.EXIT_INTERRUPTED
+    if message is None and sys.stdin is not None and not sys.stdin.isatty():
+        message = read_stdin_message(sys.stdin)
     if message is None or not message.strip():
         print(PRINT_USAGE, file=sys.stderr)
         return 2
@@ -248,12 +248,9 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
     if orchestrator is None:
         print(problem, file=sys.stderr)
         return 1
-    try:
-        result = asyncio.run(printmode.run_print(orchestrator, options, message,
-                                                 output_format=args.output_format or "text", verbose=args.verbose,
-                                                 out=sys.stdout, err=sys.stderr, ctrl_c=ctrl_c))
-    except KeyboardInterrupt:  # a Ctrl+C before the run had begun
-        return printmode.EXIT_INTERRUPTED
+    result = asyncio.run(printmode.run_print(orchestrator, options, message,
+                                             output_format=args.output_format or "text", verbose=args.verbose,
+                                             out=sys.stdout, err=sys.stderr, ctrl_c=ctrl_c))
     line = reopen_line(args.orchestrator, result.session_id)
     if line:
         printmode.write_line(sys.stderr, line)

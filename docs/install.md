@@ -287,15 +287,25 @@ On macOS, Linux or Git Bash:
 curl -LsSf https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.sh | sh
 ```
 
-The script installs uv with uv's official installer if it is missing. It then installs agent-bridge and abc as a uv tool on Python 3.12, with the package versions the project is tested with (`constraints.txt` of the same ref), and no admin rights. If uv's tool folder is not on your PATH, it runs `uv tool update-shell` and you open a new terminal before you use `abc`. Next it asks once whether to connect the bridge to your agent CLIs now: yes runs `agent-bridge install`, which shows every change and asks before it writes each file. Under `curl | sh` it asks on the terminal (`/dev/tty`), since its input is the script itself; with no terminal to ask on (in CI, say) it prints the command to run later instead. Last it runs `abc doctor`, whose rows say what is missing; the script exits with 0 when the install worked, whatever doctor says.
+It needs Git on your PATH: uv installs from a Git source, and a local folder's `constraints.txt` is read with Git. Without Git it stops with one line.
+
+install.ps1 is for Windows; under PowerShell 7 on macOS or Linux it stops and points to install.sh. The script installs uv with uv's official installer if it is missing, which adds uv to your PATH itself (with `-NoModifyPath`/`--no-modify-path` it is told not to, with `UV_NO_MODIFY_PATH=1`); a uv older than 0.5.6 (which cannot take the tested versions) stops it with one line saying to run `uv self update`. It then installs agent-bridge and abc as a uv tool on Python 3.12, with the package versions the project is tested with (`constraints.txt` of the same ref), and no admin rights. If uv's tool folder already holds an `abc` or `agent-bridge` that is not this tool's own (`uv tool list` does not name it for agent-bridge), it stops before installing and names the file: remove it, or run again with `-Force`/`--force` to replace it; an update of your own install goes ahead. If uv's tool folder is not on your PATH, it says it is adding the folder to your user PATH and runs `uv tool update-shell`; you open a new terminal before you use `abc`, and if that fails it says to add the folder by hand. Next it asks once whether to connect the bridge to your agent CLIs now: yes runs `agent-bridge install`, which shows every change and asks before it writes each file. Under `curl | sh` it asks on the terminal (`/dev/tty`), since its input is the script itself. When the script's output goes to a file or a pipe, the question and everything `agent-bridge install` shows go to the terminal (install.sh) or the console (install.ps1, where a session redirect such as `*> log` does not catch them); install.ps1 run with its stdout redirected, or install.sh with no terminal to write to, skips the step with one line saying how to run it later, so you never answer without seeing the changes. With no terminal to ask on (in CI, say) it prints the command to run later instead. Last it runs `abc doctor`, which checks your setup and changes nothing; its rows say what is missing, and the script exits with 0 when the install worked, whatever doctor says.
 
 | Option | Environment variable | What it does |
 |---|---|---|
-| `-Ref REF`, `--ref REF` | `ABC_INSTALL_REF` | The branch, tag or commit to install. The default is `main` |
-| `-Source SOURCE`, `--source SOURCE` | `ABC_INSTALL_SOURCE` | A GitHub URL (a fork, say), or a local folder: its committed code at the ref, with its own `constraints.txt`. The default is this repository |
+| `-Ref REF`, `--ref REF` | `ABC_INSTALL_REF` | The branch, tag or commit to install. The default is `main`. A ref that starts with `-` is refused |
+| `-Source SOURCE`, `--source SOURCE` | `ABC_INSTALL_SOURCE` | A GitHub URL (a fork, say), or a local folder that is a Git repository: its committed code at the ref, with the `constraints.txt` committed at that ref (read with `git show`, not the copy in the folder; a folder that is not a repository, a ref it does not have, or an empty `constraints.txt` stops it with one line). Anything with `://` is taken as a URL, never as a folder. The default is this repository |
 | `-NoConnect`, `--no-connect` | | Do not ask to connect the bridge |
+| `-Force`, `--force` | | Replace an `abc` or `agent-bridge` in uv's tool folder that this install did not put there |
+| `-NoModifyPath`, `--no-modify-path` | | Leave PATH alone: when uv's tool folder is not on it, say how to add it, and tell uv's installer (when uv is missing) not to add uv either |
 
-The piped one-liners take the environment variables (`$env:ABC_INSTALL_REF = 'v0.2.0'` before `irm`), and sh takes options after `sh -s --`, as in `curl -LsSf .../install.sh | sh -s -- --ref v0.2.0`.
+The piped one-liners take the environment variables (`$env:ABC_INSTALL_REF = 'v0.2.0'` before `irm`), and sh takes options after `sh -s --`, as in `curl -LsSf .../install.sh | sh -s -- --ref v0.2.0`. To give options to the PowerShell one, run it as a script block: `& ([scriptblock]::Create((irm .../install.ps1))) -Force`. An unknown option to install.ps1, or one given without its value, stops it with one line and exit code 2, without closing the window.
+
+Under `iex` a failed install sets `$LASTEXITCODE` and leaves PowerShell open, so `powershell -Command "irm .../install.ps1 | iex"` itself exits with 0 even when the install failed. In automation (a CI step, a script that checks the result), end the command with the code:
+
+```
+irm https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.ps1 | iex; exit $LASTEXITCODE
+```
 
 To update, run the one-liner again. To uninstall, run `uv tool uninstall agent-bridge`, then remove the bridge from your CLIs as [Uninstall](#uninstall) says.
 

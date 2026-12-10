@@ -47,8 +47,22 @@ def _find_powershell() -> str | None:
     return str(candidate) if candidate.is_file() else None
 
 
+def _find_git_dir() -> Path | None:
+    """The folder of a real git; on Windows Git's `cmd` folder, which holds git alone (no curl)."""
+    found = shutil.which("git")
+    if not found:
+        return None
+    path = Path(found).resolve()
+    if WINDOWS:
+        for parent in path.parents:
+            if (parent / "cmd" / "git.exe").is_file():
+                return parent / "cmd"
+    return path.parent
+
+
 SH = _find_sh()
 POWERSHELL = _find_powershell()
+GIT_DIR = _find_git_dir()
 
 KINDS = [
     pytest.param("ps", marks=pytest.mark.skipif(
@@ -77,6 +91,13 @@ UV_SH = textwrap.dedent("""\
     #!/bin/sh
     printf 'uv %s\\n' "$*" >> "$STANDIN_LOG"
     if [ "$1" = tool ] && [ "$2" = dir ]; then printf '%s\\n' "$STANDIN_BIN"; exit 0; fi
+    if [ "$1" = tool ] && [ "$2" = list ]; then
+      if [ -e "$STANDIN_BIN/abc" ] || [ -e "$STANDIN_BIN/agent-bridge" ]; then
+        printf '%s\\n' 'agent-bridge v0.0.0'
+        for n in abc agent-bridge; do if [ -e "$STANDIN_BIN/$n" ]; then printf '%s\\n' "- $n"; fi; done
+      fi
+      exit 0
+    fi
     if [ "$1" = tool ] && [ "$2" = install ]; then
       while [ $# -gt 0 ]; do
         if [ "$1" = -c ]; then cp "$2" "$STANDIN_SEEN"; fi
@@ -223,7 +244,15 @@ def box(request: pytest.FixtureRequest, tmp_path: Path) -> Box:
             seen=tmp_path / "seen-constraints.txt", source=tmp_path / "source")
     for folder in (b.standins, b.toolbin, b.spare, b.home, b.source, tmp_path / "temp", tmp_path / "uv"):
         folder.mkdir()
+    if GIT_DIR is None:
+        pytest.skip("the install scripts need git")
     (b.source / "constraints.txt").write_text("textual==8.2.8\n", encoding="utf-8")
+    # The scripts read constraints.txt of the ref with git: the source is a repository with the refs the tests use.
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    git_env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    for args in (["init", "-q", "-b", "main"], ["add", "constraints.txt"], ["commit", "-q", "-m", "first"],
+                 ["branch", "v9.1"], ["branch", "feature/x"], ["branch", "v3"]):
+        subprocess.run([*git, *args], cwd=b.source, env=git_env, check=True, capture_output=True, timeout=60)
     if kind == "ps":
         _write(b.standins / "uv.cmd", UV_CMD, kind)
         _write(b.spare / "uv.cmd", UV_CMD, kind)
@@ -253,6 +282,7 @@ def box(request: pytest.FixtureRequest, tmp_path: Path) -> Box:
         "STANDIN_SPARE_UV": _p(b.spare / ("uv" + ext), kind), "STANDIN_UV_EXIT": "0", "STANDIN_ABC_EXIT": "1",
     })
     b.env = env
+    b.path.append(GIT_DIR)
     return b
 
 
@@ -274,7 +304,7 @@ def test_installs_with_uv_on_python_312_with_the_tested_versions_of_the_ref(box:
     line = _install_line(box)
     assert line.startswith("uv tool install ")
     assert " --python 3.12 " in line and " --force " in line
-    assert _constraints_arg(line) == (box.source / "constraints.txt").as_posix()
+    assert _constraints_arg(line).split("/")[-2] == "temp"  # constraints.txt of the ref, read into a temp file
     assert line.endswith(" " + box.spec("main")), line
 
 
