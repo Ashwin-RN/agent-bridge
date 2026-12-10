@@ -5,10 +5,20 @@ It drives the contract (`contract.py`) directly, as the screen does, and imports
 in an install without the chat extra. What the screen would ask the user is settled here without asking: every
 approval is refused with its first option of kind "deny", and one with no such option stops the turn.
 
-The run is done when the turn the message started has ended, no turn runs and no task runs. A task that ends while
-no turn runs may make the agent start a turn of its own a little later (Claude Code does), so the run then waits
-`settle` seconds for one before it is done. The answer is the last message the agent wrote in the conversation
-since the message was sent; the answers of sub-agents follow it, each under a line saying whose it is.
+The run is done when the turn the message started has ended, no turn runs and no task runs. A task that ends may
+make the agent start a turn of its own a little later (Claude Code does), so when one ended with no turn running
+the run waits `settle` seconds for such a turn before it is done. (A task that ends during a turn is not waited
+after: Claude Code 2.1.341 gave such a job's result inside the same turn.) The answer is
+the last message the agent wrote in the conversation since the message was sent; the answers of sub-agents follow
+it, each under a line saying whose it is.
+
+A setting the start asked for (`--mode`, `--model`, `--effort`) that the route refuses ends the run, exit 1: print
+mode never switches a setting itself, so a `CallFailed` of one is the start's own refused, and the run would go on
+in a mode or on a model it did not ask for (agy holds every message after a refused mode). Before the message is
+sent nothing is sent; after, the turn is stopped.
+
+Once the run's code is decided, the output is written at once and the session closed after it: what the session
+says while it closes changes neither.
 """
 
 from __future__ import annotations
@@ -16,6 +26,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, TextIO
@@ -44,6 +56,9 @@ SETTLE_SECONDS = 2.0  # how long a task that ended with no turn running is given
 #                        (Claude Code 2.1.341 started it with no measurable gap: the same moment the task ended)
 DRAIN_SECONDS = 30.0  # how long the session is given to end once it is closed
 
+# The calls print mode never makes: a CallFailed of one is a setting the start asked for, refused.
+START_SETTINGS = frozenset({"set_mode", "set_model", "set_effort"})
+
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_INTERRUPTED = 130
@@ -62,6 +77,7 @@ SCREEN_COMMANDS: dict[str, str | None] = {
     "clear": None,
 }
 
+CLOSING = "closing the session: it ends within a few seconds."
 NOTHING_SENT = "nothing was sent: the message was meant for the session that was not found."
 TASK_HEADER = "--- Sub-agent {whose} ---"
 VERBOSE_WIDTH = 160  # a step line on stderr is cut to this many characters
@@ -104,17 +120,21 @@ async def run_print(
     err: TextIO,
     settle: float = SETTLE_SECONDS,
     drain: float = DRAIN_SECONDS,
+    handle_ctrl_c: bool = False,
 ) -> PrintResult:
     """Run one message through a session with no screen and print its answer. Never raises for what the session
-    does; Ctrl+C (the task cancelled, or KeyboardInterrupt) stops the turn, closes the session and gives 130."""
+    does; Ctrl+C (the task cancelled, or KeyboardInterrupt) stops the turn, closes the session and gives 130. With
+    `handle_ctrl_c` (the command line sets it) the run takes Ctrl+C over while it runs, so a second press while the
+    session closes says so instead of cutting the close short."""
     run = _PrintRun(orchestrator, options, message, output_format=output_format, verbose=verbose, out=out, err=err,
-                    settle=settle, drain=drain)
+                    settle=settle, drain=drain, handle_ctrl_c=handle_ctrl_c)
     return await run.run()
 
 
 class _PrintRun:
     def __init__(self, orchestrator: Any, options: SessionOptions, message: str, *, output_format: str,
-                 verbose: bool, out: TextIO, err: TextIO, settle: float, drain: float) -> None:
+                 verbose: bool, out: TextIO, err: TextIO, settle: float, drain: float,
+                 handle_ctrl_c: bool = False) -> None:
         self.orchestrator = orchestrator
         self.options = options
         self.message = message
@@ -155,11 +175,48 @@ class _PrintRun:
         self.stopped_by_user = False
         self.ended: SessionEnded | None = None
         self.events_over = False
+        self.refused_setting = False  # the route refused a setting the start asked for
+        self.shown: list[str] = []  # the lines written on stderr
+        self.handle_ctrl_c = handle_ctrl_c
+        self.ctrl_c = 0  # Ctrl+C presses seen by the run's own handler
 
     # --- the run ---
 
     async def run(self) -> PrintResult:
+        previous = self._take_ctrl_c() if self.handle_ctrl_c else None
+        try:
+            return await self._run_and_close()
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGINT, previous)
+
+    def _take_ctrl_c(self) -> Any:
+        """Ctrl+C becomes the run's own: the first press stops the run (its task is cancelled, as asyncio.run would),
+        and a press after it only says the session is closing. asyncio.run would instead raise KeyboardInterrupt at
+        a second press, cutting the close short, which can leave the agent's CLI running where no job object ends it
+        with abc. The handler it replaces, or None when it cannot be set (not the main thread)."""
+        if threading.current_thread() is not threading.main_thread():
+            return None
+        task = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        if task is None:
+            return None
+
+        def pressed() -> None:
+            self.ctrl_c += 1
+            if self.ctrl_c == 1:
+                task.cancel()
+            elif self.ctrl_c == 2:
+                self._line(CLOSING)
+
+        def on_sigint(_signum: int, _frame: Any) -> None:
+            loop.call_soon_threadsafe(pressed)
+
+        return signal.signal(signal.SIGINT, on_sigint)
+
+    async def _run_and_close(self) -> PrintResult:
         began = time.monotonic()
+        interrupted = False
         try:
             code = await self._run()
         except (asyncio.CancelledError, KeyboardInterrupt) as exc:
@@ -168,15 +225,30 @@ class _PrintRun:
                 task.uncancel()  # the cancel was Ctrl+C, and is handled here: what follows must still run
             self.stopped_by_user = True
             self._line("stopped (Ctrl+C): the turn is interrupted and the session closed.")
-            try:
-                await self.orchestrator.interrupt()
-            except Exception:  # noqa: BLE001 - the session is closed next whatever happened here
-                pass
-            code = EXIT_INTERRUPTED
-        finally:
-            await self._close()
+            code, interrupted = EXIT_INTERRUPTED, True
+        except BaseException:
+            await self._close_to_the_end()
+            raise
+        # The code is decided: the output goes at once, before a close that may take seconds.
         self._print_output(code, time.monotonic() - began)
+        await self._close_to_the_end(interrupt=interrupted)
         return PrintResult(code, self.ready.session_id if self.ready else None)
+
+    async def _close_to_the_end(self, *, interrupt: bool = False) -> None:
+        """Closes the session (after Ctrl+C, the turn is interrupted first) in a task of its own, which a Ctrl+C
+        during it does not cut short: the run's cancel is taken back and the same close awaited again. The code
+        decided before stands."""
+        closing = asyncio.create_task(self._interrupt_and_close() if interrupt else self._close())
+        while True:
+            try:
+                await asyncio.shield(closing)
+                return
+            except asyncio.CancelledError:
+                if closing.done():
+                    return  # the close itself was cancelled: nothing is left to wait for
+                task = asyncio.current_task()
+                if task is not None:
+                    task.uncancel()
 
     async def _run(self) -> int:
         try:
@@ -190,6 +262,8 @@ class _PrintRun:
             if (code := self._stop_event(event)) is not None:
                 return code
             await self._handle(event)
+            if self.refused_setting:
+                return EXIT_FAILED
 
         if self.ready.fresh_instead:
             # Contract rule 11: a new session in place of the one asked for, and the Notice that says why behind it.
@@ -201,6 +275,8 @@ class _PrintRun:
                     self._raw_line(event.text)
                     break
                 await self._handle(event)
+                if self.refused_setting:
+                    return EXIT_FAILED
             return self._fail(NOTHING_SENT)
 
         if self.ready.history_follows:
@@ -211,6 +287,8 @@ class _PrintRun:
                 if (code := self._stop_event(event)) is not None:
                     return code
                 await self._handle(event)
+                if self.refused_setting:
+                    return EXIT_FAILED
                 if isinstance(event, (SessionHistory, Notice)):
                     break
 
@@ -223,6 +301,8 @@ class _PrintRun:
         """Sends the message, or runs the route's command it names. A code when the run ends here."""
         text = self.message
         assert self.ready is not None
+        if (code := await self._take_before_send()) is not None:
+            return code
         caps = self.ready.capabilities
         if text.startswith("/"):
             name, argument = split_command(text)
@@ -243,12 +323,23 @@ class _PrintRun:
             return self._fail(str(exc))
         return None
 
-    async def _run_command(self, name: str, argument: str) -> int | None:
-        """One of the route's own commands (contract rule 12). Only what comes after the call decides its outcome,
-        so what was already queued (a reopened session's Notice) is taken first. The TurnStarted of a turn the
-        command starts is queued before the call returns, so it comes ahead of any Notice of the command's own."""
+    async def _take_before_send(self) -> int | None:
+        """What the session has queued before the message goes is taken first: a session that ended, or a setting
+        of the start refused, ends the run with nothing sent. For a command (contract rule 12) only what comes after
+        the call decides its outcome, so what was already queued (a reopened session's Notice) is not taken for
+        it. A code when the run ends here."""
         for event in await self._take_queued():
+            if (code := self._stop_event(event)) is not None:
+                return code
             await self._handle(event)
+            if self.refused_setting:
+                return EXIT_FAILED
+        return None
+
+    async def _run_command(self, name: str, argument: str) -> int | None:
+        """One of the route's own commands (contract rule 12); what was queued before it was taken by `_send`.
+        The TurnStarted of a turn the command starts is queued before the call returns, so it comes ahead of any
+        Notice of the command's own."""
         self.sent = True
         self.command_pending = True
         try:
@@ -364,11 +455,33 @@ class _PrintRun:
             elif self.verbose:
                 self._raw_line(event.text)
         elif isinstance(event, CallFailed):
-            if self.command_pending and event.call == "run_command":
+            await self._call_failed(event)
+
+    async def _call_failed(self, event: CallFailed) -> None:
+        """A setting of the start refused ends the run; a command's refusal is always its line, and ends the run
+        only when it is the outcome of the command the run gave; any other call's is a --verbose line."""
+        if event.call in START_SETTINGS:
+            if self.refused_setting:
+                self._line(event.message)
+                return
+            self.refused_setting = True
+            self.abort = True
+            if not self.sent:
+                self._fail(f"{event.message.rstrip('.')}. Nothing was sent.")
+                return
+            self._fail(f"{event.message.rstrip('.')}. The turn is stopped.")
+            try:
+                await self.orchestrator.interrupt()
+            except Exception as exc:  # noqa: BLE001
+                self._line(f"could not stop the turn: {exc}")
+        elif event.call == "run_command":
+            if self.command_pending:
                 self.command_pending, self.command_done = False, True
                 self._fail(event.message)
-            elif self.verbose:
-                self._raw_line(f"{event.call} failed: {event.message}")
+            else:
+                self._line(f"run_command failed: {event.message}")
+        elif self.verbose:
+            self._raw_line(f"{event.call} failed: {event.message}")
 
     def _turn_started(self, event: TurnStarted) -> None:
         self.turn = event.turn_id
@@ -482,7 +595,17 @@ class _PrintRun:
 
     # --- closing and output ---
 
+    async def _interrupt_and_close(self) -> None:
+        try:
+            await self.orchestrator.interrupt()
+        except Exception:  # noqa: BLE001 - the session is closed next whatever happened here
+            pass
+        await self._close()
+
     async def _close(self) -> None:
+        """Closes the session and waits a bounded time for it to end. The output is written by now: what comes
+        meanwhile is read and let go, but for a bridge job that could not be confirmed stopped, and the error of a
+        session that ended, when the run failed and no line has shown it."""
         self.closing = True
         try:
             await self.orchestrator.close()
@@ -500,8 +623,11 @@ class _PrintRun:
                     break
                 if isinstance(event, SessionEnded):
                     self.ended = event
+                    if self.failed and event.error and not any(event.error in line for line in self.shown):
+                        self._line(f"the session ended ({event.reason}): {event.error}")
                     break
-                await self._handle(event)
+                if isinstance(event, CallFailed) and event.call == "close":
+                    self._line(event.message)
         if self.pump is not None:
             self.pump.cancel()
             try:
@@ -564,9 +690,11 @@ class _PrintRun:
         return EXIT_FAILED
 
     def _line(self, text: str) -> None:
+        self.shown.append(text)
         _write(self.err, f"abc: {text}\n")
 
     def _raw_line(self, text: str) -> None:
+        self.shown.append(text)
         _write(self.err, text.rstrip("\n") + "\n")
 
     def _step_line(self, step: Any) -> None:

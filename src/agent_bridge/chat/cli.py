@@ -9,6 +9,7 @@ import importlib
 import os
 import shlex
 import sys
+import threading
 from collections.abc import Sequence
 from typing import Any
 
@@ -50,8 +51,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--demo", action="store_true", help="play a built-in script instead of a real agent")
     parser.add_argument("-p", "--print", dest="print_mode", action="store_true",
                         help="no screen: send the message (or what is piped in), wait for the run to end, print "
-                             "the agent's answer and exit. It lets the agent act without asking unless --mode is "
-                             "given; whatever it still asks is refused")
+                             "the agent's answer and exit. On claude and agy it lets the agent act without asking "
+                             "unless --mode is given; codex and nvidia start in their own default (workspace: "
+                             "nothing asked, work held to the project folder). Whatever is still asked is refused")
     parser.add_argument("--output-format", choices=("text", "json"), default=None,
                         help="with -p: the answer as text (the default), or one JSON object")
     parser.add_argument("--verbose", action="store_true", help="with -p: one line on stderr for each step")
@@ -159,6 +161,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("-p has no screen to pick a session on: give -r ID, or -c for the last one")
         if args.demo:
             parser.error("-p cannot play the demo: its background tasks never end, so the run would wait for ever")
+        if args.message == "doctor" and not ("--" in argv and "doctor" in argv[argv.index("--") + 1:]):
+            parser.error("abc doctor takes no -p, and -p would send the word doctor to the agent: to send the word "
+                         "doctor, put -- before it (abc -p -- doctor)")
         return print_main(args)
     if not textual_available():
         print(INSTALL_HINT, file=sys.stderr)
@@ -187,6 +192,25 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 PRINT_USAGE = 'usage: abc -p "MESSAGE", or pipe the message in: abc -p < message.txt'
+STDIN_WAIT = "abc: waiting for the message on stdin (give it as an argument, or close the input)"
+STDIN_WAIT_SECONDS = 2.0  # a read of stdin still going after this long gets the line above
+# The routes on which -p lets the agent act without asking when no --mode is given (owner's decision). Codex and
+# NVIDIA keep their own default, workspace: they ask nothing and their work is held to the project folder.
+SKIP_BY_DEFAULT = frozenset({"claude", "agy"})
+
+
+def read_stdin_message(stdin: Any) -> str:
+    """The message piped in on stdin. A read still going after `STDIN_WAIT_SECONDS` (a stdin left open) gets one
+    line on stderr saying what abc waits for."""
+    from agent_bridge.chat import printmode
+
+    timer = threading.Timer(STDIN_WAIT_SECONDS, lambda: printmode.write_line(sys.stderr, STDIN_WAIT))
+    timer.daemon = True
+    timer.start()
+    try:
+        return printmode.read_piped(stdin)
+    finally:
+        timer.cancel()
 
 
 def print_main(args: argparse.Namespace) -> int:
@@ -201,12 +225,14 @@ def print_main(args: argparse.Namespace) -> int:
             pass
     message = args.message
     if message is None and sys.stdin is not None and not sys.stdin.isatty():
-        message = printmode.read_piped(sys.stdin)
+        message = read_stdin_message(sys.stdin)
     if message is None or not message.strip():
         print(PRINT_USAGE, file=sys.stderr)
         return 2
-    # Print mode lets the agent act without asking, unless a permission mode is given (owner's decision).
-    options = dataclasses.replace(session_options(args), skip_permissions=args.skip_permissions or args.mode is None)
+    # On Claude Code and agy print mode lets the agent act without asking, unless a permission mode is given (owner's
+    # decision); Codex and NVIDIA start in their own default.
+    skip = args.skip_permissions or (args.mode is None and args.orchestrator in SKIP_BY_DEFAULT)
+    options = dataclasses.replace(session_options(args), skip_permissions=skip)
     orchestrator, problem = load_orchestrator(args.orchestrator)
     if orchestrator is None:
         print(problem, file=sys.stderr)
@@ -214,8 +240,8 @@ def print_main(args: argparse.Namespace) -> int:
     try:
         result = asyncio.run(printmode.run_print(orchestrator, options, message,
                                                  output_format=args.output_format or "text", verbose=args.verbose,
-                                                 out=sys.stdout, err=sys.stderr))
-    except KeyboardInterrupt:  # a second Ctrl+C while the session was being closed
+                                                 out=sys.stdout, err=sys.stderr, handle_ctrl_c=True))
+    except KeyboardInterrupt:  # a Ctrl+C before the run took Ctrl+C over
         return printmode.EXIT_INTERRUPTED
     line = reopen_line(args.orchestrator, result.session_id)
     if line:
