@@ -17,10 +17,11 @@ is built here:
   ended: a sub-agent made known or given work by a turn that was stopped (`stop_turn`) is stopped at once, or, when
   its run has not started yet, as it starts (`Child.held_stop`).
 - A reopened session's saved turns are read for the sub-agents they started (`remember`, `Saved`): one of them
-  that a `sendInput` names is made known then, with its saved label and model, its row `started`, and waits for
-  its run as one given work does (below). A `subAgentActivity` makes one known with its own metadata, and the
-  saved model where its own is null (an `interacted` names none); one of kind `interacted` makes it known waiting
-  for its run in the same way.
+  that a `sendInput` names is made known at its `item/completed`, with its saved label and model, its row
+  `started`, and waits for its run as one given work does (below). From the input's `item/started` a switch of
+  session waits, with no row yet, within the bound (`_hold_saved_input`); its `item/completed` lets that go. A
+  `subAgentActivity` makes one known with its own metadata, and the saved model where its own is null (an
+  `interacted` names none); one of kind `interacted` makes it known waiting for its run in the same way.
 - An `interacted` gives a known sub-agent work: the abc turn of the item becomes its owner, and its own
   `turn/started` opens the run. A `started` that comes again after its run ended opens none.
 - The older collaboration items are read too: Codex names its sub-agents with them on the NVIDIA route
@@ -39,9 +40,12 @@ is built here:
 - Each input (a `sendInput` or an `interacted`) is kept per item until its `item/completed` (`Child.given`): the
   owner it set is provisional until then. Each keeps the owner and held stop it replaced; one that fails puts
   them back when no later input has replaced them since, and else hands them to the next input, so a failed
-  input never leaves a turn it did not work for as the owner Stop acts on. Each input given while no run is open
-  is kept until the run starts (`Child.pending`, one entry per item), and a switch waits while any is: one that
-  fails takes away only its own.
+  input never leaves a turn it did not work for as the owner Stop acts on. A running sub-agent whose owner is a
+  stopped turn but which an open input could yet hand back to a turn that was not stopped (`_owners`) is not
+  stopped until that input ends (`Child.stop_deferred`): settled, it is stopped then; failed, nothing is sent,
+  since `turn/interrupt` cannot be taken back. An `interacted` never fails: its owner stands from its first line.
+  Each input given while no run is open is kept until the run starts (`Child.pending`, one entry per item), and a
+  switch waits while any is: one that fails takes away only its own.
   Such a sub-agent carries `Child.collab`, and only these differ for it: its nickname is asked for at its first
   `turn/started`, a message with `phase` null counts as its run's answer as a `final_answer` does
   (`Child.null_answers`, which stays when a `subAgentActivity` later names it: NVIDIA's model still writes its
@@ -74,8 +78,8 @@ is built here:
   are dealt with. A failure is one `CallFailed` (`interrupt` or `stop_task`).
 - What holds a switch of session back is counted in `codex_holds.Holds`: each stopped run's command calls until
   all are answered (`cleaning()`, per run), each sub-agent given work whose run has not started (one wait per
-  sub-agent, while any of its inputs waits) and each `spawnAgent` not yet confirmed (`waiting()`, which holds a
-  stop asked meanwhile). Both are waits for Codex,
+  sub-agent, while any of its inputs waits), each `spawnAgent` not yet confirmed and each input to a saved
+  sub-agent whose item has not ended (`waiting()`, which holds a stop asked meanwhile). Both are waits for Codex,
   each bounded: past the bound the cleanup says in one `CallFailed` that the commands may still be running
   (`CLEANUP_LATE`) and then tells as if answered, and the waiting work says in one `Notice` per sub-agent that
   /clear and /resume no longer wait for it (`WORK_NOT_STARTED`). A reply that comes later is still read while the
@@ -168,6 +172,7 @@ class Given:
 
     key: str
     before: tuple[str | None, str | None]  # (`Child.abc_turn`, `Child.held_stop`) before it
+    turn: str | None = None  # the abc turn it gave work from: the owner it set
     settled: bool = False  # its item ended and did not fail
 
 
@@ -198,6 +203,7 @@ class Child:
     held_stop: str | None = None  # a stop asked for while it was waiting: its next run is stopped as it starts
     tell_turn: str | None = None  # the abc turn open when x was pressed on its row in this run: the one told
     runs: int = 0  # how many runs it has had: a stopped run's cleanup is counted by it
+    stop_deferred: bool = False  # a stop of its run waits for an input's item to end (`_stop_if_turn_stopped`)
 
     @property
     def waiting(self) -> bool:
@@ -323,8 +329,7 @@ class Children:
                 self._update(child, "progress")
         else:
             self._give(child, key, abc_turn)  # its run opens at its own `turn/started`
-            if method == "item/completed":
-                self._settle(child, key)
+            self._settle(child, key)  # an `interacted` never fails: the owner it set stands from its first line
             if native:
                 self._update(child, "progress" if child.running else child.state)
         if native:
@@ -350,6 +355,8 @@ class Children:
             key = f"{item.get('id')}|{tool}|{thread}"
             seen = key in self._items  # the item's other line
             child = self.children.get(thread)
+            if tool == "sendInput" and method == "item/completed":
+                self._holds.release(WAITING, ("saved", key))  # a saved sub-agent's input, held from its first line
             if tool == "spawnAgent":
                 if seen or method != "item/completed":
                     continue
@@ -377,6 +384,9 @@ class Children:
                 self._give(child, key, abc_turn)
                 if method == "item/completed":
                     self._settle(child, key)
+            elif thread in self._saved and method == "item/started":
+                if not seen:
+                    self._hold_saved_input(key, self._saved[thread])
             elif thread in self._saved and method == "item/completed":
                 if seen:
                     continue
@@ -411,12 +421,26 @@ class Children:
 
         self._holds.hold(WAITING, key, late)
 
+    def _hold_saved_input(self, key: str, saved: Saved) -> None:
+        """The `item/started` of a `sendInput` naming one of a reopened session's saved sub-agents: a switch of session
+        waits from here (`waiting()`), within the bound, keyed by the input, with no row yet. Its `item/completed`
+        lets it go: one that does not fail makes the sub-agent known, waiting for its run (`_make_known`), and one
+        that fails gives no work. A switch before then would leave the session with the work unseen, even when the
+        input's turn was stopped and has ended. Past the bound, one line, as for a spawn not yet confirmed."""
+        title = _capital(f'the sub-agent "{saved.label}"' if saved.collab else f"the sub-agent {saved.label}")
+
+        def late() -> None:
+            if not self._shut:
+                self._emit(Notice(WORK_NOT_STARTED.format(title=title)))
+
+        self._holds.hold(WAITING, ("saved", key), late)
+
     def _give(self, child: Child, key: str, abc_turn: str | None) -> None:
         """The input `key` (a `sendInput` or an `interacted`) gave `child` work from the abc turn `abc_turn`: that
         turn owns its work from here, provisionally until the item ends (`Child.given`); a stop held for an earlier
         owner's run is dropped, x's kept. With no run open, a switch of session waits for its run (`_wait`)."""
         if abc_turn is not None:
-            child.given.append(Given(key, (child.abc_turn, child.held_stop)))
+            child.given.append(Given(key, (child.abc_turn, child.held_stop), abc_turn))
             child.abc_turn = abc_turn
             if child.held_stop != "stop_task":
                 child.held_stop = None  # its work is that turn's now
@@ -425,11 +449,24 @@ class Children:
         self._stop_if_turn_stopped(child)
 
     def _settle(self, child: Child, key: str) -> None:
-        """The input `key`'s item ended and did not fail: the owner it set stands."""
+        """The input `key`'s item ended and did not fail: the owner it set stands. A stop that waited for it is
+        decided now (`_stop_if_turn_stopped`)."""
         for given in child.given:
             if given.key == key:
                 given.settled = True
         self._prune(child)
+        if child.stop_deferred:
+            self._stop_if_turn_stopped(child)
+
+    @staticmethod
+    def _owners(child: Child) -> set[str | None]:
+        """Every abc turn the running `child` may turn out to work for once its inputs whose items have not ended
+        settle or fail: the owner the last settled one set (or the one before any input still open), and the turn of
+        each input still open after it. One turn alone when no input is open."""
+        if not child.given or child.given[-1].settled:
+            return {child.abc_turn}
+        start = max((n + 1 for n, given in enumerate(child.given) if given.settled), default=0)
+        return {child.given[start].before[0]} | {given.turn for given in child.given[start:]}
 
     @staticmethod
     def _prune(child: Child) -> None:
@@ -641,10 +678,18 @@ class Children:
     def _stop_if_turn_stopped(self, child: Child) -> None:
         """A sub-agent whose work comes from an abc turn Stop ended is stopped: at once while it runs, else as its
         waiting run starts. So is one that work reaches after that turn's end, as an item can come late: the
-        adapter names the turn by the item's own Codex turn id (`codex.py`)."""
+        adapter names the turn by the item's own Codex turn id (`codex.py`). While it runs with an input still open
+        that may yet hand it back to a turn that was not stopped (`_owners`), its stop waits for that input's end."""
+        child.stop_deferred = False
         if child.abc_turn is None or child.abc_turn not in self._stopped_turns:
             return
         if child.running:
+            if not all(owner is not None and owner in self._stopped_turns for owner in self._owners(child)):
+                # Its owner is provisional: an input whose item has not ended gave it that turn's work, and should
+                # the input fail the run is another turn's, which was not stopped. `turn/interrupt` cannot be taken
+                # back, so the stop waits for the input: settled, the run is stopped then; failed, nothing is sent.
+                child.stop_deferred = True
+                return
             if child.stopping is None:
                 self._stop(child, "interrupt")
         elif child.waiting and child.held_stop is None:

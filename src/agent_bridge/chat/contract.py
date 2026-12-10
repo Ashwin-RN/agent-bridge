@@ -51,8 +51,9 @@ Rules every orchestrator keeps:
    one switch of a setting at a time and hold the next until the one before is answered; every call
    still ends in exactly one outcome, a `StateChanged` with the value (also one already in force) or
    one `CallFailed`. A route may also hold a turn after `TurnStarted` until the agent has confirmed the
-   mode last asked for when it was sent; a turn it then does not start ends `failed` with a line saying
-   why, and nothing of it reached the agent.
+   mode last asked for when it was sent (for work an approval or a command starts, when the user approved
+   or gave the command); a turn it then does not start ends `failed` with a line saying why, and nothing
+   of it reached the agent.
 9. `SessionEnded` is the last event, whichever way the session stopped, and `events()` then ends.
    A turn still running is ended first: `ApprovalClosed` for what is open, then `TurnEnded`.
 10. Steering. `steer(message_id, text)` sends a message into the running turn and returns at once
@@ -96,7 +97,10 @@ Rules every orchestrator keeps:
    running, a permission mode switch still unanswered or waiting its turn, a stopped task's cleanup not
    yet done), raising `Busy` with a line fit to show. Each reply such a reason waits on is given up on
    within a bound the route picks, with one line, so replies that never come do not refuse switches for
-   good; so is a reply a switch waits on, and the switch then ends in its `CallFailed`.
+   good; so is a reply a switch waits on, and the switch then ends in its `CallFailed`. Such work may also
+   come while a switch is on its way (an item of a stopped turn can come after the turn's end): the route
+   may then refuse the switch before its `SessionReady`, with the line it would have raised at the call,
+   in its `CallFailed`.
    `new_session()` and `open_session()` are the two switches; while one is on its way,
    `send()`, `run_command()`, the `set_*` calls and the three calls raise `Busy`. Every switch that did not
    raise ends in exactly one of two outcomes:

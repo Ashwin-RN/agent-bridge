@@ -16,7 +16,9 @@ what holds the user here, one entry per cause and key:
 - `prepare`: an approved plan's `thread/prepareApprovedPlan` (keyed by the abc turn).
 - `waiting`: a sub-agent given work whose run has not started yet (keyed by its thread, held while any input
   given to it waits, its bound started again by each input), and each `spawnAgent` whose `item/completed` has not
-  named its sub-agent yet (keyed by `"spawn"`, the abc turn and the item id). A stop asked for meanwhile is held for that run.
+  named its sub-agent yet (keyed by `"spawn"`, the abc turn and the item id), and each `sendInput` naming a
+  reopened session's saved sub-agent until its `item/completed` (keyed by `"saved"` and the input). A stop asked
+  for meanwhile is held for that run.
 - `cleanup`: one stopped run's `thread/backgroundTerminals/list` and `terminate` calls, until they are all answered
   (keyed by the thread and the run's number), so a second stop of a sub-agent used again is counted on its own.
 

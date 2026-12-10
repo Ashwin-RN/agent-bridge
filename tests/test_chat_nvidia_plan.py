@@ -21,9 +21,10 @@ import copy
 from pathlib import Path
 from typing import Any
 
-from test_chat_codex import _activity, _of, until
+from test_chat_codex import MARK, _activity, _marked, _of, until
 from test_chat_nvidia import MODEL, THREAD, NvSession, _steps
 
+from agent_bridge.chat.codex import PLAN_NOT_SWITCHED
 from agent_bridge.chat.codex_history import IMPLEMENT_PLAN
 from agent_bridge.chat.contract import (
     Activity,
@@ -174,30 +175,25 @@ def _written_at(s: NvSession, method: str, n: int) -> tuple[int, dict[str, Any]]
     return [(i, m) for i, (d, m) in enumerate(s.wire) if d == "out" and m.get("method") == method][n]
 
 
-async def test_yes_with_a_switch_out_of_plan_unanswered_waits_for_it_and_leaves_plan_when_it_is_refused(
+async def test_yes_with_a_switch_out_of_plan_unanswered_does_not_carry_the_plan_out_when_that_switch_is_refused(
         tmp_path: Path) -> None:
     """Composed: the start-up, the switch into plan and the plan turn; a switch to ask answered with an error
-    (written here); the recorded leaving update and the turn that carries the plan out. Yes comes while the switch
-    is unanswered: the turn may not start until Codex has said which mode the session is in."""
+    (written here), then a marker. Yes comes while the switch is unanswered: the user asked for ask when they
+    approved, so the plan is carried out in ask or not at all. Codex refuses ask: no leaving update and no turn are
+    written, the turn ends with one line, and the session stays in plan."""
     p = _pieces()
     ask = {"dir": "out", "msg": {"id": 901, "method": SETTINGS, "params": {}}}
-    s = NvSession(tmp_path, p["start"] + p["enter"] + p["plan"] + [ask, _error(ask, "not now")] + p["leave"]
-                  + p["carry"])
+    s = NvSession(tmp_path, p["start"] + p["enter"] + p["plan"] + [ask, _error(ask, "not now"), MARK])
     got, request = await _plan_open(s)
     await s.orch.set_mode("ask")
     await s.orch.answer(request.request_id, "allow")  # nothing runs in between: the switch is not answered yet
-    assert _out_methods(s).count("turn/start") == 1 and _out_methods(s).count(SETTINGS) == 2
-    events = got + await s.until(lambda e: isinstance(e, TurnEnded))
-    ended = _of(events, TurnEnded)[-1]
-    assert (ended.status, ended.error) == ("completed", None)
+    events = got + await s.until(_marked)
+    ended = _of(events, TurnEnded)
+    assert [(e.status, e.error) for e in ended] == [("failed", PLAN_NOT_SWITCHED.format(mode="ask"))]
     assert _of(events, CallFailed) == [CallFailed("set_mode", "Codex did not switch the mode to ask: not now")]
-    assert [e for e in events if isinstance(e, StateChanged)] == [StateChanged(mode="workspace")]
-    assert [m.get("method") for m in s.written()][-3:] == [SETTINGS, SETTINGS, "turn/start"]
-    assert s.params(SETTINGS)[1]["approvalPolicy"] == "on-request"  # the user's switch
-    assert s.params(SETTINGS)[2] == LEAVE and s.params("turn/start")[1] == CARRY_OUT
-    asked_at, asked = _written_at(s, SETTINGS, 1)
-    left_at, _ = _written_at(s, SETTINGS, 2)
-    assert asked_at < _read_at(s, asked) < left_at  # the leaving update follows the refusal
+    assert not [e for e in events if isinstance(e, StateChanged)]  # still in plan
+    assert _out_methods(s).count("turn/start") == 1 and _out_methods(s).count(SETTINGS) == 2
+    assert s.params(SETTINGS)[1]["approvalPolicy"] == "on-request"  # the user's switch, and no leaving update
     assert s.records("mismatch") == []
     await s.close()
 

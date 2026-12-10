@@ -186,9 +186,12 @@ the session stays in plan. Yes is three calls, each on the reply to the one befo
 with the plan, which answers with a prompt ("Implement the plan."); one `thread/settings/update` leaving plan
 for `mode_after_plan` (the mode in force when plan was entered, or `DEFAULT_MODE` for a session that started
 in plan), whose reply sends its `StateChanged`; then `turn/start` with that prompt. That second Codex turn
-belongs to the same abc turn, and one `TurnEnded` comes at its end. Whether to leave plan is decided from the
-mode Codex confirmed: with a mode switch of the user's still unanswered when the prompt comes, once its reply is
-applied. A user who switched out of plan while the approval was open keeps that mode: no leaving update is sent.
+belongs to the same abc turn, and one `TurnEnded` comes at its end. The mode it is carried out in is taken at
+yes: the mode the user last asked for then, a switch still unanswered included, or `mode_after_plan`, read once
+the modes settle, when that is plan. Once the prompt has come and no switch is unanswered, the mode Codex
+confirmed decides: a switch asked for after yes means the plan is not carried out (`PLAN_NOT_STARTED`); a user
+who switched out of plan by yes gets no leaving update, and the plan is carried out in that mode once Codex
+confirmed it, or not at all, with one line (`PLAN_NOT_SWITCHED`), when Codex refused it or never answered.
 A refused `prepareApprovedPlan` or leaving update ends the turn `failed` with the session in plan; a refused
 second `turn/start` ends it `failed` and sends one update back into plan, only while the leaving update is still
 the latest mode switch (a mode chosen since stands). `thread/prepareApprovedPlan` is bounded: with no reply in
@@ -389,7 +392,10 @@ recorded in the Codex section of `docs/internals.md`; what is built on it:
   checks with `git` in the session's folder, awaited inside `run_command` (local, bounded by `git_check_seconds`,
   in a child process): the folder is in a Git work tree; for `/review` alone something is staged, unstaged or
   untracked; for `/review NAME` the name does not start with "-" and names a commit. A check that fails, and a
-  `git` that is missing or slow, is one `Notice` (a plain line) and nothing is written. One that passes opens the
+  `git` that is missing or slow, is one `Notice` (a plain line) and nothing is written. The mode and the session
+  are taken before `git` runs: a mode switch refused meanwhile means the gate writes nothing (see A reply that
+  never comes), and a switch of session done meanwhile means nothing is written, with one `Notice`
+  (`REVIEW_SESSION_CHANGED`). One that passes opens the
   abc turn before `run_command` returns (`TurnStarted`, then a notice saying what is reviewed), then writes
   `review/start {"threadId", "target"}`. The review runs on the session's thread in two Codex turns: its items
   and its `turn/completed` carry the id the reply gives (R), while its one `turn/started` names another (S), and
@@ -419,7 +425,9 @@ do is recorded in the Codex section of `docs/internals.md`; what is built on it:
   permission mode is unanswered or queued (`MODE_SWITCHING`): its reply could change the mode after the new thread was
   opened with it. Also while a stopped sub-agent's commands are still being ended (`CLEANUP_PENDING`), and while
   a sub-agent given work has not started its run (`WORK_PENDING`). Each of these waits on Codex ends at the bound
-  (see Plan mode). The thread is opened, and `SessionReady` reports, the mode in force at the call, and for
+  (see Plan mode). The work checks are made again right before the switch is done (`_held_by_work`): work of the
+  session being left that came while Codex opened the new one refuses the switch with the same line. The thread is
+  opened, and `SessionReady` reports, the mode in force at the call, and for
   a fresh session the model its `thread/start` carried.
 - `new_session()`: `thread/start` with the session's folder, the window's mode (its policy and sandbox) and model,
   and the bridge's config, through `_open_thread` as at start-up, its one retry included. Codex's `thread/start`
@@ -536,7 +544,14 @@ from agent_bridge.chat.codex_children import (
 )
 from agent_bridge.chat.codex_history import HISTORY_TURNS, history_event, saved_sub_agents
 from agent_bridge.chat.codex_holds import MODE, PREPARE, SECONDS, SETUP, TURN, Holds
-from agent_bridge.chat.codex_review import CHECK_SECONDS, REVIEW, REVIEW_REFUSED, REVIEW_WAIT, ReviewText
+from agent_bridge.chat.codex_review import (
+    CHECK_SECONDS,
+    REVIEW,
+    REVIEW_REFUSED,
+    REVIEW_SESSION_CHANGED,
+    REVIEW_WAIT,
+    ReviewText,
+)
 from agent_bridge.chat.codex_review import check as review_check
 from agent_bridge.chat.codex_review import target as review_target
 from agent_bridge.chat.codex_steer import NOTE_LOST, STEER, Steer, Steers
@@ -751,6 +766,8 @@ NOT_SENT_UNCONFIRMED = ("Not sent: Codex did not confirm the {mode} mode. Switch
                         "session.")
 NOT_SENT_WAITING = "Not sent: Codex has not answered the mode switch yet. Try again once the mode shows."
 PLAN_NOT_STARTED = "The plan was not carried out: the mode was switched again before it started."
+# Yes came while a switch out of plan was unanswered, and Codex refused it or never answered it.
+PLAN_NOT_SWITCHED = "The plan was not carried out: the switch to {mode} did not go through."
 PLAN_UNCONFIRMED = ("The plan was not carried out: Codex did not confirm the {mode} mode. Switch the mode again, or "
                     "/clear for a fresh session.")
 # Bounded waits of plan mode's own calls (`codex_holds.py`): the update that sets plan on a thread being started or
@@ -1639,21 +1656,29 @@ class CodexOrchestrator:
         runs in a child process, so the event loop goes on. A check that fails is one `Notice` and nothing is
         written. A check that passes opens the abc turn before this returns (contract rules 2 and 12), then
         `review/start` is written. The screen calls this from a worker, so a turn may have started while git ran:
-        that is checked again after it."""
+        that is checked again after it.
+
+        The mode the review is to run in is the one asked for when `/review` was given, taken before git runs: a
+        switch refused or given up on meanwhile leaves the gate (`_gate`) a mode that is not it, and nothing is
+        written. So is the session: when the window switched sessions while git ran, nothing is written, no turn
+        opens and one `Notice` says so (`REVIEW_SESSION_CHANGED`), whatever the check found."""
         if self._turn_id is not None:
             raise Busy(REVIEW_WAIT)
         assert self._options is not None
+        asked, generation = self._mode_asked(), self._generation
         problem = await review_check(self._options.cwd, argument, git=self._git_command, seconds=self._git_seconds)
         self._require_switchable()  # the session may have ended while git ran
         if self._turn_id is not None:
             raise Busy(REVIEW_WAIT)
+        if generation != self._generation:
+            self._emit(Notice(REVIEW_SESSION_CHANGED))
+            return
         if problem is not None:
             self._emit(Notice(problem))
             return
         target = review_target(argument)
         peer = self._peer
         assert peer is not None
-        asked = self._mode_asked()
         turn = self._open_turn()
         self._review = ReviewText()
         self._codex_turn_planning = False  # a review never opens the plan approval
@@ -1750,14 +1775,25 @@ class CodexOrchestrator:
         if switch and self._mode_pending():
             raise Busy(MODE_SWITCHING)
         if switch:
-            running, agents = self._bridge.running(), self._children.running()
-            if running or agents:
-                raise Busy(jobs_running(running, agents))
-            if self._children.cleaning():
-                raise Busy(CLEANUP_PENDING)
-            if self._children.waiting():
-                raise Busy(WORK_PENDING)
+            held = self._held_by_work()
+            if held is not None:
+                raise Busy(held)
         return peer
+
+    def _held_by_work(self) -> str | None:
+        """The line a switch of session is refused with while work of the session it would leave is not settled: a
+        bridge job or one of Codex's own sub-agents that runs, a stopped sub-agent's commands being ended, or work
+        given to a sub-agent that has not started (see `codex_children.py`). None when nothing holds it. Asked when
+        the switch is asked for, and again right before it is done (`_switch_done`): such work can come meanwhile, as
+        a stopped turn's items can come after its end."""
+        running, agents = self._bridge.running(), self._children.running()
+        if running or agents:
+            return jobs_running(running, agents)
+        if self._children.cleaning():
+            return CLEANUP_PENDING
+        if self._children.waiting():
+            return WORK_PENDING
+        return None
 
     async def new_session(self) -> None:
         """Leaves the session for a fresh one in the same window, and returns at once (see Sessions in one window):
@@ -1898,8 +1934,15 @@ class CodexOrchestrator:
                      saved: dict[str, Saved] | None = None) -> None:
         """The switch is confirmed: what belongs to a session is the new one's from here (see Sessions in one
         window), `SessionReady` goes out with its id, then its history and lines, then the held lines of the new
-        thread (its usage), and the old thread is left."""
+        thread (its usage), and the old thread is left. Unless work of the old session came while the new one was
+        opened (`_held_by_work`): then the switch is refused with that line, and the thread it loaded is left."""
         if self._session_switch is not switch or self._ended or self._closing:
+            return
+        held = self._held_by_work()
+        if held is not None:
+            # Work of the session it would leave came while Codex opened the new one (a stopped turn's item can come
+            # after its end): leaving now would drop it, so the switch is refused as one asked for now would be.
+            self._switch_refused(switch, held)
             return
         old = self._thread_id
         self._session_switch = None
@@ -3016,12 +3059,18 @@ class CodexOrchestrator:
         """Yes, in three calls, each written on the reply to the one before: `thread/prepareApprovedPlan` with the
         plan, which answers with the prompt to carry it out (`_plan_prompt`); one `thread/settings/update` leaving
         plan for `mode_after_plan`; `turn/start` with that prompt. The second Codex turn belongs to the same abc
-        turn. Whether to leave plan is decided from the mode Codex confirmed: with a mode switch of the user's
-        still unanswered when the prompt comes, once its reply is applied ("settling"). A user who left plan while
-        the approval was open keeps that mode, and no leaving update is written.
+        turn.
 
-        The mode chosen is the one the plan is carried out in: the user's when they left plan while it was open,
-        else `mode_after_plan`. Its `turn/start` goes through the gate (`_gate`): it is written only when no newer
+        The mode the plan is carried out in is taken when yes is pressed, before any call is written (NVIDIA's route
+        answers the first at once): the mode the user last asked for then (`_mode_asked`), a switch still unanswered
+        included, or, when that is plan, the approval's own choice, `mode_after_plan`, read once the modes settle
+        (a switch into plan still unanswered at yes moves the mode it leaves for). Nothing the user did not ask for
+        when they approved replaces it. Once the prompt has come and no mode switch is unanswered or queued
+        ("settling"), the mode Codex confirmed decides: a mode switch asked for after yes is a newer choice, and the
+        plan is not carried out (`PLAN_NOT_STARTED`); with the user's mode taken at yes, Codex must have confirmed
+        it, and no leaving update is written: refused or never answered, the plan is not carried out
+        (`PLAN_NOT_SWITCHED`) and the session stays in plan; with the approval's choice, still in plan, one leaving
+        update is written for it. Its `turn/start` goes through the gate (`_gate`): it is written only when no newer
         mode switch is unanswered or queued and Codex confirmed that mode, after one update confirming it when the
         mode is not confirmed; otherwise the turn ends `failed` with one line and nothing is written.
 
@@ -3034,6 +3083,9 @@ class CodexOrchestrator:
         assert turn is not None
         self._plan_stage = "preparing"
         leave: list[int] = []  # the leaving update's switch number, once written
+        # The user's choice at yes, when it is not plan; else the approval's own, read once the modes settle.
+        intended, latest_ask = self._mode_asked(), self._asked
+        users = intended != PLAN
 
         def fail(message: str) -> None:
             self._close_turn("failed", error=message, usage=self._turn_tokens, duration_s=self._duration())
@@ -3067,11 +3119,20 @@ class CodexOrchestrator:
             if not current("settling"):
                 return
             try:
+                if self._asked != latest_ask:
+                    fail(PLAN_NOT_STARTED)  # a switch asked for after yes: a newer choice than the one approved
+                    return
                 if self._mode != PLAN:
-                    implement(prompt, self._mode)  # the user left plan while it was open, and Codex confirmed it
+                    if not users or self._mode != intended:
+                        fail(PLAN_NOT_STARTED)  # yes was in plan, and the session is no longer in it
+                        return
+                    implement(prompt, intended)  # the user left plan for it, and Codex confirmed it
+                    return
+                if users:
+                    fail(PLAN_NOT_SWITCHED.format(mode=intended))  # the user's switch out of plan did not go through
                     return
                 self._plan_stage = "leaving"
-                chosen = mode_after_plan(self._mode_before_plan)
+                chosen = mode_after_plan(self._mode_before_plan)  # the plan entered last, as Codex confirmed it
                 leave.append(self._switch("set_mode", {"mode": chosen}, then=lambda error: left(prompt, chosen, error)))
             except Exception as exc:
                 fail(f"Carrying out the plan failed: {type(exc).__name__}: {exc}")

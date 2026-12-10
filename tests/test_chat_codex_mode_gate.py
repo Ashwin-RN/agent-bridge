@@ -16,7 +16,9 @@ reads from abc's own wire log right after a call is what that call wrote.
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +39,7 @@ from test_chat_codex import (
     _switching_start,
     until,
 )
-from test_chat_codex_mode_holds import _answer, _in_plan, _startup, _update
+from test_chat_codex_mode_holds import _answer, _gate, _in_plan, _startup, _update
 from test_chat_codex_resume import _read_piece
 from test_chat_codex_review import _repo
 from test_chat_codex_sessions import B, FRESH, SAVED, Picker, Switch, _cut, _nth, _turn_on
@@ -50,8 +52,10 @@ from agent_bridge.chat.codex import (
     NOT_SENT_UNCONFIRMED,
     NOT_SENT_WAITING,
     PLAN_NOT_STARTED,
+    PLAN_NOT_SWITCHED,
     PLAN_UNCONFIRMED,
     PREPARE_UNANSWERED,
+    REVIEW_SESSION_CHANGED,
     START_PLAN_UNANSWERED,
     SWITCH_PLAN_UNANSWERED,
     UNSUBSCRIBE,
@@ -60,6 +64,7 @@ from agent_bridge.chat.codex_review import REVIEW
 from agent_bridge.chat.contract import (
     ApprovalRequested,
     CallFailed,
+    Notice,
     SessionEnded,
     SessionReady,
     StateChanged,
@@ -602,4 +607,166 @@ async def test_a_prepare_call_never_answered_ends_the_approved_turn_after_the_bo
     asked = (await s.until(lambda e: isinstance(e, (ApprovalRequested, TurnEnded))))[-1]
     assert isinstance(asked, ApprovalRequested) and asked.request_id == "plan:t2"
     assert s.records("mismatch") == []
+    await s.close()
+
+
+# --- the mode an approved plan and /review run in is the one asked for when the user acted (R2) ----------------------
+
+
+async def test_yes_while_a_switch_to_ask_is_unanswered_does_not_carry_the_plan_out_in_full_access_when_ask_is_refused(
+        tmp_path: Path) -> None:
+    """sol, e9b5135 P1. Composed: `plan_flow`'s start-up, started in full access, its switch into plan and turn A,
+    with the approval left open; a switch to ask, written with the recorded prepare call and refused (written here).
+    Yes comes while ask is unanswered, so the plan is carried out in ask or not at all: when Codex refuses ask, no
+    leaving update and no turn are written, and one line says why. The approval's own choice (full access, the mode
+    before plan) is not taken in its place."""
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + [_update(901)] + p["prepare"][:1]
+                + [_answer(901, "not now")] + p["prepare"][1:] + [MARK])
+    await _in_plan(s, mode="full-access", skip_permissions=True)
+    await s.orch.send("plan it")
+    request = (await s.until(lambda e: isinstance(e, ApprovalRequested)))[-1]
+    await s.orch.set_mode("ask")
+    await s.orch.answer(request.request_id, "allow")
+    await s.until(_marked)
+    assert _turns(s) == [("t1", "failed", PLAN_NOT_SWITCHED.format(mode="ask"))]
+    assert _switch_events(s.events) == [StateChanged(mode="plan"),
+                                        CallFailed("set_mode", "Codex did not switch the mode to ask: not now")]
+    assert len(_wrote(s, SETTINGS)) == 2 and len(_wrote(s, "turn/start")) == 1  # no leaving update, no turn
+    assert s.records("mismatch") == []
+    await s.close()
+
+
+async def test_a_switch_asked_for_after_yes_and_confirmed_before_the_prompt_comes_is_not_used_for_the_plan(
+        tmp_path: Path) -> None:
+    """sol, e9b5135 P1 (superseded). Composed: `plan_flow`'s start-up, its switch into plan and turn A, with the
+    approval left open; the recorded prepare call, written with a switch to ask answered `{}` before the prompt
+    (written here). Yes comes with nothing unanswered, so the plan was to be carried out in workspace; ask, asked for
+    after yes, is a newer choice: the plan is not carried out, in ask or in workspace."""
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + p["prepare"][:1] + [_update(901), _answer(901)]
+                + p["prepare"][1:] + [MARK])
+    await _in_plan(s)
+    await s.orch.send("plan it")
+    request = (await s.until(lambda e: isinstance(e, ApprovalRequested)))[-1]
+    await s.orch.answer(request.request_id, "allow")
+    await s.orch.set_mode("ask")
+    await s.until(_marked)
+    assert _turns(s) == [("t1", "failed", PLAN_NOT_STARTED)]
+    assert _switch_events(s.events) == [StateChanged(mode="plan"), StateChanged(mode="ask")]
+    assert len(_wrote(s, SETTINGS)) == 2 and len(_wrote(s, "turn/start")) == 1
+    assert s.records("mismatch") == []
+    await s.close()
+
+
+def _held_git(tmp_path: Path) -> tuple[list[str], Path]:
+    """A `git` for `/review`'s check that waits until the test makes the flag file, then runs the real git with the
+    same arguments: the check is held for as long as the test needs, with nothing timed."""
+    flag = tmp_path / "git-go"
+    script = tmp_path / "held_git.py"
+    script.write_text(
+        "import pathlib, subprocess, sys, time\n"
+        "flag = pathlib.Path(sys.argv[1])\n"
+        "while not flag.exists():\n"
+        "    time.sleep(0.02)\n"
+        "done = subprocess.run(['git', *sys.argv[2:]], capture_output=True)\n"
+        "sys.stdout.buffer.write(done.stdout)\n"
+        "sys.stderr.buffer.write(done.stderr)\n"
+        "sys.exit(done.returncode)\n", encoding="utf-8")
+    return [sys.executable, str(script), str(flag)], flag
+
+
+async def test_review_asked_for_with_a_switch_unanswered_is_not_sent_when_codex_refuses_it_during_the_check(
+        tmp_path: Path) -> None:
+    """sol, e9b5135 P1. Composed: `review`'s start-up; a switch to ask, written with a usage read, refused (both
+    written here) while `/review`'s git check is held. The review is asked for with ask asked for, so it runs in ask
+    or not at all: once Codex refuses ask nothing is written for it and one line says so."""
+    steps = _steps("review")
+    git, flag = _held_git(tmp_path)
+    s = Session(tmp_path, copy.deepcopy(steps[:_nth(steps, "turn/start", 0, "out")]) + [_update(901), *_gate(902)[:1],
+                _answer(901, "not now"), *_gate(902)[1:], MARK], git_command=git, git_check_seconds=60)
+    await s.ready(cwd=str(_repo(tmp_path)))
+    await s.orch.set_mode("ask")
+    review = asyncio.create_task(s.orch.run_command("review", ""))
+    await asyncio.sleep(0)  # a yield, not a wait: the check now waits on git
+    assert not review.done()
+    await s.orch.refresh_usage()  # the stand-in answers the switch now: refused
+    await s.until(_marked)
+    flag.write_text("go", encoding="utf-8")
+    await asyncio.wait_for(review, 30)
+    ended = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert ended and ended[-1] == TurnEnded("t1", "failed", NOT_SENT_MODE.format(mode="workspace", asked="ask"))
+    assert not _wrote(s, REVIEW) and not _wrote(s, "turn/start")
+    assert s.records("mismatch") == []
+    await s.close()
+
+
+async def test_review_whose_session_was_switched_during_the_check_writes_nothing_and_says_so(tmp_path: Path) -> None:
+    """sol, e9b5135 P1. Composed: `switch`'s start-up on A, then B's `thread/start` and its lines and the unsubscribe
+    of A, while `/review`'s git check is held. The review was asked for in A: once the window is in B nothing is
+    written for it, no turn opens, and one line says so."""
+    sw = Switch()
+    git, flag = _held_git(tmp_path)
+    s = Session(tmp_path, _startup(sw.start) + sw.fresh + sw.unsubscribe + [MARK], git_command=git,
+                git_check_seconds=60)
+    await s.ready(cwd=str(_repo(tmp_path)))
+    review = asyncio.create_task(s.orch.run_command("review", ""))
+    await asyncio.sleep(0)  # a yield, not a wait: the check now waits on git
+    assert not review.done()
+    await s.orch.new_session()
+    await s.until(lambda e: isinstance(e, SessionReady))
+    await s.until(_marked)
+    flag.write_text("go", encoding="utf-8")
+    await asyncio.wait_for(review, 30)
+    got = await s.until(lambda e: isinstance(e, (Notice, TurnStarted)))
+    assert got and got[-1] == Notice(REVIEW_SESSION_CHANGED)
+    assert not _of(s.events, TurnStarted) and not _wrote(s, REVIEW)
+    await s.close()
+
+
+async def test_a_switch_asked_for_after_yes_and_refused_before_the_prompt_comes_still_stops_the_plan(
+        tmp_path: Path) -> None:
+    """sol, e9b5135 P1 (superseded). Composed as the test before, with the switch to ask refused. The session is
+    still in plan, the mode the approval chose to leave from, but the user asked for another mode after yes: the plan
+    is not carried out, and no leaving update is written."""
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + p["prepare"][:1] + [_update(901), _answer(901, "not now")]
+                + p["prepare"][1:] + [MARK])
+    await _in_plan(s)
+    await s.orch.send("plan it")
+    request = (await s.until(lambda e: isinstance(e, ApprovalRequested)))[-1]
+    await s.orch.answer(request.request_id, "allow")
+    await s.orch.set_mode("ask")
+    await s.until(_marked)
+    assert _turns(s) == [("t1", "failed", PLAN_NOT_STARTED)]
+    assert _switch_events(s.events) == [StateChanged(mode="plan"),
+                                        CallFailed("set_mode", "Codex did not switch the mode to ask: not now")]
+    assert len(_wrote(s, SETTINGS)) == 2 and len(_wrote(s, "turn/start")) == 1
+    assert s.records("mismatch") == []
+    await s.close()
+
+
+async def test_yes_while_a_switch_back_into_plan_is_unanswered_leaves_plan_for_the_mode_it_was_entered_from_last(
+        tmp_path: Path) -> None:
+    """Composed: `plan_flow`'s start-up, started in full access, its switch into plan and turn A, with the approval
+    left open; a switch to ask answered `{}`, then a switch back to plan written with the recorded prepare call and
+    answered `{}` before the prompt, then the leaving update answered `{}` (written here). Yes comes in ask with plan
+    asked for again, so the approval's own choice applies, read once plan is confirmed: plan was last entered from
+    ask, so the plan leaves for ask, not for full access."""
+    p = _plan_flow()
+    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + [_update(901), _answer(901), _update(902)]
+                + p["prepare"][:1] + [_answer(902)] + p["prepare"][1:] + [_update(903), _answer(903), MARK])
+    await _in_plan(s, mode="full-access", skip_permissions=True)
+    await s.orch.send("plan it")
+    request = (await s.until(lambda e: isinstance(e, ApprovalRequested)))[-1]
+    await s.orch.set_mode("ask")
+    await s.until(lambda e: isinstance(e, StateChanged))
+    await s.orch.set_mode("plan")
+    await s.orch.answer(request.request_id, "allow")
+    await s.until(_marked)
+    assert s.params(SETTINGS)[3] == {"threadId": THREAD, "approvalPolicy": "on-request",
+                                     "sandboxPolicy": {"type": "workspaceWrite"},
+                                     "collaborationMode": _collaboration("default")}
+    assert len(_wrote(s, "turn/start")) == 2  # the plan's turn, after the leaving update's reply
+    assert not [t for t in _turns(s) if t[1] == "failed"]
     await s.close()

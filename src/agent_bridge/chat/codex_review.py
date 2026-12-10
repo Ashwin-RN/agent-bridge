@@ -33,6 +33,8 @@ REVIEW = "review/start"
 CHECK_SECONDS = 5.0  # all the git calls of one check, start-up included
 
 REVIEW_WAIT = "A turn is running. Wait for it to end, then run /review again."
+# The window switched sessions while git checked the folder: the review was asked for in the session it left.
+REVIEW_SESSION_CHANGED = "Nothing was reviewed: the session changed while git checked the folder. Run /review again."
 REVIEWING = "Reviewing the uncommitted changes."
 REVIEWING_BRANCH = "Reviewing the changes against {branch}."
 REVIEW_REFUSED = "Codex did not start the review: {message}"
