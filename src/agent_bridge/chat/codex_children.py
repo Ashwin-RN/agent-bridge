@@ -94,7 +94,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from agent_bridge.chat.codex_holds import CLEANUP, SECONDS, WAITING, Holds
+from agent_bridge.chat.codex_holds import CLEANUP, DEFERRED, SECONDS, STARTING, WAITING, Holds
 from agent_bridge.chat.contract import ChatEvent, Notice, OrchestratorError, TaskActivity, TaskAnswer, TaskUpdated
 from agent_bridge.chat.rpc import Reply, RpcClosed
 from agent_bridge.stream_events import StreamEvent, unwrap_shell_command
@@ -110,6 +110,12 @@ STOPPED = {"interrupted": "stopped", "completed": "finished", "failed": "failed"
 CLEANUP_LATE = ("Codex did not confirm that the commands {title} left running were ended, so they may still be "
                 "running.")
 WORK_NOT_STARTED = "{title} has not started the work it was given, so /clear and /resume no longer wait for it."
+# The row's end, as its detail, when a wait for Codex passes its bound: a run an item opened whose own `turn/started`
+# never came, and work given to a sub-agent whose row shows it waiting (a reopened session's) that never started.
+RUN_NOT_STARTED = "Codex did not start its run in time"
+WORK_NOT_TAKEN = "it did not start the work it was given in time"
+STOP_UNDECIDED = ("{title} is not stopped: Codex did not say in time whether the turn you stopped gave it its work. "
+                  "Press x on its row to stop it.")
 
 Emit = Callable[[ChatEvent], None]
 Failed = Callable[[str, str], None]  # (call, message): one CallFailed
@@ -171,7 +177,7 @@ class Given:
     `Children._items`, and the owner and held stop it replaced, put back if it fails while it is the latest."""
 
     key: str
-    before: tuple[str | None, str | None]  # (`Child.abc_turn`, `Child.held_stop`) before it
+    before: tuple[str | None, str | None]  # (`Child.abc_turn`, `Child.held_stop`) before it; x's stop is apart
     turn: str | None = None  # the abc turn it gave work from: the owner it set
     settled: bool = False  # its item ended and did not fail
 
@@ -200,7 +206,11 @@ class Child:
     null_answers: bool = False  # a message with phase null is its run's answer: made known by a `collabAgentToolCall`
     pending: set[str] = field(default_factory=set)  # inputs given while no run was open, whose run has not started
     given: list[Given] = field(default_factory=list)  # inputs whose item has not ended, oldest first
-    held_stop: str | None = None  # a stop asked for while it was waiting: its next run is stopped as it starts
+    held_stop: str | None = None  # Stop of the turn that gave it work, asked while it waited: its next run is stopped
+    held_x: bool = False  # x on its row while it waited: its next run is stopped as it starts, whatever input fails
+    # A stop asked for a run whose `turn/started` never came within the bound (`_no_turn_id`): (run, call). Kept for
+    # that run alone, apart from any input's rollback: taken if it starts late, dropped once new work is given.
+    late_stop: tuple[int, str] | None = None
     tell_turn: str | None = None  # the abc turn open when x was pressed on its row in this run: the one told
     runs: int = 0  # how many runs it has had: a stopped run's cleanup is counted by it
     stop_deferred: bool = False  # a stop of its run waits for an input's item to end (`_stop_if_turn_stopped`)
@@ -442,8 +452,7 @@ class Children:
         if abc_turn is not None:
             child.given.append(Given(key, (child.abc_turn, child.held_stop), abc_turn))
             child.abc_turn = abc_turn
-            if child.held_stop != "stop_task":
-                child.held_stop = None  # its work is that turn's now
+            child.held_stop = None  # its work is that turn's now; x's stop (`held_x`) is kept
         if not child.running:
             self._wait(child, key)
         self._stop_if_turn_stopped(child)
@@ -454,6 +463,12 @@ class Children:
         for given in child.given:
             if given.key == key:
                 given.settled = True
+        if child.late_stop is not None and not child.running:
+            # Work given after the row of a run that never started ended: that run's stop is not this work's. An input
+            # that fails gives no work and leaves it.
+            child.late_stop = None
+            if not child.held_x:
+                child.tell_turn = None
         self._prune(child)
         if child.stop_deferred:
             self._stop_if_turn_stopped(child)
@@ -483,6 +498,11 @@ class Children:
         def late() -> None:
             if not self._shut and child.waiting and not child.running:
                 self._emit(Notice(WORK_NOT_STARTED.format(title=_capital(child.title))))
+                if child.state in ("started", "progress"):
+                    # Its row shows it waiting for that run (one of a reopened session's): it ends here, so it does not
+                    # look running for good. A run that starts later opens again, and a stop held is still taken.
+                    stopped = child.held_x or child.held_stop is not None
+                    self._update(child, "stopped" if stopped else "failed", None if stopped else WORK_NOT_TAKEN)
 
         self._holds.hold(WAITING, child.thread_id, late)
 
@@ -504,7 +524,8 @@ class Children:
                 child.abc_turn, child.held_stop = gone.before
             self._prune(child)
         if not child.pending:
-            child.held_stop = None
+            child.held_stop = None  # no run is waited for: no stop is held for one, x's neither
+            child.held_x = False
         self._stop_if_turn_stopped(child)
 
     def _make_known(self, saved: Saved, thread: str, abc_turn: str | None, waits: str | None = None) -> None:
@@ -550,6 +571,8 @@ class Children:
             if child.collab:
                 self._ask_nickname(child)  # at its first turn: on NVIDIA Codex refused it at the item
             child.codex_turn = _str(turn.get("id")) or child.codex_turn
+            if child.codex_turn:
+                self._holds.release(STARTING, (child.thread_id, child.runs))
             if child.stopping is not None and not child.interrupt_sent:
                 self._send_interrupt(child)
             return
@@ -618,12 +641,36 @@ class Children:
         child.pending.clear()
         child.codex_turn = None
         child.answer = None
-        child.stopping, child.held_stop = child.held_stop, None  # a stop asked for while it waited holds for this run
+        # A stop asked for while it waited holds for this run: x's first, as its line goes to the main agent. A stop of
+        # a run that never started (`late_stop`) holds for that run, should this be it starting late.
+        late = child.late_stop[1] if child.late_stop is not None else None
+        child.stopping = "stop_task" if child.held_x or late == "stop_task" else (child.held_stop or late)
+        child.held_stop, child.held_x, child.late_stop = None, False, None
         child.interrupt_sent = False
         self._update(child, state)
+        run = child.runs
+        # Stop and x need its turn id, which only its own `turn/started` gives: the wait for it is bounded.
+        self._holds.hold(STARTING, (child.thread_id, run), lambda: self._no_turn_id(child, run))
+
+    def _no_turn_id(self, child: Child, run: int) -> None:
+        """A run an item opened whose `turn/started` did not come within the bound: Stop and x could never reach it,
+        and it would hold a switch of session back and keep `abc -p` waiting for good. Its row ends `failed` with a
+        line, or `stopped` when a stop was asked for it; that stop is carried (`held_x`, `held_stop`), so a run that
+        starts later after all is stopped as it starts. A run that starts later opens again on its row."""
+        if self._shut or child.runs != run or not child.running or child.codex_turn is not None:
+            return
+        child.running = False
+        self._holds.release(DEFERRED, child.thread_id)
+        stopping, child.stopping = child.stopping, None
+        if stopping is not None:
+            child.late_stop = (run, stopping)  # its `tell_turn` stays with it; no input's rollback reaches it
+        self._update(child, "stopped" if stopping else "failed", None if stopping else RUN_NOT_STARTED)
 
     def _end_run(self, child: Child, status: str, error: str | None) -> None:
         state = STOPPED.get(status, "failed" if error else "finished")
+        self._holds.release(STARTING, (child.thread_id, child.runs))
+        self._holds.release(DEFERRED, child.thread_id)  # a stop deferred for this run does not judge the next
+        child.stop_deferred = False
         left = dict(child.commands)
         child.outlived.update(left)
         child.commands.clear()
@@ -682,18 +729,40 @@ class Children:
         that may yet hand it back to a turn that was not stopped (`_owners`), its stop waits for that input's end."""
         child.stop_deferred = False
         if child.abc_turn is None or child.abc_turn not in self._stopped_turns:
+            self._holds.release(DEFERRED, child.thread_id)
             return
         if child.running:
             if not all(owner is not None and owner in self._stopped_turns for owner in self._owners(child)):
                 # Its owner is provisional: an input whose item has not ended gave it that turn's work, and should
                 # the input fail the run is another turn's, which was not stopped. `turn/interrupt` cannot be taken
                 # back, so the stop waits for the input: settled, the run is stopped then; failed, nothing is sent.
+                # The wait is bounded, from the first time it waits (`_deferred_expired`).
                 child.stop_deferred = True
+                if not self._holds.held(DEFERRED, child.thread_id):
+                    run = child.runs
+                    self._holds.hold(DEFERRED, child.thread_id, lambda: self._deferred_expired(child, run))
                 return
+            self._holds.release(DEFERRED, child.thread_id)
             if child.stopping is None:
                 self._stop(child, "interrupt")
-        elif child.waiting and child.held_stop is None:
+            return
+        self._holds.release(DEFERRED, child.thread_id)
+        if child.waiting and child.held_stop is None:
             child.held_stop = "interrupt"
+
+    def _deferred_expired(self, child: Child, run: int) -> None:
+        """A stop of the run `run` that waited for an input whose item did not end within the bound. The run is
+        stopped only when every turn it may work for was stopped (`_owners`); while any of them was not, the stop
+        cannot be taken back once sent, so nothing is sent and one line says so. Should an open input settle later,
+        its owner decides then, as before (`_settle`)."""
+        if (self._shut or child.runs != run or not child.stop_deferred or not child.running
+                or child.stopping is not None):
+            return
+        if all(owner is not None and owner in self._stopped_turns for owner in self._owners(child)):
+            child.stop_deferred = False
+            self._stop(child, "interrupt")
+            return
+        self._emit(Notice(STOP_UNDECIDED.format(title=_capital(child.title))))
 
     def stop(self, task_id: str, abc_turn: str | None = None) -> None:
         """stop_task: stops one sub-agent and the commands its run left open, then `tell`. `abc_turn` is the abc turn
@@ -704,8 +773,8 @@ class Children:
         if child is None or self._shut:
             raise OrchestratorError(f"There is no task {task_id}.")
         if not child.running and child.waiting:
-            if child.held_stop != "stop_task":
-                child.held_stop = "stop_task"  # taken by `_run`
+            if not child.held_x:
+                child.held_x = True  # taken by `_run`; no input that fails takes it back
                 child.tell_turn = abc_turn
             return
         if not child.running:

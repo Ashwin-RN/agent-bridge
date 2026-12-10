@@ -1986,13 +1986,13 @@ async def test_an_error_reply_is_one_call_failed_and_changes_nothing(tmp_path: P
     await s.close()
 
 
-async def test_a_reply_that_changes_nothing_sends_no_state_changed(tmp_path: Path) -> None:
+async def test_a_reply_that_changes_nothing_still_ends_the_call_in_one_state_changed(tmp_path: Path) -> None:
     steps = _steps("settings_switch")
     s = Session(tmp_path, _switching_start(steps) + _update(steps, 0) + [MARK])
     await s.ready()
     await s.orch.set_effort("xhigh")  # the effort already in force
     got = await s.until(_marked)
-    assert got and _marked(got[-1]) and not _switch_events(got)
+    assert got and _marked(got[-1]) and _switch_events(got) == [StateChanged(effort="xhigh")]  # rule 8
     assert s.params(SETTINGS) == [{"threadId": THREAD, "effort": "xhigh"}]
     await s.close()
 

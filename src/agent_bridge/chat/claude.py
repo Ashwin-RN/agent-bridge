@@ -140,6 +140,9 @@ EFFORT_SETTING_LEVELS = ("low", "medium", "high", "xhigh")
 BRIDGE_BACKEND = "claude"  # the backend name of the bridge's Claude jobs
 CONTINUE_NONE = "There is no earlier Claude Code session in this folder, so this is a new session."
 JOB_RUNNING = "A bridge job is running in Claude Code session {id}, so abc did not reopen it."
+JOB_ORPHANED = ("The bridge that ran job {job} ended while the job was running, so its turn may still be running in "
+                "Claude Code session {id}, and abc did not reopen it. Once that turn has ended, resume the session "
+                "with a bridge job given confirm_prior_job_id={job}; abc can open it after that.")
 JOB_UNSETTLED = ("Bridge job {job} was stopped, but its turn may still be running in Claude Code session {id}, so abc "
                  "did not reopen it.")
 JOBS_UNKNOWN = ("abc could not check whether a bridge job is running in Claude Code session {id}, so it did not "
@@ -337,7 +340,7 @@ class ClaudeOrchestrator:
         if job is not None and job.running:
             return JOB_RUNNING.format(id=session_id)
         if job is not None and job.unsettled:
-            return JOB_UNSETTLED.format(job=job.unsettled, id=session_id)
+            return (JOB_ORPHANED if job.ended else JOB_UNSETTLED).format(job=job.unsettled, id=session_id)
         return None
 
     def configured_claude_bin(self) -> str | None:

@@ -119,7 +119,7 @@ async def test_work_a_sub_agent_never_starts_stops_holding_a_switch_after_the_bo
     assert WORK_NOT_STARTED.format(title="Carson (alpha)") == (
         "Carson (alpha) has not started the work it was given, so /clear and /resume no longer wait for it.")
     await s.orch.new_session()  # no longer held back
-    assert len(s.params("thread/start")) == 2
+    await until(lambda: len(s.params("thread/start")) == 2)
     await s.close()
 
 
@@ -181,7 +181,7 @@ async def test_work_given_to_a_sub_agent_that_failed_holds_no_switch_back(tmp_pa
     await s.ready()
     await s.turn("go")
     await s.orch.new_session()  # nothing is waited for: the item failed
-    assert len(s.params("thread/start")) == 2
+    await until(lambda: len(s.params("thread/start")) == 2)
     await s.close()
 
 

@@ -233,6 +233,8 @@ class ChatApp(App[int]):
         self._reopenable = bool(options.resume)
         # a switch the screen asked for and the route has not settled: "new_session" or "open_session"
         self._switching: str | None = None
+        # A refused switch let the queue go while its line is drawn: what is typed meanwhile queues behind it.
+        self._queue_held = False
         self._listing = False  # a page of saved sessions was asked for and has not come
         self._sessions: list[SessionInfo] = []  # the saved sessions listed so far, for the picker
         self._sessions_next: str | None = None  # the cursor of the next page, when there is one
@@ -607,11 +609,14 @@ class ChatApp(App[int]):
             if not self._usage_refresh_ok:
                 return
             self._usage_refresh_ok = False  # asked after every turn: say it once, then stop asking
-        if event.call in ("new_session", "open_session"):
-            self._switching = None  # refused: the window stays in its session and nothing on screen changes
+        refused = event.call in ("new_session", "open_session") and self._switching is not None
+        if refused:
+            self._end_switch()  # refused: the window stays in its session and nothing on screen changes
         elif event.call == "list_sessions":
             self._listing = False
         await self.show_error(event.message)
+        if refused:
+            await self._send_queued()  # a message queued while the switch was on its way goes to this session now
 
     # --- sessions in one window (contract rule 13) ---
 
@@ -663,14 +668,25 @@ class ChatApp(App[int]):
         try:
             await getattr(self.orchestrator, call)(*args)
         except Busy as exc:
-            self._switching = None
+            self._end_switch()
             await self.add_row(NoticeRow(str(exc)))
         except OrchestratorError as exc:
-            self._switching = None
+            self._end_switch()
             await self.show_error(str(exc))
         except Exception as exc:  # noqa: BLE001
-            self._switching = None
+            self._end_switch()
             await self.show_error(f"{call} failed: {exc}")
+        else:
+            return
+        # Refused at the call: a message queued while it was on its way (a turn ended meanwhile) is not left waiting
+        # for a later turn.
+        await self._send_queued()
+
+    def _end_switch(self) -> None:
+        """A switch on its way was refused: the window takes messages again. A message queued meanwhile keeps its
+        place ahead of anything typed while the refusal's line is drawn (`_send_queued` lets the hold go)."""
+        self._switching = None
+        self._queue_held = bool(self.queue)
 
     async def _list_sessions(self, cursor: str | None) -> None:
         if self.ended:
@@ -1111,13 +1127,28 @@ class ChatApp(App[int]):
         row = self.tasks.get(task_id)
         if row is None:
             return
-        if not row.running:
+        if not row.running and not (row.activity and self.capabilities.stop_task):
             self.flash(f"{row.title} has already ended")
         elif not self.capabilities.stop_task:
             self.flash("This session cannot stop a task")
+        elif not row.running:
+            # A sub-agent whose run has ended may have been given more work it has not started yet: its row still says
+            # how its last run ended, and the route alone knows. The route stops that run as it starts, or refuses.
+            self.run_worker(self._stop_ended(row), group="calls", exit_on_error=False)
         else:
             self.flash(f"Stopping {row.title}…")
             self._call(self.orchestrator.stop_task, task_id)
+
+    async def _stop_ended(self, row: TaskRow) -> None:
+        """x on a sub-agent's row whose run has ended (`stop_task`): one flash either way, never an error row."""
+        try:
+            await self.orchestrator.stop_task(row.task_id)
+        except OrchestratorError:
+            self.flash(f"{row.title} has already ended")
+        except Exception as exc:  # noqa: BLE001
+            await self.show_error(f"stop_task failed: {exc}")
+        else:
+            self.flash(f"Stopping {row.title} when it starts its work…")
 
     # --- an open sub-agent ---
 
@@ -1450,6 +1481,10 @@ class ChatApp(App[int]):
             self.prompt.set_text(f"{text}\n{draft}" if draft else text)
             self.flash(SWITCHING_LINE)
             return
+        if self._queue_held:
+            self.queue.append(text)  # behind the message a refused switch is sending now
+            self._draw_queue()
+            return
         if self.busy:
             if self.capabilities.steer:
                 await self._steer(text)  # into the running turn; its row comes when the agent has it
@@ -1497,11 +1532,15 @@ class ChatApp(App[int]):
 
     async def _send_queued(self) -> None:
         if not self.queue or self.busy or self.ended or self._switching is not None:
+            self._queue_held = False
             return  # while a switch is on its way the queue waits: it goes back to the prompt box once it is made
         text = self.queue.pop(0)
         front = self._front.pop(0) if self._front else None
         self._draw_queue()
-        await self._send(text, front=front)
+        try:
+            await self._send(text, front=front)
+        finally:
+            self._queue_held = False  # its turn runs (or it failed): what is typed now goes as usual
 
     async def show_error(self, text: str) -> None:
         try:

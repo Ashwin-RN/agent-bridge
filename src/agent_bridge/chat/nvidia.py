@@ -265,7 +265,7 @@ def launch(settings: Settings, base: Sequence[str], *, environ: Mapping[str, str
 
 
 def handed_env(environ: Mapping[str, str], key_env: str, bridge_env: Mapping[str, str] | None = None,
-               state_dir: Path | None = None) -> dict[str, str]:
+               state_dir: Path | None = None, cwd: str | None = None) -> dict[str, str]:
     """The environment of the bridge Codex starts for a thread: every AGENT_BRIDGE_* variable of `environ`, then
     `state_dir` as the state folder where `environ` names none (so the bridge and abc's watch of its jobs read one
     folder), then `bridge_env`. A blank state folder, in `environ` or `bridge_env`, names none: the bridge reads it
@@ -274,7 +274,11 @@ def handed_env(environ: Mapping[str, str], key_env: str, bridge_env: Mapping[str
     variable (it goes by `env_vars`, so its value is never written) are taken out, whichever of these gave them.
     Before `bridge_env`, `AGENT_BRIDGE_HOST_LIMIT_SECONDS` is set to the `tool_timeout_sec` Codex is given, whatever
     `environ` says: the bridge cannot see the NVIDIA home's config, and would else read the limit of Codex's own
-    home."""
+    home.
+
+    With `cwd` (the session's folder), a relative state folder is made absolute against it, once, here: the bridge
+    Codex starts would read it against the folder it runs in and abc's watch of its jobs against abc's own, and the
+    two can differ."""
     env = {name: value for name, value in environ.items() if env_name_matches(name[:len(BRIDGE_PREFIX)], BRIDGE_PREFIX)
            and not _blank_state_dir(name, value)}
     if state_dir is not None and not any(env_name_matches(name, STATE_DIR_VAR) for name in env):
@@ -288,6 +292,12 @@ def handed_env(environ: Mapping[str, str], key_env: str, bridge_env: Mapping[str
         env[name] = value
     for name in (ENV_PARENT_JOB, ENV_PARENT_OWNER, key_env):
         strip_env_var(env, name)
+    if cwd is not None:
+        for name, value in list(env.items()):
+            if env_name_matches(name, STATE_DIR_VAR) and value.strip():
+                folder = Path(value.strip()).expanduser()
+                if not folder.is_absolute():
+                    env[name] = str((Path(cwd) / folder).resolve())  # links followed; a missing one is fine
     return env
 
 
@@ -303,13 +313,13 @@ def handed_state_dir(env: Mapping[str, str]) -> Path | None:
 
 
 def bridge_server_config(settings: Settings, *, command: Sequence[str], environ: Mapping[str, str],
-                         bridge_env: Mapping[str, str] | None = None) -> dict[str, Any]:
+                         bridge_env: Mapping[str, str] | None = None, cwd: str | None = None) -> dict[str, Any]:
     """The `config` of every `thread/start` and `thread/resume` on this route: the bridge's MCP server whole, since
-    the NVIDIA home sets none up. `command` is the argv that starts the bridge."""
+    the NVIDIA home sets none up. `command` is the argv that starts the bridge; `cwd` is `handed_env`'s."""
     server: dict[str, Any] = {
         "command": command[0],
         "args": list(command[1:]),
-        "env": handed_env(environ, settings.nvidia_key_env, bridge_env, settings.state_dir),
+        "env": handed_env(environ, settings.nvidia_key_env, bridge_env, settings.state_dir, cwd),
         "env_vars": [settings.nvidia_key_env],
         "tool_timeout_sec": WANTED_TIMEOUT_SECONDS,
         "tools": {name: {"approval_mode": "approve"} for name in BRIDGE_TOOLS},
@@ -369,7 +379,10 @@ class NvidiaOrchestrator(CodexOrchestrator):
 
             exe, args = default_command()
             command = [exe, *args]
-        self._handed = bridge_server_config(settings, command=command, environ=environ, bridge_env=self._bridge_env)
+        # A relative state folder is made absolute against the session's folder once, so the bridge and abc's watch
+        # of its jobs read the same one.
+        self._handed = bridge_server_config(settings, command=command, environ=environ, bridge_env=self._bridge_env,
+                                            cwd=options.cwd)
         folder = handed_state_dir(self._handed["mcp_servers"][BRIDGE_SERVER]["env"])
         if self._bridge_state_dir is not None and folder is not None:
             # abc reads the bridge's jobs where the bridge it hands Codex keeps them (see Bridge jobs in `codex.py`).

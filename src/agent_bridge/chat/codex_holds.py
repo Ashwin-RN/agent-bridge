@@ -14,6 +14,10 @@ what holds the user here, one entry per cause and key:
 - `setup`: the `thread/settings/update` that sets plan mode on a thread being started or opened, at start-up or by
   a switch of session (keyed by the call).
 - `prepare`: an approved plan's `thread/prepareApprovedPlan` (keyed by the abc turn).
+- `settle`: an approved plan waiting, once its prompt has come, for the mode switches still unanswered or queued
+  (keyed by the abc turn). One bound for the whole wait, however many switches are queued.
+- `switch`: a switch of session (`/clear`, `/resume`) from the call until it is done or refused (keyed by the
+  switch). One bound for the whole switch, whichever of its calls Codex leaves unanswered.
 - `waiting`: a sub-agent given work whose run has not started yet (keyed by its thread, held while any input
   given to it waits, its bound started again by each input), and each `spawnAgent` whose `item/completed` has not
   named its sub-agent yet (keyed by `"spawn"`, the abc turn and the item id), and each `sendInput` naming a
@@ -21,6 +25,9 @@ what holds the user here, one entry per cause and key:
   for meanwhile is held for that run.
 - `cleanup`: one stopped run's `thread/backgroundTerminals/list` and `terminate` calls, until they are all answered
   (keyed by the thread and the run's number), so a second stop of a sub-agent used again is counted on its own.
+- `starting`: a sub-agent's run that an item opened, until its own `turn/started` gives the turn id Stop and x need
+  (keyed by the thread and the run's number).
+- `deferred`: a sub-agent's stop that waits for an input whose item has not ended (keyed by the thread).
 
 A sub-agent's run also holds a switch back (`Children.running`), but it is work, not a wait for Codex: it is not
 counted here and has no bound; the user stops it or waits for it. Every entry here is a wait for Codex, and each has
@@ -44,6 +51,10 @@ SETUP = "setup"
 PREPARE = "prepare"
 WAITING = "waiting"
 CLEANUP = "cleanup"
+SETTLE = "settle"
+SWITCH = "switch"
+STARTING = "starting"
+DEFERRED = "deferred"
 SECONDS = 30.0  # the bound, unless the owner gives another (`codex.HOLD_SECONDS`)
 
 

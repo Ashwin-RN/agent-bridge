@@ -56,7 +56,10 @@ Switches. `set_model` and `set_effort` write `session/set_config_option` (`model
 `set_mode` writes `session/set_mode`; agy took each during a turn too, answered at once, and the turn went on. A
 value abc can tell is not offered (a model agy does not list, a level the model does not offer, any level on an
 Orchestrator, a mode agy does not list) raises at once and nothing is written. The switches go one at a time, in
-the order asked: each is written once the one before it is answered. `set_model(model, effort)` writes the model,
+the order asked: each is written once the one before it is answered. Each call ends in one outcome (contract
+rule 8): a value already in force is confirmed with `StateChanged` all the same, and each call still in line or
+on the wire when the session ends (and a session switch on its way) is one `CallFailed` (`ENDED_UNCONFIRMED`)
+before `SessionEnded`. `set_model(model, effort)` writes the model,
 then on its reply, before any switch asked after it, the effort when one was given and the reply did not already
 set it. A level is checked again when it is written, against the model agy's last reply confirmed (a model switch
 before it may have been refused): one it does not offer is one `CallFailed` and is not written. A
@@ -160,7 +163,9 @@ chain of prompts, and it ends once every prompt written in it has replied. What 
   of a call already shown may be the earlier prompt's, and delivers nothing. A prompt written again after every
   other prompt of the turn replied is delivered the same way. So `SteerDelivered` always comes before `TurnEnded`.
 - After Stop every prompt replies `cancelled` (a steer's reply has no usage): each steer not delivered is
-  `SteerReturned(stopped)` before `TurnEnded`. Steers still held come back at the Stop.
+  `SteerReturned(stopped)` before `TurnEnded`. Steers still held come back at the Stop. A steer agy refuses after
+  the cancel, as waiting for a permission, is `SteerReturned(stopped)` too, and when no prompt replied after the
+  Stop the turn ends interrupted, not as the reply that came before the Stop said.
 - Held: agy refuses a prompt while a permission request waits for its answer, with -32603 "Can't add this prompt
   to session <id>: the running prompt is waiting for a permission or question answer; answer it or send
   session/cancel, then send this prompt again". It refused one written right after the answer too; one written
@@ -265,12 +270,14 @@ What is built on that:
   they change nothing and are not shown, and while a switch is on its way the level is not written to the session
   being left, nor any `set_*` still in line: the session switched to is given the values last asked for, and a
   switch that is refused lets them go to the window's session after all (the level a `set_model` reply on the way
-  left unwritten waits in line right after it for that). A `/mode` written to the session being left whose reply
-  has not come when the new session is set up (and no later `/mode` in line) is asked of the new session: the reply
-  of the session left then changes nothing, whether it comes during the switch or after it, and the call ends in
-  one outcome, a `StateChanged` right after the new `SessionReady` (and its problems) when the new session takes
-  the mode, else the set-up's `CallFailed`, with messages held as for any mode it does not take. A switch that is
-  refused keeps the window's session, and that reply decides the `/mode` there after all.
+  left unwritten waits in line right after it for that). Every `/mode` still in line when the new session is set
+  up, written to the session being left with its reply not come or not written yet, is the switch's: the last one
+  is asked of the new session, and a reply of the session left then changes nothing, whether it comes during the
+  switch, after it or never. Each ends in one outcome once the switch is confirmed: a `StateChanged` after the new
+  `SessionReady` (and its problems) when the new session is in its mode, also one it was in already; for the last
+  one the new session does not take, the set-up's `CallFailed`, with messages held as for any mode it does not
+  take; for one before it, one `CallFailed` (`MODE_REPLACED`). A switch that is refused keeps the window's session,
+  and the reply, then the `/mode`s behind it, decide them there after all.
 
 Reopening a session: its history. The replay holds each user message as one `user_message_chunk`, the agent's text
 as pieces, and each tool call once in its final state; no thoughts, usage, stop reasons or turn marks were seen. A
@@ -303,7 +310,11 @@ session (`CONTINUE_UNCHECKED`). The bridge's own check of whether a session may 
 (`storage._reconcile_session_safety_cur`) is run on the same copy with `persist=False`, for each agy session its
 `session_safety_state` table names (it outlives the jobs the bridge prunes) and each whose stopped job left
 `provider_state` possibly_running or unknown: a session it blocks (the stopped job's turn may still run at agy) is
-a bridge job's session in the list, and reopening it is refused with one line (`JOB_UNSETTLED`). Nothing is ever
+a bridge job's session in the list, and reopening it is refused with one line (`JOB_UNSETTLED`). So is a session
+whose queued or running job's bridge process has ended, before the bridge recovers that job: once it does, it
+marks the job failed with `provider_state` unknown and blocks the session, unless the job was queued and never
+started (`storage._recover_job_row_cur`). Such a job was not stopped, so its line is its own (`JOB_ORPHANED`),
+before and after the bridge recovers it. Nothing is ever
 written to `bridge.db`, so a bridge job started between abc's last read and its load can still take the session.
 
 Not built yet: images, agy's own slash commands, bridge jobs as task rows, sub-agents and usage limits. `send()` and
@@ -411,6 +422,14 @@ NO_LEVEL = "{label} offers no thinking level {effort}."
 NO_LEVELS = "{label} has no thinking levels."
 NO_MODE = "agy has no mode {mode}."
 SWITCH_REFUSED = "agy refused the {what}: {message}"
+# a `/mode` in line when the session switched with a later one behind it: the new session was asked for the later one
+# a model or level switch agy answered with another value in force
+NOT_SWITCHED = "agy answered but did not switch the {what} to {value}: it has {now}."
+# a call still on its way when the session ends: its one outcome (contract rule 8), before `SessionEnded`
+ENDED_UNCONFIRMED = "The session ended before agy confirmed the {what}."
+# a model or level in line when the session switched that the session switched to does not have
+OPTION_REPLACED = "abc did not switch to {value}: the session switched to has {now}."
+MODE_REPLACED = "abc did not switch to {mode} mode: the session switched to was asked for {later}, asked after it."
 STOP_REASON = "agy ended the turn: {reason}."
 STEER_REFUSED = "agy did not take the message: {message}"
 TURN_FAILED = "The turn failed before agy took the message."
@@ -444,14 +463,19 @@ BRIDGE_JOB = "bridge job"  # `SessionInfo.made_by` of a session a bridge job mad
 STOPPED_OUTPUT = "Command was terminated by signal or canceled."  # how a stopped command's output starts
 JOB_NAME_CHARS = 60
 # The bridge's agy jobs (see Bridge jobs): every agy job is stored with backend `neon`, its model aside. Newest first,
-# each with its owner's row (`identity` is `o.process_identity`, or NULL in a database from before that column).
+# each with its owner's row (`identity` is `o.process_identity`, or NULL in a database from before that column) and
+# whether agy was started for it (`invoked`: `j.provider_invoked`, or as the store reads a database from before it).
 JOBS_QUERY = ("SELECT j.session_id, j.requested_session_id, j.status, j.label, j.prompt_preview, o.owner_id, o.pid, "
-              "o.exited_at, {identity} FROM jobs j LEFT JOIN owners o ON o.owner_id = j.owner_id "
+              "o.exited_at, {identity}, {invoked}, j.started_at, j.job_id "
+              "FROM jobs j LEFT JOIN owners o ON o.owner_id = j.owner_id "
               "WHERE j.backend = ? AND (j.session_id IS NOT NULL OR j.requested_session_id IS NOT NULL) "
               "ORDER BY j.created_at DESC, j.rowid DESC")
 COPY_TRIES = 4  # copies of bridge.db made before it counts as unknown, while a bridge keeps writing it
 COPY_PAUSE = 0.05  # seconds between two copies
 JOBS_UNKNOWN = "abc could not check whether a bridge job is running in agy session {id}, so it did not reopen it."
+JOB_ORPHANED = ("The bridge that ran job {job} ended while the job was running, so its turn may still be running in "
+                "agy session {id}, and abc did not reopen it. Once that turn has ended, resume the session with a "
+                "bridge job given confirm_prior_job_id={job}; abc can open it after that.")
 JOB_UNSETTLED = ("Bridge job {job} was stopped, but its turn may still be running in agy session {id}, so abc did not "
                  "reopen it.")
 SAFETY_BACKEND = "neon"  # the backend name the bridge keys an agy session's safety state by, as its jobs
@@ -484,6 +508,7 @@ class _Prompt:
     message_id: str | None = None  # the screen's id for a steer; None for the others
     order: int = 0  # when steer() or the note asked for it: held prompts are written in this order
     answered: bool = False  # its reply came
+    answered_in_stop: bool = False  # its reply came after Stop was pressed
     likely: bool = False  # the prompt before it replied: agy's next act of its own, or its own reply, delivers it
     known: frozenset[str] = frozenset()  # the turn's calls when it became likely: their updates are not its acts
     delivered: bool = False  # agy has it (the message that opened the turn has it from the start)
@@ -512,6 +537,8 @@ class _Setting:
     value: str  # the model's base value, the level or the mode
     effort: str | None = None  # the level `set_model` was given: written on the model's reply, before the next switch
     written: bool = False  # on the wire: the next switch waits for its reply
+    follows: bool = False  # the level a `set_model` was given, put in line on its own: that call's, not a call
+    told: bool = False  # an outcome of the call went out (a `StateChanged` its reply made, or a `CallFailed`)
 
 
 @dataclass
@@ -551,8 +578,9 @@ class _Switch:
     problems: list[ChatEvent] = field(default_factory=list)  # a value agy refused or does not offer
     after: list[ChatEvent] = field(default_factory=list)  # notices sent right after its SessionReady
     refused_mode: str | None = None  # the start's mode, when agy refused it
-    carried: _Setting | None = None  # a `/mode` written to the session left, unanswered, asked of this one instead
+    carried: _Setting | None = None  # a `/mode` written to the session left, unanswered, decided by this one instead
     late: Callable[[], None] | None = None  # that `/mode`'s reply, kept while the switch is on its way
+    asked_modes: list[_Setting] = field(default_factory=list)  # the `/mode`s in line it takes: one outcome each
 
 
 @dataclass(eq=False)
@@ -575,6 +603,7 @@ class _JobSession:
     running: bool  # a job of it is queued or running
     name: str | None  # the job's own name: its label, else the first line of its prompt
     unsettled: str | None = None  # the stopped job whose turn may still run at agy, as the bridge's check says
+    ended: bool = False  # that job did not stop: its bridge process ended while it ran (`JOB_ORPHANED`)
 
 
 @dataclass(frozen=True)
@@ -1140,14 +1169,16 @@ class AgyOrchestrator:
 
     def _asked_mode(self, switch: _Switch) -> str | None:
         """The window's mode as last asked for, for the session switched to: the last `/mode` in line, also one
-        already written whose reply has not come (it is then `switch.carried`: the new session decides it, and the
-        reply of the session left changes nothing there), else the mode a hold waits for, else the window's mode.
-        It stays in line until the switch is confirmed."""
+        already written whose reply has not come, else the mode a hold waits for, else the window's mode. Every
+        `/mode` in line is the switch's (`switch.asked_modes`): once it is confirmed each ends in one outcome there,
+        the last one as the new session took it, any before it replaced by it; one already written is
+        `switch.carried`, so the reply of the session left changes nothing there. They stay in line until the
+        switch is confirmed: a refused switch leaves them to the window's session."""
         in_line = [s for s in self._settings if s.call == "set_mode"]
         if not in_line:
             return self._mode_hold or self._mode
-        if in_line[-1].written:
-            switch.carried = in_line[-1]
+        switch.asked_modes = in_line
+        switch.carried = next((s for s in in_line if s.written), None)
         return in_line[-1].value
 
     def _set_up(self, switch: _Switch, model: str | None, effort: str | None, mode: str | None,
@@ -1329,6 +1360,8 @@ class AgyOrchestrator:
         self._end_lookup()
         self._name, self._context, self._listed, self._cwd = switch.name, None, None, None
         self._wanted_model = self._wanted_effort = None  # a reply of the session left is not applied
+        # the model and level calls in line with no outcome yet: the session switched to decides them (below)
+        options = [s for s in self._settings if s.call != "set_mode" and not s.follows and not s.told]
         self._settings.clear()  # what was in line went to the new session's set-up (`_asked`, `_asked_mode`)
         self._session_id = switch.target
         self._model, self._effort, self._mode = switch.model, switch.effort, switch.mode
@@ -1338,11 +1371,30 @@ class AgyOrchestrator:
         self._send_ready(history_follows=history is not None)
         if history is not None:
             self._emit(history)
+        # each `/mode` the switch took ends in one outcome (contract rule 8), in the order asked: one the new session
+        # is in is confirmed; one before the last that it is not in was replaced by the last; the last one the new
+        # session refused or does not list is its CallFailed among the problems
+        taken = [s for s in switch.asked_modes if switch.refused_mode is None and switch.mode == s.value]
+        last = switch.asked_modes[-1] if switch.asked_modes else None
+        for setting in switch.asked_modes:
+            if setting is not last and setting not in taken:
+                assert last is not None
+                self._emit(CallFailed("set_mode", MODE_REPLACED.format(mode=setting.value, later=last.value)))
         for event in switch.problems:
-            self._emit(event)  # a carried `/mode` the new session refused or does not list is its one CallFailed
-        carried = switch.carried
-        if carried is not None and switch.refused_mode is None and switch.mode == carried.value:
-            self._emit(StateChanged(mode=carried.value))  # the carried `/mode`'s one outcome: the new session took it
+            self._emit(event)
+        for setting in taken:
+            self._emit(StateChanged(mode=setting.value))
+        # then each model and level call it took, the same way (contract rule 8): one the new session has is
+        # confirmed; the last one it refused or does not offer is its CallFailed among the problems; any other ends
+        # in one CallFailed saying what the new session has
+        for call, now in (("set_model", switch.model), ("set_effort", switch.effort)):
+            of_call = [s for s in options if s.call == call]
+            failed = any(isinstance(e, CallFailed) and e.call == call for e in switch.problems)
+            for setting in of_call:
+                if setting.value == now:
+                    self._emit(StateChanged(model=now) if call == "set_model" else StateChanged(effort=now))
+                elif setting is not of_call[-1] or not failed:
+                    self._emit(CallFailed(call, OPTION_REPLACED.format(value=setting.value, now=now or "none")))
         self._apply_updates(switch.held)
         if moved:
             self._emit(Notice(MOVED.format(folder=self._cwd)))
@@ -1524,8 +1576,7 @@ class AgyOrchestrator:
                 if self._write_setting(setting):
                     return
             except OrchestratorError:
-                self._settings.clear()  # agy is gone: `on_exit` reports it
-                break
+                return  # agy is gone: `on_exit` ends the session, and each call in line with one CallFailed
             self._settings.pop(0)
         self._settings_over()
 
@@ -1561,10 +1612,21 @@ class AgyOrchestrator:
                 return
             if reply.error is not None:
                 self._emit(CallFailed(call, SWITCH_REFUSED.format(what=what, message=reply.error.message)))
+                setting.told = True
             else:
-                self._apply(reply)
+                setting.told = self._apply(reply) or setting.told
                 if config_id == MODEL_OPTION and setting.effort is not None and self._write_level(setting):
                     return  # the level asked with the model goes before the next switch
+                if not setting.told and not setting.follows:  # nothing changed: the call's one outcome all the same
+                    now = self._effort if setting.call == "set_effort" else self._model
+                    if now != setting.value:  # answered, but agy has another value: not switched
+                        self._emit(CallFailed(call, NOT_SWITCHED.format(what=what, value=setting.value, now=now)))
+                    elif setting.call == "set_effort":
+                        self._emit(StateChanged(effort=now))  # a value already in force
+                    else:  # the level asked with it too, when agy has it
+                        self._emit(StateChanged(model=now, effort=self._effort if setting.effort is not None
+                                                and setting.effort == self._effort else None))
+                    setting.told = True
             self._setting_done(setting)
 
         try:
@@ -1583,11 +1645,13 @@ class AgyOrchestrator:
             return False
         if self._switch is not None:
             if self._settings and self._settings[0] is setting:
-                self._settings.insert(1, _Setting("set_effort", effort))  # behind the model, before what came after
+                # behind the model, before what came after
+                self._settings.insert(1, _Setting("set_effort", effort, follows=True))
             return False
         problem = self._effort_problem(effort, self._model)
         if problem is not None:
             self._emit(CallFailed("set_effort", problem))
+            setting.told = True
             return False
         try:
             self._write_option(setting, LEVEL_OPTION, effort)
@@ -1611,9 +1675,8 @@ class AgyOrchestrator:
             if reply.error is not None:
                 self._emit(CallFailed("set_mode", SWITCH_REFUSED.format(what="mode", message=reply.error.message)))
             else:
-                if mode != self._mode:
-                    self._mode = mode
-                    self._emit(StateChanged(mode=mode))
+                self._mode = mode
+                self._emit(StateChanged(mode=mode))  # also a mode already in force: the call's one outcome
                 if self._mode_hold is not None:  # agy is in a mode the user picked: what waited goes
                     self._mode_hold = None
                     self._flush()
@@ -1624,23 +1687,24 @@ class AgyOrchestrator:
         except RpcClosed as exc:
             raise OrchestratorError(f"agy is not running: {exc}") from exc
 
-    def _apply(self, reply: Reply) -> None:
+    def _apply(self, reply: Reply) -> bool:
         """A `set_config_option` reply: its `configOptions` are the truth. What changed goes out once, as
-        `StateChanged`, or as `SessionReady` again when the session is left with no effort."""
+        `StateChanged`, or as `SessionReady` again when the session is left with no effort. True when it went out."""
         result = reply.result if isinstance(reply.result, dict) else {}
         config = _list(result.get("configOptions"))
         if not config:
-            return
+            return False
         model = _current(config, MODEL_OPTION) or self._model
         effort = _current(config, LEVEL_OPTION)
         model_changed, effort_changed = model != self._model, effort != self._effort
         self._model, self._effort = model, effort
         if not self._ready or not (model_changed or effort_changed):
-            return
+            return False
         if effort is None:
             self._send_ready()
         else:
             self._emit(StateChanged(model=model if model_changed else None, effort=effort if effort_changed else None))
+        return True
 
     # --- updates ------------------------------------------------------------------------------
 
@@ -1895,6 +1959,7 @@ class AgyOrchestrator:
         if self._ended or self._closing or turn is None or self._turn_id != turn:
             return
         prompt.answered = True
+        prompt.answered_in_stop = self._stopping
         if reply.error is not None:
             self._on_prompt_error(prompt, reply.error)
         else:
@@ -1928,6 +1993,9 @@ class AgyOrchestrator:
         prompt.likely = False
         prompt.refusals += 1
         waiting = error.code == WAITING_CODE and WAITING_TEXT in (error.message or "")
+        if waiting and self._stopping:  # refused after the cancel, as it was before it: Stop returns it
+            self._return(prompt, "stopped")
+            return
         if waiting and prompt.refusals < REFUSALS and not self._stopping:
             self._held.append(prompt)
             self._held.sort(key=lambda p: p.order)
@@ -2006,7 +2074,12 @@ class AgyOrchestrator:
             self._emit(SteerReturned(prompt.message_id, reason, error))  # type: ignore[arg-type]
 
     def _end_turn(self) -> None:
-        """Every prompt written in the turn has replied: the last one written says how it ended."""
+        """Every prompt written in the turn has replied: the last one written says how it ended. After Stop, when
+        none of them replied since (a steer agy refused after the cancel left the turn), the turn was stopped: the
+        reply that came before the Stop does not say how it ended."""
+        if self._stopping and not any(p.answered_in_stop for p in self._chain):
+            self._close_turn("interrupted")
+            return
         status, error = "completed", None
         for prompt in reversed(self._chain):
             if prompt.error is not None:
@@ -2093,8 +2166,23 @@ class AgyOrchestrator:
             return
         if self._turn_id is not None:
             self._close_turn("interrupted" if reason == "closed" else "failed", error=error)
+        self._fail_unresolved()
         self._queue.put_nowait(SessionEnded(reason, code, error))
         self._ended = True
+
+    def _fail_unresolved(self) -> None:
+        """Every call still on its way when the session ends gets its one `CallFailed` before `SessionEnded`
+        (contract rule 8): each switch in line, written or not (the level a `set_model` was given is that call's),
+        and a session switch on its way."""
+        settings, self._settings = self._settings, []
+        whats = {"set_model": "model", "set_effort": "thinking level", "set_mode": "mode"}
+        for setting in settings:
+            if not setting.follows:
+                self._emit(CallFailed(setting.call, ENDED_UNCONFIRMED.format(what=whats[setting.call])))
+        switch, self._switch = self._switch, None
+        if switch is not None and switch.call != "start":
+            what = "new session" if switch.call == "new_session" else f"session {switch.target}"
+            self._emit(CallFailed(switch.call, ENDED_UNCONFIRMED.format(what=what)))
 
     # --- events -------------------------------------------------------------------------------
 
@@ -2507,14 +2595,17 @@ def _query_jobs(copy: Path, backend: str = SAFETY_BACKEND) -> tuple[list[tuple[A
     try:
         columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(owners)")}
         identity = "o.process_identity" if "process_identity" in columns else "NULL"  # added by a later migration
-        rows = connection.execute(JOBS_QUERY.format(identity=identity), (backend,)).fetchall()
+        job_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(jobs)")}
+        invoked = "j.provider_invoked" if "provider_invoked" in job_columns else "j.started_at IS NOT NULL"  # as well
+        rows = connection.execute(JOBS_QUERY.format(identity=identity, invoked=invoked), (backend,)).fetchall()
         return rows, _unsettled(connection, backend)
     finally:
         connection.close()
 
 
-def _unsettled(connection: sqlite3.Connection, backend: str = SAFETY_BACKEND) -> dict[str, str]:
-    """The agy sessions whose last stopped job's turn may still run at agy, each with that job's id, as the bridge
+def _unsettled(connection: sqlite3.Connection, backend: str = SAFETY_BACKEND) -> dict[str, tuple[str, str]]:
+    """The agy sessions whose last stopped job's turn may still run at agy, each with that job's id and its
+    `provider_state` (unknown only for a job the bridge recovered after its bridge process ended), as the bridge
     judges them before it lets a job resume a session: its own check, `storage._reconcile_session_safety_cur`, run
     read-only (`persist=False`) on the copy for every agy session its safety table names (it outlives the jobs the
     bridge prunes) and every agy session whose stopped job left `provider_state` possibly_running or unknown."""
@@ -2529,20 +2620,30 @@ def _unsettled(connection: sqlite3.Connection, backend: str = SAFETY_BACKEND) ->
     for session_id in sorted(sessions):
         block = _reconcile_session_safety_cur(cursor, backend, session_id, persist=False)
         if block is not None:
-            unsettled[session_id] = block[0]
+            unsettled[session_id] = (block[0], block[1])
     return unsettled
 
 
-def _jobs_of(rows: list[tuple[Any, ...]], unsettled: Mapping[str, str] | None = None) -> dict[str, _JobSession]:
+def _jobs_of(rows: list[tuple[Any, ...]],
+             unsettled: Mapping[str, tuple[str, str]] | None = None) -> dict[str, _JobSession]:
     """Each session's jobs merged, every key on its own: held while any of its queued or running jobs has a live
     owner, and named by its newest job with a label, else by its newest job's first prompt line. A session the bridge
     would not resume (`unsettled`) carries the job that blocks it, and is a bridge job's session even when the bridge
-    has pruned its jobs."""
+    has pruned its jobs. So does a session whose queued or running job's owner has ended, unless the job was queued
+    and never started: the bridge has not recovered that job yet, and once it does (`storage._recover_job_row_cur`,
+    failed with `provider_state` unknown) it blocks the session the same way, since agy's turn may still run. Such a
+    job, recovered or not, is marked `ended`: nobody stopped it."""
     held: dict[str, bool] = {}
     labels: dict[str, str] = {}
     lines: dict[str, str] = {}
-    for session_id, requested, status, label, preview, owner, pid, exited_at, identity in rows:  # newest first
-        holds = status in ("queued", "running") and _owner_alive(owner, pid, exited_at, identity)
+    orphaned: dict[str, str] = {}
+    for (session_id, requested, status, label, preview, owner, pid, exited_at, identity, invoked, started_at,
+         job_id) in rows:  # newest first
+        active = status in ("queued", "running")
+        holds = active and _owner_alive(owner, pid, exited_at, identity)
+        never_started = status == "queued" and not invoked and started_at is None
+        if active and not holds and not never_started and session_id is not None:
+            orphaned.setdefault(session_id, str(job_id))
         named = _job_name(label, None)
         line = _job_name(None, preview)
         for key in {session_id, requested} - {None}:
@@ -2551,9 +2652,12 @@ def _jobs_of(rows: list[tuple[Any, ...]], unsettled: Mapping[str, str] | None = 
                 labels.setdefault(key, named)
             if line is not None:
                 lines.setdefault(key, line)
-    unsettled = unsettled or {}
-    return {key: _JobSession(held.get(key, False), labels.get(key) or lines.get(key), unsettled.get(key))
-            for key in {*held, *unsettled}}
+    # once recovered, the ended owner's job is the session's newest
+    blocks = {**(unsettled or {}), **{key: (job, "unknown") for key, job in orphaned.items()}}
+    return {key: _JobSession(held.get(key, False), labels.get(key) or lines.get(key),
+                             blocks[key][0] if key in blocks else None,
+                             key in blocks and blocks[key][1] == "unknown")
+            for key in {*held, *blocks}}
 
 
 def _owner_alive(owner: Any, pid: Any, exited_at: Any, identity: Any) -> bool:
@@ -2574,7 +2678,7 @@ def _job_problem(jobs: Mapping[str, _JobSession] | None, session_id: str) -> str
     if job is not None and job.running:
         return JOB_HOLDS.format(id=session_id)
     if job is not None and job.unsettled is not None:
-        return JOB_UNSETTLED.format(job=job.unsettled, id=session_id)
+        return (JOB_ORPHANED if job.ended else JOB_UNSETTLED).format(job=job.unsettled, id=session_id)
     return None
 
 

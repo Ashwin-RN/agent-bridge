@@ -484,7 +484,8 @@ async def test_switches_in_line_when_a_session_switch_goes_through_are_given_to_
     written = [(p["sessionId"], p["configId"], p["value"]) for p in s.params("session/set_config_option")]
     assert written[2:] == [(S1, "thought_level", "high"), (S2, "model", HYDROGEN), (S2, "thought_level", "low"),
                            (S2, "thought_level", "high")]
-    assert [e for e in got if isinstance(e, (StateChanged, CallFailed))] == [StateChanged(effort="high")] * 2
+    assert [e for e in got if isinstance(e, (StateChanged, CallFailed))] == [
+        StateChanged(effort="high"), StateChanged(effort="low"), StateChanged(effort="high")]
     await s.close()
     assert s.records("mismatch") == []
 

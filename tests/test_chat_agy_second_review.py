@@ -471,7 +471,8 @@ async def test_a_mode_in_line_behind_a_model_reply_is_given_to_the_session_switc
     asked = next(m["id"] for way, m in s.wire if way == "out" and m.get("method") == "session/set_config_option"
                  and m["params"] == {"sessionId": S1, "configId": "model", "value": NEON})
     await until(lambda: any(way == "in" and m.get("id") == asked and "method" not in m for way, m in list(s.wire)))
-    assert [e for e in await _settle(s) if isinstance(e, (StateChanged, CallFailed))] == []
+    assert [e for e in await _settle(s) if isinstance(e, (StateChanged, CallFailed))] == [
+        StateChanged(mode="plan"), StateChanged(model=NEON)]
     events = await s.turn(_prompt_text(steps, _prompt_steps(steps)[1]))
     assert events[-1].status == "completed" and s.params("session/prompt")[-1]["sessionId"] == S2
     await s.close()

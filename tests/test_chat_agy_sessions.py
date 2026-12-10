@@ -1286,7 +1286,8 @@ async def test_a_model_reply_of_the_session_left_is_dropped_and_its_level_goes_n
     assert (got[-1].session_id, got[-1].model, got[-1].effort) == (S2, "gemini-4-neon", "low")
     ask = next(m["id"] for way, m in s.wire if way == "out" and m.get("params", {}).get("value") == "gemini-4-neon")
     await until(lambda: any(way == "in" and m.get("id") == ask and "method" not in m for way, m in list(s.wire)))
-    assert _switch_state(await _settle(s)) == []
+    assert _switch_state(await _settle(s)) == (
+        [] if when == "during the switch" else [StateChanged(model="gemini-4-neon")])
     written = [(p["sessionId"], p["configId"], p["value"]) for p in s.params("session/set_config_option")]
     assert written[2:] == [(S1, "model", "gemini-4-neon"), (S2, "thought_level", "low")]
     events = await s.turn(_prompt_text(steps, _prompt_steps(steps)[1]))

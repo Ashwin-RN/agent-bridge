@@ -543,7 +543,7 @@ from agent_bridge.chat.codex_children import (
     task_label,
 )
 from agent_bridge.chat.codex_history import HISTORY_TURNS, history_event, saved_sub_agents
-from agent_bridge.chat.codex_holds import MODE, PREPARE, SECONDS, SETUP, TURN, Holds
+from agent_bridge.chat.codex_holds import MODE, PREPARE, SECONDS, SETTLE, SETUP, SWITCH, TURN, Holds
 from agent_bridge.chat.codex_review import (
     CHECK_SECONDS,
     REVIEW,
@@ -586,7 +586,7 @@ from agent_bridge.chat.contract import (
     Unsupported,
     UsageUpdated,
 )
-from agent_bridge.chat.rpc import METHOD_NOT_FOUND, Reply, RequestId, RpcClosed, RpcPeer, RpcStartError
+from agent_bridge.chat.rpc import METHOD_NOT_FOUND, Reply, RequestId, RpcClosed, RpcError, RpcPeer, RpcStartError
 from agent_bridge.nesting import ENV_PARENT_JOB, ENV_PARENT_OWNER
 from agent_bridge.stream_events import StreamEvent, unwrap_shell_command
 
@@ -765,9 +765,19 @@ NOT_SENT_MODE = "Not sent: the mode is {mode}, not {asked} as when you sent it. 
 NOT_SENT_UNCONFIRMED = ("Not sent: Codex did not confirm the {mode} mode. Switch the mode again, or /clear for a fresh "
                         "session.")
 NOT_SENT_WAITING = "Not sent: Codex has not answered the mode switch yet. Try again once the mode shows."
+# A write to Codex that failed while its process still runs (its input closed): the call never reached it.
+WRITE_LOST = "Codex stopped reading its input. Quit abc and reopen the session with --resume."
+NOT_SENT_WRITE = f"Not sent: {WRITE_LOST}"
+# A user's switch of a setting still unanswered, or waiting its turn, when the session ends (contract rule 8).
+SWITCH_ENDED = "Codex did not switch {asked}: the session ended first."
+SESSION_SWITCH_ENDED = "The window did not switch sessions: the session ended first."
+# A switch of a setting still unanswered when the window moved to another session that was not opened with it.
+SWITCH_LEFT = "Codex did not switch {asked}: the window moved to another session first."
 PLAN_NOT_STARTED = "The plan was not carried out: the mode was switched again before it started."
 # Yes came while a switch out of plan was unanswered, and Codex refused it or never answered it.
 PLAN_NOT_SWITCHED = "The plan was not carried out: the switch to {mode} did not go through."
+# Yes came while mode switches were unanswered or queued, and they had not all ended within the bound.
+PLAN_NOT_SETTLED = "The plan was not carried out: Codex did not answer the mode switch in time."
 PLAN_UNCONFIRMED = ("The plan was not carried out: Codex did not confirm the {mode} mode. Switch the mode again, or "
                     "/clear for a fresh session.")
 # Bounded waits of plan mode's own calls (`codex_holds.py`): the update that sets plan on a thread being started or
@@ -776,6 +786,8 @@ START_PLAN_UNANSWERED = "Codex did not answer in time when abc set up plan mode,
 SWITCH_PLAN_UNANSWERED = ("Codex did not answer in time when abc set up plan mode there, so the window stays in this "
                           "session. Try again, or leave plan mode first.")
 PREPARE_UNANSWERED = "Codex did not answer in time, so the plan was not carried out. The session stays in plan mode."
+# A switch of session (`/clear`, `/resume`) one of whose calls Codex did not answer within the bound.
+SWITCH_UNANSWERED = "Codex did not answer in time, so the window stays in this session. Try again."
 
 _COMMAND_APPROVAL = "item/commandExecution/requestApproval"
 _FILE_APPROVAL = "item/fileChange/requestApproval"
@@ -888,6 +900,7 @@ class _SessionSwitch:
     # and server, in the order each server was first named.
     statuses: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     after: list[ChatEvent] = field(default_factory=list)  # sent right after its SessionReady: history, lines
+    setting_plan: bool = False  # its update that sets plan mode is written: a bound that passes says so
 
     def hold(self, method: str, params: dict[str, Any]) -> None:
         """Holds a line of another thread until the switch is done or refused."""
@@ -897,10 +910,13 @@ class _SessionSwitch:
         elif len(self.lines) < HELD_LINES:
             self.lines.append((method, params))
 
-    def keep_only(self, thread: str) -> None:
-        """The target is known: the lines held of every other thread are let go."""
+    def keep_only(self, thread: str) -> list[tuple[str, dict[str, Any]]]:
+        """The target is known: the lines held of every other thread are let go, and returned so they are read as
+        they would have been (a sub-agent of the session being left can start its run meanwhile)."""
+        others = [(method, params) for method, params in self.lines if params.get("threadId") != thread]
         self.lines = [(method, params) for method, params in self.lines if params.get("threadId") == thread]
         self.statuses = {key: params for key, params in self.statuses.items() if key[0] == thread}
+        return others
 
 
 @dataclass
@@ -1171,7 +1187,19 @@ class CodexOrchestrator:
         self._unconfirmed = False
         self._asked: tuple[int, str] | None = None  # the user's latest `set_mode`: its number and mode
         self._gated: _Gate | None = None  # the turn held before it starts (`_gate`)
-        self._when_settled: list[Callable[[], None]] = []  # run once no switch carrying a mode is unanswered
+        # run once no switch carrying a mode is unanswered, each with the abc turn it waits for: its turn's end drops it
+        self._when_settled: list[tuple[str | None, Callable[[], None]]] = []
+        # An approved plan's bound that passed while a mode switch it waits for was due by then too: it runs once that
+        # switch has ended (`_after_mode_switch`), so the switch's own line comes first.
+        self._settle_overdue: Callable[[], None] | None = None
+        # The latest call that starts a Codex turn (`turn/start`, `review/start`, compact): its number, and whether
+        # Codex has sent anything of the main thread since it was written. A write of it that fails late ends its abc
+        # turn only while it is the latest and Codex said nothing since (`_watch_start`).
+        self._start_attempt = 0
+        self._start_heard = False
+        # The user's switches of a setting (`set_model`, `set_effort`, `set_mode`) written or queued whose outcome has
+        # not been sent, by number: each still owed one when the session ends gets its `CallFailed` then (rule 8).
+        self._owed_switches: dict[int, tuple[str, dict[str, str]]] = {}
 
     # --- the Orchestrator methods -------------------------------------------------------------
 
@@ -1284,7 +1312,11 @@ class CodexOrchestrator:
         the way out, and the mode stays unconfirmed, so the next turn tries again. Meanwhile no Codex turn runs:
         Stop ends the turn at once and writes nothing (`interrupt`), and a steer is held as before any turn."""
         if not (self._mode_pending() or self._unconfirmed) and self._mode == mode:
-            start()  # nothing to wait for: the common case, and an error writing it is the caller's
+            try:
+                start()  # nothing to wait for: the common case
+            except RpcClosed as exc:
+                if not self._write_failed(turn, exc):
+                    raise  # the process is gone: the caller says so, and `on_exit` ends the turn
             return
         gate = _Gate(turn, mode, start, plan)
         self._gated = gate
@@ -1313,15 +1345,62 @@ class CodexOrchestrator:
             gate.confirming = True
             try:
                 self._switch("set_mode", {"mode": gate.mode}, then=lambda error: self._gate_confirmed(gate, error))
-            except OrchestratorError:
-                pass  # the process is gone: `on_exit` ends the turn
+            except OrchestratorError as exc:
+                gate.confirming = False
+                if self._peer is not None and self._peer.running:
+                    # Codex's input is closed while it runs: no reply will come, so the turn ends here.
+                    self._gate_failed(gate, NOT_SENT_WRITE)
+                # else the process is gone: `on_exit` ends the turn
             return
         self._gated = None
         self._plan_stage = None
         try:
             gate.start()
-        except RpcClosed:
-            pass  # `on_exit` ends the turn
+        except RpcClosed as exc:
+            self._write_failed(gate.turn, exc)  # with the process gone, `on_exit` ends the turn
+
+    def _write_failed(self, turn: str, exc: object) -> bool:
+        """The call that starts the Codex turn of the abc turn `turn` could not be written while Codex's process still
+        runs (its input is closed): nothing reached Codex and no reply or `turn/started` will come, so the turn ends
+        `failed` with one line, as a turn the gate does not start does. False when the process is gone: `on_exit`
+        ends the turn then, as before."""
+        if self._peer is None or not self._peer.running or self._ended or self._closing:
+            return False
+        if self._turn_id == turn and self._codex_turn is None:
+            if self._gated is not None and self._gated.turn == turn:
+                self._gated = None
+                self._holds.release(TURN, turn)
+            self._close_turn("failed", error=NOT_SENT_WRITE, usage=self._turn_tokens,
+                             duration_s=self._duration())
+        return True
+
+    def _watch_write(self, future: asyncio.Future[Any], lost: Callable[[str], None]) -> asyncio.Future[Any]:
+        """Calls `lost` when the request behind `future` could not be written to Codex while its process still runs:
+        the write is taken by the pipe later (`RpcPeer.request` drains it), and a pipe Codex no longer reads fails the
+        future with `RpcClosed` and no reply ever comes. A process that exits fails it too; `on_exit` deals with that,
+        and so does `close()` with its own."""
+        def done(f: asyncio.Future[Any]) -> None:
+            if f.cancelled() or not isinstance(f.exception(), RpcClosed):
+                return
+            if self._peer is None or not self._peer.running or self._ended or self._closing:
+                return
+            lost(str(f.exception()))
+
+        future.add_done_callback(done)
+        return future
+
+    def _watch_start(self, future: asyncio.Future[Any], turn: str) -> asyncio.Future[Any]:
+        """`_watch_write` for a call that starts a Codex turn: a late failure ends `turn` only while this is the latest
+        such call and Codex has sent nothing of the main thread since it was written (a line, a request, the reply).
+        Codex heard from may have started the turn: it is left to end as Codex ends it."""
+        self._start_attempt += 1
+        attempt, self._start_heard = self._start_attempt, False
+
+        def lost(why: str) -> None:
+            if attempt == self._start_attempt and not self._start_heard:
+                self._write_failed(turn, why)
+
+        return self._watch_write(future, lost)
 
     def _gate_timed_out(self, gate: _Gate) -> None:
         """The held turn's bound passed while a mode switch was unanswered or queued. A switch written before the turn
@@ -1354,17 +1433,18 @@ class CodexOrchestrator:
         """A mode switch is unanswered, or waits for its turn to be written."""
         return bool(self._holds.count(MODE) or self._mode_queue)
 
-    def _when_modes_settle(self, then: Callable[[], None]) -> None:
+    def _when_modes_settle(self, then: Callable[[], None], turn: str | None = None) -> None:
         """Calls `then` now when no switch carrying a mode is unanswered or queued, else once the last such reply is
-        applied or given up on (`_mode_expired`)."""
+        applied or given up on (`_mode_expired`). Waiting for the abc turn `turn`, it is dropped when that turn ends
+        (`_close_turn`)."""
         if self._mode_pending():
-            self._when_settled.append(then)
+            self._when_settled.append((turn, then))
         else:
             then()
 
     def _modes_settled(self) -> None:
         waiting, self._when_settled = self._when_settled, []
-        for then in waiting:
+        for _, then in waiting:
             then()
 
     def _open_turn(self) -> str:
@@ -1427,8 +1507,8 @@ class CodexOrchestrator:
             params["effort"] = self._wanted["effort"]  # never the start-up effort over a switch: it would undo it
         self._codex_turn_planning = self._wanted.get("mode") == PLAN
         self._plan_text = self._plan_item = None
-        peer.request("turn/start", params, on_reply=lambda reply: self._on_turn_started(
-            turn, reply, implementing=implementing, leave=leave))
+        self._watch_start(peer.request("turn/start", params, on_reply=lambda reply: self._heard(self._on_turn_started(
+            turn, reply, implementing=implementing, leave=leave))), turn)
 
     async def interrupt(self) -> None:
         if self._turn_id is None or self._ended or self._closing:
@@ -1694,7 +1774,8 @@ class CodexOrchestrator:
                 self._close_turn("failed", error=REVIEW_REFUSED.format(message=message))
 
         def start() -> None:
-            peer.request(REVIEW, {"threadId": self._thread_id, "target": target.wire}, on_reply=replied)
+            self._watch_start(peer.request(REVIEW, {"threadId": self._thread_id, "target": target.wire},
+                                           on_reply=lambda reply: self._heard(replied(reply))), turn)
 
         try:
             self._gate(turn, asked, start)  # the reviewer's commands run in the mode the window shows
@@ -1721,7 +1802,9 @@ class CodexOrchestrator:
                 self._close_turn("failed", error=COMPACT_REFUSED.format(message=message))
 
         try:
-            self._gate(turn, asked, lambda: peer.request(COMPACT, {"threadId": self._thread_id}, on_reply=replied))
+            self._gate(turn, asked, lambda: self._watch_start(
+                peer.request(COMPACT, {"threadId": self._thread_id}, on_reply=lambda reply: self._heard(replied(reply))),
+                turn))
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
 
@@ -1805,10 +1888,11 @@ class CodexOrchestrator:
         model = self._wanted.get("model")
         switch = _SessionSwitch("new_session", self._thread_id, None, self._mode, model=model)
         self._session_switch = switch
+        self._bound_switch(switch)
         self._open_thread("thread/start", {}, base=self._thread_params(mode=switch.mode, model=model),
                           on_started=lambda reply: self._fresh_started(switch, reply),
                           fail=lambda message: self._switch_refused(switch, message),
-                          alive=lambda: self._session_switch is switch)
+                          alive=lambda: self._session_switch is switch, late=self._leave_abandoned)
 
     async def open_session(self, session_id: str) -> None:
         """Leaves the session for the saved session `session_id` in the same window, and returns at once (see
@@ -1826,6 +1910,7 @@ class CodexOrchestrator:
         # subscription (a session this window left), not of the opening.
         switch = _SessionSwitch("open_session", self._thread_id, wanted, self._mode, listening=False)
         self._session_switch = switch
+        self._bound_switch(switch)
         # Only to learn the folder the session was last used in, as at start-up: an error reply is passed over.
         self._call("thread/read", {"threadId": wanted, "includeTurns": False},
                    lambda reply: self._resume_in_window(switch, _thread_cwd(reply.result)),
@@ -1863,6 +1948,14 @@ class CodexOrchestrator:
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc
 
+    def _bound_switch(self, switch: _SessionSwitch) -> None:
+        """One bound for the whole switch of session (`SWITCH` in `_holds`): a `thread/start`, `thread/resume`, history
+        or plan update Codex never answers would else leave the switch on its way for good, and every call `Busy`.
+        Past it the switch is refused with one `CallFailed` (`SWITCH_UNANSWERED`), a thread it had loaded is left
+        again, and a reply that comes later is dropped (the calls' `alive`)."""
+        self._holds.hold(SWITCH, id(switch), lambda: self._switch_refused(
+            switch, SWITCH_PLAN_UNANSWERED if switch.setting_plan else SWITCH_UNANSWERED))
+
     def _picker_params(self, cursor: str | None) -> dict[str, Any]:
         """`thread/list` for one page of the picker (`list_sessions`), not for `--continue`. A route built on this
         one may list more kinds of session."""
@@ -1879,7 +1972,7 @@ class CodexOrchestrator:
                           base=self._thread_params(mode=switch.mode),
                           on_started=lambda reply: self._resumed_in_window(switch, reply),
                           fail=lambda message: self._switch_refused(switch, message),
-                          alive=lambda: self._session_switch is switch)
+                          alive=lambda: self._session_switch is switch, late=self._leave_abandoned)
 
     def _fresh_started(self, switch: _SessionSwitch, reply: Reply) -> None:
         facts = _thread_facts(reply.result)
@@ -1887,7 +1980,7 @@ class CodexOrchestrator:
             self._switch_refused(switch, NEW_SESSION_REFUSED.format(message="its thread/start reply has no thread id"))
             return
         switch.target, switch.loaded = facts.thread_id, True
-        switch.keep_only(facts.thread_id)  # the lines of every other thread held until now are let go
+        self._read_held(switch.keep_only(facts.thread_id))  # the lines of every other thread held until now
         # The window's model and effort carry on. The model is the one `thread/start` carried, whatever a model
         # switch's reply did meanwhile. Codex's `thread/start` takes no effort (none was recorded), so the effort
         # goes on every `turn/start`, as a session started with one does.
@@ -1924,6 +2017,7 @@ class CodexOrchestrator:
             # As at start-up (`_on_thread_started`); on a second thread of the process this was not recorded. Bounded:
             # with no reply the switch is refused, the thread it loaded left again, and a late reply is dropped.
             collaboration = _collaboration_mode(mode, model, effort)
+            switch.setting_plan = True  # the switch's own bound says so too (`_bound_switch`)
             self._call(SETTINGS_UPDATE, {"threadId": facts.thread_id, "collaborationMode": collaboration}, ready,
                        fail=lambda message: self._switch_refused(switch, message), alive=alive,
                        bound=SWITCH_PLAN_UNANSWERED)
@@ -1939,6 +2033,7 @@ class CodexOrchestrator:
         opened (`_held_by_work`): then the switch is refused with that line, and the thread it loaded is left."""
         if self._session_switch is not switch or self._ended or self._closing:
             return
+        self._holds.release(SWITCH, id(switch))
         held = self._held_by_work()
         if held is not None:
             # Work of the session it would leave came while Codex opened the new one (a stopped turn's item can come
@@ -1955,6 +2050,17 @@ class CodexOrchestrator:
         self._name = facts.name
         self._model, self._effort, self._mode = model, effort, mode
         self._wanted = {"model": model, "effort": effort, "mode": mode}
+        # A switch of the model or effort unanswered from the old session: its reply will be dropped, so it ends here,
+        # done when the new session runs with what it asked for, else not (rule 8).
+        owed, self._owed_switches = self._owed_switches, {}
+        now = {"model": model, "effort": effort, "mode": mode}
+        for number in sorted(owed):
+            call, changes = owed[number]
+            if all(now.get(name) == value for name, value in changes.items()):
+                switch.after.append(StateChanged(**changes))
+            else:
+                asked = " and ".join(f"the {name} to {value}" for name, value in changes.items())
+                switch.after.append(CallFailed(call, SWITCH_LEFT.format(asked=asked)))
         self._last_switch.clear()
         self._unconfirmed = False  # the thread was opened with the mode in force
         self._asked = None
@@ -2018,10 +2124,39 @@ class CodexOrchestrator:
         Codex had already loaded for it is left again (a fresh one that never had a turn leaves nothing saved)."""
         if self._session_switch is not switch or self._ended or self._closing:
             return
+        self._holds.release(SWITCH, id(switch))
         self._session_switch = None
         if switch.loaded and switch.target is not None and switch.target != self._thread_id:
             self._unsubscribe(switch.target)
         self._emit(CallFailed(switch.call, message))
+        # While a fresh thread's id was not known, every other thread's lines were held, a sub-agent's of this session
+        # too (its `turn/started`): they are read now as they would have been. The target's own lines are dropped.
+        self._read_held([(method, params) for method, params in switch.lines
+                         if switch.target is None or params.get("threadId") != switch.target])
+
+    def _read_held(self, lines: list[tuple[str, dict[str, Any]]]) -> None:
+        """Reads lines held during a switch of session that are not of the thread switched to: those of a thread the
+        window has left are dropped, as on arrival; any other (a sub-agent of the session) is read as it would have
+        been."""
+        for method, params in lines:
+            thread = params.get("threadId")
+            if thread in self._left or thread == self._thread_id:
+                continue
+            try:
+                self._handle_line(method, params)
+            except Exception as exc:  # one line this adapter cannot handle never stops the session
+                self._notice(f"could not read a Codex {method} line: {type(exc).__name__}: {exc}", "adapter")
+
+    def _leave_abandoned(self, reply: Reply) -> None:
+        """A `thread/start` or `thread/resume` Codex took after its switch was given up on (refused, past its bound):
+        the thread it loaded is left again, unless the window is in it or a newer switch is opening it."""
+        facts = _thread_facts(reply.result)
+        if facts is None or facts.thread_id == self._thread_id:
+            return
+        switch = self._session_switch
+        if switch is not None and switch.target == facts.thread_id:
+            return
+        self._unsubscribe(facts.thread_id)
 
     def _unsubscribe(self, thread_id: str) -> None:
         """Leaves a thread: `thread/unsubscribe`, whose reply is not read. Codex keeps the thread loaded and still
@@ -2043,7 +2178,8 @@ class CodexOrchestrator:
 
     def _call(self, method: str, params: Any, on_reply: Callable[[Reply], Any],
               on_error: Callable[[Reply], Any] | None = None, *, fail: Callable[[str], None] | None = None,
-              alive: Callable[[], bool] | None = None, bound: str | None = None) -> None:
+              alive: Callable[[], bool] | None = None, bound: str | None = None,
+              late: Callable[[Reply], None] | None = None) -> None:
         """A start-up request, or one of a switch to another session. A failure of any kind (an error reply, a
         dead process) ends the start, or is given to `fail` when one is given (a switch: the window stays in its
         session), unless `on_error` is given: an error reply then goes to it instead. A reply that comes once
@@ -2062,7 +2198,11 @@ class CodexOrchestrator:
         async def handle(reply: Reply) -> None:
             if bound is not None and not self._holds.release(SETUP, key):
                 return  # given up on: what it was for has failed already
-            if self._ended or self._closing or (alive is not None and not alive()):
+            if self._ended or self._closing:
+                return
+            if alive is not None and not alive():
+                if late is not None and reply.error is None:
+                    late(reply)  # taken by Codex after the switch was given up on
                 return
             if reply.error is not None and on_error is not None:
                 on_error(reply)
@@ -2149,7 +2289,8 @@ class CodexOrchestrator:
 
     def _open_thread(self, method: str, extra: dict[str, Any], thread_id: str | None = None, *,
                      base: dict[str, Any] | None = None, on_started: Callable[[Reply], Any] | None = None,
-                     fail: Callable[[str], None] | None = None, alive: Callable[[], bool] | None = None) -> None:
+                     fail: Callable[[str], None] | None = None, alive: Callable[[], bool] | None = None,
+                     late: Callable[[Reply], None] | None = None) -> None:
         """Writes `thread/start`, or `thread/resume` for `thread_id`, with the bridge's config. Every `thread/start`
         and `thread/resume` this adapter writes goes through here, at start-up and for a switch in the window
         alike, so each carries the same config: a thread opened without it would let the bridge server Codex
@@ -2178,11 +2319,11 @@ class CodexOrchestrator:
         def refused(reply: Reply) -> None:
             message = reply.error.message if reply.error is not None else ""
             if self._retry_without_config and BRIDGE_CONFIG_KEY in message:
-                self._call(method, without, started, on_error=refusal, fail=fail, alive=alive)
+                self._call(method, without, started, on_error=refusal, fail=fail, alive=alive, late=late)
             else:
                 refusal(reply)
 
-        self._call(method, params, started, on_error=refused, fail=fail, alive=alive)
+        self._call(method, params, started, on_error=refused, fail=fail, alive=alive, late=late)
 
     def _open_refusal_line(self, method: str, thread_id: str | None, message: str, *, in_window: bool) -> str:
         """The line a refused `thread/start` or `thread/resume` is shown with (`_open_refusal`). A route built on
@@ -2407,8 +2548,10 @@ class CodexOrchestrator:
             self._mode_queue.append(_Queued(call, changes, then, number))
             self._wanted["mode"] = changes["mode"]
             self._last_switch["mode"] = number
-            return number
-        self._write_switch(call, changes, then, number)
+        else:
+            self._write_switch(call, changes, then, number)
+        if then is None:
+            self._owed_switches[number] = (call, changes)  # the user's call: one outcome is owed (rule 8)
         return number
 
     def _write_switch(self, call: str, changes: dict[str, str], then: Callable[[str | None], None] | None,
@@ -2442,16 +2585,21 @@ class CodexOrchestrator:
                 return  # given up on (`_mode_expired`): the mode was confirmed again since, so it changes nothing
             # A switch of a session the window has left is not applied: the new one was set up with what was asked.
             if generation == self._generation and not (self._ended or self._closing):
+                self._owed_switches.pop(number, None)
                 if carries_mode and reply.error is None:
                     self._unconfirmed = False  # Codex has a mode abc knows
                 self._on_switched(call, number, changes, tracked, reply, then)
+            elif generation != self._generation:
+                self._owed_switches.pop(number, None)
             if carries_mode:
                 self._after_mode_switch()
 
         try:
-            self._peer.request(SETTINGS_UPDATE, params, on_reply=replied)
+            future = self._peer.request(SETTINGS_UPDATE, params, on_reply=replied)
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc
+        # Written but not taken by Codex, whose input is closed while it runs: no reply will come, so it is refused.
+        self._watch_write(future, lambda why: replied(Reply(error=RpcError(-32000, WRITE_LOST))))
         if carries_mode:
             self._holds.hold(MODE, number, lambda: self._mode_expired(call, number, generation, changes, tracked,
                                                                       then))
@@ -2469,6 +2617,7 @@ class CodexOrchestrator:
         later is dropped (`_write_switch`)."""
         if self._ended or self._closing:
             return
+        self._owed_switches.pop(number, None)
         if generation == self._generation:
             held = {"model": self._model, "effort": self._effort, "mode": self._mode}
             for name in tracked:
@@ -2487,14 +2636,22 @@ class CodexOrchestrator:
         or queued, what waits for the mode Codex confirmed runs (`_when_modes_settle`)."""
         if self._ended or self._closing:
             return
-        if self._mode_queue and not self._holds.count(MODE):
+        while self._mode_queue and not self._holds.count(MODE):
             queued = self._mode_queue.pop(0)
             try:
                 self._write_switch(queued.call, queued.changes, queued.then, queued.number)
-            except OrchestratorError:
-                self._mode_queue.clear()  # the process is gone: `on_exit` ends the session
+            except OrchestratorError as exc:
+                if self._peer is None or not self._peer.running:
+                    break  # the process is gone: `on_exit` ends the session, and each call owed its outcome
+                # Codex's input is closed while it runs: the switch never reached it, so it ends as refused.
+                self._owed_switches.pop(queued.number, None)
+                self._on_switched(queued.call, queued.number, queued.changes, dict(queued.changes),
+                                  Reply(error=RpcError(-32000, WRITE_LOST)), queued.then)
         if self._gated is not None:
             self._gate_check(self._gated)
+        overdue, self._settle_overdue = self._settle_overdue, None
+        if overdue is not None and self._mode_pending():
+            overdue()  # the plan's bound had passed: the switch that was due with it has ended, and others remain
         if not self._mode_pending():
             self._modes_settled()
 
@@ -2515,8 +2672,8 @@ class CodexOrchestrator:
             self._emit(CallFailed(call, f"Codex did not switch {asked}: {message}"))
             return
         changed = {name: value for name, value in tracked.items() if value is not None and value != held[name]}
-        if call == "set_mode" and then is None and "mode" in changes:
-            changed["mode"] = changes["mode"]  # the user's switch ends in one outcome, also to the mode in force
+        if then is None:
+            changed.update(changes)  # the user's switch ends in one outcome, also to the value in force (rule 8)
         if tracked.get("mode") == PLAN and held["mode"] != PLAN:
             self._mode_before_plan = held["mode"]
         self._model = tracked.get("model", self._model)
@@ -2541,7 +2698,8 @@ class CodexOrchestrator:
             switch = self._session_switch
             if switch is not None and thread == switch.target and not switch.listening:
                 return  # the session being opened, before its `thread/resume`: a line of an earlier subscription
-            if switch is not None and (switch.target is None or thread == switch.target):
+            known = thread in self._children.children and thread != (switch.target if switch is not None else None)
+            if switch is not None and not known and (switch.target is None or thread == switch.target):
                 # Lines of the thread being switched to (its servers starting, its usage) come before the switch is
                 # done; they are read once it is, and dropped if it is refused. A fresh thread's id is not known
                 # until Codex's reply names it, so every other thread's lines are held meanwhile, and let go once it
@@ -2556,6 +2714,11 @@ class CodexOrchestrator:
             self._notice(f"could not read a Codex {method} line: {type(exc).__name__}: {exc}", "adapter")
         await self._settle()
 
+    def _heard(self, result: Any) -> Any:
+        """Codex answered the call that starts a turn: a late failure of its write no longer ends the turn."""
+        self._start_heard = True
+        return result
+
     def _handle_line(self, method: str, params: dict[str, Any]) -> None:
         # These two count from any thread: a sub-agent's request is shown, and so is its diff.
         if method == "serverRequest/resolved":
@@ -2564,6 +2727,7 @@ class CodexOrchestrator:
             self._track_file_change(method, params.get("item"))
         thread = params.get("threadId")
         if thread is None or self._thread_id is None or thread == self._thread_id:
+            self._start_heard = True  # Codex is reading: a start written before this was taken
             self._dispatch(method, params)
         else:
             # A child thread: one of Codex's own sub-agents, whose work is its task's and never the conversation's
@@ -3119,12 +3283,41 @@ class CodexOrchestrator:
                     fail("Codex gave no prompt to carry out the plan.")
                     return
                 self._plan_stage = "settling"
-                self._when_modes_settle(lambda: settled(prompt))
+                if self._mode_pending():
+                    # One bound for the whole wait, however many switches are queued (`SETTLE` in `_holds`).
+                    self._holds.hold(SETTLE, turn, lambda: settle_expired(deadline))
+                    deadline.append(self._holds.due(SETTLE, turn))
+                self._when_modes_settle(lambda: settled(prompt), turn)
             except Exception as exc:  # the peer would swallow it and leave the turn open
                 fail(f"Carrying out the plan failed: {type(exc).__name__}: {exc}")
 
-        def settled(prompt: str) -> None:
+        def not_settled() -> None:
+            if current("settling"):
+                fail(PLAN_NOT_SETTLED)
+
+        def settle_expired(deadline: list[float | None]) -> None:
             if not current("settling"):
+                return
+            due = deadline[0] if deadline else None
+            # A switch it waits for that is due by then too ends first, as on a coarse clock both can come due in one
+            # tick and run in either order: its line comes before the plan's, which follows it (`_after_mode_switch`).
+            if due is not None and any(at is not None and at <= due
+                                       for at in (self._holds.due(MODE, number) for number in self._holds.keys(MODE))):
+                self._settle_overdue = not_settled
+                return
+            not_settled()
+
+        deadline: list[float | None] = []  # when the plan's bound passes (`SETTLE`), once it is held
+
+        def settled(prompt: str) -> None:
+            self._holds.release(SETTLE, turn)
+            self._settle_overdue = None
+            if not current("settling"):
+                return
+            if deadline and deadline[0] is not None and asyncio.get_running_loop().time() >= deadline[0]:
+                # The bound had passed (a loop that wakes late can read a reply before it runs the timer): the plan
+                # is not carried out, as when the timer runs first.
+                fail(PLAN_NOT_SETTLED)
                 return
             try:
                 if self._asked != latest_ask:
@@ -3249,6 +3442,10 @@ class CodexOrchestrator:
         if self._gated is not None and self._gated.turn == self._turn_id:
             self._holds.release(TURN, self._gated.turn)  # held at the gate: nothing is written for it now
             self._gated = None
+        # An approved plan waiting for the modes to settle: its wait ends with its turn (Stop, close, the bound).
+        self._holds.release(SETTLE, self._turn_id)
+        self._settle_overdue = None
+        self._when_settled = [(turn, then) for turn, then in self._when_settled if turn != self._turn_id]
         self._end_codex_turn()  # contract rule 6: ApprovalClosed before TurnEnded, the plan approval's too
         self._steers.turn_over(self._turn_id, status)  # contract rule 10: what was sent into it, before TurnEnded
         turn, self._turn_id = self._turn_id, None
@@ -3351,6 +3548,16 @@ class CodexOrchestrator:
             self._close_turn("interrupted" if reason == "closed" else "failed", error=error)
         self._steers.session_over()  # nothing waits past SessionEnded (none should be left by now)
         self._holds.clear()
+        # Each switch of a setting the user asked for that is unanswered, or waits its turn, ends in one `CallFailed`
+        # before `SessionEnded` (contract rule 8); abc's own updates (the gate's, an approved plan's) end with the turn.
+        switch, self._session_switch = self._session_switch, None
+        if switch is not None:
+            self._emit(CallFailed(switch.call, SESSION_SWITCH_ENDED))  # accepted, and not done: one outcome (rule 8)
+        owed, self._owed_switches = self._owed_switches, {}
+        for number in sorted(owed):
+            call, changes = owed[number]
+            asked = " and ".join(f"the {name} to {value}" for name, value in changes.items())
+            self._emit(CallFailed(call, SWITCH_ENDED.format(asked=asked)))
         self._mode_queue.clear()  # the switches not yet written end with the session
         self._close_requests(turn_over=True)
         # A task still running is left as it is, as the Claude route leaves its tasks when its process dies; its

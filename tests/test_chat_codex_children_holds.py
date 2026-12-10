@@ -355,7 +355,7 @@ async def test_a_sub_agent_of_a_session_left_and_opened_again_runs_when_its_turn
     await s.close()
 
 
-def test_a_tool_call_naming_several_sub_agents_returns_each_it_acted_on() -> None:
+async def test_a_tool_call_naming_several_sub_agents_returns_each_it_acted_on() -> None:
     """A `spawnAgent` whose `item/completed` names two threads (no recording has one): both are made known, and both
     are returned, so the adapter reads the lines of each."""
     shown: list[Any] = []
