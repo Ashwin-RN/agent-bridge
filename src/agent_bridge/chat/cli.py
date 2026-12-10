@@ -13,7 +13,8 @@ import threading
 from collections.abc import Sequence
 from typing import Any
 
-INSTALL_HINT = "abc needs the chat extra: run `uv sync --extra chat` in the agent-bridge folder, or `pip install agent-bridge[chat]`."
+INSTALL_HINT = ('abc needs the chat extra: run the install script again, or `uv tool install --force "agent-bridge[chat] @ '
+                'git+https://github.com/Ashwin-RN/agent-bridge"`, or `pip install "agent-bridge[chat]"`.')
 
 # Orchestrators by name, loaded only when asked for.
 ORCHESTRATORS = {

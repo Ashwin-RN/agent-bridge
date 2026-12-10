@@ -86,7 +86,7 @@ def test_print_mode_runs_without_textual() -> None:
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.decode().replace("\r\n", "\n") == "No screen needed.\n"
-    assert b"uv sync --extra chat" not in done.stderr
+    assert b"needs the chat extra" not in done.stderr
 
 
 def test_print_mode_writes_utf8_whatever_the_console_takes() -> None:

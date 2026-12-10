@@ -273,6 +273,32 @@ It exits with 1 when there is no stream log for the job id given, 3 when the sta
 
 ## Chat app
 
+### Install abc with one line
+
+On Windows, in PowerShell 5.1 or 7:
+
+```
+irm https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.ps1 | iex
+```
+
+On macOS, Linux or Git Bash:
+
+```
+curl -LsSf https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.sh | sh
+```
+
+The script installs uv with uv's official installer if it is missing. It then installs agent-bridge and abc as a uv tool on Python 3.12, with the package versions the project is tested with (`constraints.txt` of the same ref), and no admin rights. If uv's tool folder is not on your PATH, it runs `uv tool update-shell` and you open a new terminal before you use `abc`. Next it asks once whether to connect the bridge to your agent CLIs now: yes runs `agent-bridge install`, which shows every change and asks before it writes each file. Under `curl | sh` it asks on the terminal (`/dev/tty`), since its input is the script itself; with no terminal to ask on (in CI, say) it prints the command to run later instead. Last it runs `abc doctor`, whose rows say what is missing; the script exits with 0 when the install worked, whatever doctor says.
+
+| Option | Environment variable | What it does |
+|---|---|---|
+| `-Ref REF`, `--ref REF` | `ABC_INSTALL_REF` | The branch, tag or commit to install. The default is `main` |
+| `-Source SOURCE`, `--source SOURCE` | `ABC_INSTALL_SOURCE` | A GitHub URL (a fork, say), or a local folder: its committed code at the ref, with its own `constraints.txt`. The default is this repository |
+| `-NoConnect`, `--no-connect` | | Do not ask to connect the bridge |
+
+The piped one-liners take the environment variables (`$env:ABC_INSTALL_REF = 'v0.2.0'` before `irm`), and sh takes options after `sh -s --`, as in `curl -LsSf .../install.sh | sh -s -- --ref v0.2.0`.
+
+To update, run the one-liner again. To uninstall, run `uv tool uninstall agent-bridge`, then remove the bridge from your CLIs as [Uninstall](#uninstall) says.
+
 `abc` is a terminal chat app that talks to an agent through the bridge. It needs Textual, which is an optional extra, so the MCP bridge installs exactly as before without it:
 
 ```

@@ -110,3 +110,8 @@ Run by hand on this machine (Claude Code 2.1.341, Codex 0.172.0) through `printm
 - Not run: `-p` on agy with a sub-agent or an ask, NVIDIA with anything but a plain message, and a Ctrl+C outside Windows.
 - After the second review, with Ctrl+C held by the command line for the whole of `-p` and the interrupt bounded: the four Ctrl+C runs again (raised in the process and as a real console event, once and twice, Claude Code haiku on a 60 s command): exit 130, the stopped line, the closing line after a second press, the reopen line, no traceback, nothing left running.
 
+## Install scripts, phase D (2026-12-10)
+
+- Real installs into temporary uv tool folders (UV_TOOL_DIR, UV_TOOL_BIN_DIR), from this checkout's committed branch d with `-Source`/`--source` and `-Ref d`/`--ref d`, `-NoConnect`/`--no-connect`, the tool folder on PATH for the run: `install.ps1` under Windows PowerShell 5.1 and `install.sh` under Git Bash's sh each ended with exit 0 on Python 3.12.4, installed every package at exactly the version constraints.txt gives (37, and agent-bridge itself), ran `abc doctor`, and left the user PATH in the registry as it was.
+- With the tool folder on PATH written in another form than the script compares (`C:/...` where install.sh compares `/c/...`), install.sh took it for missing and ran `uv tool update-shell`, which added the folder to the user PATH, as it is meant to for a real install; the entry was taken out by hand.
+- Not run: the download from GitHub (the files are not on `main` yet), uv's own installer, `agent-bridge install` from the scripts, PowerShell 7, and any sh outside Git Bash.

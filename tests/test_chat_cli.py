@@ -20,7 +20,7 @@ def test_abc_without_textual_prints_one_install_line_and_exits_1() -> None:
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert done.returncode == 1
     lines = done.stderr.strip().splitlines()
-    assert len(lines) == 1 and "uv sync --extra chat" in lines[0]
+    assert len(lines) == 1 and "agent-bridge[chat]" in lines[0]
     assert done.stdout == ""
 
 

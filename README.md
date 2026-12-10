@@ -55,6 +55,8 @@ Tried one? [Open an issue](https://github.com/Ashwin-RN/agent-bridge/issues/new)
 
 You do this once on each machine. Follow [Hosted model APIs](#hosted-model-apis) to set up key-based jobs.
 
+To install abc and the bridge with one line instead, see [Install abc with one line](docs/install.md#install-abc-with-one-line).
+
 1. **Install `uv`.** It installs and runs the bridge, and fetches Python 3.12 if the machine doesn't have it. Get it from the [uv install page](https://docs.astral.sh/uv/getting-started/installation/). You also need `git`.
 
 2. **Install the CLIs you want.** For each subscription backend you plan to use, open its CLI in a terminal and follow its sign-in prompt. A subscription job sent to a CLI that isn't signed in fails with an authentication error. Then check that each one is on your `PATH`:
