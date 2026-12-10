@@ -373,7 +373,7 @@ def _slow_git(tmp_path: Path) -> dict[str, Any]:
 @pytest.mark.parametrize("case", [_not_git, _clean, _no_branch, _option, _no_git, _slow_git],
                          ids=["not_git", "nothing_uncommitted", "no_branch", "option_like", "git_missing", "git_slow"])
 async def test_a_check_that_fails_writes_nothing_and_is_one_plain_line(tmp_path: Path, case: Any) -> None:
-    """The recorded handshake of `review`, and no turn: each failed check is one `Notice` and nothing more."""
+    """The recorded handshake of `review`, and no turn: each failed check is one refusal and nothing more."""
     given = case(tmp_path)
     kwargs: dict[str, Any] = {}
     if "git" in given:
@@ -383,8 +383,8 @@ async def test_a_check_that_fails_writes_nothing_and_is_one_plain_line(tmp_path:
     s = Session(tmp_path, _handshake_only(), **kwargs)
     await s.ready(cwd=str(given["cwd"]))
     await s.orch.run_command("review", given.get("argument", ""))
-    events = await s.until(lambda e: isinstance(e, Notice))
-    assert events == [Notice(given["line"])]
+    events = await s.until(lambda e: isinstance(e, CallFailed))
+    assert events == [CallFailed("run_command", given["line"])]
     assert [m.get("method") for d, m in s.wire if d == "out"] == HANDSHAKE
     await s.orch.send(READY)  # no turn was left open
     await s.close()

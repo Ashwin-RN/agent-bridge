@@ -88,9 +88,10 @@ Rules every orchestrator keeps:
    slash and the text typed after the name and the space that follows it, as typed (empty when nothing
    was), and returns at once (rule 8). A name the route does not run, or a command it cannot run now
    (one that must wait for the running turn to end raises `Busy`), raises with a line fit to show and
-   changes nothing. Every call that did not raise ends in exactly one of three events: a `Notice` (what
-   was done, or what there is to know), the `TurnEnded` of a turn the command started, or
-   `CallFailed(call="run_command")` when the agent turns the command down afterwards. A turn a command
+   changes nothing. Every call that did not raise ends in exactly one of three events: a `Notice` naming
+   the command in `Notice.command` (what was done, or what there is to know; any other `Notice` that comes
+   meanwhile names none and is not its outcome), the `TurnEnded` of a turn the command started, or
+   `CallFailed(call="run_command")` when the agent or the route turns the command down afterwards. A turn a command
    starts is a turn like any other: its `TurnStarted` is queued before `run_command()` returns (rule 2),
    and Stop and the end of the session end it as they end any turn. A repeated `SessionReady` carrying
    what the command changed (a new session name) comes before the `Notice` that says so. A route
@@ -457,6 +458,9 @@ class Notice:
     `SessionReady` (rule 3)."""
 
     text: str
+    # The command whose outcome this is (rule 12), as `run_command` was given it; None for every other line. Not
+    # compared: a line is the same line whichever call it ends.
+    command: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

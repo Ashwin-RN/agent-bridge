@@ -117,3 +117,9 @@ Run by hand on this machine (Claude Code 2.1.341, Codex 0.172.0) through `printm
 - Not run: the download from GitHub (the files are not on `main` yet), uv's own installer, `agent-bridge install` from the scripts, PowerShell 7, and any sh outside Git Bash.
 - After the two reviews' fixes (2026-12-11), from committed branch d at 6ada2ca into temporary tool folders, `-NoConnect`/`--no-connect`: `install.ps1 -NoModifyPath` under Windows PowerShell 5.1 and `install.sh --no-modify-path` under Git Bash's sh each read constraints.txt at `d` with git, installed 38 packages on Python 3.12.4 and ran `abc doctor`, exit 0. install.sh run again over its own install without `--no-modify-path`, with the tool folder on PATH in Git Bash's `/tmp` form, took it as on PATH and did not run `uv tool update-shell`. The user PATH in the registry was hashed before and after each run and did not change.
 - Not run after the fixes: the download from GitHub, uv's own installer, `agent-bridge install` from the scripts, PowerShell 7, a real `/dev/tty` question, and any sh outside Git Bash.
+
+## Phase D fix part, live and hand checks (2026-12-11)
+
+- Codex 0.172.0, `scripts/live-checks/chat_codex_session.py --model gpt-6-luna --effort low --switch --plan --stop --steer --sessions --sub-agents` at 6ada2ca: 93 of 93, no process left behind, the bridge in a temp state folder.
+- agy (claude-sonnet-5-5, a temp agy home with a locked bridge), the hand checks of the first part and of sessions: 18 of 18 and 15 of 15, as before the fix part; nothing written to the real agy home, no agy process left.
+- Not run: NVIDIA and Claude Code live after the fix part (NVIDIA shares the Codex route's code; the Claude Code change is the refusal of a session whose bridge job's bridge ended, covered by tests).

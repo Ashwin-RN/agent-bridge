@@ -2,7 +2,7 @@
 # (constraints.txt of the same ref). Needs git on PATH. For Windows PowerShell 5.1 and PowerShell 7:
 #
 #   irm https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.ps1 | iex
-#   $env:ABC_INSTALL_REF = 'v0.2.0'; irm https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.ps1 | iex
+#   $env:ABC_INSTALL_REF = '<tag>'; irm https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.ps1 | iex
 #
 # Under iex a failed install sets $LASTEXITCODE and leaves the shell open, so `powershell -Command "irm ... | iex"`
 # itself exits 0. For automation, end the command with the code:
@@ -18,7 +18,10 @@
 #   -Force             replace an abc or agent-bridge in uv's tool folder that this install did not put there
 #   -NoModifyPath      do not add uv's tool folder to your user PATH; say how to add it instead
 #
-# Run it again to update. To uninstall: uv tool uninstall agent-bridge
+# To update, close abc and every agent window that runs the bridge, then run it again: a running bridge holds files
+# in uv's tool folder, and the update then fails half way (run it again with -Force once they are closed).
+# To uninstall, remove the bridge from each agent CLI (claude mcp remove agent-bridge, codex mcp remove agent-bridge,
+# agy mcp remove agent-bridge; docs/install.md, Uninstall), then: uv tool uninstall agent-bridge
 #
 # For tests only: ABC_INSTALL_UV_INSTALLER, when set, is the PowerShell command run in place of uv's official
 # installer, so tests never fetch it. Leave it unset.
@@ -175,7 +178,12 @@ function Install-Abc([hashtable]$Result, [string]$Ref, [string]$Source, [bool]$N
             }
             if (-not ($lines | Where-Object { "$_".Trim() })) { Stop-AbcInstall "constraints.txt of $Ref in $Source is empty" }
             [IO.File]::WriteAllLines($constraints, [string[]]$lines, (New-Object Text.UTF8Encoding $false))
-            $urlPath = ($folder -replace '\\', '/') -replace '%', '%25' -replace ' ', '%20'
+            # A file URI: each part of the path percent-encoded (a space, %, #, ? and all else outside RFC 3986's
+            # unreserved characters), the drive letter's colon and a \\server share's slashes kept. Windows
+            # PowerShell's EscapeDataString leaves !'()* as they are; they are encoded too, as PowerShell 7 does.
+            $urlPath = @(($folder -replace '\\', '/').Split('/') | ForEach-Object {
+                [Uri]::EscapeDataString($_) -replace '%3A', ':' -replace '!', '%21' -replace "'", '%27' -replace '\(', '%28' -replace '\)', '%29' -replace '\*', '%2A'
+            }) -join '/'
             if ($urlPath.StartsWith('//')) { $specSource = "git+file:$urlPath" } else { $specSource = "git+file:///$urlPath" }
             Write-Host "==> Tested versions: constraints.txt of $Ref in $folder"
         } else {
@@ -238,7 +246,7 @@ function Install-Abc([hashtable]$Result, [string]$Ref, [string]$Source, [bool]$N
         $spec = "agent-bridge[chat] @ $specSource@$Ref"
         Write-Host "==> Installing $spec on Python 3.12"
         Invoke-AbcNative { & $uv tool install --python 3.12 --force -c $constraints $spec }
-        if ($LASTEXITCODE -ne 0) { Stop-AbcInstall "uv tool install failed (exit $LASTEXITCODE)" $LASTEXITCODE }
+        if ($LASTEXITCODE -ne 0) { Stop-AbcInstall "uv tool install failed (exit $LASTEXITCODE). If uv says access is denied, a running abc or bridge holds the tool folder: close abc and every agent window, then run this again with -Force (piped: & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.ps1))) -Force)" $LASTEXITCODE }
 
         # 5. PATH. abc is called by its full path for the rest of the run.
         $key = ConvertTo-AbcPathKey $bin
@@ -293,7 +301,10 @@ function Install-Abc([hashtable]$Result, [string]$Ref, [string]$Source, [bool]$N
         # 7. Check. Its rows say what is missing; the install itself worked.
         Write-Host '==> abc doctor (checks your setup; changes nothing)'
         Invoke-AbcNative { & $abc doctor }
-        Write-Host "${start}: abc (Claude Code) or abc --orchestrator codex|nvidia|agy. To update, run this script again; to uninstall: uv tool uninstall agent-bridge"
+        $doctorCode = $LASTEXITCODE
+        Write-Host "${start}: abc (Claude Code) or abc --orchestrator codex|nvidia|agy."
+        Write-Host "To update, close abc and every agent window, then run this script again. To uninstall, remove the bridge from each agent CLI (claude mcp remove agent-bridge, codex mcp remove agent-bridge, agy mcp remove agent-bridge), then: uv tool uninstall agent-bridge"
+        if ($doctorCode -ne 0) { Write-Host "abc doctor reported a failure above: abc may not start until you do what its To fix lines say." }
         $Result.Code = 0
     } catch {
         $code = $_.Exception.Data['AbcInstallCode']

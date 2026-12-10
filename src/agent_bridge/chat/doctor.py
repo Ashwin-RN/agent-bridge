@@ -21,6 +21,7 @@ than the oldest version abc works with. Exit 1 on a failure.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import importlib.metadata
 import json
 import os
@@ -42,7 +43,9 @@ TESTED = {"claude": (2, 1, 341), "codex": (0, 172, 0), "agy": (1, 5, 27)}  # the
 FLOORS = {"claude": (2, 1, 259), "codex": None, "agy": (1, 5, 7)}  # the bridge's own floors (install_cmd)
 ROUTE_HOSTS = (("claude", "claude-code"), ("codex", "codex"), ("agy", "antigravity"))
 MIN_COLUMNS, MIN_ROWS = 80, 20
-INSTALL_FIX = "install abc again as docs/install.md says"
+INSTALL_DOCS = "https://github.com/Ashwin-RN/agent-bridge/blob/main/docs/install.md#install-abc-with-one-line"
+INSTALL_FIX = f"run abc's one-line install again ({INSTALL_DOCS})"
+BIN_VARS = {"claude": "AGENT_BRIDGE_CLAUDE_BIN", "codex": "AGENT_BRIDGE_CODEX_BIN", "agy": "AGENT_BRIDGE_AGY_BIN"}
 
 
 def _version_text(version: tuple[int, ...] | None) -> str:
@@ -219,7 +222,7 @@ def _cli_rows(route: str, label: str, resolve: Callable[[], list[str]], runner: 
         argv = resolve()
     except (OSError, ValueError) as exc:
         reason = str(exc) if isinstance(exc, FileNotFoundError) else type(exc).__name__
-        return [Check(label, "warn", f"not found: {reason}", f"install {route}, if you use this route")], None
+        return [Check(label, "warn", f"not found: {reason}", _not_found_fix(route, reason))], None
     shown = " ".join(argv)
     result = _run(runner, [*argv, "--version"])
     if result is None:
@@ -238,6 +241,36 @@ def _cli_rows(route: str, label: str, resolve: Callable[[], list[str]], runner: 
     elif version < tested:
         note = f"; older than {_version_text(tested)}, the version abc was checked on"
     return [Check(label, "ok", f"{_version_text(version)} ({shown}){note}")], argv
+
+
+def _not_found_fix(route: str, reason: str) -> str:
+    """The fix for a CLI that is not found, as its own reason gives it: a Windows shell shim, a setting that names no
+    file, or nothing on PATH."""
+    var = BIN_VARS[route]
+    if "shell shim" in reason:
+        return f"set {var} to claude.exe (the native install puts it in ~/.local/bin)"
+    if f"Configured {var}" in reason:
+        return f"set {var} to the {route} program, or unset it"
+    return f"install {route}, if you use this route"
+
+
+def _default_route_missing(rows: list[Check], found: Mapping[str, bool], works: Mapping[str, bool]) -> list[Check]:
+    """Plain `abc` starts Claude Code: with Claude Code not found and another route found that works (no failing
+    row), its row says so and names that route."""
+    if found.get("claude"):
+        return rows
+    other = next((route for route in ("codex", "agy") if works.get(route)), None)
+    if other is None:
+        return rows
+    out: list[Check] = []
+    for row in rows:
+        if row.name == "Claude Code" and row.status != "ok":
+            fix = row.fix.removesuffix(", if you use this route")
+            row = Check(row.name, row.status, row.detail,
+                        f"plain `abc` starts Claude Code, so it will not start: {fix}, or start abc with "
+                        f"`abc --orchestrator {other}`")
+        out.append(row)
+    return out
 
 
 def check_claude(env: Mapping[str, str], runner: Runner, resolve: Resolver) -> tuple[list[Check], bool]:
@@ -329,41 +362,95 @@ def check_bridges(env: Mapping[str, str], roots: Any, path_lookup: Callable[[str
         if not routes_found.get(route):
             continue
         host = by_name[host_name]
+        # One registration for every row: the one the agent itself uses (`effective_registration`). The install
+        # module's host check reads the user's file first, so it is handed the host with only that scope's file.
+        found = effective_registration(host, roots)
+        scope, entry = (found[0], found[2]) if found else ("user", None)
+        seen_as = dataclasses.replace(host, **{"user_config" if scope == "project" else "project_config": None})
+        plain = f"agent-bridge install --host {host.name}"
+        install = plain + (f" --scope project (in {roots.project})" if scope == "project" else "")
+        # Only a row read from the entry is fixed at the entry's scope: a setting kept in a user file (Claude Code's
+        # timeout and approval in its settings.json) is written by the user-scope install alone.
+        from_entry = [": command"]
+        if not host.timeout.file:
+            from_entry.append(": tool-call limit")
+        if host.approval is not None and host.approval.kind == "entry":
+            from_entry.append(": approval")
         # A registration that does not work breaks only sub-agent jobs through that agent, never abc's chat.
-        rows += [Check(c.name, "warn" if c.status == "fail" else c.status, c.detail, c.fix)
-                 for c in install_cmd.check_host(host, roots, path_lookup, skills)]
-        entry = _registered(host, roots)
+        for c in install_cmd.check_host(seen_as, roots, path_lookup, skills):
+            fix = c.fix
+            if c.name.endswith(tuple(from_entry)) and fix.startswith(plain):
+                fix = install + fix[len(plain):]
+            rows.append(Check(c.name, "warn" if c.status == "fail" else c.status, c.detail, fix))
         if entry is None:
             continue
         command = install_cmd._entry_command(host, entry)
         label = f"{host.label}: bridge code"
         if not command or not Path(command).is_absolute():
             rows.append(Check(label, "warn", f"cannot tell which code `{command or '(none)'}` runs",
-                              f"agent-bridge install --host {host.name}, run from this install"))
+                              f"{install}, run from this install"))
         elif os.path.normcase(os.path.abspath(command)) == own:
             rows.append(Check(label, "ok", "the same as abc's"))
         else:
             rows.append(Check(label, "warn", f"{command}, not abc's {sys.executable}: sub-agent jobs run that code",
-                              f"leave it if you mean it; else agent-bridge install --host {host.name}, run from this "
-                              "install"))
+                              f"leave it if you mean it; else {install}, run from this install"))
     rows.append(Check("NVIDIA: bridge", "ok", "abc hands its own bridge (the same code) to Codex"))
     return rows
 
 
-def _registered(host: Any, roots: Any) -> Any:
+def effective_registration(host: Any, roots: Any) -> tuple[str, Path, Any] | None:
+    """The bridge registration the agent itself uses, as (scope, file, entry), or None.
+
+    A project's registration wins over the user's, as the agents read them: Claude Code puts a project's `.mcp.json`
+    over `~/.claude.json`, and Codex puts a project's `.codex/config.toml` over the user's `config.toml`, but reads it
+    only when the project is trusted (`trust_level = "trusted"` under `[projects.'<folder>']` in the user's
+    `config.toml`, for the folder or the nearest one above it that is named there)."""
     from agent_bridge import install_cmd
 
-    for scope in ("project", "user"):  # a project's registration wins over the user's, as the agents read them
+    found: dict[str, tuple[str, Path, Any]] = {}
+    user_path, _ = install_cmd.config_path(host, roots, "user")
+    for scope in ("project", "user"):
         path, why_not = install_cmd.config_path(host, roots, scope)
         if path is None or why_not is not None or not install_cmd._exists(path):
             continue
+        if scope == "project" and user_path is not None and _same_file(path, user_path):
+            continue  # run from the home folder, the project's file is the user's own
         try:
-            found = install_cmd.registered_entry(host, path)
+            entry = install_cmd.registered_entry(host, path)
         except install_cmd.Unsafe:
             continue
-        if found is not None:
-            return found
-    return None
+        if entry is not None:
+            found[scope] = (scope, path, entry)
+    if "project" in found and (host.name != "codex" or _codex_trusts(roots, user_path)):
+        return found["project"]
+    return found.get("user")
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _codex_trusts(roots: Any, user_config: Path | None) -> bool:
+    """Whether Codex reads the project folder's own config: the nearest of the folder and those above it that the
+    user's config.toml names under [projects] is marked trusted."""
+    import tomllib
+
+    from agent_bridge import install_cmd
+
+    raw = install_cmd._read_bytes(user_config) if user_config is not None else None
+    try:
+        data = tomllib.loads(raw.decode("utf-8-sig")) if raw else {}
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return False
+    projects = data.get("projects") if isinstance(data.get("projects"), dict) else {}
+    levels = {os.path.normcase(os.path.abspath(key)): value.get("trust_level")
+              for key, value in projects.items() if isinstance(value, dict)}
+    folder = Path(os.path.abspath(roots.project))
+    for candidate in (folder, *folder.parents):
+        level = levels.get(os.path.normcase(str(candidate)))
+        if level is not None:
+            return level == "trusted"
+    return False
 
 
 # --- the bridge's state folder ---------------------------------------------------------------------------------
@@ -454,6 +541,9 @@ def run(
     claude_rows, claude_found = check_claude(env, runner, resolvers["claude"])
     codex_rows, codex_found = check_codex(env, runner, resolvers["codex"])
     agy_rows, agy_found = check_agy(env, runner, resolvers["agy"])
+    works = {route: found and not any(c.status == "fail" for c in rows)
+             for route, found, rows in (("codex", codex_found, codex_rows), ("agy", agy_found, agy_rows))}
+    claude_rows = _default_route_missing(claude_rows, {"claude": claude_found}, works)
     checks += claude_rows + codex_rows + agy_rows
     checks += check_nvidia(env, settings_from_env or Settings.from_env, codex_found)
     if not (claude_found or codex_found or agy_found):

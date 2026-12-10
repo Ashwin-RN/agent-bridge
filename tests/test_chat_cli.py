@@ -55,3 +55,22 @@ def test_every_flag_reaches_the_session_options() -> None:
     assert options.continue_last and options.skip_permissions and options.chrome
     assert options.resume == "abc123"
     assert cli.build_parser().parse_args(["--demo"]).demo
+
+
+def test_help_names_abc_doctor() -> None:
+    from agent_bridge.chat import cli
+
+    help_text = " ".join(cli.build_parser().format_help().split())
+    assert "To check what abc needs (it changes nothing): abc doctor" in help_text
+
+
+def test_the_install_hint_offers_no_install_by_a_package_index_name() -> None:
+    import re
+
+    from agent_bridge.chat import cli
+
+    hint = cli.INSTALL_HINT
+    for word in ("pip install", "pipx", "uvx", "uv pip"):
+        assert word not in hint, word
+    assert re.findall(r'"agent-bridge\[chat\]([^"]*)"', hint) == [" @ git+https://github.com/Ashwin-RN/agent-bridge"]
+    assert "https://github.com/Ashwin-RN/agent-bridge/blob/main/docs/install.md#install-abc-with-one-line" in hint

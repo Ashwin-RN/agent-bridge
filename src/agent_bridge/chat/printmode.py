@@ -92,7 +92,8 @@ _RUNNING = ("started", "progress")
 
 @dataclass(frozen=True)
 class PrintResult:
-    """How the run ended: the exit code, and the session it was in (for the reopen line), when one opened."""
+    """How the run ended: the exit code, and the session to offer reopening (the reopen line), when it has a
+    conversation (`_session_to_reopen`)."""
 
     code: int
     session_id: str | None = None
@@ -211,8 +212,10 @@ class _PrintRun:
         self.mine: str | None = None  # the turn the message started
         self.mine_ended = False
         self.command_pending = False  # a command ran and its outcome has not come yet
+        self.command_name = ""  # the command it is: only a Notice naming it is its outcome (contract rule 12)
         self.command_done = False  # a command ended in a Notice or CallFailed
         self.started: set[str] = set()  # turns started since the message was sent
+        self.had_turn = False  # a turn started in the session: it has a conversation to reopen
         self.statuses: list[str] = []
         self.usage: dict[str, int] | None = None
         self.texts: list[str] = []  # the agent's messages since the message was sent, in order
@@ -279,7 +282,17 @@ class _PrintRun:
         self._print_output(code, time.monotonic() - began)
         self.decided = True
         await self._close_to_the_end(interrupt=interrupted)
-        return PrintResult(code, self.ready.session_id if self.ready else None)
+        return PrintResult(code, self._session_to_reopen())
+
+    def _session_to_reopen(self) -> str | None:
+        """The session for the reopen line, as the screen offers it: one with a conversation, a turn started in it or
+        an earlier one reopened (`resume`, or a `continue_last` that found one). A session nothing was sent to (a
+        new one `continue_last` started instead, a screen command, a setting of the start refused) has none."""
+        ready = self.ready
+        if ready is None or not ready.session_id:
+            return None
+        reopened = bool(self.options.resume) or (self.options.continue_last and not ready.fresh_instead)
+        return ready.session_id if self.had_turn or reopened else None
 
     async def _close_to_the_end(self, *, interrupt: bool = False) -> None:
         """Closes the session (after Ctrl+C, the turn is interrupted first) in a task of its own, which a Ctrl+C
@@ -388,7 +401,7 @@ class _PrintRun:
         The TurnStarted of a turn the command starts is queued before the call returns, so it comes ahead of any
         Notice of the command's own."""
         self.sent = True
-        self.command_pending = True
+        self.command_pending, self.command_name = True, name
         try:
             await self.orchestrator.run_command(name, argument)
         except OrchestratorError as exc:
@@ -496,7 +509,7 @@ class _PrintRun:
         elif isinstance(event, SteerDelivered):
             self.open_items.clear()  # contract rule 4: what is written after is a new text
         elif isinstance(event, Notice):
-            if self.command_pending:
+            if self.command_pending and event.command is not None and event.command == self.command_name:
                 self.command_pending, self.command_done = False, True
                 self.texts.append(event.text)  # the command's result is its answer
             elif self.verbose:
@@ -531,6 +544,7 @@ class _PrintRun:
             self._raw_line(f"{event.call} failed: {event.message}")
 
     def _turn_started(self, event: TurnStarted) -> None:
+        self.had_turn = True
         self.turn = event.turn_id
         if not self.sent:
             return

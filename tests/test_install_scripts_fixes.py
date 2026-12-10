@@ -879,3 +879,68 @@ def test_ps_under_iex_the_callers_tls_setting_is_put_back(rbox: Box) -> None:
                      "'tls=' + [Net.ServicePointManager]::SecurityProtocol", {"STANDIN_SERVE": str(served)})
     out = done.stdout.splitlines()
     assert "after=0" in out and "tls=Tls11" in out, done.stdout + done.stderr
+
+
+# Third review.
+#
+# R2. A source folder's path is percent-encoded for the file URL, so a # (or a ?) is part of the path, not a fragment.
+
+URL_NAMES = ["abc #1", "a&b=c+d;e,f@g", "it's (1)!"] + ([] if WINDOWS else ["what?"])
+URL_ENCODED = {"abc #1": "abc%20%231", "a&b=c+d;e,f@g": "a%26b%3Dc%2Bd%3Be%2Cf%40g", "it's (1)!": "it%27s%20%281%29%21",
+               "what?": "what%3F"}
+
+
+@pytest.mark.parametrize("name", URL_NAMES)
+def test_a_source_folder_with_a_hash_or_other_url_characters_is_percent_encoded(rbox: Box, name: str) -> None:
+    from urllib.parse import quote
+
+    folder = rbox.tmp / name / "src"
+    _make_repo(folder)
+    done = rbox.run(*_source_args(rbox, folder))
+    assert done.returncode == 0, done.stdout + done.stderr
+    spec = _install_args(rbox)[-1]
+    assert spec.endswith(f"/{URL_ENCODED[name]}/src@main"), spec
+    parent = rbox.tmp.as_posix()
+    assert quote(parent, safe="/:") == parent  # the temp folder itself needs no encoding
+    assert spec == f"agent-bridge[chat] @ git+file://{'' if parent.startswith('/') else '/'}{parent}/" \
+                   f"{URL_ENCODED[name]}/src@main"
+
+
+# R7. The last lines: how to update and uninstall, and a doctor that failed said last.
+
+DOCTOR_FAILED = "abc doctor reported a failure above: abc may not start until you do what its To fix lines say."
+
+
+@pytest.mark.parametrize("doctor_exit", ["0", "1"])
+def test_a_failing_doctor_is_said_last_and_a_passing_one_is_not(rbox: Box, doctor_exit: str) -> None:
+    done = rbox.run(*_source_args(rbox), extra={"STANDIN_ABC_EXIT": doctor_exit})
+    assert done.returncode == 0, done.stdout + done.stderr
+    lines = [line for line in done.stdout.splitlines() if line.strip()]
+    if doctor_exit == "1":
+        assert lines[-1] == DOCTOR_FAILED, lines[-3:]
+    else:
+        assert DOCTOR_FAILED not in done.stdout
+        assert lines[-1].startswith("To update,"), lines[-3:]
+
+
+def test_the_last_lines_say_to_close_the_agents_before_an_update_and_to_unregister_before_uninstalling(
+        rbox: Box) -> None:
+    done = rbox.run(*_source_args(rbox), extra={"STANDIN_ABC_EXIT": "0"})
+    assert done.returncode == 0, done.stdout + done.stderr
+    line = done.stdout.splitlines()[-1]
+    assert line.startswith("To update, close abc and every agent window, then run this script again."), line
+    for name in ("claude", "codex", "agy"):
+        assert f"{name} mcp remove agent-bridge" in line, line
+    assert line.index("mcp remove") < line.index("uv tool uninstall agent-bridge"), line
+
+
+def test_a_failed_uv_tool_install_says_to_close_the_agents_and_force(rbox: Box) -> None:
+    done = rbox.run(*_source_args(rbox), extra={"STANDIN_UV_EXIT": "2"})
+    assert done.returncode == 2, done.stdout + done.stderr
+    force = {"ps": "-Force (piped: & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Ashwin-RN/"
+                   "agent-bridge/main/install.ps1))) -Force)",
+             "sh": "--force (piped: curl -LsSf https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/"
+                   "install.sh | sh -s -- --force)"}[rbox.kind]
+    assert _stderr_lines(done) == [
+        f"{_script(rbox)}: uv tool install failed (exit 2). If uv says access is denied, a running abc or bridge "
+        f"holds the tool folder: close abc and every agent window, then run this again with {force}"], done.stderr

@@ -145,6 +145,9 @@ JOB_ORPHANED = ("The bridge that ran job {job} ended while the job was running, 
                 "with a bridge job given confirm_prior_job_id={job}; abc can open it after that.")
 JOB_UNSETTLED = ("Bridge job {job} was stopped, but its turn may still be running in Claude Code session {id}, so abc "
                  "did not reopen it.")
+# a switch still on its way when the session ends: its one outcome (contract rule 8), before `SessionEnded`
+ENDED_UNCONFIRMED = "The session ended before Claude Code confirmed the {what}."
+_ENDED_WHAT = {"set_model": "model", "set_permission_mode": "mode", "apply_flag_settings": "thinking level"}
 JOBS_UNKNOWN = ("abc could not check whether a bridge job is running in Claude Code session {id}, so it did not "
                 "reopen it.")
 
@@ -240,6 +243,7 @@ class _Task:
 class _Pending:
     subtype: str
     value: Any = None
+    told: bool = False  # a line of Claude Code's own already reported the value this switch asked for
 
 
 @dataclass
@@ -389,6 +393,14 @@ class ClaudeOrchestrator:
             self._fresh_instead = True
             options = self._options = replace(options, continue_last=False)
         if options.resume:
+            # an id given at start is checked as a picked one is (`refusal_to_reopen`), before anything starts
+            refusal = await self.refusal_to_reopen(options.resume.strip())
+            if self._ended or self._closing:
+                return  # closed meanwhile: nothing is started
+            if refusal is not None:
+                self._ended = True
+                self._queue.put_nowait(SessionEnded("failed_to_start", None, refusal))
+                return
             self._facts.session_id = options.resume
         elif not options.continue_last:
             session_id = self._new_session_id()
@@ -749,12 +761,12 @@ class ClaudeOrchestrator:
         sub = pending.subtype
         if sub == "initialize":
             self._on_initialize(body)
-        elif sub == "set_model":
-            self._change(model=self._alias(_str(body.get("model")) or pending.value))
+        elif sub == "set_model":  # each switch's one outcome, also for a value already in force (contract rule 8)
+            self._change(model=self._alias(_str(body.get("model")) or pending.value), always=not pending.told)
         elif sub == "set_permission_mode":
-            self._change(mode=_str(body.get("mode")) or pending.value)
+            self._change(mode=_str(body.get("mode")) or pending.value, always=not pending.told)
         elif sub == "apply_flag_settings":
-            self._change(effort=pending.value)
+            self._change(effort=pending.value, always=not pending.told)
         elif sub == "get_context_usage":
             self._emit(UsageUpdated(context_used=_int(body.get("totalTokens")), context_size=_int(body.get("maxTokens"))))
 
@@ -1054,15 +1066,23 @@ class ClaudeOrchestrator:
             self._close_turn("interrupted", error="Claude Code did not confirm the interrupt.")
             self._stale = True  # what that turn still sends belongs to no turn
 
-    def _change(self, *, model: str | None = None, effort: str | None = None, mode: str | None = None) -> None:
+    def _change(self, *, model: str | None = None, effort: str | None = None, mode: str | None = None,
+                always: bool = False) -> None:
+        """What changed goes out as one `StateChanged`; with `always` (the reply to a switch) the values go out also
+        when they are already in force."""
         facts = self._facts
-        model = model if model and model != facts.model else None
-        effort = effort if effort and effort != facts.effort else None
-        mode = mode if mode and mode != facts.mode else None
+        if not always:
+            model = model if model and model != facts.model else None
+            effort = effort if effort and effort != facts.effort else None
+            mode = mode if mode and mode != facts.mode else None
         if not (model or effort or mode):
             return
         facts.model, facts.effort, facts.mode = model or facts.model, effort or facts.effort, mode or facts.mode
         self._emit(StateChanged(model=model, effort=effort, mode=mode))
+        if not always:  # a switch on its way to the value now reported has had its outcome
+            for request in self._pending.values():
+                if (request.subtype, request.value) in {("set_model", model), ("set_permission_mode", mode)}:
+                    request.told = True
 
     def _alias(self, model: str | None) -> str | None:
         """The id in `Capabilities.models` for a model as Claude Code reports it (`claude-haiku-5-5` -> `haiku`)."""
@@ -1167,6 +1187,10 @@ class ClaudeOrchestrator:
         if self._turn_id is not None:
             self._close_turn("interrupted" if reason == "closed" else "failed", error=error)
         self._close_approvals("cancelled")
+        pending, self._pending = self._pending, {}
+        for request in pending.values():  # each switch still on its way: its one CallFailed (contract rule 8)
+            if request.subtype in _ENDED_WHAT and not request.told:
+                self._report(request.subtype, ENDED_UNCONFIRMED.format(what=_ENDED_WHAT[request.subtype]))
         self._queue.put_nowait(SessionEnded(reason, code, error))
         self._ended = True
 

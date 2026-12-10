@@ -28,6 +28,9 @@ what holds the user here, one entry per cause and key:
 - `starting`: a sub-agent's run that an item opened, until its own `turn/started` gives the turn id Stop and x need
   (keyed by the thread and the run's number).
 - `deferred`: a sub-agent's stop that waits for an input whose item has not ended (keyed by the thread).
+- `start`: the call that starts a Codex turn (`turn/start`, `review/start`, `thread/compact/start`), until its reply
+  or the main thread's `turn/started` says Codex took it (keyed by the call's number). Past the bound the abc turn
+  ends `failed`, as one whose write was lost does.
 
 A sub-agent's run also holds a switch back (`Children.running`), but it is work, not a wait for Codex: it is not
 counted here and has no bound; the user stops it or waits for it. Every entry here is a wait for Codex, and each has
@@ -55,6 +58,7 @@ SETTLE = "settle"
 SWITCH = "switch"
 STARTING = "starting"
 DEFERRED = "deferred"
+START = "start"
 SECONDS = 30.0  # the bound, unless the owner gives another (`codex.HOLD_SECONDS`)
 
 

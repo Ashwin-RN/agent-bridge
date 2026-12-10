@@ -393,3 +393,173 @@ def test_each_cli_is_asked_in_the_environment_the_routes_give_their_child(monkey
                         subprocess.CompletedProcess(argv, 0, "", ""))
     doctor._default_runner(["C:/b/claude.exe", "--version"])
     assert "CLAUDECODE" not in seen[0] and "AGENT_BRIDGE_PARENT_JOB" not in seen[0]
+
+
+# --- third review -------------------------------------------------------------------------------------------------
+
+
+def _python_at(tmp_path: Path, name: str) -> str:
+    path = tmp_path / name / "python.exe"
+    path.parent.mkdir()
+    path.write_bytes(b"")
+    return str(path)
+
+
+def _codex_entry(command: str) -> str:
+    return ("[mcp_servers.agent-bridge]\ncommand = '" + command + "'\nargs = ['-m', 'agent_bridge']\n"
+            "tool_timeout_sec = 600\ndefault_tools_approval_mode = 'approve'\n")
+
+
+def _codex_user_and_project(home: Path, user_command: str, project_command: str, trust: str | None) -> Path:
+    (home / ".codex").mkdir()
+    user = _codex_entry(user_command)
+    if trust is not None:
+        user += f"\n[projects.'{os.path.normcase(str(home / 'project'))}']\ntrust_level = '{trust}'\n"
+    (home / ".codex" / "config.toml").write_text(user, encoding="utf-8")
+    project = home / "project" / ".codex" / "config.toml"
+    project.parent.mkdir(parents=True)
+    project.write_text(_codex_entry(project_command), encoding="utf-8")
+    return project
+
+
+def test_codex_a_trusted_projects_registration_is_the_one_every_row_checks(home: Path, tmp_path: Path,
+                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    own = _own_python(monkeypatch, tmp_path)
+    gone = str(tmp_path / "gone" / "python.exe")
+    project = _codex_user_and_project(home, own, gone, "trusted")
+    rows = _rows(_doctor(home)[1])
+    assert rows["Codex: registered"]["detail"] == str(project)
+    assert (rows["Codex: command"]["status"], rows["Codex: command"]["detail"]) == ("warn", f"{gone} does not exist")
+    scope_fix = f"agent-bridge install --host codex --scope project (in {home / 'project'})"
+    assert rows["Codex: command"]["fix"] == scope_fix
+    code = rows["Codex: bridge code"]
+    assert code["status"] == "warn" and gone in code["detail"] and scope_fix in code["fix"]
+
+
+@pytest.mark.parametrize("trust", [None, "untrusted"])
+def test_codex_an_untrusted_projects_registration_is_not_the_one_checked(home: Path, tmp_path: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch,
+                                                                        trust: str | None) -> None:
+    own = _own_python(monkeypatch, tmp_path)
+    _codex_user_and_project(home, own, _python_at(tmp_path, "other"), trust)
+    rows = _rows(_doctor(home)[1])
+    assert rows["Codex: registered"]["detail"] == str(home / ".codex" / "config.toml")
+    assert rows["Codex: command"] == {"name": "Codex: command", "status": "ok", "detail": own, "fix": ""}
+    assert rows["Codex: bridge code"]["detail"] == "the same as abc's"
+
+
+def test_claude_code_a_projects_registration_is_the_one_every_row_checks(home: Path, tmp_path: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    _claude_json(home, _own_python(monkeypatch, tmp_path))
+    gone = str(tmp_path / "gone" / "python.exe")
+    project = home / "project"
+    project.mkdir()
+    (project / ".mcp.json").write_text(json.dumps({"mcpServers": {"agent-bridge": {
+        "type": "stdio", "command": gone, "args": ["-m", "agent_bridge"]}}}), encoding="utf-8")
+    rows = _rows(_doctor(home)[1])
+    assert rows["Claude Code: registered"]["detail"] == str(project / ".mcp.json")
+    assert rows["Claude Code: command"]["detail"] == f"{gone} does not exist"
+    assert "--scope project" in rows["Claude Code: command"]["fix"]
+
+
+@pytest.mark.parametrize(("missing", "route"), [(("claude",), "codex"), (("claude", "codex"), "agy")])
+def test_claude_code_missing_with_another_route_says_plain_abc_will_not_start_and_names_the_route(
+        home: Path, missing: Sequence[str], route: str) -> None:
+    code, lines = _doctor(home, missing=missing)
+    row = _rows(lines)["Claude Code"]
+    assert code == 0 and row["status"] == "warn" and "not found" in row["detail"]
+    assert row["fix"] == ("plain `abc` starts Claude Code, so it will not start: install claude, or start abc with "
+                          f"`abc --orchestrator {route}`")
+
+
+def test_a_missing_claude_code_with_no_other_route_keeps_its_plain_fix(home: Path) -> None:
+    rows = _rows(_doctor(home, missing=("claude", "codex", "agy"))[1])
+    assert rows["Claude Code"]["fix"] == "install claude, if you use this route"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the shell shim is refused on Windows only")
+def test_a_shell_shim_rows_fix_is_its_own_detail_s_action(home: Path, tmp_path: Path) -> None:
+    from agent_bridge.backends.claude import resolve_claude_command
+
+    shim = tmp_path / "npm" / "claude.cmd"
+    shim.parent.mkdir()
+    shim.write_text("@echo off\n", encoding="ascii")
+    resolvers = {**_resolvers(), "claude": resolve_claude_command}
+    lines: list[str] = []
+    doctor.run(["--json"], env={"AGENT_BRIDGE_STATE_DIR": str(home / "state"), "NVIDIA_API_KEY": KEY,
+                                "AGENT_BRIDGE_CLAUDE_BIN": str(shim)},
+               home=home, runner=Runner(), resolvers=resolvers, path_lookup=lambda name: None,
+               lookup_all=lambda name: ["C:/tools/abc.exe"], textual_version=lambda: "8.2.8",
+               settings_from_env=lambda: _settings(home), terminal=(True, os.terminal_size((120, 40)), "utf-8"),
+               out=lines.append)
+    row = _rows(lines)["Claude Code"]
+    assert "shell shim" in row["detail"] and "AGENT_BRIDGE_CLAUDE_BIN" in row["detail"]
+    assert row["fix"].startswith("plain `abc` starts Claude Code, so it will not start: set AGENT_BRIDGE_CLAUDE_BIN "
+                                 "to claude.exe (the native install puts it in ~/.local/bin), or start abc with")
+    assert "install claude" not in row["fix"]
+
+
+def test_claude_codes_own_not_found_message_gets_the_install_fix(home: Path, tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bridge.backends import claude as claude_backend
+
+    monkeypatch.setattr(claude_backend.shutil, "which", lambda name: None)
+    monkeypatch.setattr(claude_backend.Path, "home", lambda: tmp_path / "nobody")
+    with pytest.raises(FileNotFoundError) as caught:
+        claude_backend.resolve_claude_command()
+    assert doctor._not_found_fix("claude", str(caught.value)) == "install claude, if you use this route"
+    assert doctor._not_found_fix("claude", "Configured AGENT_BRIDGE_CLAUDE_BIN does not exist: 'x'") == \
+        "set AGENT_BRIDGE_CLAUDE_BIN to the claude program, or unset it"
+
+
+def test_the_install_fix_gives_the_one_line_install_and_no_file_the_install_does_not_have(home: Path) -> None:
+    row = _rows(_doctor(home, textual=None)[1])["textual"]
+    assert "docs/install.md says" not in row["fix"]
+    assert row["fix"] == ("install abc with its chat extra: run abc's one-line install again "
+                          "(https://github.com/Ashwin-RN/agent-bridge/blob/main/docs/install.md"
+                          "#install-abc-with-one-line)")
+
+
+def test_a_projects_registration_leaves_a_setting_kept_in_a_user_file_to_the_user_install(home: Path,
+                                                                                         tmp_path: Path) -> None:
+    gone = str(tmp_path / "gone" / "python.exe")
+    project = home / "project" / ".agents" / "mcp_config.json"
+    project.parent.mkdir(parents=True)
+    project.write_text(json.dumps({"mcpServers": {"agent-bridge": {"command": gone, "args": []}}}), encoding="utf-8")
+    rows = _rows(_doctor(home)[1])
+    assert rows["Antigravity: registered"]["detail"] == str(project)
+    assert rows["Antigravity: command"]["fix"].startswith("agent-bridge install --host antigravity --scope project")
+    limit = rows["Antigravity: tool-call limit"]  # timeoutSeconds, read from the entry
+    assert limit["status"] == "warn" and "--scope project" in limit["fix"]
+    approval = rows["Antigravity: approval"]  # permissions.allow, in the user's settings.json
+    assert approval["status"] == "warn" and approval["fix"] == "agent-bridge install --host antigravity"
+
+
+def test_run_from_the_home_folder_codex_s_own_config_is_the_user_s(home: Path) -> None:
+    from agent_bridge import hosts as hosts_mod
+    from agent_bridge.hosts import Roots
+
+    codex = next(h for h in hosts_mod.HOSTS if h.name == "codex")
+    (home / ".codex").mkdir()
+    (home / ".codex" / "config.toml").write_text(
+        _codex_entry("C:/x/python.exe") + f"\n[projects.'{os.path.normcase(str(home))}']\ntrust_level = 'trusted'\n",
+        encoding="utf-8")
+    found = doctor.effective_registration(codex, Roots.for_home(home, project=home))
+    assert found is not None and found[0] == "user"
+
+
+@pytest.mark.parametrize(("parent", "own", "read"), [("trusted", None, True), ("trusted", "untrusted", False),
+                                                     ("untrusted", "trusted", True)])
+def test_codex_trust_is_the_nearest_named_folder_s(home: Path, tmp_path: Path, parent: str, own: str | None,
+                                                   read: bool) -> None:
+    project = _codex_user_and_project(home, _python_at(tmp_path, "user"), _python_at(tmp_path, "proj"), own)
+    with (home / ".codex" / "config.toml").open("a", encoding="utf-8") as f:
+        f.write(f"\n[projects.'{os.path.normcase(str(home))}']\ntrust_level = '{parent}'\n")
+    detail = _rows(_doctor(home)[1])["Codex: registered"]["detail"]
+    assert detail == (str(project) if read else str(home / ".codex" / "config.toml"))
+
+
+def test_a_route_that_fails_its_own_check_is_not_named_for_plain_abc(home: Path) -> None:
+    rows = _rows(_doctor(home, missing=("claude", "codex"), runner=Runner({(AGY, "--version"): "1.5.0"}))[1])
+    assert rows["agy"]["status"] == "fail"
+    assert rows["Claude Code"]["fix"] == "install claude, if you use this route"

@@ -55,7 +55,7 @@ Tried one? [Open an issue](https://github.com/Ashwin-RN/agent-bridge/issues/new)
 
 You do this once on each machine. Follow [Hosted model APIs](#hosted-model-apis) to set up key-based jobs.
 
-To install abc and the bridge with one line instead, see [Install abc with one line](docs/install.md#install-abc-with-one-line).
+To install the bridge with abc, its terminal chat app that talks to an agent through the bridge, in one line instead, see [Install abc with one line](docs/install.md#install-abc-with-one-line).
 
 1. **Install `uv`.** It installs and runs the bridge, and fetches Python 3.12 if the machine doesn't have it. Get it from the [uv install page](https://docs.astral.sh/uv/getting-started/installation/). You also need `git`.
 
@@ -126,7 +126,7 @@ Follow Setup on the new machine. Here's what's shared and what stays local:
 
 This backend uses a key to run the CLI against an API compatible with the OpenAI
 Responses API. Pass a model ID the endpoint serves as `model` to override the default.
-To chat with it in abc, see `abc --orchestrator nvidia` under [Chat app](docs/install.md#chat-app);
+To chat with it in abc, the bridge's terminal chat app, see `abc --orchestrator nvidia` under [Chat app](docs/install.md#chat-app);
 to chat with it with no host set up, follow [Chat with NVIDIA only](docs/install.md#chat-with-nvidia-only).
 
 ### Set up the key
@@ -266,6 +266,7 @@ Modes, worktrees, environment filtering and nesting limits are covered in [docs/
 | Page | What's in it |
 |---|---|
 | [Install](docs/install.md) | The installer, registering by hand, other MCP clients, skills, updating and uninstalling |
+| [Chat app](docs/install.md#chat-app) | abc, the terminal chat app: its one-line install, options, commands and `abc doctor` |
 | [Backends and models](docs/backends-and-models.md) | Backend names, model shortcuts, defaults, plan rules and API-key jobs |
 | [Tools](docs/tools.md) | The five MCP tools: arguments, replies, paging, failures and retries |
 | [Safety](docs/safety.md) | What a job can touch, environment filtering, worktree edits and nesting |

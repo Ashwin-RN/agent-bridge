@@ -2,6 +2,8 @@
 
 Run `agent-bridge doctor` first to check backend CLIs, host registrations, timeouts, headless approval rules, the `bridge-usage` and `bridge-routing` skills, the state database and `AGENT_BRIDGE_PARENT_JOB`.
 
+For abc, the terminal chat app, run `abc doctor` first: it checks abc itself, the terminal, each agent CLI and its sign-in, and the bridge each agent starts, and gives a fix for each row that needs one (see [abc doctor](install.md#abc-doctor)). It changes nothing.
+
 ## Common problems
 
 | What you see | Likely cause and fix |
@@ -11,6 +13,9 @@ Run `agent-bridge doctor` first to check backend CLIs, host registrations, timeo
 | In Codex, a tool call ends after 60 seconds | Codex's default tool timeout. Set `tool_timeout_sec = 600` for the server (or run `agent-bridge install --host codex`) |
 | In Antigravity, a tool call is denied or waits for approval | MCP tools are in Ask mode until allowed. Add `"mcp(agent-bridge/*)"` to `permissions.allow` |
 | `nested_bridge` | The call came from a subagent that the bridge itself started. That is refused on purpose: see [A bridge inside a bridge](safety.md#a-bridge-inside-a-bridge). If it comes from your own chat, `AGENT_BRIDGE_PARENT_JOB` is set in that host's environment: unset it |
+| `abc` prints "abc needs the chat extra" | Textual is missing. Run abc's [one-line install](install.md#install-abc-with-one-line) again |
+| Plain `abc` does not start, and `abc doctor` says Claude Code is not found | Plain `abc` starts Claude Code. Install it, or start abc with an agent you have, such as `abc --orchestrator codex` |
+| Running the one-line install again fails with "Access is denied", and `abc` no longer starts | A running abc or bridge holds files in uv's tool folder (Windows). Close abc and every agent window, then run it again with `-Force` or `--force`, as [Install abc with one line](install.md#install-abc-with-one-line) shows |
 | A tool error that reads only "Error executing tool ..." | A crash inside the bridge, not a refusal. The bridge's log on stderr has the traceback |
 | The `claude` backend shows `available: false` and "too old" | Claude Code is older than 2.1.259. Update it |
 | "... is a shell shim, which the bridge will not start" | On Windows, `claude` resolved to a `.cmd` file with no script the bridge could run directly. Set `AGENT_BRIDGE_CLAUDE_BIN` to `claude.exe` |

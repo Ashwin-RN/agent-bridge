@@ -59,7 +59,10 @@ Orchestrator, a mode agy does not list) raises at once and nothing is written. T
 the order asked: each is written once the one before it is answered. Each call ends in one outcome (contract
 rule 8): a value already in force is confirmed with `StateChanged` all the same, and each call still in line or
 on the wire when the session ends (and a session switch on its way) is one `CallFailed` (`ENDED_UNCONFIRMED`)
-before `SessionEnded`. `set_model(model, effort)` writes the model,
+before `SessionEnded`; a `set_model` whose model reply already made its `StateChanged` has had its outcome, and one
+whose model reply changed nothing, with its level still on the wire, says the level is not confirmed. Open: a
+`set_model(model, effort)` answered in full still gives one `StateChanged` for the model's reply and one for the
+level's. `set_model(model, effort)` writes the model,
 then on its reply, before any switch asked after it, the effort when one was given and the reply did not already
 set it. A level is checked again when it is written, against the model agy's last reply confirmed (a model switch
 before it may have been refused): one it does not offer is one `CallFailed` and is not written. A
@@ -243,17 +246,22 @@ What is built on that:
 - `--continue`: `session/list`, then the bridge's jobs read once the list is answered, right before the load, then
   the newest session of this folder (agy's order breaks a tie) that no bridge job made, reopened as `--resume`
   does, named by the list, with no list after. With none, a list error, or jobs that cannot be known (`--continue`
-  cannot tell which session is free), a new session and one `Notice` saying why.
+  cannot tell which session is free), a new session and one `Notice` saying why. A list that does not come within
+  `reply_wait_seconds` (`REPLY_WAIT`, 30 s) is a list error (`NO_REPLY`), and its late reply is dropped.
 - `list_sessions(cursor)`: the first page writes `session/list`, keeps this folder's sessions newest first (one whose
   time cannot be read goes last) and the bridge's marks, and sends `SESSIONS_PAGE` of them. abc's own cursor is the
   offset as text and is served from what was kept, with no call; one abc did not give is a `CallFailed`. Each row is
   agy's title, or a bridge job's own name, `made_by` `BRIDGE_JOB` for a job's session, and `current`. The folder and
   title of every session any list named, whatever its folder, are kept for the window's life. The page is made in
   a task of its own once the bridge's jobs are read, so agy's other lines are read meanwhile; a list asked for in a
-  session the window has left by then is not kept, and one `CallFailed` (`LIST_STALE`) says so.
+  session the window has left by then is not kept, and one `CallFailed` (`LIST_STALE`) says so. A list that does not
+  come within `reply_wait_seconds` is one `CallFailed` (`NO_REPLY`) and a later reply is not shown; one still on its
+  way when the session ends is one `CallFailed` (`LIST_ENDED`) before `SessionEnded`.
 - `new_session()` and `open_session(id)`: refused (`Busy`) while a turn runs or a switch is on its way; while one is
   on its way, `send`, the `set_*` calls and the session calls raise `Busy(SWITCHING)`. `open_session` first reads
-  the bridge's jobs, right before the load. `session/new` (or the load, its replay kept) with this folder, then the
+  the bridge's jobs, right before the load. `session/new` (or the load, its replay kept) with this folder (a
+  `session/new` not answered within `reply_wait_seconds` refuses the switch, `NO_REPLY`, and the session agy makes
+  for a later reply is closed; the load and the set-up calls have no limit), then the
   window's model, effort and mode written where the reply differs, checked against what the new session offers (a
   model, level or mode still in line, or one on its way, counts as the window's, and so does the mode a hold waits
   for; after a model asked for with no level, agy picks the level), then `session/close` of the
@@ -448,12 +456,15 @@ NO_SUCH_SESSION = "agy has no session {id}."
 LOAD_REFUSED = "agy did not reopen session {id}: {message}"
 NEW_REFUSED = "agy did not start a new session: {message}"
 LIST_REFUSED = "agy did not list the sessions: {message}"
+LIST_ENDED = "the session ended first"  # a list still on its way at the end: its one outcome (contract rule 8)
 NO_PAGE = "abc has no page {cursor} of the sessions: open the list again."
 LIST_STALE = "The session changed while abc listed the sessions: open the list again."
 MOVED = "This session works in {folder}, where it was made: agy keeps each session in its own folder."
 CONTINUE_NONE = "There is no earlier agy session in this folder, so this is a new session."
 CONTINUE_UNLISTED = "agy did not list its sessions ({message}), so this is a new session."
 CONTINUE_UNCHECKED = "abc could not check the bridge's jobs, so this is a new session."
+REPLY_WAIT = 30.0  # seconds a session list, and the `session/new` of `/clear`, are waited for (contract rule 13)
+NO_REPLY = "no answer came within {seconds:g} seconds"
 FOLDER_WAIT = 15.0  # seconds a prompt waits for the list that tells the session's folder (152 sessions took 4.3 s)
 HELD_FOR_FOLDER = "Your message goes once agy says which folder this session works in."
 HELD_FOR_MODE = "agy did not switch to {mode} mode, so your message waits. Pick a mode with /mode."
@@ -539,6 +550,7 @@ class _Setting:
     written: bool = False  # on the wire: the next switch waits for its reply
     follows: bool = False  # the level a `set_model` was given, put in line on its own: that call's, not a call
     told: bool = False  # an outcome of the call went out (a `StateChanged` its reply made, or a `CallFailed`)
+    answered: bool = False  # the model's reply is in: only the level `set_model` was given is still on its way
 
 
 @dataclass
@@ -626,7 +638,8 @@ class AgyOrchestrator:
     the session's `extra_args` (a live check passes `--gemini-dir <temp>`). `wire_log` is called with
     `("in"|"out", object)` for every JSON line read or written. `bridge_state_dir` is the bridge's state folder,
     whose `bridge.db` is read (only read) for the bridge's own agy jobs (see Bridge jobs); with None no job is
-    known. `folder_wait_seconds` is how long prompts wait for the list that tells a reopened session's folder.
+    known. `folder_wait_seconds` is how long prompts wait for the list that tells a reopened session's folder,
+    `reply_wait_seconds` how long a session list and the `session/new` of `/clear` are waited for.
     Nothing is read or started at construction.
     """
 
@@ -643,6 +656,7 @@ class AgyOrchestrator:
         close_grace_seconds: float = 3.0,
         bridge_state_dir: Path | None = None,
         folder_wait_seconds: float = FOLDER_WAIT,
+        reply_wait_seconds: float = REPLY_WAIT,
     ) -> None:
         self._command = list(command) if command else None
         self._agy_bin = agy_bin
@@ -652,6 +666,7 @@ class AgyOrchestrator:
         self._close_grace = close_grace_seconds
         self._bridge_state_dir = Path(bridge_state_dir) if bridge_state_dir is not None else None
         self._folder_wait = folder_wait_seconds
+        self._reply_wait = reply_wait_seconds
 
         self._queue: asyncio.Queue[ChatEvent] = asyncio.Queue()
         self._peer: RpcPeer | None = None
@@ -703,6 +718,8 @@ class AgyOrchestrator:
         self._waiting: set[str] = set()  # calls that wait for the user's approval: steers are held meanwhile
         self._parked: asyncio.TimerHandle | None = None  # held prompts wait for agy's word on a permission (`_park`)
         self._stall: asyncio.TimerHandle | None = None  # a refused steer waits on an answered call (`_check_stall`)
+        self._waits: set[asyncio.TimerHandle] = set()  # the deadlines of calls waited for at most `_reply_wait`
+        self._lists: set[object] = set()  # each `list_sessions` call whose outcome has not gone out
         self._requests: dict[str, _Request] = {}
         self._request_count = 0
 
@@ -895,7 +912,9 @@ class AgyOrchestrator:
                    lambda reply: self._switch_started(switch, reply),
                    on_error=lambda error: self._switch_refused(switch, NEW_REFUSED.format(
                        message=error.message or "no reason given")),
-                   fail=self._fail_of(switch))
+                   fail=self._fail_of(switch),
+                   on_timeout=lambda message: self._switch_refused(switch, NEW_REFUSED.format(message=message)),
+                   on_late=self._close_late_session)
 
     async def open_session(self, session_id: str) -> None:
         """Leaves the session for the saved session `session_id` in the same window and returns at once (see
@@ -948,27 +967,32 @@ class AgyOrchestrator:
             return
 
         generation = self._generation
+        call = object()
+        self._lists.add(call)
 
         def refused(message: str) -> None:
-            self._emit(CallFailed("list_sessions", LIST_REFUSED.format(message=message)))
+            if call in self._lists:  # one outcome: a reply after the wait, or after the end, is dropped
+                self._lists.discard(call)
+                self._emit(CallFailed("list_sessions", LIST_REFUSED.format(message=message)))
 
         def listed(reply: Reply) -> None:
             self._remember(reply.result)
-            self._spawn(self._finish_list(reply.result, jobs, generation, refused))  # the reader goes on meanwhile
+            self._spawn(self._finish_list(reply.result, jobs, generation, refused, call))  # the reader goes on
 
         self._call(LIST_SESSIONS, {"cwd": self._window_cwd()}, listed,
-                   on_error=lambda error: refused(error.message or "no reason given"), fail=refused)
+                   on_error=lambda error: refused(error.message or "no reason given"), fail=refused, on_timeout=refused)
         jobs = self._spawn(self._jobs())  # read while agy lists
 
     async def _finish_list(self, listed: Any, jobs: asyncio.Task[dict[str, _JobSession] | None], generation: int,
-                           refused: Callable[[str], None]) -> None:
+                           refused: Callable[[str], None], call: object) -> None:
         """The first page of the picker, once the bridge's jobs are read: in a task of its own, so that agy's other
         lines are read meanwhile. A list asked for in a session the window has left by then is not kept: one line
         says so, as the screen waits for one outcome."""
         known = await jobs
-        if self._ended or self._closing:
-            return
+        if self._ended or self._closing or call not in self._lists:
+            return  # the end gives it its outcome
         if generation != self._generation:
+            self._lists.discard(call)
             self._emit(CallFailed("list_sessions", LIST_STALE))
             return
         try:
@@ -976,6 +1000,7 @@ class AgyOrchestrator:
         except Exception as exc:  # the peer is not here to swallow it: say so
             refused(f"abc could not read agy's reply to {LIST_SESSIONS}: {type(exc).__name__}: {exc}")
             return
+        self._lists.discard(call)
         self._emit(self._page(None, 0))
 
     def _page(self, cursor: str | None, offset: int) -> SessionList:
@@ -997,14 +1022,33 @@ class AgyOrchestrator:
 
     def _call(self, method: str, params: Any, on_reply: Callable[[Reply], Any],
               on_error: Callable[[RpcError], Any] | None = None, *,
-              fail: Callable[[str], None] | None = None) -> None:
+              fail: Callable[[str], None] | None = None, on_timeout: Callable[[str], None] | None = None,
+              on_late: Callable[[Reply], None] | None = None) -> None:
         """A request of the start or of a switch. An error reply goes to `on_error`, or ends the start; a reply that
         cannot be read ends the start too, or with `fail` the switch, since the peer would swallow the exception and
-        leave either hanging."""
+        leave either hanging. With `on_timeout` the reply is waited for `reply_wait_seconds` at most: then
+        `on_timeout` gets the line, and a reply that comes later goes only to `on_late`, if given."""
         assert self._peer is not None
+        timer: asyncio.TimerHandle | None = None
+        over = False
+
+        def timed_out() -> None:
+            nonlocal over
+            self._waits.discard(timer)  # type: ignore[arg-type]
+            if self._ended or self._closing or on_timeout is None:
+                return
+            over = True
+            on_timeout(NO_REPLY.format(seconds=self._reply_wait))
 
         async def handle(reply: Reply) -> None:
+            if timer is not None:
+                timer.cancel()
+                self._waits.discard(timer)
             if self._ended or self._closing:
+                return
+            if over:
+                if on_late is not None:
+                    on_late(reply)
                 return
             try:
                 if reply.error is not None:
@@ -1024,7 +1068,17 @@ class AgyOrchestrator:
         try:
             self._peer.request(method, params, on_reply=handle)
         except RpcClosed:
-            pass  # the process is gone; `on_exit` reports it
+            return  # the process is gone; `on_exit` reports it
+        if on_timeout is not None:
+            timer = asyncio.get_running_loop().call_later(self._reply_wait, timed_out)
+            self._waits.add(timer)
+
+    def _close_late_session(self, reply: Reply) -> None:
+        """A `session/new` answered after abc stopped waiting: the session it made is no one's, so it is closed."""
+        result = reply.result if isinstance(reply.result, dict) else {}
+        session_id = _str(result.get("sessionId"))
+        if session_id and reply.error is None:
+            self._close_session(session_id)
 
     async def _on_initialized(self, reply: Reply) -> None:
         result = reply.result if isinstance(reply.result, dict) else {}
@@ -1075,9 +1129,11 @@ class AgyOrchestrator:
             self._remember(reply.result)
             self._spawn(self._continue_with(reply.result))
 
+        def unlisted(message: str) -> None:
+            self._start_new([Notice(CONTINUE_UNLISTED.format(message=message))])
+
         self._call(LIST_SESSIONS, {"cwd": self._window_cwd()}, listed,
-                   on_error=lambda error: self._start_new([Notice(CONTINUE_UNLISTED.format(
-                       message=error.message or "no reason given"))]))
+                   on_error=lambda error: unlisted(error.message or "no reason given"), on_timeout=unlisted)
 
     async def _continue_with(self, listed: Any) -> None:
         """The rest of `--continue`, in a task of its own so that the reader goes on while the jobs are read. Jobs
@@ -1615,6 +1671,7 @@ class AgyOrchestrator:
                 setting.told = True
             else:
                 setting.told = self._apply(reply) or setting.told
+                setting.answered = setting.answered or config_id == MODEL_OPTION
                 if config_id == MODEL_OPTION and setting.effort is not None and self._write_level(setting):
                     return  # the level asked with the model goes before the next switch
                 if not setting.told and not setting.follows:  # nothing changed: the call's one outcome all the same
@@ -2166,6 +2223,12 @@ class AgyOrchestrator:
             return
         if self._turn_id is not None:
             self._close_turn("interrupted" if reason == "closed" else "failed", error=error)
+        waits, self._waits = self._waits, set()
+        for timer in waits:
+            timer.cancel()
+        lists, self._lists = self._lists, set()
+        for _ in lists:  # a list still on its way: its one outcome before `SessionEnded` (contract rule 8)
+            self._emit(CallFailed("list_sessions", LIST_REFUSED.format(message=LIST_ENDED)))
         self._fail_unresolved()
         self._queue.put_nowait(SessionEnded(reason, code, error))
         self._ended = True
@@ -2173,12 +2236,14 @@ class AgyOrchestrator:
     def _fail_unresolved(self) -> None:
         """Every call still on its way when the session ends gets its one `CallFailed` before `SessionEnded`
         (contract rule 8): each switch in line, written or not (the level a `set_model` was given is that call's),
-        and a session switch on its way."""
+        and a session switch on its way. A `set_model` whose reply already made its `StateChanged` has had its
+        outcome; one whose reply changed nothing and whose level is on its way says the level is not confirmed."""
         settings, self._settings = self._settings, []
         whats = {"set_model": "model", "set_effort": "thinking level", "set_mode": "mode"}
         for setting in settings:
-            if not setting.follows:
-                self._emit(CallFailed(setting.call, ENDED_UNCONFIRMED.format(what=whats[setting.call])))
+            if not setting.follows and not setting.told:
+                what = "thinking level" if setting.answered else whats[setting.call]
+                self._emit(CallFailed(setting.call, ENDED_UNCONFIRMED.format(what=what)))
         switch, self._switch = self._switch, None
         if switch is not None and switch.call != "start":
             what = "new session" if switch.call == "new_session" else f"session {switch.target}"

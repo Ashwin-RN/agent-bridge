@@ -243,6 +243,8 @@ class ScriptedOrchestrator:
             self._command_turn = True
             return
         for event in events or [Notice(f"Ran /{name}.")]:
+            if isinstance(event, Notice) and event.command is None:
+                event = dataclasses.replace(event, command=name)  # a command's own line names it (contract rule 12)
             self._queue.put_nowait(event)
 
     def _check_sessions(self, *, switch: bool) -> None:

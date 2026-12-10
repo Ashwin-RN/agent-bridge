@@ -3,7 +3,7 @@
 # (constraints.txt of the same ref). Needs git on PATH. For macOS, Linux and Git Bash on Windows:
 #
 #   curl -LsSf https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.sh | sh
-#   curl -LsSf https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.sh | sh -s -- --ref v0.2.0
+#   curl -LsSf https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.sh | sh -s -- --ref <tag>
 #
 # Options, or the environment variables in brackets (handy for the piped one-liner):
 #   --ref REF          branch, tag or commit to install [ABC_INSTALL_REF]; default main
@@ -13,7 +13,10 @@
 #   --force            replace an abc or agent-bridge in uv's tool folder that this install did not put there
 #   --no-modify-path   do not add uv's tool folder to your PATH; say how to add it instead
 #
-# Run it again to update. To uninstall: uv tool uninstall agent-bridge
+# To update, close abc and every agent window that runs the bridge, then run it again: on Windows a running bridge
+# holds files in uv's tool folder, and the update then fails half way (run it again with --force once they are closed).
+# To uninstall, remove the bridge from each agent CLI (claude mcp remove agent-bridge, codex mcp remove agent-bridge,
+# agy mcp remove agent-bridge; docs/install.md, Uninstall), then: uv tool uninstall agent-bridge
 #
 # For tests only: ABC_INSTALL_UV_INSTALLER, when set, is the shell command run in place of uv's official installer,
 # so tests never fetch it. ABC_INSTALL_TTY, when set, is the file read in place of /dev/tty for the connect question
@@ -35,8 +38,9 @@ die() {
 
 usage() {
     say "Usage: install.sh [--ref REF] [--source GIT_URL|FOLDER] [--no-connect] [--force] [--no-modify-path]"
-    say "Installs abc and agent-bridge with uv on Python 3.12. Run it again to update;"
-    say "uninstall with: uv tool uninstall agent-bridge"
+    say "Installs abc and agent-bridge with uv on Python 3.12. To update, close abc and every agent window, then"
+    say "run it again. To uninstall, remove the bridge from each agent CLI (claude mcp remove agent-bridge,"
+    say "codex mcp remove agent-bridge, agy mcp remove agent-bridge), then: uv tool uninstall agent-bridge"
 }
 
 on_windows() {
@@ -250,7 +254,17 @@ main() {
             /*) url_path=$folder ;;
             *) url_path=/$folder ;;
         esac
-        url_path=$(printf '%s' "$url_path" | sed 's/%/%25/g; s/ /%20/g')
+        # A file URI: every byte outside RFC 3986's unreserved characters, / and : (a drive letter's) percent-encoded,
+        # so a space, %, # or ? stays part of the path.
+        url_path=$(printf '%s' "$url_path" | od -A n -t x1 -v | awk '
+            BEGIN { for (i = 0; i < 256; i++) byte[sprintf("%02x", i)] = i }
+            { for (f = 1; f <= NF; f++) {
+                c = byte[$f]
+                if ((c >= 48 && c <= 58) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 ||
+                    c == 47 || c == 95 || c == 126) printf "%c", c
+                else printf "%%%s", toupper($f)
+            } }')
+        [ -n "$url_path" ] || die "could not make a file URL of $folder"
         spec_source=git+file://$url_path
         say "==> Tested versions: constraints.txt of $ref in $folder"
     else
@@ -300,7 +314,8 @@ main() {
     say "==> Installing $spec on Python 3.12"
     "$uv" tool install --python 3.12 --force -c "$constraints" "$spec" </dev/null
     code=$?
-    [ "$code" -eq 0 ] || die "uv tool install failed (exit $code)" "$code"
+    [ "$code" -eq 0 ] ||
+        die "uv tool install failed (exit $code). If uv says access is denied, a running abc or bridge holds the tool folder: close abc and every agent window, then run this again with --force (piped: curl -LsSf https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.sh | sh -s -- --force)" "$code"
     [ -x "$abc" ] || die "uv tool install ended, but there is no abc to run at $abc"
 
     # 5. PATH. abc is called by its full path for the rest of the run.
@@ -371,8 +386,12 @@ main() {
 
     # 7. Check. Its rows say what is missing; the install itself worked.
     say "==> abc doctor (checks your setup; changes nothing)"
-    "$abc" doctor </dev/null || true
-    say "$start: abc (Claude Code) or abc --orchestrator codex|nvidia|agy. To update, run this script again; to uninstall: uv tool uninstall agent-bridge"
+    doctor_code=0
+    "$abc" doctor </dev/null || doctor_code=$?
+    say "$start: abc (Claude Code) or abc --orchestrator codex|nvidia|agy."
+    say "To update, close abc and every agent window, then run this script again. To uninstall, remove the bridge from each agent CLI (claude mcp remove agent-bridge, codex mcp remove agent-bridge, agy mcp remove agent-bridge), then: uv tool uninstall agent-bridge"
+    [ "$doctor_code" -eq 0 ] ||
+        say "abc doctor reported a failure above: abc may not start until you do what its To fix lines say."
     exit 0
 }
 

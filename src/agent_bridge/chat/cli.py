@@ -13,8 +13,11 @@ import threading
 from collections.abc import Sequence
 from typing import Any
 
-INSTALL_HINT = ('abc needs the chat extra: run the install script again, or `uv tool install --force "agent-bridge[chat] @ '
-                'git+https://github.com/Ashwin-RN/agent-bridge"`, or `pip install "agent-bridge[chat]"`.')
+INSTALL_HINT = ("abc needs the chat extra: run abc's one-line install again "
+                "(https://github.com/Ashwin-RN/agent-bridge/blob/main/docs/install.md#install-abc-with-one-line), "
+                'or `uv tool install --force --python 3.12 "agent-bridge[chat] @ '
+                'git+https://github.com/Ashwin-RN/agent-bridge"` (newest package versions; the one-line install '
+                "takes the tested ones from constraints.txt).")
 
 # Orchestrators by name, loaded only when asked for.
 ORCHESTRATORS = {
@@ -35,7 +38,8 @@ PICK = object()
 def build_parser() -> argparse.ArgumentParser:
     from agent_bridge import __version__
 
-    parser = argparse.ArgumentParser(prog="abc", description="Chat with an agent through the agent bridge.")
+    parser = argparse.ArgumentParser(prog="abc", description="Chat with an agent through the agent bridge.",
+                                     epilog="To check what abc needs (it changes nothing): abc doctor")
     parser.add_argument("message", nargs="?", help="a message to send as soon as the session is open")
     parser.add_argument("-v", "--version", action="version", version=f"abc {__version__}")
     parser.add_argument("--orchestrator", default="claude", choices=sorted(ORCHESTRATORS), help="the agent to talk to")
