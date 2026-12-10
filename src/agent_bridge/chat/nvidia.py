@@ -132,11 +132,12 @@ What is built on it (`NvidiaOrchestrator`, a `CodexOrchestrator`):
   whole server: the bridge's own command (`install_cmd.default_command()`, unless one is passed), its `env`
   (every AGENT_BRIDGE_* variable of the child's environment, the settings' state folder where that names none,
   `AGENT_BRIDGE_HOST_LIMIT_SECONDS` set to the same 600 in place of any value the environment gives, then
-  `bridge_env`; out of all of them the two bridge-job markers, with which the bridge would refuse every run
-  as nested, and the key variable should it be named so), the
-  key variable in `env_vars`, `tool_timeout_sec` 600 (`hosts.WANTED_TIMEOUT_SECONDS`) and every bridge tool
+  `bridge_env`; a blank state folder names none, as the bridge reads it; out of all of them the two bridge-job
+  markers, with which the bridge would refuse every run as nested, and the key variable should it be named so),
+  the key variable in `env_vars`, `tool_timeout_sec` 600 (`hosts.WANTED_TIMEOUT_SECONDS`) and every bridge tool
   approved. So the bridge Codex starts reads the settings abc read, and keeps its waits within the limit Codex
-  is given, which it cannot read from the NVIDIA home. A refused `thread/start` or `thread/resume`
+  is given, which it cannot read from the NVIDIA home. When abc watches the bridge's jobs (`bridge_state_dir`
+  given), it watches them in the state folder handed over (`handed_state_dir`), so both read one folder. A refused `thread/start` or `thread/resume`
   is never sent again without the config: the start ends with Codex's message, a switch in the window is
   refused.
 - A bridge that does not start: when `agent-bridge` goes to `failed`, one `Notice` (`BRIDGE_FAILED`) with
@@ -267,22 +268,38 @@ def handed_env(environ: Mapping[str, str], key_env: str, bridge_env: Mapping[str
                state_dir: Path | None = None) -> dict[str, str]:
     """The environment of the bridge Codex starts for a thread: every AGENT_BRIDGE_* variable of `environ`, then
     `state_dir` as the state folder where `environ` names none (so the bridge and abc's watch of its jobs read one
-    folder), then `bridge_env`. Last the two bridge-job markers (with them the bridge would refuse every run as
-    nested) and the key variable (it goes by `env_vars`, so its value is never written) are taken out, whichever
-    of these gave them. Before `bridge_env`, `AGENT_BRIDGE_HOST_LIMIT_SECONDS` is set to the `tool_timeout_sec`
-    Codex is given, whatever `environ` says: the bridge cannot see the NVIDIA home's config, and would else read
-    the limit of Codex's own home."""
-    env = {name: value for name, value in environ.items() if env_name_matches(name[:len(BRIDGE_PREFIX)], BRIDGE_PREFIX)}
+    folder), then `bridge_env`. A blank state folder, in `environ` or `bridge_env`, names none: the bridge reads it
+    as unset and would fall back to `~/.agent-bridge` (`config.state_dir_from_env`), so it never wins over a folder
+    given. Last the two bridge-job markers (with them the bridge would refuse every run as nested) and the key
+    variable (it goes by `env_vars`, so its value is never written) are taken out, whichever of these gave them.
+    Before `bridge_env`, `AGENT_BRIDGE_HOST_LIMIT_SECONDS` is set to the `tool_timeout_sec` Codex is given, whatever
+    `environ` says: the bridge cannot see the NVIDIA home's config, and would else read the limit of Codex's own
+    home."""
+    env = {name: value for name, value in environ.items() if env_name_matches(name[:len(BRIDGE_PREFIX)], BRIDGE_PREFIX)
+           and not _blank_state_dir(name, value)}
     if state_dir is not None and not any(env_name_matches(name, STATE_DIR_VAR) for name in env):
         env[STATE_DIR_VAR] = str(state_dir)
     strip_env_var(env, HOST_LIMIT_VAR)
     env[HOST_LIMIT_VAR] = str(WANTED_TIMEOUT_SECONDS)
     for name, value in (bridge_env or {}).items():
+        if _blank_state_dir(name, value):
+            continue
         strip_env_var(env, name)
         env[name] = value
     for name in (ENV_PARENT_JOB, ENV_PARENT_OWNER, key_env):
         strip_env_var(env, name)
     return env
+
+
+def _blank_state_dir(name: str, value: str) -> bool:
+    return env_name_matches(name, STATE_DIR_VAR) and not value.strip()
+
+
+def handed_state_dir(env: Mapping[str, str]) -> Path | None:
+    """The state folder a handed environment (`handed_env`) names, read as the bridge reads it: stripped, `~`
+    expanded. None when it names none."""
+    value = next((value for name, value in env.items() if env_name_matches(name, STATE_DIR_VAR)), "").strip()
+    return Path(value).expanduser() if value else None
 
 
 def bridge_server_config(settings: Settings, *, command: Sequence[str], environ: Mapping[str, str],
@@ -305,7 +322,8 @@ class NvidiaOrchestrator(CodexOrchestrator):
 
     `settings` are the bridge's settings (read with `Settings.from_env()` in `start()` when none are given).
     `bridge_command` is the argv of the bridge Codex starts for each thread (the bridge's own by default; a test
-    passes another). Every other argument is the Codex route's."""
+    passes another). Every other argument is the Codex route's, except that a `bridge_state_dir` given is replaced
+    at the start by the state folder handed to that bridge."""
 
     name = "nvidia"
     _retry_without_config = False  # without the config the session would have no bridge (see the docstring)
@@ -352,6 +370,10 @@ class NvidiaOrchestrator(CodexOrchestrator):
             exe, args = default_command()
             command = [exe, *args]
         self._handed = bridge_server_config(settings, command=command, environ=environ, bridge_env=self._bridge_env)
+        folder = handed_state_dir(self._handed["mcp_servers"][BRIDGE_SERVER]["env"])
+        if self._bridge_state_dir is not None and folder is not None:
+            # abc reads the bridge's jobs where the bridge it hands Codex keeps them (see Bridge jobs in `codex.py`).
+            self._bridge_state_dir = self._bridge.state_dir = folder
         self._nvidia_model = resolve_nvidia_model(settings, None)
         self._nvidia_effort = settings.default_nvidia_effort
         return None

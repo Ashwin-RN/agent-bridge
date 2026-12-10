@@ -14,15 +14,18 @@ what holds the user here, one entry per cause and key:
 - `setup`: the `thread/settings/update` that sets plan mode on a thread being started or opened, at start-up or by
   a switch of session (keyed by the call).
 - `prepare`: an approved plan's `thread/prepareApprovedPlan` (keyed by the abc turn).
-- `waiting`: a sub-agent given more work whose run has not started yet (keyed by its thread). A stop asked for
-  meanwhile is held for that run.
+- `waiting`: a sub-agent given work whose run has not started yet (keyed by its thread, held while any input
+  given to it waits, its bound started again by each input), and each `spawnAgent` whose `item/completed` has not
+  named its sub-agent yet (keyed by `"spawn"`, the abc turn and the item id). A stop asked for meanwhile is held for that run.
 - `cleanup`: one stopped run's `thread/backgroundTerminals/list` and `terminate` calls, until they are all answered
   (keyed by the thread and the run's number), so a second stop of a sub-agent used again is counted on its own.
 
 A sub-agent's run also holds a switch back (`Children.running`), but it is work, not a wait for Codex: it is not
 counted here and has no bound; the user stops it or waits for it. Every entry here is a wait for Codex, and each has
-a bound: `seconds` after it began, an entry still held is let go and its `expired` callback says so in one line. A reply that comes after that finds nothing held and is
-dropped by its caller (`release` returns False). The bound is the owner's (`codex.HOLD_SECONDS`, 30 s by default):
+a bound: `seconds` after it began, an entry still held is
+let go and its `expired` callback says so in one line. A reply that comes after that finds nothing held
+(`release` returns False): it no longer holds anything back, and its caller says nothing more for it. The bound is
+the owner's (`codex.HOLD_SECONDS`, 30 s by default):
 every reply abc waits on here came within a second in every recording, the slowest seen (four steer replies under
 load) within a few seconds, so 30 s is far past a slow reply and a lost one costs the user half a minute, not the
 session.

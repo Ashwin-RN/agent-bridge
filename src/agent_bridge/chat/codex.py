@@ -478,8 +478,9 @@ and `wait`) and never with `subAgentActivity`, and `codex_children.py` says how 
   `Activity`; one `TaskAnswer` for a run that ends with a final answer; with or without a turn open. Its usage
   never reaches the context meter. The main turn shows one step line per sub-agent started, and nothing for a
   `wait` or the other two kinds. A `spawnAgent` that started one is one step line too (`SUB_AGENT_SPAWNED`, its
-  task's first line and its model), and a `sendInput` or a `wait` is none. A thread named by both shapes is one
-  step line, the first shown (`spawn_line_shown`, live and in a reopened session's history alike), and one task.
+  task's first line and its model), one that failed is none (`spawn_threads`), and a `sendInput` or a `wait` is
+  none. A thread named by both shapes is one step line, the first shown (`spawn_line_shown`, live and in a
+  reopened session's history alike), and one task.
 - An item about a sub-agent is read as the work of the abc turn that holds the Codex turn its `turnId` names
   (`_turn_owners`), not of the turn open when it comes: a `spawnAgent` completed after its turn ended still belongs
   to that turn, and is stopped at once when that turn was stopped.
@@ -490,9 +491,11 @@ and `wait`) and never with `subAgentActivity`, and `codex_children.py` says how 
   the answers and stop lines that follow. A failed or missing reply leaves the label and is not asked again.
 - Stop ends the abc turn as before, then each sub-agent the turn started or last gave work to that still runs:
   `turn/interrupt` of its turn, then at its end `thread/backgroundTerminals/list` and `terminate` of the commands
-  its run left open. One given work whose run has not started yet is stopped as it starts. Until the list and
-  terminate calls of each stopped run are answered, within the bound, a switch of session is refused with its own
-  line; past it one `CallFailed` says the commands may still be running.
+  its run left open. One given work whose run has not started yet is stopped as it starts, and so is one whose
+  `spawnAgent` ends after the stopped turn: until it does, within the bound, a switch is refused with
+  `WORK_PENDING`. Until the list and terminate calls of each stopped run are answered, within the bound, a switch
+  of session is refused with its own line; past it one `CallFailed` says the commands may still be running, and a
+  list that comes later still ends them.
   `stop_task` on one does the same and then tells the main agent in one line (`TELL_STOPPED`, or
   `TELL_STOPPED_THREAD` with its thread id for one a `spawnAgent` started), a steer of the adapter's own whose
   outcome is shown as a line in the turn (`TOLD`) or a `Notice`; with no turn open, or in a compaction or a
@@ -522,7 +525,15 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat.bridge_tasks import BridgeTasks
-from agent_bridge.chat.codex_children import Child, Children, Saved, label_of, spawn_line_shown, task_label
+from agent_bridge.chat.codex_children import (
+    Child,
+    Children,
+    Saved,
+    label_of,
+    spawn_line_shown,
+    spawn_threads,
+    task_label,
+)
 from agent_bridge.chat.codex_history import HISTORY_TURNS, history_event, saved_sub_agents
 from agent_bridge.chat.codex_holds import MODE, PREPARE, SECONDS, SETUP, TURN, Holds
 from agent_bridge.chat.codex_review import CHECK_SECONDS, REVIEW, REVIEW_REFUSED, REVIEW_WAIT, ReviewText
@@ -981,9 +992,10 @@ def item_events(method: str, item: dict[str, Any]) -> list[StreamEvent]:
     if itype == "collabAgentToolCall" and item.get("tool") in ("wait", "sendInput"):
         return []  # the main agent waiting for its sub-agents, or giving one more work: their rows show it
     if itype == "collabAgentToolCall" and item.get("tool") == "spawnAgent":
-        # One step line for each sub-agent started, once its thread is named; its work is its task's.
-        receivers = item.get("receiverThreadIds")
-        if not completed or not (isinstance(receivers, list) and any(isinstance(t, str) and t for t in receivers)):
+        # One step line for each sub-agent started, once its thread is named; its work is its task's. A failed
+        # one started none (`spawn_threads`, which the rows and a reopened session's saved sub-agents read too).
+        named = spawn_threads(item)
+        if not completed or not (named and named[1]):
             return []
         model = _str(item.get("model")) or None
         text = SUB_AGENT_SPAWNED.format(label=task_label(item.get("prompt"))) + (f" ({model})" if model else "")

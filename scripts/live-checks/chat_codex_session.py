@@ -166,8 +166,9 @@ same session and steps on the NVIDIA route (`NvidiaOrchestrator`), which spends 
   `Settings.from_env()` gives it): the size and modification time of `bridge.db` and of its `-wal`, `-shm` and
   `-journal` files, whether each exists (none is opened), the names, sizes and times of the `rollout-*.jsonl` files
   under the `sessions` folder of every Codex and NVIDIA home (never read), and each NVIDIA home's folder time and
-  its `config.toml`'s. A failed check says which of them changed (a count for the session files; a default
-  folder's files by name, any other's by full path). Only a file that is not there counts as absent: a home that
+  its `config.toml`'s, each kept by its absolute path so that two homes holding a file of one name never hide each
+  other. A failed check says which of them changed (a count for the session files; the files of a home's own
+  default folder by name, any other's by full path). Only a file that is not there counts as absent: a home that
   cannot be read at the start is one FAIL line and nothing starts, and one that cannot be read at the end is a
   FAIL line too. A run that ends early still compares them: one that ends with an exception prints them and the
   exception goes on, and one that returns early exits with 1 when one failed. Another
@@ -483,9 +484,11 @@ class RealHomes:
     file is opened). Each home is read where it is by default under the home folder and, when it differs, where this
     environment sets it: the bridge's state folder (`Settings.from_env().state_dir`), Codex's home (`CODEX_HOME`)
     and the NVIDIA home (`Settings.from_env().nvidia_codex_home`). In them: the bridge database and its SQLite side
-    files, the session files of the Codex and NVIDIA homes, and the NVIDIA home's folder and `config.toml`. A
-    default folder's files are named bare in a failed check, any other's by full path. Only a file that is not there
-    counts as absent: any other error reading one raises `OSError`."""
+    files, the session files of the Codex and NVIDIA homes, and the NVIDIA home's folder and `config.toml`. Every
+    file is kept by its absolute path, so two homes that hold files of one name (a state folder set to the Codex
+    home, an NVIDIA home set to another default home) never hide each other. In a failed check a file of the
+    default folder of its own home is named bare, any other by full path. Only a file that is not there counts as
+    absent: any other error reading one raises `OSError`."""
 
     DB_FILES = ("bridge.db", "bridge.db-wal", "bridge.db-shm", "bridge.db-journal")
 
@@ -493,32 +496,40 @@ class RealHomes:
         home = Path.home()
         settings = Settings.from_env()
         codex_home = os.environ.get("CODEX_HOME", "").strip()
-        self.defaults = {home / ".agent-bridge", home / ".codex", Path(default_nvidia_codex_home()).expanduser()}
-        self.bridge_homes = _distinct([home / ".agent-bridge", settings.state_dir])
+        self.bridge_default = home / ".agent-bridge"
+        self.nv_default = Path(default_nvidia_codex_home()).expanduser()
+        self.bridge_homes = _distinct([self.bridge_default, settings.state_dir])
         self.codex_homes = _distinct([home / ".codex", Path(codex_home).expanduser() if codex_home else home / ".codex"])
-        self.nv_homes = _distinct([Path(default_nvidia_codex_home()).expanduser(),
-                                   Path(settings.nvidia_codex_home).expanduser()])
+        self.nv_homes = _distinct([self.nv_default, Path(settings.nvidia_codex_home).expanduser()])
+        self.shown: dict[str, str] = {}  # a file's key (its absolute path) to its name in a failed check
         self.compared = False  # set once `checks` has read them again: `main` compares in its `finally` only when not
         self.db, self.rollouts, self.home = self.read()
 
-    def _name(self, folder: Path, name: str) -> str:
-        return name if folder in self.defaults else str(folder / name)
+    def _key(self, path: Path, shown: str) -> str:
+        """The key a file is kept by: its absolute path, case aside on Windows. `shown` is its name in a check."""
+        key = os.path.normcase(os.path.abspath(path))
+        self.shown[key] = shown
+        return key
+
+    def _file(self, folder: Path, name: str, default: Path) -> str:
+        return self._key(folder / name, name if folder == default else str(folder / name))
 
     def read(self) -> tuple[dict[str, Stat], dict[str, Stat], dict[str, Stat]]:
-        db = {self._name(folder, name): _stat(folder / name) for folder in self.bridge_homes for name in self.DB_FILES}
+        db = {self._file(folder, name, self.bridge_default): _stat(folder / name)
+              for folder in self.bridge_homes for name in self.DB_FILES}
         rollouts: dict[str, Stat] = {}
         for folder in [*self.codex_homes, *self.nv_homes]:
             rollouts.update(_rollouts(folder / "sessions"))
         home: dict[str, Stat] = {}
         for folder in self.nv_homes:
             stat = _stat(folder)  # the folder's time only: a file made or removed in it moves it
-            home["the folder" if folder in self.defaults else str(folder)] = None if stat is None else (0, stat[1])
-            home[self._name(folder, "config.toml")] = _stat(folder / "config.toml")
+            folder_key = self._key(folder, "the folder" if folder == self.nv_default else str(folder))
+            home[folder_key] = None if stat is None else (0, stat[1])
+            home[self._file(folder, "config.toml", self.nv_default)] = _stat(folder / "config.toml")
         return db, rollouts, home
 
-    @staticmethod
-    def _changed(before: dict[str, Stat], after: dict[str, Stat]) -> list[str]:
-        return sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
+    def _changed(self, before: dict[str, Stat], after: dict[str, Stat]) -> list[str]:
+        return sorted(self.shown.get(key, key) for key in set(before) | set(after) if before.get(key) != after.get(key))
 
     def checks(self) -> list[tuple[str, bool]]:
         db, rollouts, home = self.read()

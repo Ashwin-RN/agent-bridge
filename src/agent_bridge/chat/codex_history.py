@@ -20,9 +20,10 @@ What Codex 0.172.0 was seen to give (see the Codex section of `docs/internals.md
   text. It is shown as the one line `COMPACTED`.
 
 Sub-agents. A sub-agent's start is one step line, the first item that names its thread (`spawn_line_shown`): a
-thread named by both a `spawnAgent` and a `subAgentActivity` is not shown twice. `saved_sub_agents` reads the
-same page for each sub-agent's label and model, so `codex_children.py` can give one its row when it is given work
-again; a sub-agent started in a turn older than the page is not read.
+thread named by both a `spawnAgent` and a `subAgentActivity` is not shown twice. A `spawnAgent` that failed is no
+line and no sub-agent, as live (`spawn_threads`). `saved_sub_agents` reads the same page for each sub-agent's label
+and model, so `codex_children.py` can give one its row when it is given work again; a sub-agent started in a turn
+older than the page is not read.
 
 Reviews. Codex saves one review (`review/start`) as two turns, the first followed by the second, where the
 second turn's id is the id `review/start` answered with and both name it as `rootTurnId`. The first holds the
@@ -213,9 +214,11 @@ def _review_turn(first: dict[str, Any], second: dict[str, Any]) -> PastTurn:
 
 def saved_sub_agents(result: Any) -> dict[str, Saved]:
     """The sub-agents the saved turns of one `thread/turns/list` reply started, by thread: each one's path, label
-    and model as the item that started it names them, a `subAgentActivity`'s over a `spawnAgent`'s when both name
-    one (it keeps `null_answers` then: NVIDIA's model writes its answer with phase null). The page's turns only,
-    whether or not they are shown. Raises nothing for a reply of an unexpected shape."""
+    and model as the item that started it names them. When both shapes name one, in either order, it is read as
+    the `subAgentActivity` names it, its path and label, and each part that item leaves empty is the
+    `spawnAgent`'s, its model among them; it keeps `null_answers` then (NVIDIA's model writes its answer with phase
+    null). A failed `spawnAgent` started none (`spawn_threads`). The page's turns only, whether or not they are
+    shown. Raises nothing for a reply of an unexpected shape."""
     data = result.get("data") if isinstance(result, dict) else None
     saved: dict[str, Saved] = {}
     for raw in data if isinstance(data, list) else []:
@@ -226,15 +229,20 @@ def saved_sub_agents(result: Any) -> dict[str, Saved]:
             if named is None:
                 continue
             shape, threads = named
+            model = _text(item.get("model")) or None
             for thread in threads:
+                old = saved.get(thread)
                 if shape == "native":
                     path = _text(item.get("agentPath")) or ""
-                    spawned = thread in saved and (saved[thread].collab or saved[thread].null_answers)
-                    saved[thread] = Saved(path, label_of(path), _text(item.get("model")), False, spawned)
-                elif thread not in saved:
-                    saved[thread] = Saved("", task_label(item.get("prompt")), _text(item.get("model")) or None, True)
-                elif not saved[thread].collab:
-                    saved[thread] = replace(saved[thread], null_answers=True)  # the native item came first
+                    if old is None:
+                        saved[thread] = Saved(path, label_of(path), model, False)
+                    else:
+                        saved[thread] = Saved(path or old.path, label_of(path) if path else old.label,
+                                              model or old.model, False, old.collab or old.null_answers)
+                elif old is None:
+                    saved[thread] = Saved("", task_label(item.get("prompt")), model, True)
+                elif not old.collab:  # the native item came first: its metadata stands, filled where empty
+                    saved[thread] = replace(old, model=old.model or model, null_answers=True)
     return saved
 
 
