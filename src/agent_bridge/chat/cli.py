@@ -75,8 +75,9 @@ def load_orchestrator(name: str) -> tuple[Any | None, str | None]:
 def _orchestrator_options(name: str) -> dict[str, Any]:
     """What an orchestrator is built with beyond its defaults. Codex, and NVIDIA's route over Codex, read the
     bridge's stream logs (only read) to show the jobs they start, and agy reads the bridge's database (only read) to
-    know the sessions of the bridge's own agy jobs, so each is told where the bridge keeps them."""
-    if name in {"codex", "nvidia", "agy"}:
+    know the sessions of the bridge's own agy jobs, and Claude Code's those of its Claude jobs (for `-r` with no
+    id), so each is told where the bridge keeps them."""
+    if name in {"codex", "nvidia", "agy", "claude"}:
         from agent_bridge.config import state_dir_from_env
 
         return {"bridge_state_dir": state_dir_from_env()}

@@ -121,6 +121,9 @@ NO_SESSION_LIST = ("This agent keeps no list of saved sessions abc can show: thi
 HELP_SESSIONS = ("\n  /resume: pick a saved session of this folder · /resume ID: open that session"
                  "\n  /clear: start a fresh session in this window; the one you leave stays saved")
 NO_SESSIONS = "There is no saved session in this folder yet."
+NO_SESSIONS_START = "There is no saved session in this folder yet, so this is a new session."
+START_PICK = "start-sessions"  # the purpose of the picker `abc -r` opens before the session starts
+PICK_FIRST = "Pick a session to reopen, or press Esc for a new one."
 SESSIONS_TITLE = "Open a saved session"
 SESSIONS_NOTE = "Newest first. The window keeps its permission mode."
 SESSIONS_WINDOW = 8  # the picker shows this many sessions at a time
@@ -237,6 +240,7 @@ class ChatApp(App[int]):
         # its earlier conversation shown, and whether to open the session picker instead of sending anything.
         self._first_message = first_message if first_message and first_message.strip() else None
         self._picker_at_start = pick_session
+        self._before_start = False  # the picker before start is open or loading: no session has started
         self._send_after_next = False  # the first message goes once the event behind `SessionReady` is shown
         self.ended = False
         # turn state
@@ -341,7 +345,10 @@ class ChatApp(App[int]):
         self.prompt.focus()
         self._draw_footer()
         self.set_interval(self.tick, self._ev_tick)
-        self.run_worker(self._run_session(), group="session", exit_on_error=False)
+        if self._picker_at_start and callable(getattr(self.orchestrator, "saved_sessions", None)):
+            self.run_worker(self._pick_then_start(), group="session", exit_on_error=False)
+        else:
+            self.run_worker(self._run_session(), group="session", exit_on_error=False)
 
     def _welcome_facts(self) -> dict[str, str]:
         ready = self.ready
@@ -355,6 +362,45 @@ class ChatApp(App[int]):
         }
 
     # --- the session ---
+
+    async def _pick_then_start(self) -> None:
+        """`abc -r` with no id on a route that lists its saved sessions only before it starts (Claude Code, through
+        `saved_sessions`): the picker comes first, and the session starts once one is picked (reopened) or Esc is
+        pressed (a new one). A message from the command line waits in the prompt box."""
+        self._picker_at_start = False
+        self._before_start = True
+        self._keep_first_message()
+        try:
+            sessions = list(await self.orchestrator.saved_sessions(self.options))
+        except Exception as exc:  # noqa: BLE001 - the session still starts, as a new one
+            await self.show_error(f"Could not read the saved sessions: {exc}")
+            sessions = []
+        if self._quitting:
+            return
+        if not sessions:
+            await self.add_row(NoticeRow(NO_SESSIONS_START))
+            self._start_now()
+            return
+        self._sessions, self._sessions_next = sessions, None
+        self.open_sessions_picker(purpose=START_PICK)
+
+    async def _start_picked(self, session_id: str) -> None:
+        refusal = await self.orchestrator.refusal_to_reopen(session_id)
+        if self._quitting:
+            return
+        if refusal:
+            await self.add_row(NoticeRow(refusal))
+            self.open_sessions_picker(purpose=START_PICK)
+            return
+        self._start_now(session_id)
+
+    def _start_now(self, resume: str | None = None) -> None:
+        """Start the session the picker before start settled on: `resume`, or a new one."""
+        self._before_start = False
+        if resume is not None:
+            self.options = dataclasses.replace(self.options, resume=resume, continue_last=False)
+            self._reopenable = True
+        self.run_worker(self._run_session(), group="session", exit_on_error=False)
 
     async def _run_session(self) -> None:
         try:
@@ -626,7 +672,7 @@ class ChatApp(App[int]):
             return
         self.open_sessions_picker(select=first_new if event.cursor else None)
 
-    def open_sessions_picker(self, *, select: int | None = None) -> None:
+    def open_sessions_picker(self, *, select: int | None = None, purpose: str = "sessions") -> None:
         now = self.wall_clock()
         items = [ChoiceItem(info.session_id, session_label(info),
                             " · ".join(part for part in (ago(info.used_at, now), info.made_by) if part))
@@ -638,7 +684,7 @@ class ChatApp(App[int]):
             return
         self.menu.close()
         self._set_prompt_visible(False)
-        self.choice.open("sessions", SESSIONS_TITLE, items, current, enabled=True, note=SESSIONS_NOTE,
+        self.choice.open(purpose, SESSIONS_TITLE, items, current, enabled=True, note=SESSIONS_NOTE,
                          window=SESSIONS_WINDOW, select=select)
 
     async def _pick_session(self, session_id: str) -> None:
@@ -1353,6 +1399,13 @@ class ChatApp(App[int]):
         self.run_worker(self.submit(text), group="submit", exit_on_error=False)
 
     async def submit(self, text: str) -> None:
+        if self._before_start and text.strip() != "/exit":
+            # No session yet: the picker before start is loading, or checking the one picked.
+            draft = self.prompt.text
+            self._history_pos = None
+            self.prompt.set_text(f"{text}\n{draft}" if draft else text)
+            self.flash(PICK_FIRST)
+            return
         if text.startswith("/") and await self.run_slash(text):
             return
         if self.ended:
@@ -1684,6 +1737,8 @@ class ChatApp(App[int]):
             await self._set_mode(event.item.id)
         elif event.purpose == "sessions":
             await self._pick_session(event.item.id)
+        elif event.purpose == START_PICK:
+            await self._start_picked(event.item.id)
 
     async def _set_model(self, model: str) -> None:
         if not self.capabilities.switch_model:
@@ -1770,8 +1825,11 @@ class ChatApp(App[int]):
             self.menu.close()
             return
         if self.choice.is_open:
+            purpose = self.choice.purpose
             self.choice.close()
             self._restore_prompt()
+            if purpose == START_PICK:
+                self._start_now()  # no saved session picked: a new one
             return
         if self.approval.is_open:
             if self.approval.stage in ApprovalBox.SUB_STAGES:

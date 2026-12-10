@@ -447,7 +447,7 @@ JOB_NAME_CHARS = 60
 # each with its owner's row (`identity` is `o.process_identity`, or NULL in a database from before that column).
 JOBS_QUERY = ("SELECT j.session_id, j.requested_session_id, j.status, j.label, j.prompt_preview, o.owner_id, o.pid, "
               "o.exited_at, {identity} FROM jobs j LEFT JOIN owners o ON o.owner_id = j.owner_id "
-              "WHERE j.backend = 'neon' AND (j.session_id IS NOT NULL OR j.requested_session_id IS NOT NULL) "
+              "WHERE j.backend = ? AND (j.session_id IS NOT NULL OR j.requested_session_id IS NOT NULL) "
               "ORDER BY j.created_at DESC, j.rowid DESC")
 COPY_TRIES = 4  # copies of bridge.db made before it counts as unknown, while a bridge keeps writing it
 COPY_PAUSE = 0.05  # seconds between two copies
@@ -2437,15 +2437,16 @@ def _when(value: Any) -> float | None:
         return None
 
 
-def read_bridge_jobs(state_dir: Path | None) -> dict[str, _JobSession]:
+def read_bridge_jobs(state_dir: Path | None, backend: str = SAFETY_BACKEND) -> dict[str, _JobSession]:
     """The agy sessions of the bridge's own agy jobs, by session id (see Bridge jobs). No folder or no file is no job
-    at all, and so is a database that cannot be read: use `_read_jobs` to tell that case apart."""
-    return _read_jobs(state_dir) or {}
+    at all, and so is a database that cannot be read: use `_read_jobs` to tell that case apart. `backend` reads
+    another backend's jobs the same way (`claude` for the Claude Code route's saved sessions)."""
+    return _read_jobs(state_dir, backend) or {}
 
 
-def _read_jobs(state_dir: Path | None) -> dict[str, _JobSession] | None:
-    """The agy sessions of the bridge's own agy jobs, by session id, or None when they cannot be known (see Bridge
-    jobs). `bridge.db` itself is never opened: it is copied with its `-wal` into a temp folder until a copy settles,
+def _read_jobs(state_dir: Path | None, backend: str = SAFETY_BACKEND) -> dict[str, _JobSession] | None:
+    """The agy sessions of the bridge's own agy jobs (or `backend`'s), by session id, or None when they cannot be
+    known (see Bridge jobs). `bridge.db` itself is never opened: it is copied with its `-wal` into a temp folder until a copy settles,
     the copy is read, then deleted. Blocking: run it off the event loop."""
     if state_dir is None:
         return {}
@@ -2463,7 +2464,7 @@ def _read_jobs(state_dir: Path | None) -> dict[str, _JobSession] | None:
             try:
                 if not _copy_settled(database, folder):
                     continue
-                return _jobs_of(*_query_jobs(folder / database.name))
+                return _jobs_of(*_query_jobs(folder / database.name, backend))
             except FileNotFoundError:
                 if _stat(database) is None:
                     return {}
@@ -2499,20 +2500,20 @@ def _copy_settled(database: Path, folder: Path) -> bool:
     return (_stat(database), _stat(wal)) == before
 
 
-def _query_jobs(copy: Path) -> tuple[list[tuple[Any, ...]], dict[str, str]]:
+def _query_jobs(copy: Path, backend: str = SAFETY_BACKEND) -> tuple[list[tuple[Any, ...]], dict[str, str]]:
     """The agy jobs' rows of a copy of `bridge.db`, newest first, each with its owner's row when there is one; and
     the agy sessions the bridge would not resume (`_unsettled`), read on the same connection."""
     connection = sqlite3.connect(str(copy), timeout=0, isolation_level=None)
     try:
         columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(owners)")}
         identity = "o.process_identity" if "process_identity" in columns else "NULL"  # added by a later migration
-        rows = connection.execute(JOBS_QUERY.format(identity=identity)).fetchall()
-        return rows, _unsettled(connection)
+        rows = connection.execute(JOBS_QUERY.format(identity=identity), (backend,)).fetchall()
+        return rows, _unsettled(connection, backend)
     finally:
         connection.close()
 
 
-def _unsettled(connection: sqlite3.Connection) -> dict[str, str]:
+def _unsettled(connection: sqlite3.Connection, backend: str = SAFETY_BACKEND) -> dict[str, str]:
     """The agy sessions whose last stopped job's turn may still run at agy, each with that job's id, as the bridge
     judges them before it lets a job resume a session: its own check, `storage._reconcile_session_safety_cur`, run
     read-only (`persist=False`) on the copy for every agy session its safety table names (it outlives the jobs the
@@ -2520,13 +2521,13 @@ def _unsettled(connection: sqlite3.Connection) -> dict[str, str]:
     connection.row_factory = sqlite3.Row
     cursor = connection.cursor()
     sessions = {str(row[0]) for row in cursor.execute(
-        "SELECT session_id FROM session_safety_state WHERE backend = ?", (SAFETY_BACKEND,))}
+        "SELECT session_id FROM session_safety_state WHERE backend = ?", (backend,))}
     sessions |= {str(row[0]) for row in cursor.execute(
         "SELECT DISTINCT session_id FROM jobs WHERE backend = ? AND session_id IS NOT NULL "
-        "AND provider_state IN ('possibly_running', 'unknown')", (SAFETY_BACKEND,))}
+        "AND provider_state IN ('possibly_running', 'unknown')", (backend,))}
     unsettled = {}
     for session_id in sorted(sessions):
-        block = _reconcile_session_safety_cur(cursor, SAFETY_BACKEND, session_id, persist=False)
+        block = _reconcile_session_safety_cur(cursor, backend, session_id, persist=False)
         if block is not None:
             unsettled[session_id] = block[0]
     return unsettled

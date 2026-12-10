@@ -43,6 +43,13 @@ The rules of `contract.py` hold here:
    `run_command()` raises `Unsupported` too: Claude Code runs its commands from a "/name" message.
 8. No method waits for Claude's reply; replies come back as events.
 9. `SessionEnded` is the last event, whichever way the session stopped, and `events()` then ends.
+
+Saved sessions. Claude Code lists no sessions over this route, so `Capabilities.sessions` stays off and `/clear`
+and `/resume` keep Claude Code's own behaviour. For `abc -r` with no id the screen asks, before `start()`, for
+`saved_sessions(options)`: the folder's sessions as Claude Code's own files say (`claude_sessions`, read only, in a
+thread), from the config folder the child would use, with the sessions of the bridge's own Claude jobs named and
+marked; and once one is picked, for `refusal_to_reopen(id)`, read again then: a line when a bridge job is running
+in it, its stopped job's turn may still be running, or the bridge's jobs cannot be read, else None.
 """
 
 from __future__ import annotations
@@ -78,6 +85,7 @@ from agent_bridge.chat.contract import (
     QuestionOption,
     RateLimit,
     SessionEnded,
+    SessionInfo,
     SessionOptions,
     SessionReady,
     SlashCommand,
@@ -121,6 +129,13 @@ _MODE_FLAG = {"default": "manual"}
 
 # The levels `apply_flag_settings {"effortLevel"}` accepts (Claude Code's settings schema).
 EFFORT_SETTING_LEVELS = ("low", "medium", "high", "xhigh")
+
+BRIDGE_BACKEND = "claude"  # the backend name of the bridge's Claude jobs
+JOB_RUNNING = "A bridge job is running in Claude Code session {id}, so abc did not reopen it."
+JOB_UNSETTLED = ("Bridge job {job} was stopped, but its turn may still be running in Claude Code session {id}, so abc "
+                 "did not reopen it.")
+JOBS_UNKNOWN = ("abc could not check whether a bridge job is running in Claude Code session {id}, so it did not "
+                "reopen it.")
 
 # The Orchestrator method behind each control request, for `CallFailed.call`.
 _CALL_OF_REQUEST = {
@@ -251,8 +266,10 @@ class ClaudeOrchestrator:
         close_grace_seconds: float = 3.0,
         interrupt_grace_seconds: float = 20.0,
         new_session_id: Callable[[], str] = lambda: str(uuid.uuid4()),
+        bridge_state_dir: Path | None = None,
     ) -> None:
         self._command = list(command) if command else None
+        self._bridge_state_dir = Path(bridge_state_dir) if bridge_state_dir is not None else None
         self._claude_bin = claude_bin
         self._base_env = base_env
         self._wire_log = wire_log
@@ -290,6 +307,39 @@ class ClaudeOrchestrator:
         self._tool_parent: dict[str, str | None] = {}
         self._bridge_runs: dict[str, dict[str, str | None]] = {}
         self._task_info: dict[str, _Task] = {}
+
+    # --- saved sessions, before start ---------------------------------------------------------
+
+    async def saved_sessions(self, options: SessionOptions) -> list[SessionInfo]:
+        """The folder's saved Claude Code sessions, newest first (see Saved sessions)."""
+        from agent_bridge.chat import claude_sessions
+
+        jobs = await self._jobs()
+        config = claude_sessions.config_dir(host_env(self._base_env, options.env))
+        return await asyncio.to_thread(claude_sessions.saved_sessions, config, options.cwd, jobs or {})
+
+    async def refusal_to_reopen(self, session_id: str) -> str | None:
+        """Why a picked session is not to be reopened now, or None (see Saved sessions)."""
+        jobs = await self._jobs()
+        if jobs is None:
+            return JOBS_UNKNOWN.format(id=session_id)
+        job = jobs.get(session_id)
+        if job is not None and job.running:
+            return JOB_RUNNING.format(id=session_id)
+        if job is not None and job.unsettled:
+            return JOB_UNSETTLED.format(job=job.unsettled, id=session_id)
+        return None
+
+    async def _jobs(self) -> dict[str, Any] | None:
+        """The bridge's Claude jobs by session id, read in a thread; None when they cannot be known."""
+        if self._bridge_state_dir is None:
+            return {}
+        from agent_bridge.chat.agy import _read_jobs
+
+        try:
+            return await asyncio.to_thread(_read_jobs, self._bridge_state_dir, BRIDGE_BACKEND)
+        except Exception:  # noqa: BLE001 - whatever went wrong, the jobs are not known
+            return None
 
     # --- the Orchestrator methods -------------------------------------------------------------
 
