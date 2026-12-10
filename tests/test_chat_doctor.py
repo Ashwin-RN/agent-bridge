@@ -132,7 +132,7 @@ def test_nothing_a_command_prints_and_no_secret_is_shown(home: Path) -> None:
         text = "\n".join(lines)
         for marker in (EMAIL, ORG, KEY, SECRET, "pass@", "user:"):
             assert marker not in text, (marker, json_out)
-        assert "NVIDIA_API_KEY is set" in text and "https://nim.example.com/v1" in text
+        assert "NVIDIA_API_KEY is set" in text and "https://nim.example.com, model" in text
 
 
 @pytest.mark.parametrize(("answer", "detail"), [
@@ -306,3 +306,90 @@ def test_the_text_output_lists_fixes_and_the_json_is_ascii(home: Path) -> None:
 def test_safe_url_keeps_only_what_is_safe_to_show() -> None:
     assert doctor.safe_url("https://u:p@host.example:8443/v1/x?key=1#f") == "https://host.example:8443/v1/x"
     assert doctor.safe_url("git+https://tok@github.com/o/r.git") == "git+https://github.com/o/r.git"
+
+
+# --- review fixes -------------------------------------------------------------------------------------------------
+
+
+def test_a_setting_that_does_not_load_shows_no_value_and_only_warns(home: Path) -> None:
+    def broken() -> Settings:
+        raise ValueError(f"Invalid AGENT_BRIDGE_NVIDIA_EFFORT: {KEY!r}")
+
+    lines: list[str] = []
+    code = doctor.run(["--json"], env={"AGENT_BRIDGE_STATE_DIR": str(home / "state")}, home=home, runner=Runner(),
+                      resolvers=_resolvers(), path_lookup=lambda name: None, lookup_all=lambda name: ["C:/a/abc.exe"],
+                      textual_version=lambda: "8.2.8", settings_from_env=broken,
+                      terminal=(True, os.terminal_size((120, 40)), "utf-8"), out=lines.append)
+    assert code == 0 and KEY not in "\n".join(lines) and _rows(lines)["bridge settings"]["status"] == "warn"
+
+
+def test_the_endpoint_shows_no_path_and_a_bad_port_is_no_crash(home: Path) -> None:
+    _code, lines = _doctor(home, settings=_settings(home, nvidia_base_url="https://gw.example/PATHMARKER/v1"))
+    assert "PATHMARKER" not in "\n".join(lines) and "https://gw.example, model" in "\n".join(lines)
+    code, lines = _doctor(home, settings=_settings(home, nvidia_base_url="https://gw.example:bad/v1"))
+    assert code == 0 and _rows(lines)["NVIDIA: endpoint"]["detail"].startswith("(not a URL)")
+
+
+def test_a_cli_that_is_found_but_cannot_run_counts_as_not_found(home: Path) -> None:
+    runner = Runner({(CODEX, "--version"): OSError("is a directory")})
+    code, lines = _doctor(home, runner=runner, missing=("claude", "agy"))
+    rows = _rows(lines)
+    assert rows["Codex"]["status"] == "warn" and "could not be run" in rows["Codex"]["detail"]
+    assert code == 1 and rows["agents"]["status"] == "fail" and "Codex: signed in" not in rows
+
+
+def test_a_registration_that_does_not_work_only_warns(home: Path) -> None:
+    _claude_json(home, str(home / "gone" / "python.exe"))
+    code, lines = _doctor(home)
+    assert code == 0 and _rows(lines)["Claude Code: command"]["status"] == "warn"
+
+
+def test_the_projects_registration_is_the_one_checked_for_its_code(home: Path, tmp_path: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    _claude_json(home, _own_python(monkeypatch, tmp_path))
+    other = tmp_path / "other" / "python.exe"
+    other.parent.mkdir()
+    other.write_bytes(b"")
+    project = home / "project"
+    project.mkdir()
+    (project / ".mcp.json").write_text(json.dumps({"mcpServers": {"agent-bridge": {
+        "type": "stdio", "command": str(other), "args": ["-m", "agent_bridge"]}}}), encoding="utf-8")
+    row = _rows(_doctor(home)[1])["Claude Code: bridge code"]
+    assert row["status"] == "warn" and str(other) in row["detail"]
+
+
+def test_a_database_left_in_wal_mode_gets_no_side_files(home: Path) -> None:
+    import sqlite3
+
+    state = home / "state"
+    state.mkdir()
+    conn = sqlite3.connect(state / "bridge.db")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE jobs (id TEXT)")
+    conn.commit()
+    conn.close()
+    assert sorted(p.name for p in state.iterdir()) == ["bridge.db"]
+    rows = _rows(_doctor(home)[1])
+    assert rows["database"]["status"] == "ok" and "1 tables" in rows["database"]["detail"]
+    assert sorted(p.name for p in state.iterdir()) == ["bridge.db"]
+
+
+def test_abc_doctor_with_a_chat_option_is_a_message(monkeypatch: pytest.MonkeyPatch,
+                                                    capsys: pytest.CaptureFixture[str]) -> None:
+    asked: list[list[str]] = []
+    monkeypatch.setattr(cli, "textual_available", lambda: False)
+    monkeypatch.setattr(doctor, "run", lambda argv: asked.append(list(argv)) or 0)
+    assert cli.main(["doctor", "-c"]) == 1 and asked == []  # on to the chat, which has no Textual here
+    assert cli.INSTALL_HINT in capsys.readouterr().err
+    args = cli.build_parser().parse_args(["doctor", "-c"])
+    assert args.continue_last and cli.start_asks(args)["first_message"] == "doctor"
+
+
+def test_each_cli_is_asked_in_the_environment_the_routes_give_their_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[dict[str, str]] = []
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("AGENT_BRIDGE_PARENT_JOB", "job-1")
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: seen.append(kw["env"]) or
+                        subprocess.CompletedProcess(argv, 0, "", ""))
+    doctor._default_runner(["C:/b/claude.exe", "--version"])
+    assert "CLAUDECODE" not in seen[0] and "AGENT_BRIDGE_PARENT_JOB" not in seen[0]

@@ -703,3 +703,17 @@ async def test_events_that_stop_before_the_picked_session_is_ready_stop_holding_
         await pilot.press(*"hi", "enter")
         await pilot.pause()
         assert app._flash_text != STARTING and app.prompt.text == ""
+
+
+async def test_esc_right_after_a_digit_pick_does_not_overtake_it() -> None:
+    from textual import events
+
+    orch = _Saved(dataclasses.replace(ready(CLAUDE), session_id=B), [], saved=PAGE)
+    app = _app(orch)
+    async with app.run_test(size=SIZE) as pilot:
+        await _picker(pilot, app)
+        app.choice.on_key(events.Key("2", "2"))  # the digit's pick is posted to the app, not handled yet
+        await app.action_escape()  # Esc of the same burst, a priority binding, comes first
+        await started(pilot, app)
+        await pilot.pause()
+        assert [o.resume for o in _starts(orch)] == [B]

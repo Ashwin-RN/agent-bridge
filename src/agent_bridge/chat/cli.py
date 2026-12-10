@@ -21,6 +21,9 @@ ORCHESTRATORS = {
 }
 
 
+DOCTOR_FLAGS = {"--json", "-h", "--help"}  # `abc doctor` takes only these
+
+
 # `-r` with no id: open the session picker. Never a session id.
 PICK = object()
 
@@ -127,9 +130,9 @@ def start_asks(args: argparse.Namespace) -> dict[str, Any]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv[:1] == ["doctor"]:
-        # Before the Textual check: doctor runs where abc cannot start. A message that is the word doctor goes
-        # after `--` (`abc -- doctor`).
+    if argv[:1] == ["doctor"] and set(argv[1:]) <= DOCTOR_FLAGS:
+        # Before the Textual check: doctor runs where abc cannot start. With any other option (`abc doctor -c`), or
+        # after `--` (`abc -- doctor`), the word doctor is a message.
         from agent_bridge.chat.doctor import run
 
         return run(argv[1:])

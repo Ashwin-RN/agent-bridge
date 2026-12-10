@@ -406,3 +406,55 @@ async def test_a_switch_asked_while_the_message_is_on_its_way_waits_for_it(monke
         await wait_until(pilot, lambda: orch.called("send") and orch.called("open_session"))
         order = [c.name for c in orch.calls if c.name in ("send", "open_session")]
         assert order == ["send", "open_session"] and _sent(orch) == ["for s1 only"]
+
+
+async def test_a_message_typed_while_the_old_rows_go_waits_in_the_prompt_box(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from agent_bridge.chat.app import SWITCHING_LINE
+
+    app, orch = _make(orch=ScriptedOrchestrator(ready(SESSIONS), [ANSWER, ANSWER], sessions=[PAGE]))
+    gate = asyncio.Event()
+    real = app._clear_rows
+
+    async def slow() -> None:
+        await gate.wait()
+        await real()
+
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        monkeypatch.setattr(app, "_clear_rows", slow)
+        app.run_worker(app.submit("/resume s2"), group="submit", exit_on_error=False)
+        await wait_until(pilot, lambda: bool(orch.called("open_session")))
+        for _ in range(3):
+            await pilot.pause()
+        await app.submit("a follow-up")
+        assert _sent(orch) == [] and app.prompt.text == "a follow-up" and app._flash_text == SWITCHING_LINE
+        gate.set()
+        await wait_until(pilot, lambda: app.ready is not None and app.ready.session_id == "s2")
+
+
+async def test_messages_queued_for_the_session_left_go_back_to_the_prompt_box() -> None:
+    app, orch = _make()
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        app.queue.extend(["first queued", "second queued"])
+        app._draw_queue()
+        app.prompt.set_text("a draft")
+        await app.submit("/clear")
+        await wait_until(pilot, lambda: app.ready is not None and app.ready.session_id != "s1")
+        await pilot.pause()
+        assert app.queue == [] and _sent(orch) == []
+        assert app.prompt.text == "first queued\nsecond queued\na draft"
+
+
+async def test_the_queue_is_not_sent_while_a_switch_is_on_its_way() -> None:
+    app, orch = _make()
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        app.queue.append("queued")
+        app._switching = "new_session"
+        await app._send_queued()
+        await pilot.pause()
+        assert _sent(orch) == [] and app.queue == ["queued"]
+        app._switching = None

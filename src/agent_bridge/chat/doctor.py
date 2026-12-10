@@ -56,8 +56,12 @@ def _run(runner: Runner, argv: Sequence[str]) -> subprocess.CompletedProcess[str
 
 
 def _default_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """Each CLI is asked in the environment the routes give their child (`claude.host_env`): run from inside a
+    Claude Code session or a bridge job, the markers of those are not passed on."""
+    from agent_bridge.chat.claude import host_env
+
     return subprocess.run(list(argv), capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=20, check=False, stdin=subprocess.DEVNULL)
+                          timeout=20, check=False, stdin=subprocess.DEVNULL, env=host_env())
 
 
 def safe_url(url: str) -> str:
@@ -67,9 +71,22 @@ def safe_url(url: str) -> str:
     except ValueError:
         return "(not a URL)"
     host = parts.hostname or ""
-    if parts.port:
-        host = f"{host}:{parts.port}"
+    try:
+        port = parts.port
+    except ValueError:
+        return "(not a URL)"
+    if port:
+        host = f"{host}:{port}"
     return urlunsplit((parts.scheme, host, parts.path, "", ""))
+
+
+def safe_origin(url: str) -> str:
+    """Only the URL's scheme, host and port: a gateway may carry a credential in its path."""
+    shown = safe_url(url)
+    if shown == "(not a URL)":
+        return shown
+    parts = urlsplit(shown)
+    return urlunsplit((parts.scheme, parts.netloc, "", "", "")) or "(not a URL)"
 
 
 # --- abc itself -------------------------------------------------------------------------------------------------
@@ -203,7 +220,10 @@ def _cli_rows(route: str, label: str, resolve: Callable[[], list[str]], runner: 
         return [Check(label, "warn", f"not found: {reason}", f"install {route}, if you use this route")], None
     shown = " ".join(argv)
     result = _run(runner, [*argv, "--version"])
-    version = parse_version((result.stdout or "") + (result.stderr or "")) if result is not None else None
+    if result is None:
+        return [Check(label, "warn", f"{shown} could not be run", f"run `{route} --version`, or reinstall {route}")], \
+            None
+    version = parse_version((result.stdout or "") + (result.stderr or ""))
     if version is None:
         return [Check(label, "warn", f"{shown}: its version could not be read", f"run `{route} --version`")], argv
     floor, tested = FLOORS[route], TESTED[route]
@@ -267,17 +287,19 @@ def check_nvidia(env: Mapping[str, str], settings_from_env: Callable[[], Any], c
 
     try:
         settings = settings_from_env()
-    except ValueError as exc:
-        return [Check("NVIDIA: settings", "fail", f"the bridge's settings do not load: {exc}",
-                      "fix the AGENT_BRIDGE_* variable it names")]
+        key_env = settings.nvidia_key_env
+        key_set = has_nvidia_key(settings, environ=env)
+    except ValueError:
+        # Its message can hold the value of the variable it names, which may be a key pasted in the wrong place.
+        return [Check("bridge settings", "warn", "an AGENT_BRIDGE_ variable holds a value the bridge does not take",
+                      "run `agent-bridge doctor`, or check the AGENT_BRIDGE_NVIDIA_* variables")]
     rows: list[Check] = []
-    key_env = settings.nvidia_key_env
-    if has_nvidia_key(settings, environ=env):
+    if key_set:
         rows.append(Check("NVIDIA: key", "ok", f"{key_env} is set"))
     else:
         rows.append(Check("NVIDIA: key", "warn", f"{key_env} is not set",
                           f"set {key_env} to your NVIDIA API key, if you use this route"))
-    rows.append(Check("NVIDIA: endpoint", "ok", f"{safe_url(settings.nvidia_base_url)}, model "
+    rows.append(Check("NVIDIA: endpoint", "ok", f"{safe_origin(settings.nvidia_base_url)}, model "
                                                 f"{resolve_nvidia_model(settings, None)}"))
     home = Path(settings.nvidia_codex_home).expanduser()
     rows.append(Check("NVIDIA: Codex home", "ok", f"{home}" + ("" if home.is_dir() else " (made on first use)")))
@@ -305,7 +327,9 @@ def check_bridges(env: Mapping[str, str], roots: Any, path_lookup: Callable[[str
         if not routes_found.get(route):
             continue
         host = by_name[host_name]
-        rows += install_cmd.check_host(host, roots, path_lookup, skills)
+        # A registration that does not work breaks only sub-agent jobs through that agent, never abc's chat.
+        rows += [Check(c.name, "warn" if c.status == "fail" else c.status, c.detail, c.fix)
+                 for c in install_cmd.check_host(host, roots, path_lookup, skills)]
         entry = _registered(host, roots)
         if entry is None:
             continue
@@ -327,7 +351,7 @@ def check_bridges(env: Mapping[str, str], roots: Any, path_lookup: Callable[[str
 def _registered(host: Any, roots: Any) -> Any:
     from agent_bridge import install_cmd
 
-    for scope in ("user", "project"):
+    for scope in ("project", "user"):  # a project's registration wins over the user's, as the agents read them
         path, why_not = install_cmd.config_path(host, roots, scope)
         if path is None or why_not is not None or not install_cmd._exists(path):
             continue
@@ -338,6 +362,38 @@ def _registered(host: Any, roots: Any) -> Any:
         if found is not None:
             return found
     return None
+
+
+# --- the bridge's state folder ---------------------------------------------------------------------------------
+
+
+def check_state(state_dir: Path) -> list[Check]:
+    """As `agent-bridge doctor` reads it, but opened as immutable: a read-only open of a database left in WAL mode
+    makes its `-wal` and `-shm` files, and doctor writes nothing. abc needs no state folder of its own, so anything
+    amiss here is a warning."""
+    import sqlite3
+
+    from agent_bridge import install_cmd
+
+    state_dir = state_dir.expanduser().resolve()
+    if not install_cmd._is_dir(state_dir):
+        return [Check("state folder", "ok", f"{state_dir} (made on the bridge's first start)")]
+    checks = [Check("state folder", "ok", str(state_dir))]
+    db = state_dir / "bridge.db"
+    if not install_cmd._exists(db):
+        checks.append(Check("database", "ok", f"{db} (made on the bridge's first start)"))
+        return checks
+    try:
+        conn = sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)
+        try:
+            tables = conn.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table'").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return checks + [Check("database", "warn", f"{db} does not read: {type(exc).__name__}",
+                               "run `agent-bridge doctor`")]
+    checks.append(Check("database", "ok", f"{db} reads, {tables} tables"))
+    return checks
 
 
 # --- the command ------------------------------------------------------------------------------------------------
@@ -404,7 +460,7 @@ def run(
     checks += check_bridges(env, roots, path_lookup, {"claude": claude_found, "codex": codex_found, "agy": agy_found})
     raw_state = (env.get("AGENT_BRIDGE_STATE_DIR") or "").strip()
     state_dir = Path(raw_state).expanduser() if raw_state else roots.home / ".agent-bridge"
-    checks += install_cmd.check_state(state_dir)
+    checks += check_state(state_dir)
     if (env.get(install_cmd.ENV_PARENT_JOB) or "").strip():
         checks.append(Check("nesting", "warn", f"{install_cmd.ENV_PARENT_JOB} is set: abc runs inside a bridge job, "
                                                "and its own bridge refuses to start jobs",

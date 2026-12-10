@@ -540,6 +540,16 @@ class ChatApp(App[int]):
         self.history.add(text)
         await self.submit(text)
 
+    def _unqueue(self) -> None:
+        """The queued messages go to the prompt box, in order and ahead of anything typed since, unsent."""
+        if not self.queue:
+            return
+        texts, self.queue = list(self.queue), []
+        self._front.clear()
+        draft = self.prompt.text
+        self.prompt.set_text("\n".join([*texts, draft] if draft else texts))
+        self._draw_queue()
+
     def _keep_first_message(self) -> None:
         """The message from the command line goes to the prompt box, ahead of anything typed since, unsent."""
         text, self._first_message = self._first_message, None
@@ -610,17 +620,22 @@ class ChatApp(App[int]):
         context meter were the old session's, and go. The rate limits are the account's and stay. What follows
         (the new `SessionReady`, an opened session's history) is drawn as at start-up."""
         call = self._switching
-        self._switching = None
-        self.close_task_view()
-        if self._task_focused() is not None:
-            self._leave_tasks()
-        for row in list(self.tasks.values()):
-            await row.remove()
-        self.tasks.clear()
-        self.task_feeds.clear()
-        await self._clear_rows()
-        self.context_left = self.context_used = self.context_size = None
-        self._reopenable = call == "open_session"  # a fresh session cannot be reopened until it has had a turn
+        try:
+            self.close_task_view()
+            if self._task_focused() is not None:
+                self._leave_tasks()
+            for row in list(self.tasks.values()):
+                await row.remove()
+            self.tasks.clear()
+            self.task_feeds.clear()
+            self._unqueue()  # queued for the session left: back to the prompt box, never sent into the new one
+            await self._clear_rows()
+            self.context_left = self.context_used = self.context_size = None
+            self._reopenable = call == "open_session"  # a fresh session cannot be reopened until it has had a turn
+        finally:
+            # Only now: a message typed while the old rows go still goes back to the prompt box, never to the new
+            # session while the screen shows the old one.
+            self._switching = None
 
     async def _clear_rows(self) -> None:
         await self.transcript.clear_rows(keep=None)
@@ -1481,8 +1496,8 @@ class ChatApp(App[int]):
             await self.show_error(f"Could not send: {exc}")
 
     async def _send_queued(self) -> None:
-        if not self.queue or self.busy or self.ended:
-            return
+        if not self.queue or self.busy or self.ended or self._switching is not None:
+            return  # while a switch is on its way the queue waits: it goes back to the prompt box once it is made
         text = self.queue.pop(0)
         front = self._front.pop(0) if self._front else None
         self._draw_queue()
@@ -1855,6 +1870,8 @@ class ChatApp(App[int]):
             self.menu.close()
             return
         if self.choice.is_open:
+            if self.choice.picked:
+                return  # a pick made just before (one burst of keys) decides; Esc does not overtake it
             purpose = self.choice.purpose
             self.choice.close()
             self._restore_prompt()

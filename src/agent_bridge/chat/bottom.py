@@ -172,6 +172,7 @@ class ChoiceBox(Widget, can_focus=True):
         self.note = ""
         self.selected = 0
         self.window: int | None = None
+        self.picked = False
         self.body = Static()
 
     def compose(self) -> Any:
@@ -184,6 +185,7 @@ class ChoiceBox(Widget, can_focus=True):
     def open(self, purpose: str, title: str, items: Sequence[ChoiceItem], current: str | None,
              *, enabled: bool, note: str = "", window: int | None = None, select: int | None = None) -> None:
         self.purpose, self.title, self.items = purpose, title, list(items)
+        self.picked = False  # a pick is on its way to the app: Esc no longer cancels this box
         self.current, self.enabled, self.note = current, enabled, note
         self.window = window
         ids = [item.id for item in self.items]
@@ -238,11 +240,13 @@ class ChoiceBox(Widget, can_focus=True):
             self._draw()
         elif key == "enter":
             if self.enabled:
+                self.picked = True
                 self.post_message(self.Picked(self, self.purpose, self.items[self.selected]))
         elif key.isdigit() and 1 <= int(key) <= len(self.items):
             self.selected = int(key) - 1
             self._draw()
             if self.enabled:
+                self.picked = True
                 self.post_message(self.Picked(self, self.purpose, self.items[self.selected]))
         else:
             return
