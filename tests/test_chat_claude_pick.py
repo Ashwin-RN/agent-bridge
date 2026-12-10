@@ -683,3 +683,23 @@ def test_a_folder_known_only_from_the_tail_leaves_it_unknown(tmp_path: Path) -> 
 
 def test_the_slug_counts_a_character_past_u_ffff_twice_as_claude_code_does() -> None:
     assert cs.slug("C:\\a\U0001F600b_c\u00e9") == "C--a--b-c-"
+
+
+async def test_events_that_stop_before_the_picked_session_is_ready_stop_holding_typing() -> None:
+    from agent_bridge.chat.app import STARTING
+
+    class _Silent(_Saved):
+        async def events(self) -> Any:  # the route's events end with no SessionReady and no SessionEnded
+            return
+            yield
+
+    orch = _Silent(ready(CLAUDE), [], saved=PAGE)
+    app = _app(orch)
+    async with app.run_test(size=SIZE) as pilot:
+        await _picker(pilot, app)
+        await pilot.press("1")
+        await wait_until(pilot, lambda: bool(_starts(orch)) and app.focused is app.prompt)
+        await wait_until(pilot, lambda: not app._before_start)
+        await pilot.press(*"hi", "enter")
+        await pilot.pause()
+        assert app._flash_text != STARTING and app.prompt.text == ""

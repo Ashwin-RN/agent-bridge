@@ -3,9 +3,9 @@ on the Claude Code route (Claude Code lists no sessions over its stream-json rou
 
 Claude Code keeps each session as `<config>/projects/<slug>/<session id>.jsonl`, where `<config>` is
 `CLAUDE_CONFIG_DIR` or `~/.claude` and `<slug>` is the folder's path with every character but a letter or a digit
-turned into `-` (`slug`). Slugs collide (`a_b` and `a-b` share one), so a file is the folder's only when its own records name
-the folder as their `cwd`. Long paths are cut and given a suffix by Claude Code; for those every project folder whose
-name starts with the cut slug is read, and the `cwd` decides.
+turned into `-` (`slug`). Slugs collide (`a_b` and `a-b` share one), so a file is the folder's only when its own
+records name the folder as their `cwd`. Long paths are cut and given a suffix by Claude Code; for those every project
+folder whose name starts with the cut slug is read, and the `cwd` decides.
 
 A file can be tens of megabytes and may still be written while it is read, so only its head and its tail are read,
 in binary, and a line cut at either edge, or one that is not JSON, is passed over:

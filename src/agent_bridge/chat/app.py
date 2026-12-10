@@ -428,6 +428,7 @@ class ChatApp(App[int]):
                     await self.show_error(f"Could not show an event ({type(event).__name__}): {exc}")
         except Exception as exc:  # noqa: BLE001
             await self.show_error(f"The session's events stopped: {exc}")
+        self._before_start = self._starting = False  # events that stopped with no SessionReady: nothing to wait for
         if not self._quitting:
             self._keep_first_message()  # the events ended with it still waiting for its history
 
