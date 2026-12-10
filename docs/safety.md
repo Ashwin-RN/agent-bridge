@@ -99,3 +99,7 @@ The chat app (`abc --orchestrator codex`) sets Codex's approval policy and sandb
 - **`--dangerously-skip-permissions`** starts `full-access`: Codex never asks and has no sandbox, so its commands run with your rights, network included.
 - **Switching the mode** changes the approval policy and the sandbox from the next turn. The bridge's tools are approved in every mode, so a switch changes nothing about them. `full-access` can be switched to only in a session started with `--dangerously-skip-permissions`.
 - On Windows, Codex's `unelevated` sandbox let a direct connection out in testing (see [What a subagent can touch](#what-a-subagent-can-touch)), so "network off" is what Codex reports, not a promise.
+
+## abc -p
+
+`abc -p` (print mode) has no screen to ask on, so by default it starts the session as `--dangerously-skip-permissions` does: the agent acts without asking (on Codex, `full-access`, with no sandbox). Any `--mode` given turns that off, the route's default mode included, so the usual approvals stay with `--mode default` on Claude Code and agy, and `--mode workspace` on Codex and NVIDIA. Whatever the agent then asks is refused, one line on stderr each, and a request that cannot be refused stops the turn. `--dangerously-skip-permissions` with a `--mode` still skips them, as it always does.

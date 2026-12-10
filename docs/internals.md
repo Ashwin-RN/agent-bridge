@@ -325,6 +325,20 @@ For a bridge job the screen needs nothing from the route but a `TaskUpdated` wit
 
 The tests play sanitised captures from `tests/fixtures/chat/` through `tests/chat_standin.py`, which also records every line the adapter writes. `scripts/live-checks/chat_claude_session.py` drives one real session by hand.
 
+### Print mode
+
+`chat/printmode.py` is `abc -p`: it drives the contract directly, with no screen, and imports neither Textual nor `chat/app.py`, so `cli.py` dispatches it before checking for Textual.
+
+- One task copies `events()` into a queue of its own, so the run can wait on the queue with a time limit without cancelling the route's generator.
+- It waits for the first `SessionReady`, keeping any task update before it. `fresh_instead` ends the run with the `Notice` that follows, unsent; `history_follows` holds the message until the event in the history's place, a repeated `SessionReady` before it changing only the facts.
+- A route's own command (rule 12) goes through `run_command`. What was queued before the call is taken first, so a reopened session's `Notice` is never its outcome. A `TurnStarted` after the call (queued before it returns) makes it a turn; otherwise the first `Notice` is its answer and a `CallFailed("run_command")` its failure.
+- The answer is the last `message` of the conversation since the send, by rule 4: a whole one replaces its pieces, and a run of pieces with no whole one is joined. Steps with a `parent_id`, `TaskActivity`, `TaskAnswer` and thinking are never the answer. Each `TaskAnswer` since the send is kept in order, its name filled from a `TaskUpdated` of the same task, before or after it.
+- The run is done when the message's turn has ended, no turn runs and no task runs (rule 14: from its first `TaskUpdated` to one that ends the run, again after a `started` or `progress`). A task that ends while no turn runs starts `SETTLE_SECONDS` (2 s) of waiting for a `TurnStarted`; a turn that starts ends that wait. On Claude Code 2.1.341 (haiku, a bridge job) the agent's own turn started the moment its task ended.
+- Every `ApprovalRequested` is answered at once with its first option of kind `deny`; one with none interrupts the turn. Ctrl+C, a cancellation of the run's task on Windows, interrupts the turn. Whatever ended the run, `close()` runs and events are read until `SessionEnded`, for at most `DRAIN_SECONDS` (30 s).
+- Output is written once, after the close. A stdout that was closed is pointed at the null device, so nothing more is said about it.
+
+`tests/test_chat_print.py` drives the run against the scripted stand-in, and `tests/test_chat_print_cli.py` the command line, one test in a Python where Textual cannot be imported.
+
 ## Configuration
 
 Settings are environment variables read when the bridge starts. Set them in the environment that launches the server, then restart the host. For key variables and forwarding, see [Set up the key](../README.md#set-up-the-key). You can also set non-secret values in the server registration.

@@ -296,7 +296,20 @@ With pip, install `agent-bridge[chat]`. Without the extra, `abc` prints one line
 | `--dangerously-skip-permissions` | Let the agent act without asking |
 | `--chrome` | Let the agent use the browser extension |
 | `--demo` | Play the built-in script |
+| `-p`, `--print` | No screen: send the message, wait for the run to end, print the agent's answer and exit (see Print mode below). The agent acts without asking unless `--mode` is given |
+| `--output-format text\|json` | With `-p`: the answer as text (the default), or one JSON object |
+| `--verbose` | With `-p`: one line on stderr for each step: a command as `$ command`, a tool call by its name, a file edit by its path, a task's start and end, a notice, the end of a turn |
 | `-v`, `--version` | Print abc's version and exit |
+
+### Print mode
+
+`abc -p "MESSAGE"` opens the session without the screen, sends the message, waits, prints the agent's answer on stdout and closes the session. It needs no Textual, so it runs in an install without the chat extra. With no message, a message piped in is read (`abc -p < message.txt`), as UTF-8; a message given means stdin is never read. `-c` and `-r ID` reopen a session as on the screen; `-r` with no id and `--demo` are refused.
+
+- **Permissions.** `-p` lets the agent act without asking, as `--dangerously-skip-permissions` does, unless `--mode` is given: any `--mode`, the route's default one included, turns that off. Whatever the agent still asks is refused with the request's first "no" option, one line on stderr each, and the turn goes on; a request that has no "no" stops the turn.
+- **Commands.** `/model`, `/effort`, `/mode`, `/resume`, `/clear`, `/status`, `/mcp`, `/tasks`, `/help` and `/exit` belong to the screen and are refused, with the flag to use instead where there is one. A command the agent lists is run as the screen runs it; what it prints is the answer when it starts no turn.
+- **Waiting.** The run ends when the turn has ended and no sub-agent or background task of the session still runs. While it waits on them after the turn, one line on stderr names them and says Ctrl+C stops it. A task that ends with no turn running is given 2 seconds for the agent to start a turn of its own about it. Each sub-agent's answer is printed after the agent's, under a line `--- Sub-agent NAME (LABEL) ---`.
+- **Exit codes.** 0 when every turn completed; 1 when a turn was interrupted or failed, a command was refused, the session did not start or ended early, or `-c` opened a new session in place of the one asked for (nothing is sent then); 2 for a missing or blank message and flags that do not go together; 130 for Ctrl+C, which stops the turn and closes the session. stderr carries the errors, the refusals, the waiting line and, at the end, the command that reopens the session; with `--verbose`, the steps and the session's notices too.
+- **JSON.** `--output-format json` prints one object: `type` ("result"), `status` ("completed", "interrupted" or "failed"), `is_error`, `result` (the answer, or ""), `session_id`, `orchestrator`, `model`, `error` (or null), `duration_s`, `turns`, `usage` (the turns' token counts added up, or null), `refused` (the titles of what was refused) and `task_answers` (`task_id`, `name`, `label` and `text` of each sub-agent's answer).
 
 ### abc doctor
 

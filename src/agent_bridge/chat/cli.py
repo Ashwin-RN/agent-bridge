@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import dataclasses
 import importlib
 import os
 import shlex
@@ -46,6 +48,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="let the agent act without asking")
     parser.add_argument("--chrome", action="store_true", help="let the agent use the browser extension")
     parser.add_argument("--demo", action="store_true", help="play a built-in script instead of a real agent")
+    parser.add_argument("-p", "--print", dest="print_mode", action="store_true",
+                        help="no screen: send the message (or what is piped in), wait for the run to end, print "
+                             "the agent's answer and exit. It lets the agent act without asking unless --mode is "
+                             "given; whatever it still asks is refused")
+    parser.add_argument("--output-format", choices=("text", "json"), default=None,
+                        help="with -p: the answer as text (the default), or one JSON object")
+    parser.add_argument("--verbose", action="store_true", help="with -p: one line on stderr for each step")
     return parser
 
 
@@ -142,6 +151,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("-r with no id and -c (--continue) ask for two different sessions: give one of them")
     if isinstance(args.resume, str) and not args.resume.strip():
         parser.error("-r was given an empty session id: give an id, or -r alone to pick one from a list")
+    if not args.print_mode and (args.output_format is not None or args.verbose):
+        parser.error("--output-format and --verbose go with -p (--print)")
+    if args.print_mode:
+        # Before the Textual check: print mode needs no screen.
+        if args.resume is PICK:
+            parser.error("-p has no screen to pick a session on: give -r ID, or -c for the last one")
+        if args.demo:
+            parser.error("-p cannot play the demo: its background tasks never end, so the run would wait for ever")
+        return print_main(args)
     if not textual_available():
         print(INSTALL_HINT, file=sys.stderr)
         return 1
@@ -166,6 +184,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         if line:
             print(line)
     return app.return_code or 0
+
+
+PRINT_USAGE = 'usage: abc -p "MESSAGE", or pipe the message in: abc -p < message.txt'
+
+
+def print_main(args: argparse.Namespace) -> int:
+    """`abc -p`: one message with no screen (see `printmode`). A message given is sent as it is and stdin is never
+    read; with none, piped stdin is the message."""
+    from agent_bridge.chat import printmode
+
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except Exception:  # noqa: BLE001 - a stream that cannot be reconfigured is written as it is
+            pass
+    message = args.message
+    if message is None and sys.stdin is not None and not sys.stdin.isatty():
+        message = printmode.read_piped(sys.stdin)
+    if message is None or not message.strip():
+        print(PRINT_USAGE, file=sys.stderr)
+        return 2
+    # Print mode lets the agent act without asking, unless a permission mode is given (owner's decision).
+    options = dataclasses.replace(session_options(args), skip_permissions=args.skip_permissions or args.mode is None)
+    orchestrator, problem = load_orchestrator(args.orchestrator)
+    if orchestrator is None:
+        print(problem, file=sys.stderr)
+        return 1
+    try:
+        result = asyncio.run(printmode.run_print(orchestrator, options, message,
+                                                 output_format=args.output_format or "text", verbose=args.verbose,
+                                                 out=sys.stdout, err=sys.stderr))
+    except KeyboardInterrupt:  # a second Ctrl+C while the session was being closed
+        return printmode.EXIT_INTERRUPTED
+    line = reopen_line(args.orchestrator, result.session_id)
+    if line:
+        printmode.write_line(sys.stderr, line)
+    return result.code
 
 
 if __name__ == "__main__":
