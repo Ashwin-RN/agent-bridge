@@ -1222,27 +1222,34 @@ def _switch_state(events: list[Any]) -> list[Any]:
 
 
 @pytest.mark.parametrize("answer", ["answered", "refused"])
-async def test_a_mode_reply_of_the_session_left_changes_nothing_in_the_new_one(tmp_path: Path, answer: str) -> None:
+async def test_a_mode_written_to_the_session_left_is_asked_of_the_new_one_and_its_late_reply_changes_nothing(
+        tmp_path: Path, answer: str) -> None:
     """`new_session` with `set_mode("plan")` written to A right before `/clear`, its reply held back until the close
-    of A is answered."""
+    of A is answered. B's reply (step 20) is at default, so after the model and level abc asks B for plan (answered
+    `{}`), then closes A."""
     steps = _steps("new_session")
     new = _second_new(steps)
-    close_reply = _reply_to(steps, _at(steps, _method("session/close")))
+    close = _at(steps, _method("session/close"))
+    close_reply = _reply_to(steps, close)
     late = _answer(50, {}) if answer == "answered" else _error(50, -32603, "no plan today")
+    plan_in_b = [_ask(51, "session/set_mode", {"sessionId": S2, "modeId": "plan"}), _answer(51, {})]
     steps = (steps[:new] + [_ask(50, "session/set_mode", {"sessionId": S1, "modeId": "plan"})]
-             + steps[new:close_reply + 1] + [late] + steps[close_reply + 1:])
+             + steps[new:close] + plan_in_b + steps[close:close_reply + 1] + [late] + steps[close_reply + 1:])
     s = AgySession(tmp_path, steps)
     await s.ready()
     await s.turn(_prompt_text(steps, _prompt_steps(steps)[0]))
     await s.orch.set_mode("plan")
     await s.orch.new_session()
     got = await s.until(lambda e: isinstance(e, SessionReady) and e.session_id == S2)
-    assert (got[-1].session_id, got[-1].mode) == (S2, "default")
-    await _reply_in(s, "session/set_mode")
-    assert _switch_state(got + await _settle(s)) == []
-    assert s.params("session/set_mode") == [{"sessionId": S1, "modeId": "plan"}]
+    assert (got[-1].session_id, got[-1].mode) == (S2, "plan")
+    assert s.params("session/set_mode") == [{"sessionId": S1, "modeId": "plan"}, {"sessionId": S2, "modeId": "plan"}]
+    asked = next(m["id"] for way, m in s.wire if way == "out" and m.get("method") == "session/set_mode"
+                 and m["params"]["sessionId"] == S1)
+    await until(lambda: any(way == "in" and m.get("id") == asked and "method" not in m for way, m in list(s.wire)))
+    assert _switch_state(got + await _settle(s)) == [StateChanged(mode="plan")]  # the call's one outcome
     events = await s.turn(_prompt_text(steps, _prompt_steps(steps)[1]))
     assert _switch_state(events) == [] and events[-1].status == "completed"
+    assert s.params("session/prompt")[-1]["sessionId"] == S2
     await s.close()
     assert s.records("mismatch") == []
 

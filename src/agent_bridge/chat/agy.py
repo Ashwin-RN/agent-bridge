@@ -250,8 +250,8 @@ What is built on that:
   on its way, `send`, the `set_*` calls and the session calls raise `Busy(SWITCHING)`. `open_session` first reads
   the bridge's jobs, right before the load. `session/new` (or the load, its replay kept) with this folder, then the
   window's model, effort and mode written where the reply differs, checked against what the new session offers (a
-  model, level or mode still in line, or a model or level on its way, counts as the window's, and so does the mode
-  a hold waits for; after a model asked for with no level, agy picks the level), then `session/close` of the
+  model, level or mode still in line, or one on its way, counts as the window's, and so does the mode a hold waits
+  for; after a model asked for with no level, agy picks the level), then `session/close` of the
   session left (not waited for), then everything of it reset (its name,
   context reading, the kept page list, the text and call state), and `SessionReady` with the new id: for an opened
   session its name and folder from what a list said, then its `SessionHistory`. Problems with the options follow as
@@ -265,7 +265,12 @@ What is built on that:
   they change nothing and are not shown, and while a switch is on its way the level is not written to the session
   being left, nor any `set_*` still in line: the session switched to is given the values last asked for, and a
   switch that is refused lets them go to the window's session after all (the level a `set_model` reply on the way
-  left unwritten waits in line right after it for that).
+  left unwritten waits in line right after it for that). A `/mode` written to the session being left whose reply
+  has not come when the new session is set up (and no later `/mode` in line) is asked of the new session: the reply
+  of the session left then changes nothing, whether it comes during the switch or after it, and the call ends in
+  one outcome, a `StateChanged` right after the new `SessionReady` (and its problems) when the new session takes
+  the mode, else the set-up's `CallFailed`, with messages held as for any mode it does not take. A switch that is
+  refused keeps the window's session, and that reply decides the `/mode` there after all.
 
 Reopening a session: its history. The replay holds each user message as one `user_message_chunk`, the agent's text
 as pieces, and each tool call once in its final state; no thoughts, usage, stop reasons or turn marks were seen. A
@@ -545,6 +550,8 @@ class _Switch:
     problems: list[ChatEvent] = field(default_factory=list)  # a value agy refused or does not offer
     after: list[ChatEvent] = field(default_factory=list)  # notices sent right after its SessionReady
     refused_mode: str | None = None  # the start's mode, when agy refused it
+    carried: _Setting | None = None  # a `/mode` written to the session left, unanswered, asked of this one instead
+    late: Callable[[], None] | None = None  # that `/mode`'s reply, kept while the switch is on its way
 
 
 @dataclass(eq=False)
@@ -1117,7 +1124,7 @@ class AgyOrchestrator:
                          lambda: self._now_ready(switch))
         else:
             model, effort = self._asked()
-            self._set_up(switch, model, effort, self._asked_mode(), lambda: self._switch_done(switch))
+            self._set_up(switch, model, effort, self._asked_mode(switch), lambda: self._switch_done(switch))
 
     def _asked(self) -> tuple[str | None, str | None]:
         """The window's model and effort as last asked for, for the session switched to: a model or level whose
@@ -1129,12 +1136,17 @@ class AgyOrchestrator:
             return model, None
         return model, self._effort
 
-    def _asked_mode(self) -> str | None:
-        """The window's mode as last asked for, for the session switched to: the last `/mode` still in line (one
-        already written belongs to the session it was written to, whose reply decides it there), else the mode a
-        hold waits for, else the window's mode. It stays in line until the switch is confirmed."""
-        in_line = [s.value for s in self._settings if s.call == "set_mode" and not s.written]
-        return in_line[-1] if in_line else self._mode_hold or self._mode
+    def _asked_mode(self, switch: _Switch) -> str | None:
+        """The window's mode as last asked for, for the session switched to: the last `/mode` in line, also one
+        already written whose reply has not come (it is then `switch.carried`: the new session decides it, and the
+        reply of the session left changes nothing there), else the mode a hold waits for, else the window's mode.
+        It stays in line until the switch is confirmed."""
+        in_line = [s for s in self._settings if s.call == "set_mode"]
+        if not in_line:
+            return self._mode_hold or self._mode
+        if in_line[-1].written:
+            switch.carried = in_line[-1]
+        return in_line[-1].value
 
     def _set_up(self, switch: _Switch, model: str | None, effort: str | None, mode: str | None,
                 done: Callable[[], None]) -> None:
@@ -1320,7 +1332,10 @@ class AgyOrchestrator:
         if history is not None:
             self._emit(history)
         for event in switch.problems:
-            self._emit(event)
+            self._emit(event)  # a carried `/mode` the new session refused or does not list is its one CallFailed
+        carried = switch.carried
+        if carried is not None and switch.refused_mode is None and switch.mode == carried.value:
+            self._emit(StateChanged(mode=carried.value))  # the carried `/mode`'s one outcome: the new session took it
         self._apply_updates(switch.held)
         if moved:
             self._emit(Notice(MOVED.format(folder=self._cwd)))
@@ -1334,6 +1349,8 @@ class AgyOrchestrator:
         if switch.opened and switch.call != "start" and switch.target is not None:
             self._close_session(switch.target)
         self._emit(CallFailed(switch.call, message))
+        if switch.late is not None:  # the window stays: the reply of its `/mode` decides it after all
+            switch.late()
         self._next_setting()  # a switch that waited in line goes to the window's session after all
 
     def _close_session(self, session_id: str | None) -> None:
@@ -1578,6 +1595,11 @@ class AgyOrchestrator:
 
         def on_reply(reply: Reply) -> None:
             if self._ended or self._closing or generation != self._generation:
+                return
+            switch = self._switch
+            if switch is not None and switch.carried is setting:
+                # the session switched to decides it: kept until the switch is confirmed (dropped) or refused (applied)
+                switch.late = lambda: on_reply(reply)
                 return
             if reply.error is not None:
                 self._emit(CallFailed("set_mode", SWITCH_REFUSED.format(what="mode", message=reply.error.message)))
