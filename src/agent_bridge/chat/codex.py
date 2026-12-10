@@ -114,7 +114,12 @@ and what changes: `model`, `effort`, or `approvalPolicy` with `sandboxPolicy` (`
 or out of plan `collaborationMode` (see Plan mode). Codex 0.172.0 replies `{}` and then sends
 `thread/settings/updated` with the whole settings; it takes the call between turns and in the middle of one,
 and its schema says each field applies to the turns that follow. Whether a running turn picks it up was not
-captured. No call waits for its reply. A reply without an error changes the adapter's model, effort and mode
+captured. No call waits for its reply. Mode switches go one at a time: one asked for while another is unanswered
+waits, and is written once that one is answered or given up on, built from the mode Codex confirmed then (Codex
+never has two to answer, so their replies cannot cross); a model or effort switch is written at once. A user's mode
+switch ends in one outcome each, a `StateChanged` with the mode even when it is the mode in force (quick Shift+Tab
+presses ask for the same mode, since the screen moves on `StateChanged` only), or a `CallFailed`. A reply without an
+error changes the adapter's model, effort and mode
 and sends one `StateChanged` with only what changed, or nothing when nothing did; an error reply is one
 `CallFailed` and changes nothing. No error reply was ever captured. `thread/settings/updated` is not read:
 Codex sends it for a `turn/start` with an effort too, and older captures hold such lines with settings their
@@ -138,20 +143,35 @@ Plan mode. Codex calls it a collaboration mode. `thread/settings/update` with `c
 "plan" | "default", "settings": {"model", "reasoning_effort", "developer_instructions": null}}` enters and
 leaves it; its settings set the thread's model and effort, so they carry the model and effort last asked for
 (null for an effort that is not known) and a switch into or out of plan changes neither. A switch that
-enters or leaves plan carries it, and so does any mode switch written while another is unanswered (that one may
-yet be refused, and Codex would then read this one in the collaboration mode it had before); a switch between
-two other modes with none unanswered writes what it wrote before plan existed.
+enters or leaves plan carries it, judged from the mode Codex confirmed when it is written (mode switches go one at
+a time, see Switching), and so does every mode switch while the mode is not confirmed (see A reply that never
+comes); a switch between two other modes writes what it wrote before plan existed.
 
 A reply that never comes: each wait for Codex that holds the user back is bounded (`HOLD_SECONDS`, counted in
 `codex_holds.py`). Past it a mode switch is given up on as if refused, with one `CallFailed` of its call
 (`MODE_UNCONFIRMED`; an approved plan's leaving update ends that turn `failed` instead), and the mode is not
-confirmed: until Codex has taken a mode again, `turn/start` states the approval policy and the sandbox of the
-mode in force, and the collaboration mode too when the switch given up on carried one (`_state_mode`; not
-recorded, but Codex 0.172.0's schema has all three on `turn/start`, `collaborationMode` as experimental; not
-repeated after a refusal; `/review` and `/compact` say nothing of it). A reply that comes later is dropped.
-`thread/start` has no such field: a session started in plan starts with the `read-only` sandbox and then
+confirmed (`_unconfirmed`): Codex may have taken the switch. A reply that comes later is dropped. Until Codex has
+taken a mode again, every mode switch carries the whole mode (policy, sandbox and collaboration mode), a queued
+one written then included, and its `{}` confirms the mode.
+
+The gate before a turn (`_gate`): abc never starts a Codex turn unless Codex has confirmed the mode it is to run
+in. Every `turn/start` (a message, one held, an approved plan's second turn), `review/start` and
+`thread/compact/start` goes through it, with the mode last asked for when it was sent (the user's latest mode
+switch, answered or not, else the mode in force; the footer moves only on `StateChanged`, so it may still show the
+mode before). With nothing unanswered and the mode confirmed it is written at once. While a mode
+switch is unanswered or queued the turn waits, within one bound for the whole wait (`NOT_SENT_WAITING` past it).
+Then, when the mode Codex confirmed is not the one the turn was sent in (the switch was refused or never answered),
+nothing is written and the turn ends `failed` with one line (`NOT_SENT_MODE`). When the mode is not confirmed, one
+`thread/settings/update` carrying the whole mode is written first and the call goes out on its `{}`; refused or
+unanswered, nothing is written and the turn ends `failed` with a line that names the way out
+(`NOT_SENT_UNCONFIRMED`), and the mode stays unconfirmed, so the next turn tries again. Meanwhile no Codex turn
+runs: Stop ends the abc turn at once and writes nothing, and an update already written still counts when Codex
+answers it. Nothing states the mode on `turn/start`.
+
+`thread/start` has no collaboration mode: a session started in plan starts with the `read-only` sandbox and then
 sends one `thread/settings/update` with `collaborationMode` alone before `SessionReady`, and nothing else is
-sent before its reply; a refusal is a failed start.
+sent before its reply; a refusal, or no reply within the bound (`START_PLAN_UNANSWERED`), is a failed start, and
+a later reply is dropped.
 
 A Codex turn in plan mode that plans ends with a `plan` item (Markdown, streamed by `item/plan/delta`). It is
 shown in the transcript as a message, once: pieces as `message_delta`, then the whole as `message`, with the
@@ -171,14 +191,18 @@ mode Codex confirmed: with a mode switch of the user's still unanswered when the
 applied. A user who switched out of plan while the approval was open keeps that mode: no leaving update is sent.
 A refused `prepareApprovedPlan` or leaving update ends the turn `failed` with the session in plan; a refused
 second `turn/start` ends it `failed` and sends one update back into plan, only while the leaving update is still
-the latest mode switch (a mode chosen since stands). While the approval is open, or yes is between its calls, no
+the latest mode switch (a mode chosen since stands). `thread/prepareApprovedPlan` is bounded: with no reply in
+time the turn ends `failed` (`PREPARE_UNANSWERED`), the session in plan, and a later reply is dropped. The second
+`turn/start` goes through the gate (see A reply that never comes) with the mode yes chose: it is written only when
+no mode switch asked for since is pending and Codex has confirmed that mode, else the turn ends `failed` with one
+line (`PLAN_NOT_STARTED`, `PLAN_UNCONFIRMED`) and nothing is written. While the approval is open, or yes is between its calls, no
 Codex turn runs: `send()` raises `Busy`, and `interrupt()` closes the approval as cancelled and ends the turn
 `interrupted` at once with no `turn/interrupt` (Codex answers one with an error when no turn runs); each reply
 still on its way then finds the turn ended and goes no further, except that a leaving update already written is
 applied when Codex confirms it, and its refusal is one `CallFailed`. A message sent while that update is
-unanswered opens its turn at once, but its `turn/start` waits for the reply, so the turn runs in the mode Codex
-confirmed (plan, after a refusal). So does one sent while any mode switch carrying the collaboration mode is
-unanswered, the user's own included, so a plan made then is always asked about. Once the second `turn/start` is written Stop is the ordinary one:
+unanswered opens its turn at once and waits at the gate like any other: it was sent in plan, so it runs in plan
+once Codex has confirmed plan, and a plan made then is asked about; it is not sent when Codex leaves plan. Once the
+second `turn/start` is written Stop is the ordinary one:
 `turn/interrupt` goes out with the second Codex turn's id as soon as it is known. `close()` or a dying process
 closes the approval like any other.
 
@@ -392,7 +416,7 @@ do is recorded in the Codex section of `docs/internals.md`; what is built on it:
   while another switch is on its way; also while a bridge job of the session has not ended,
   with a line that says how many and that they can be stopped (Ctrl+T, then x) or waited for. Nothing is
   cancelled by itself: unsubscribing a thread with jobs running was never recorded. Also while a switch of the
-  permission mode is unanswered (`MODE_SWITCHING`): its reply could change the mode after the new thread was
+  permission mode is unanswered or queued (`MODE_SWITCHING`): its reply could change the mode after the new thread was
   opened with it. Also while a stopped sub-agent's commands are still being ended (`CLEANUP_PENDING`), and while
   a sub-agent given work has not started its run (`WORK_PENDING`). Each of these waits on Codex ends at the bound
   (see Plan mode). The thread is opened, and `SessionReady` reports, the mode in force at the call, and for
@@ -408,7 +432,8 @@ do is recorded in the Codex section of `docs/internals.md`; what is built on it:
   session open in another window says to try again there (`HELD_IN_WINDOW`), since abc is running.
 - In plan, or with an opened thread back in Codex's plan collaboration mode, the switch sets the collaboration
   mode with one `thread/settings/update` before it is done, as at start-up (on a second thread: not recorded);
-  a refusal of it leaves the new thread again and refuses the switch.
+  a refusal of it, or no reply within the bound (`SWITCH_PLAN_UNANSWERED`), leaves the new thread again and
+  refuses the switch, and a later reply is dropped.
 - Until the switch is done, nothing of the window's own state changes, `send()` and the other calls raise `Busy`,
   and the new thread's lines (its MCP servers starting, its usage after the resume reply) are held, the servers'
   states apart from the rest (the latest per thread and server), so no other line can crowd them out of the
@@ -499,7 +524,7 @@ from typing import Any
 from agent_bridge.chat.bridge_tasks import BridgeTasks
 from agent_bridge.chat.codex_children import Child, Children, Saved, label_of, spawn_line_shown, task_label
 from agent_bridge.chat.codex_history import HISTORY_TURNS, history_event, saved_sub_agents
-from agent_bridge.chat.codex_holds import MODE, SECONDS, Holds
+from agent_bridge.chat.codex_holds import MODE, PREPARE, SECONDS, SETUP, TURN, Holds
 from agent_bridge.chat.codex_review import CHECK_SECONDS, REVIEW, REVIEW_REFUSED, REVIEW_WAIT, ReviewText
 from agent_bridge.chat.codex_review import check as review_check
 from agent_bridge.chat.codex_review import target as review_target
@@ -705,10 +730,24 @@ LEAVE_REFUSED = "Codex did not leave plan mode: {message}"
 # How long abc waits for a reply that holds the user back (a mode switch's, a stopped sub-agent's command cleanup) or
 # for a sub-agent given work to start it, before it goes on without it (`codex_holds.py` says why 30 s).
 HOLD_SECONDS = SECONDS
-# A mode switch with no reply within the bound: the mode is not confirmed, and the next turn says it to Codex.
+# A mode switch with no reply within the bound: the mode is not confirmed, and the next turn confirms it first.
 MODE_UNCONFIRMED = ("Codex did not answer the switch to {mode}, so the mode is not confirmed. abc stays in {now} and "
                     "tells Codex so with the next turn.")
 NOT_ANSWERED = "it did not answer in time, so the mode is not confirmed."
+# The gate before every Codex turn (`_gate`): what a turn that did not start ends with, one line each.
+NOT_SENT_MODE = "Not sent: the mode is {mode}, not {asked} as when you sent it. Check the mode, then try again."
+NOT_SENT_UNCONFIRMED = ("Not sent: Codex did not confirm the {mode} mode. Switch the mode again, or /clear for a fresh "
+                        "session.")
+NOT_SENT_WAITING = "Not sent: Codex has not answered the mode switch yet. Try again once the mode shows."
+PLAN_NOT_STARTED = "The plan was not carried out: the mode was switched again before it started."
+PLAN_UNCONFIRMED = ("The plan was not carried out: Codex did not confirm the {mode} mode. Switch the mode again, or "
+                    "/clear for a fresh session.")
+# Bounded waits of plan mode's own calls (`codex_holds.py`): the update that sets plan on a thread being started or
+# opened, and an approved plan's `thread/prepareApprovedPlan`.
+START_PLAN_UNANSWERED = "Codex did not answer in time when abc set up plan mode, so the session did not start."
+SWITCH_PLAN_UNANSWERED = ("Codex did not answer in time when abc set up plan mode there, so the window stays in this "
+                          "session. Try again, or leave plan mode first.")
+PREPARE_UNANSWERED = "Codex did not answer in time, so the plan was not carried out. The session stays in plan mode."
 
 _COMMAND_APPROVAL = "item/commandExecution/requestApproval"
 _FILE_APPROVAL = "item/fileChange/requestApproval"
@@ -834,6 +873,28 @@ class _SessionSwitch:
         """The target is known: the lines held of every other thread are let go."""
         self.lines = [(method, params) for method, params in self.lines if params.get("threadId") == thread]
         self.statuses = {key: params for key, params in self.statuses.items() if key[0] == thread}
+
+
+@dataclass
+class _Queued:
+    """A mode switch asked for while another is unanswered: written once that one is answered or given up on."""
+
+    call: str
+    changes: dict[str, str]
+    then: Callable[[str | None], None] | None
+    number: int
+
+
+@dataclass
+class _Gate:
+    """A Codex turn held before it starts until Codex has confirmed the mode it is to run in (see `_gate`)."""
+
+    turn: str  # the abc turn
+    mode: str  # the mode it runs in: the one asked for when it was sent, or the one an approved plan chose
+    start: Callable[[], None]  # writes the call that starts the Codex turn
+    plan: bool  # an approved plan's turn: it does not wait for a newer switch, it is not started
+    confirming: bool = False  # the update that confirms the mode is written and unanswered
+    deadline: float | None = None  # when the wait for unanswered switches ends (`TURN` in `_holds`), once it waits
 
 
 def child_env(base: Mapping[str, str] | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -1071,14 +1132,15 @@ class CodexOrchestrator:
         self._wanted: dict[str, str | None] = {}
         self._switches = 0
         self._last_switch: dict[str, int] = {}  # per field, the number of the latest switch that carried it
-        # The switches carrying a mode that are unanswered are held (`MODE` in `_holds`, by number); of them, those
-        # carrying the collaboration mode are here too: a turn waits for them (see `send`).
-        self._plan_updates: set[int] = set()
-        # A mode switch went unanswered past the bound (`_mode_expired`): the next `turn/start` states the approval
-        # policy and the sandbox of the mode in force, and the collaboration mode too when that switch carried one,
-        # so the window and Codex cannot disagree. Cleared once Codex takes them, or a switch of session is done.
+        # The switch carrying a mode that is unanswered is held (`MODE` in `_holds`, by number). One is written at a
+        # time: a mode switch asked for meanwhile waits here, and is written once that one is answered or given up on.
+        self._mode_queue: list[_Queued] = []
+        # A mode switch went unanswered past the bound (`_mode_expired`): Codex may have taken it, so the mode the
+        # window shows is not confirmed. Until a mode switch is answered `{}`, each one written carries the whole
+        # mode, and a turn confirms it first (`_gate`). Cleared by such a reply, or a switch of session done.
         self._unconfirmed = False
-        self._collab_unconfirmed = False
+        self._asked: tuple[int, str] | None = None  # the user's latest `set_mode`: its number and mode
+        self._gated: _Gate | None = None  # the turn held before it starts (`_gate`)
         self._when_settled: list[Callable[[], None]] = []  # run once no switch carrying a mode is unanswered
 
     # --- the Orchestrator methods -------------------------------------------------------------
@@ -1161,41 +1223,111 @@ class CodexOrchestrator:
         if self._turn_id is not None:
             raise Busy("A turn is still running.")  # the plan approval's dialog too: its turn is still open
         items = self._input(text, attachments)
+        asked = self._mode_asked()
         turn = self._open_turn()
-        if self._plan_updates or (self._unconfirmed and self._holds.count(MODE)):
-            # A mode switch that enters or leaves plan is unanswered (the user's, or an approved plan's leaving update
-            # after Stop, see Plan mode): this turn starts once Codex has answered it, so it runs in the mode Codex
-            # confirmed, plan included, and a plan it makes is asked about. So does any mode switch while the mode is
-            # not confirmed: the turn states the mode in force, and must not undo a switch Codex then confirms.
-            self._hold_start(turn, items)
-            return
         try:
-            self._start_codex_turn(peer, turn, items)
+            self._gate(turn, asked, lambda: self._start_codex_turn(peer, turn, items))
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
 
-    def _hold_start(self, turn: str, items: list[dict[str, Any]]) -> None:
-        """Holds the `turn/start` of the abc turn `turn` until no mode switch is unanswered. Meanwhile no Codex turn
-        runs: Stop ends the turn at once and nothing is written for it, and a steer is held as before any turn."""
+    def _mode_asked(self) -> str:
+        """The mode a turn asked for now is to run in: the one the user's latest `set_mode` asked for while it is
+        unanswered or waits its turn, else the mode Codex confirmed. An approved plan's leaving update and the update
+        that confirms the mode are abc's own, not the user's choice."""
+        if self._asked is not None:
+            number, mode = self._asked
+            if self._holds.held(MODE, number) or any(queued.number == number for queued in self._mode_queue):
+                return mode
+        return self._mode
+
+    def _gate(self, turn: str, mode: str, start: Callable[[], None], *, plan: bool = False) -> None:
+        """The one gate before every Codex turn starts (a message, `/compact`, `/review`, an approved plan's turn):
+        `start` writes the call only once Codex has confirmed that the session is in `mode`. With nothing unanswered
+        and the mode confirmed, at once.
+
+        While a mode switch is unanswered or queued, the turn waits, within one bound for the whole wait (`TURN` in
+        `_holds`); an approved plan's turn (`plan`) does not wait, since a switch asked for after yes is a newer
+        choice. Then, when the mode is not `mode` (the switch it waited for was refused or never answered, or
+        another was asked for since), nothing is written and the turn ends with one line. When the mode is not
+        confirmed (`_unconfirmed`), one `thread/settings/update` carrying the whole mode is written first, and the
+        turn starts on its `{}`; refused or unanswered, nothing is written and the turn ends with one line naming
+        the way out, and the mode stays unconfirmed, so the next turn tries again. Meanwhile no Codex turn runs:
+        Stop ends the turn at once and writes nothing (`interrupt`), and a steer is held as before any turn."""
+        if not (self._mode_pending() or self._unconfirmed) and self._mode == mode:
+            start()  # nothing to wait for: the common case, and an error writing it is the caller's
+            return
+        gate = _Gate(turn, mode, start, plan)
+        self._gated = gate
         self._plan_stage = "held"
+        self._gate_check(gate)
 
-        def go() -> None:
-            if self._ended or self._closing or self._turn_id != turn or self._plan_stage != "held":
-                return  # stopped meanwhile
-            self._plan_stage = None
-            if self._peer is None:
-                return
+    def _gate_check(self, gate: _Gate) -> None:
+        """Takes the held turn one step on: called when it is held, and again each time a mode switch ends."""
+        if self._gated is not gate or gate.confirming:
+            return
+        if self._mode_pending():
+            if gate.plan:
+                self._gate_failed(gate, PLAN_NOT_STARTED)
+            elif gate.deadline is None:  # it waits for the switch, within one bound for the whole wait
+                self._holds.hold(TURN, gate.turn, lambda: self._gate_timed_out(gate))
+                gate.deadline = self._holds.due(TURN, gate.turn)
+            elif not self._holds.held(TURN, gate.turn):
+                self._gate_failed(gate, NOT_SENT_WAITING)  # the bound has passed, and a switch is still pending
+            return
+        self._holds.release(TURN, gate.turn)
+        if self._mode != gate.mode:
+            self._gate_failed(gate, PLAN_NOT_STARTED if gate.plan else
+                              NOT_SENT_MODE.format(mode=self._mode, asked=gate.mode))
+            return
+        if self._unconfirmed:
+            gate.confirming = True
             try:
-                self._start_codex_turn(self._peer, turn, items)
-            except RpcClosed:
-                pass  # `on_exit` ends the turn
+                self._switch("set_mode", {"mode": gate.mode}, then=lambda error: self._gate_confirmed(gate, error))
+            except OrchestratorError:
+                pass  # the process is gone: `on_exit` ends the turn
+            return
+        self._gated = None
+        self._plan_stage = None
+        try:
+            gate.start()
+        except RpcClosed:
+            pass  # `on_exit` ends the turn
 
-        self._when_modes_settle(go)
+    def _gate_timed_out(self, gate: _Gate) -> None:
+        """The held turn's bound passed while a mode switch was unanswered or queued. A switch written before the turn
+        was held is due by then too: its own end takes the turn on (`_gate_check`), so the two bounds cannot race."""
+        if self._gated is not gate:
+            return
+        for number in self._holds.keys(MODE):
+            due = self._holds.due(MODE, number)
+            if due is not None and gate.deadline is not None and due <= gate.deadline:
+                return
+        self._gate_failed(gate, NOT_SENT_WAITING)
+
+    def _gate_confirmed(self, gate: _Gate, error: str | None) -> None:
+        """The reply to the update that confirms the mode before a held turn, or its bound passed (`error`). Taken on,
+        the turn goes on once the switch has ended (`_after_mode_switch`)."""
+        gate.confirming = False
+        if error is not None:
+            self._gate_failed(gate, (PLAN_UNCONFIRMED if gate.plan else NOT_SENT_UNCONFIRMED).format(mode=gate.mode))
+
+    def _gate_failed(self, gate: _Gate, line: str) -> None:
+        """The held turn does not start: it ends `failed` with `line`, and nothing is written for it."""
+        if self._gated is not gate:
+            return
+        self._gated = None
+        self._holds.release(TURN, gate.turn)
+        if self._turn_id == gate.turn and not (self._ended or self._closing):
+            self._close_turn("failed", error=line, usage=self._turn_tokens, duration_s=self._duration())
+
+    def _mode_pending(self) -> bool:
+        """A mode switch is unanswered, or waits for its turn to be written."""
+        return bool(self._holds.count(MODE) or self._mode_queue)
 
     def _when_modes_settle(self, then: Callable[[], None]) -> None:
-        """Calls `then` now when no switch carrying a mode is unanswered, else once the last such reply is applied or
-        given up on (`_mode_expired`)."""
-        if self._holds.count(MODE):
+        """Calls `then` now when no switch carrying a mode is unanswered or queued, else once the last such reply is
+        applied or given up on (`_mode_expired`)."""
+        if self._mode_pending():
             self._when_settled.append(then)
         else:
             then()
@@ -1263,27 +1395,10 @@ class CodexOrchestrator:
         params: dict[str, Any] = {"threadId": self._thread_id, "input": items}
         if self._effort_on_turns and self._wanted.get("effort"):
             params["effort"] = self._wanted["effort"]  # never the start-up effort over a switch: it would undo it
-        stated = self._state_mode(params)
         self._codex_turn_planning = self._wanted.get("mode") == PLAN
         self._plan_text = self._plan_item = None
         peer.request("turn/start", params, on_reply=lambda reply: self._on_turn_started(
-            turn, reply, implementing=implementing, leave=leave, stated=stated))
-
-    def _state_mode(self, params: dict[str, Any]) -> tuple[bool, bool]:
-        """While the mode is not confirmed (`_mode_expired`), `turn/start` states the approval policy and the sandbox
-        of the mode in force, spelled as `thread/settings/update` spells them, and the collaboration mode when the
-        switch given up on carried one. Returns what it stated. Not recorded, but Codex 0.172.0's schema
-        (`generate-json-schema --experimental`) has all three on `turn/start`, as `thread/settings/update` has
-        them. A refused one is not repeated (see `_on_turn_started`). `/review` and `/compact` start their turns
-        without them."""
-        if not self._unconfirmed:
-            return False, False
-        mode = MODES[self._mode]
-        params["approvalPolicy"] = mode.approval_policy
-        params["sandboxPolicy"] = {"type": SANDBOX_POLICY[mode.sandbox]}
-        if self._collab_unconfirmed:
-            params["collaborationMode"] = self._collaboration(self._mode)
-        return True, self._collab_unconfirmed
+            turn, reply, implementing=implementing, leave=leave))
 
     async def interrupt(self) -> None:
         if self._turn_id is None or self._ended or self._closing:
@@ -1414,11 +1529,16 @@ class CodexOrchestrator:
 
         A switch into or out of `plan` also carries Codex's collaboration mode (`plan` or `default`), whose
         settings set the thread's model and effort: they carry the model and effort last asked for, so the
-        switch changes neither (see `_collaboration`)."""
+        switch changes neither (see `_collaboration`).
+
+        One mode switch is written at a time: one asked for while another is unanswered waits, and is written once
+        that one is answered or given up on, built from the mode Codex confirmed then (see `_switch`). Each call ends
+        in one `StateChanged` with the mode, also when it was in force already (a second Shift+Tab before the first
+        is answered asks for the same mode), or one `CallFailed`."""
         self._require_switchable()
         if mode not in MODES or (mode == FULL_ACCESS and not (self._options and self._options.skip_permissions)):
             raise Unsupported(mode_problem(mode))
-        self._switch("set_mode", {"mode": mode})
+        self._asked = (self._switch("set_mode", {"mode": mode}), mode)
 
     async def refresh_usage(self) -> None:
         peer = self._require_running()
@@ -1519,7 +1639,9 @@ class CodexOrchestrator:
             self._emit(Notice(problem))
             return
         target = review_target(argument)
-        assert self._peer is not None
+        peer = self._peer
+        assert peer is not None
+        asked = self._mode_asked()
         turn = self._open_turn()
         self._review = ReviewText()
         self._codex_turn_planning = False  # a review never opens the plan approval
@@ -1533,8 +1655,11 @@ class CodexOrchestrator:
                 message = reply.error.message or "no reason given"
                 self._close_turn("failed", error=REVIEW_REFUSED.format(message=message))
 
+        def start() -> None:
+            peer.request(REVIEW, {"threadId": self._thread_id, "target": target.wire}, on_reply=replied)
+
         try:
-            self._peer.request(REVIEW, {"threadId": self._thread_id, "target": target.wire}, on_reply=replied)
+            self._gate(turn, asked, start)  # the reviewer's commands run in the mode the window shows
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
 
@@ -1543,7 +1668,9 @@ class CodexOrchestrator:
         to), so the call is never written into one. The compaction Codex then runs is an abc turn from here."""
         if self._turn_id is not None:
             raise Busy(COMPACT_WAIT)
-        assert self._peer is not None
+        peer = self._peer
+        assert peer is not None
+        asked = self._mode_asked()
         turn = self._open_turn()
         self._compacting = True
         self._codex_turn_planning = False
@@ -1556,7 +1683,7 @@ class CodexOrchestrator:
                 self._close_turn("failed", error=COMPACT_REFUSED.format(message=message))
 
         try:
-            self._peer.request(COMPACT, {"threadId": self._thread_id}, on_reply=replied)
+            self._gate(turn, asked, lambda: peer.request(COMPACT, {"threadId": self._thread_id}, on_reply=replied))
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
 
@@ -1608,7 +1735,7 @@ class CodexOrchestrator:
         peer = self._require_switchable()
         if self._turn_id is not None:
             raise Busy(SWITCH_TURN)
-        if switch and self._holds.count(MODE):
+        if switch and self._mode_pending():
             raise Busy(MODE_SWITCHING)
         if switch:
             running, agents = self._bridge.running(), self._children.running()
@@ -1745,10 +1872,12 @@ class CodexOrchestrator:
                 self._switch_done(switch, facts, model, effort, mode, effort_on_turns, None)
 
         if mode == PLAN or facts.plan:
-            # As at start-up (`_on_thread_started`); on a second thread of the process this was not recorded.
+            # As at start-up (`_on_thread_started`); on a second thread of the process this was not recorded. Bounded:
+            # with no reply the switch is refused, the thread it loaded left again, and a late reply is dropped.
             collaboration = _collaboration_mode(mode, model, effort)
             self._call(SETTINGS_UPDATE, {"threadId": facts.thread_id, "collaborationMode": collaboration}, ready,
-                       fail=lambda message: self._switch_refused(switch, message), alive=alive)
+                       fail=lambda message: self._switch_refused(switch, message), alive=alive,
+                       bound=SWITCH_PLAN_UNANSWERED)
             return
         ready()
 
@@ -1771,7 +1900,9 @@ class CodexOrchestrator:
         self._model, self._effort, self._mode = model, effort, mode
         self._wanted = {"model": model, "effort": effort, "mode": mode}
         self._last_switch.clear()
-        self._unconfirmed = self._collab_unconfirmed = False  # the thread was opened with the mode in force
+        self._unconfirmed = False  # the thread was opened with the mode in force
+        self._asked = None
+        self._mode_queue.clear()  # empty: a switch is refused while a mode switch is unanswered or queued
         self._effort_on_turns = effort_on_turns
         self._context_used = self._context_size = None
         # What a turn leaves is cleared when it ends, and a switch waits for that; cleared here all the same, so
@@ -1856,15 +1987,25 @@ class CodexOrchestrator:
 
     def _call(self, method: str, params: Any, on_reply: Callable[[Reply], Any],
               on_error: Callable[[Reply], Any] | None = None, *, fail: Callable[[str], None] | None = None,
-              alive: Callable[[], bool] | None = None) -> None:
+              alive: Callable[[], bool] | None = None, bound: str | None = None) -> None:
         """A start-up request, or one of a switch to another session. A failure of any kind (an error reply, a
         dead process) ends the start, or is given to `fail` when one is given (a switch: the window stays in its
         session), unless `on_error` is given: an error reply then goes to it instead. A reply that comes once
-        `alive` says no is dropped (a switch refused meanwhile)."""
+        `alive` says no is dropped (a switch refused meanwhile). With `bound`, a reply that has not come within the
+        bound (`SETUP` in `_holds`) is a failure with that line, and one that comes later is dropped."""
         assert self._peer is not None
         failed = fail or self._fail_start
+        key = object()
+        if bound is not None:
+            def expired() -> None:
+                if not (self._ended or self._closing) and (alive is None or alive()):
+                    failed(bound)
+
+            self._holds.hold(SETUP, key, expired)
 
         async def handle(reply: Reply) -> None:
+            if bound is not None and not self._holds.release(SETUP, key):
+                return  # given up on: what it was for has failed already
             if self._ended or self._closing or (alive is not None and not alive()):
                 return
             if reply.error is not None and on_error is not None:
@@ -2049,9 +2190,10 @@ class CodexOrchestrator:
             # `thread/start` has no collaboration mode: plan is entered with one update before anything else is
             # sent, and a refusal ends the start like any other refused start-up call. A reopened thread that
             # comes back in Codex's plan collaboration mode while abc's mode is another one is taken out of it
-            # the same way (not recorded: every reopened thread captured came back in `default`).
+            # the same way (not recorded: every reopened thread captured came back in `default`). With no reply
+            # within the bound, the start fails as for a refusal.
             self._call(SETTINGS_UPDATE, {"threadId": thread_id, "collaborationMode": self._collaboration(self._mode)},
-                       lambda reply: self._thread_ready())
+                       lambda reply: self._thread_ready(), bound=START_PLAN_UNANSWERED)
             return
         self._thread_ready()
 
@@ -2189,14 +2331,31 @@ class CodexOrchestrator:
         """Writes one `thread/settings/update` for `changes` (`model`, `effort`, `mode`) and returns at once
         (contract rule 8) with the switch's number. Its own reply decides: `{}` changes the state and sends one
         `StateChanged` with what actually changed, an error is one `CallFailed` and changes nothing. Codex accepts
-        it in the middle of a turn too; its `thread/settings/updated` notification is not read.
+        it in the middle of a turn too; its `thread/settings/updated` notification is not read. `then`, when given,
+        is called after the reply with None or the error's message, and takes the place of the `CallFailed`.
 
-        A mode switch into or out of `plan` carries `collaborationMode` too, and with it the model and effort
-        last asked for, which are then tracked as part of the switch; so does any mode switch written while
-        another is unanswered, or while the collaboration mode is not confirmed. `then`, when given, is called
-        after the reply with None or the error's message, and takes the place of the `CallFailed`. A switch
-        carrying a mode is held (`_holds`) until its reply is applied, or until the bound (`_mode_expired`); what
-        waits for the mode Codex confirms then runs (`_when_modes_settle`)."""
+        Mode switches go one at a time: one asked for while another is unanswered or queued waits in `_mode_queue`
+        and is written once that one is answered or given up on (`_after_mode_switch`), so Codex never has two to
+        answer and their replies cannot cross. It counts as asked for from the call: `_wanted` and `_last_switch`
+        name it at once. A model or effort switch is written at once."""
+        self._switches += 1
+        number = self._switches
+        if "mode" in changes and self._mode_pending():
+            self._mode_queue.append(_Queued(call, changes, then, number))
+            self._wanted["mode"] = changes["mode"]
+            self._last_switch["mode"] = number
+            return number
+        self._write_switch(call, changes, then, number)
+        return number
+
+    def _write_switch(self, call: str, changes: dict[str, str], then: Callable[[str | None], None] | None,
+                      number: int) -> None:
+        """Writes the switch `number`, built from the mode Codex confirmed now. A mode switch into or out of `plan`
+        carries `collaborationMode` too, and with it the model and effort last asked for, which are then tracked as
+        part of the switch. While the mode is not confirmed (`_unconfirmed`) every mode switch carries the whole mode,
+        the collaboration mode included, so its `{}` confirms it: one written after another was given up on is the
+        recovery. A switch carrying a mode is held (`_holds`) until its reply is applied, or until the bound
+        (`_mode_expired`)."""
         params: dict[str, Any] = {"threadId": self._thread_id}
         tracked = dict(changes)
         if "model" in changes:
@@ -2207,32 +2366,24 @@ class CodexOrchestrator:
             mode = MODES[changes["mode"]]
             params["approvalPolicy"] = mode.approval_policy
             params["sandboxPolicy"] = {"type": SANDBOX_POLICY[mode.sandbox]}
-            # Into or out of plan by the mode last asked for, or while another mode switch is unanswered: that one
-            # may yet be refused, and Codex then reads this one in the collaboration mode it had before.
-            # So it does while the collaboration mode is not confirmed (`_mode_expired`).
-            if ((self._wanted.get("mode") == PLAN) != (changes["mode"] == PLAN) or self._holds.count(MODE)
-                    or self._collab_unconfirmed):
+            # No other mode switch is unanswered now, so the mode Codex confirmed is the one it reads this in.
+            if (self._mode == PLAN) != (changes["mode"] == PLAN) or self._unconfirmed:
                 params["collaborationMode"] = self._collaboration(changes["mode"])
                 tracked.update(model=self._wanted.get("model"), effort=self._wanted.get("effort"))  # type: ignore[arg-type]
-        self._switches += 1
-        number = self._switches
         generation = self._generation
         assert self._peer is not None
-
-        carries_mode, collab = "mode" in tracked, "collaborationMode" in params
+        carries_mode = "mode" in tracked
 
         def replied(reply: Reply) -> None:
             if carries_mode and not self._holds.release(MODE, number):
-                return  # given up on (`_mode_expired`): the next turn said the mode, so a late reply changes nothing
-            self._plan_updates.discard(number)
+                return  # given up on (`_mode_expired`): the mode was confirmed again since, so it changes nothing
             # A switch of a session the window has left is not applied: the new one was set up with what was asked.
-            if generation == self._generation:
+            if generation == self._generation and not (self._ended or self._closing):
                 if carries_mode and reply.error is None:
                     self._unconfirmed = False  # Codex has a mode abc knows
-                    self._collab_unconfirmed = self._collab_unconfirmed and not collab
                 self._on_switched(call, number, changes, tracked, reply, then)
-            if not self._holds.count(MODE) and not (self._ended or self._closing):
-                self._modes_settled()
+            if carries_mode:
+                self._after_mode_switch()
 
         try:
             self._peer.request(SETTINGS_UPDATE, params, on_reply=replied)
@@ -2240,21 +2391,19 @@ class CodexOrchestrator:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc
         if carries_mode:
             self._holds.hold(MODE, number, lambda: self._mode_expired(call, number, generation, changes, tracked,
-                                                                      collab, then))
-        if collab:
-            self._plan_updates.add(number)  # a turn waits for it (see `send`)
+                                                                      then))
         for name, value in tracked.items():
-            self._wanted[name] = value
-            self._last_switch[name] = number
-        return number
+            if number >= self._last_switch.get(name, 0):  # a switch asked for later already names its own
+                self._wanted[name] = value
+                self._last_switch[name] = number
 
     def _mode_expired(self, call: str, number: int, generation: int, changes: dict[str, str],
-                      tracked: dict[str, str | None], collab: bool, then: Callable[[str | None], None] | None) -> None:
+                      tracked: dict[str, str | None], then: Callable[[str | None], None] | None) -> None:
         """A switch carrying a mode had no reply within the bound: it no longer holds a switch of session or a turn.
-        What it asked for is undone as for a refusal, the mode is not confirmed (the next `turn/start` states the mode
-        in force, see `_state_mode`), and one line says so: `then`'s, or one `CallFailed` of the call, so the call
-        still ends in one outcome (rule 8). A reply that comes later is dropped (`_switch`)."""
-        self._plan_updates.discard(number)
+        What it asked for is undone as for a refusal, the mode is not confirmed (Codex may have taken it, so the next
+        mode switch carries the whole mode and the next turn confirms it first, see `_gate`), and one line says so:
+        `then`'s, or one `CallFailed` of the call, so the call still ends in one outcome (rule 8). A reply that comes
+        later is dropped (`_write_switch`)."""
         if self._ended or self._closing:
             return
         if generation == self._generation:
@@ -2263,12 +2412,27 @@ class CodexOrchestrator:
                 if self._last_switch.get(name) == number:
                     self._wanted[name] = held[name]
             self._unconfirmed = True
-            self._collab_unconfirmed = self._collab_unconfirmed or collab
             if then is not None:
                 then(NOT_ANSWERED)
             else:
                 self._emit(CallFailed(call, MODE_UNCONFIRMED.format(mode=changes["mode"], now=self._mode)))
-        if not self._holds.count(MODE):
+        self._after_mode_switch()
+
+    def _after_mode_switch(self) -> None:
+        """A mode switch has ended (answered, or given up on): the next one queued is written, built from the mode
+        Codex confirmed now; a held turn takes its next step (`_gate_check`); and once no mode switch is unanswered
+        or queued, what waits for the mode Codex confirmed runs (`_when_modes_settle`)."""
+        if self._ended or self._closing:
+            return
+        if self._mode_queue and not self._holds.count(MODE):
+            queued = self._mode_queue.pop(0)
+            try:
+                self._write_switch(queued.call, queued.changes, queued.then, queued.number)
+            except OrchestratorError:
+                self._mode_queue.clear()  # the process is gone: `on_exit` ends the session
+        if self._gated is not None:
+            self._gate_check(self._gated)
+        if not self._mode_pending():
             self._modes_settled()
 
     def _on_switched(self, call: str, number: int, changes: dict[str, str], tracked: dict[str, str | None],
@@ -2288,6 +2452,8 @@ class CodexOrchestrator:
             self._emit(CallFailed(call, f"Codex did not switch {asked}: {message}"))
             return
         changed = {name: value for name, value in tracked.items() if value is not None and value != held[name]}
+        if call == "set_mode" and then is None and "mode" in changes:
+            changed["mode"] = changes["mode"]  # the user's switch ends in one outcome, also to the mode in force
         if tracked.get("mode") == PLAN and held["mode"] != PLAN:
             self._mode_before_plan = held["mode"]
         self._model = tracked.get("model", self._model)
@@ -2702,13 +2868,7 @@ class CodexOrchestrator:
     # --- turns --------------------------------------------------------------------------------
 
     async def _on_turn_started(self, turn: str, reply: Reply, *, implementing: bool = False,
-                               leave: int | None = None, stated: tuple[bool, bool] = (False, False)) -> None:
-        if stated[0]:
-            # Codex took the mode the turn stated (see `_state_mode`): the window and Codex agree again. Or it
-            # refused that `turn/start`: the mode is not said again, so a Codex that will not take these fields
-            # on `turn/start` (never recorded) still runs the turns after it.
-            self._unconfirmed = False
-            self._collab_unconfirmed = self._collab_unconfirmed and not stated[1]
+                               leave: int | None = None) -> None:
         if self._turn_id != turn or self._plan_stage is not None:
             return
         if reply.error is not None:
@@ -2848,11 +3008,16 @@ class CodexOrchestrator:
         still unanswered when the prompt comes, once its reply is applied ("settling"). A user who left plan while
         the approval was open keeps that mode, and no leaving update is written.
 
-        A refused call ends the turn `failed` with the session in plan. A Stop before `turn/start` is written
+        The mode chosen is the one the plan is carried out in: the user's when they left plan while it was open,
+        else `mode_after_plan`. Its `turn/start` goes through the gate (`_gate`): it is written only when no newer
+        mode switch is unanswered or queued and Codex confirmed that mode, after one update confirming it when the
+        mode is not confirmed; otherwise the turn ends `failed` with one line and nothing is written.
+
+        A refused call ends the turn `failed` with the session in plan, and so does a `prepareApprovedPlan` with no
+        reply within the bound (`PREPARE` in `_holds`; a late reply is dropped). A Stop before `turn/start` is written
         ends the turn at once (see `interrupt`); each reply then finds the turn ended and goes no further, except
         that a leaving update already written is still applied when Codex confirms it, and its refusal is then one
-        `CallFailed`. A message sent while that update is unanswered starts its turn once Codex has answered it,
-        or once abc stops waiting for it (see `send`)."""
+        `CallFailed`. A message sent while that update is unanswered waits for it at the gate (see `send`)."""
         turn, peer = self._turn_id, self._peer
         assert turn is not None
         self._plan_stage = "preparing"
@@ -2864,7 +3029,13 @@ class CodexOrchestrator:
         def current(stage: str) -> bool:
             return not (self._ended or self._closing) and self._turn_id == turn and self._plan_stage == stage
 
+        def unanswered() -> None:
+            if current("preparing"):
+                fail(PREPARE_UNANSWERED)
+
         def prepared(reply: Reply) -> None:
+            if not self._holds.release(PREPARE, turn):
+                return  # given up on: the turn has ended
             if not current("preparing"):
                 return
             try:
@@ -2885,15 +3056,15 @@ class CodexOrchestrator:
                 return
             try:
                 if self._mode != PLAN:
-                    implement(prompt)  # the user left plan while it was open, and Codex confirmed it: that mode stands
+                    implement(prompt, self._mode)  # the user left plan while it was open, and Codex confirmed it
                     return
                 self._plan_stage = "leaving"
-                leave.append(self._switch("set_mode", {"mode": mode_after_plan(self._mode_before_plan)},
-                                          then=lambda error: left(prompt, error)))
+                chosen = mode_after_plan(self._mode_before_plan)
+                leave.append(self._switch("set_mode", {"mode": chosen}, then=lambda error: left(prompt, chosen, error)))
             except Exception as exc:
                 fail(f"Carrying out the plan failed: {type(exc).__name__}: {exc}")
 
-        def left(prompt: str, error: str | None) -> None:
+        def left(prompt: str, chosen: str, error: str | None) -> None:
             if not current("leaving"):
                 if error is not None and not (self._ended or self._closing):
                     # Stopped while leaving: the turn has ended, so the refusal is said on its own.
@@ -2903,16 +3074,21 @@ class CodexOrchestrator:
                 fail(LEAVE_REFUSED.format(message=error))
                 return
             try:
-                implement(prompt, leave=leave[0])
+                implement(prompt, chosen, leave=leave[0])
             except Exception as exc:
                 fail(f"Carrying out the plan failed: {type(exc).__name__}: {exc}")
 
-        def implement(prompt: str, *, leave: int | None = None) -> None:
-            self._plan_stage = None
-            assert self._peer is not None
-            self._start_codex_turn(self._peer, turn, [{"type": "text", "text": prompt}], implementing=True,
-                                   leave=leave)
+        def implement(prompt: str, chosen: str, *, leave: int | None = None) -> None:
+            def start() -> None:
+                assert self._peer is not None
+                self._start_codex_turn(self._peer, turn, [{"type": "text", "text": prompt}], implementing=True,
+                                       leave=leave)
 
+            self._plan_stage = None
+            self._gate(turn, chosen, start, plan=True)
+
+        # Held before the call: a route built on this one may answer it at once (`_plan_prompt`).
+        self._holds.hold(PREPARE, turn, unanswered)
         try:
             if peer is None:
                 raise RpcClosed("Codex is not running.")
@@ -2989,6 +3165,9 @@ class CodexOrchestrator:
                     duration_s: float | None = None) -> None:
         if self._turn_id is None:
             return
+        if self._gated is not None and self._gated.turn == self._turn_id:
+            self._holds.release(TURN, self._gated.turn)  # held at the gate: nothing is written for it now
+            self._gated = None
         self._end_codex_turn()  # contract rule 6: ApprovalClosed before TurnEnded, the plan approval's too
         self._steers.turn_over(self._turn_id, status)  # contract rule 10: what was sent into it, before TurnEnded
         turn, self._turn_id = self._turn_id, None
@@ -3091,6 +3270,7 @@ class CodexOrchestrator:
             self._close_turn("interrupted" if reason == "closed" else "failed", error=error)
         self._steers.session_over()  # nothing waits past SessionEnded (none should be left by now)
         self._holds.clear()
+        self._mode_queue.clear()  # the switches not yet written end with the session
         self._close_requests(turn_over=True)
         # A task still running is left as it is, as the Claude route leaves its tasks when its process dies; its
         # log is no longer followed. So is a sub-agent's row: closing Codex ends its work (see Sub-agents).

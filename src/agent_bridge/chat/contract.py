@@ -47,7 +47,12 @@ Rules every orchestrator keeps:
    impossible raises at once (`Unsupported`, `Busy`, `OrchestratorError`); a call the agent turns
    down afterwards (a model it will not switch to, a mode it will not enter) comes back as
    `CallFailed`, and nothing has changed unless a `StateChanged` says so. So does one the agent never
-   answers, once the route stops waiting for it: the line says it is not confirmed.
+   answers, once the route stops waiting for it: the line says it is not confirmed. A route may take
+   one switch of a setting at a time and hold the next until the one before is answered; every call
+   still ends in exactly one outcome, a `StateChanged` with the value (also one already in force) or
+   one `CallFailed`. A route may also hold a turn after `TurnStarted` until the agent has confirmed the
+   mode last asked for when it was sent; a turn it then does not start ends `failed` with a line saying
+   why, and nothing of it reached the agent.
 9. `SessionEnded` is the last event, whichever way the session stopped, and `events()` then ends.
    A turn still running is ended first: `ApprovalClosed` for what is open, then `TurnEnded`.
 10. Steering. `steer(message_id, text)` sends a message into the running turn and returns at once
@@ -88,9 +93,10 @@ Rules every orchestrator keeps:
    for commands of its own (`/clear`, `/resume`), not route commands (rule 12). Each returns at once (rule
    8). None is allowed while a turn runs: each then raises `Busy` and nothing changes. A route may refuse a
    switch, or the list that leads to one, at the call for reasons of its own too (work of the session still
-   running, a permission mode switch still unanswered, a stopped task's cleanup not yet done), raising
-   `Busy` with a line fit to show. A reason that waits on the agent's reply ends within a bound the route
-   picks, with one line, so a reply that never comes does not refuse switches for good.
+   running, a permission mode switch still unanswered or waiting its turn, a stopped task's cleanup not
+   yet done), raising `Busy` with a line fit to show. Each reply such a reason waits on is given up on
+   within a bound the route picks, with one line, so replies that never come do not refuse switches for
+   good; so is a reply a switch waits on, and the switch then ends in its `CallFailed`.
    `new_session()` and `open_session()` are the two switches; while one is on its way,
    `send()`, `run_command()`, the `set_*` calls and the three calls raise `Busy`. Every switch that did not
    raise ends in exactly one of two outcomes:

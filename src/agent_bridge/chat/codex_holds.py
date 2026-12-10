@@ -1,11 +1,19 @@
-"""What holds a switch of session back on the Codex and NVIDIA routes, counted per cause, each wait bounded.
+"""What holds the user back on the Codex and NVIDIA routes while abc waits for Codex, counted per cause, each wait
+bounded.
 
 `CodexOrchestrator` (`codex.py`) refuses `/clear` and `/resume` while something of the session it would leave is
-not settled, and `Children` (`codex_children.py`) says which of Codex's own sub-agents hold it. Both count what holds
-it here, one entry per cause and key:
+not settled, holds a turn until Codex has confirmed its mode, and waits on Codex while it sets up plan mode or an
+approved plan; `Children` (`codex_children.py`) says which of Codex's own sub-agents hold a switch back. Both count
+what holds the user here, one entry per cause and key:
 
 - `mode`: a `thread/settings/update` carrying a mode, until its reply (keyed by the switch's number). An approved
-  plan's leaving update is one of them.
+  plan's leaving update is one of them, and so is the update that confirms the mode before a turn. One is written at
+  a time: a mode switch asked for meanwhile waits in `CodexOrchestrator`'s queue, not here.
+- `turn`: a turn waiting for an unanswered mode switch before it starts (keyed by the abc turn). One bound for the
+  whole wait, however many switches are queued; the update that confirms the mode after it has its own.
+- `setup`: the `thread/settings/update` that sets plan mode on a thread being started or opened, at start-up or by
+  a switch of session (keyed by the call).
+- `prepare`: an approved plan's `thread/prepareApprovedPlan` (keyed by the abc turn).
 - `waiting`: a sub-agent given more work whose run has not started yet (keyed by its thread). A stop asked for
   meanwhile is held for that run.
 - `cleanup`: one stopped run's `thread/backgroundTerminals/list` and `terminate` calls, until they are all answered
@@ -13,8 +21,7 @@ it here, one entry per cause and key:
 
 A sub-agent's run also holds a switch back (`Children.running`), but it is work, not a wait for Codex: it is not
 counted here and has no bound; the user stops it or waits for it. Every entry here is a wait for Codex, and each has
-a bound: `seconds` after it began, an entry still held is
-let go and its `expired` callback says so in one line. A reply that comes after that finds nothing held and is
+a bound: `seconds` after it began, an entry still held is let go and its `expired` callback says so in one line. A reply that comes after that finds nothing held and is
 dropped by its caller (`release` returns False). The bound is the owner's (`codex.HOLD_SECONDS`, 30 s by default):
 every reply abc waits on here came within a second in every recording, the slowest seen (four steer replies under
 load) within a few seconds, so 30 s is far past a slow reply and a lost one costs the user half a minute, not the
@@ -27,6 +34,9 @@ import asyncio
 from collections.abc import Callable, Hashable
 
 MODE = "mode"
+TURN = "turn"
+SETUP = "setup"
+PREPARE = "prepare"
 WAITING = "waiting"
 CLEANUP = "cleanup"
 SECONDS = 30.0  # the bound, unless the owner gives another (`codex.HOLD_SECONDS`)
@@ -62,6 +72,11 @@ class Holds:
 
     def held(self, cause: str, key: Hashable) -> bool:
         return (cause, key) in self._held
+
+    def due(self, cause: str, key: Hashable) -> float | None:
+        """When a held entry with a bound is let go, on the event loop's clock; None when it is not held or has none."""
+        handle = self._held.get((cause, key))
+        return handle.when() if handle is not None else None
 
     def keys(self, *causes: str) -> set[Hashable]:
         """The keys held for any of `causes`."""

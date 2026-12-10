@@ -415,22 +415,22 @@ class GatedNvidia(NvidiaOrchestrator):
                 return
         super()._call(method, params, on_reply, on_error, **kwargs)
 
-    def _gate(self) -> None:
+    def _isolation_gate(self) -> None:
         if self._threads.held_back or not self._threads.isolated or not all(self._threads.isolated):
             raise StopRun("--nvidia: a thread/start or thread/resume lacked an isolation variable, so nothing more "
                           "is sent")
 
     async def send(self, text: str, attachments: Any = ()) -> None:
-        self._gate()
+        self._isolation_gate()
         await self._pace()
         await super().send(text, attachments)
 
     async def steer(self, message_id: str, text: str, attachments: Any = ()) -> None:
-        self._gate()
+        self._isolation_gate()
         await super().steer(message_id, text, attachments)
 
     async def run_command(self, name: str, argument: str = "") -> None:
-        self._gate()
+        self._isolation_gate()
         if name in NV_TURN_COMMANDS:
             await self._pace()
         await super().run_command(name, argument)
