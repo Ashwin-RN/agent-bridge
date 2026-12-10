@@ -85,3 +85,11 @@ Run by hand on Claude Code 2.1.341 with haiku at low effort, `--strict-mcp-confi
 
 - `abc -r`: the picker opened before Claude Code started and listed a session made a moment before by its first message; a pick started Claude Code in that session, which recalled the word given in it, and the exit line offered it; Esc started a new session; a session given to a made-up running bridge job in the temporary state folder was named by the job, marked, and refused with one line, the picker coming back; quitting with the picker open offered no session to reopen.
 - `abc -c "message"` in an empty folder: a new session with one line saying so, the message unsent in the prompt box; once a session was there, `abc -c "question"` reopened it through Claude Code's own `--continue` with no line, and the answer recalled the word.
+
+## abc doctor, phase D (2026-12-10)
+
+Run by hand on this machine (Claude Code 2.1.341, Codex 0.172.0, agy 1.5.27) with a temporary bridge state folder, from inside a Claude Code session:
+
+- From the worktree at 0a927dd: 38 rows, exit 0; Claude Code and Codex both read as signed in; the warnings were the expected ones (no `abc` on PATH and output piped in this run, the registered bridges running another checkout's interpreter, the two headless approval rules). Every file under `~/.claude`, `~/.claude.json`, `~/.codex`, `~/.gemini/config`, `~/.gemini/antigravity-cli` and `~/.codex-nvidia` newer than the run's start was listed: only the running Claude Code session's own file, and Codex's helper files under `~/.codex/tmp`, which every `codex` command writes; the temporary state folder was not made. No command's output, email or key appeared in the rows.
+- A throwaway `uv tool install` from the branch's Git source with the chat extra, in temporary tool and bin folders: the installed `abc doctor` named the commit it came from and found `abc` on PATH. uv picked Python 3.14 for it unless asked for 3.12.
+- The same install without the chat extra: `abc doctor` gave one `fail textual` row and exit 1, and plain `abc` its one-line hint and exit 1. Both installs were removed.

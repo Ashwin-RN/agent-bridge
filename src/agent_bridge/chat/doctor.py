@@ -1,4 +1,5 @@
-"""`abc doctor`: checks what abc needs, one row each, and changes nothing.
+"""`abc doctor`: checks what abc needs, one row each, and writes nothing itself (Codex, asked for its version and
+sign-in, keeps its own helper files under its home, as any `codex` command does).
 
 It never imports Textual at the top, so it runs where abc itself cannot start. It spends no quota: each CLI is asked
 for its version, and Claude Code and Codex whether they are signed in (`claude auth status --json`, of which only
@@ -11,9 +12,10 @@ version abc was checked on, sign-in), the bridge each route's agent starts (the 
 `agent-bridge doctor` checks, and whether each runs the same code as abc), the bridge's state folder, and the
 nesting marker.
 
-A route that is not set up is a warning, never a failure, so an install with one agent passes. It fails when abc
-cannot start (Textual missing, Python too old), when no agent CLI is found at all, or when a CLI is older than the
-oldest version abc works with. Exit 1 on a failure.
+A route that is not set up, a bridge registration that does not work, a bridge setting that does not load and a
+state folder that does not read are warnings, never failures, so an install with one agent passes. It fails when
+abc cannot start (Textual missing, Python too old), when no agent CLI is found that runs, or when a CLI is older
+than the oldest version abc works with. Exit 1 on a failure.
 """
 
 from __future__ import annotations
