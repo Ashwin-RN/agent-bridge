@@ -286,12 +286,17 @@ With pip, install `agent-bridge[chat]`. Without the extra, `abc` prints one line
 
 | Option | What it does |
 |---|---|
-| `--orchestrator NAME` | The agent to talk to: `claude` (the default), `codex` or `nvidia` |
-| `--model M`, `--effort E`, `--mode MODE` | The model, reasoning effort and permission mode to start with |
-| `--continue`, `--resume ID` | Reopen the last session, or the session with this id |
+| `"MESSAGE"` | A message to send as soon as the session is open, as if you typed it. In a reopened session it goes after the earlier conversation is shown. If the session does not start, it stays in the prompt box, unsent |
+| `--orchestrator NAME` | The agent to talk to: `claude` (the default), `codex`, `nvidia` or `agy` |
+| `--model M`, `--effort E` | The model and reasoning effort to start with |
+| `--mode MODE`, `--permission-mode MODE` | The permission mode to start in (two names for one option) |
+| `-c`, `--continue` | Reopen the last session |
+| `-r ID`, `--resume ID` | Reopen the session with this id. The word right after `-r` is always read as the id, so `abc -r "fix the tests"` looks for a session called that: put a message before `-r`, or after `-r ID` |
+| `-r` with no id | Pick a saved session of this folder from a list, as `/resume` does (Codex, NVIDIA and agy). A message given with it is left in the prompt box, unsent, so it never goes to a session you did not choose. Where abc has no list of the agent's sessions, one line says so and the session is a new one. `-r` with no id and `-c` together are refused |
 | `--dangerously-skip-permissions` | Let the agent act without asking |
 | `--chrome` | Let the agent use the browser extension |
 | `--demo` | Play the built-in script |
+| `-v`, `--version` | Print abc's version and exit |
 
 `--orchestrator codex` talks to `codex app-server` and needs Codex logged in (`codex login`) or set up with an API-key provider. You can switch the model, the effort and the mode during a session, and each switch counts from the next turn. `full-access` can be switched to only in a session started with `--dangerously-skip-permissions`. abc sets Codex's approval policy and sandbox from the mode:
 

@@ -22,8 +22,8 @@ scripted `TurnEnded`; with no turn running, or in a turn a command started (whic
 returned `no_turn` at once.
 
 A reopened session: `history` (a `SessionHistory`) is queued by `start()` right after `ready`, so it comes
-after the first `SessionReady` and before any turn, once (contract rule 11); `notices` (lines, as `Notice`
-events) follow it.
+after the first `SessionReady` and before any turn, once, and that `SessionReady` says `history_follows`
+(contract rule 11); `notices` (lines, as `Notice` events) follow it.
 
 The route's own commands (contract rule 12) are off unless `ready.capabilities.run_command` is set;
 `run_command()` then raises `Unsupported`, as it does for a name `ready.slash_commands` does not list.
@@ -121,7 +121,10 @@ class ScriptedOrchestrator:
 
     async def start(self, options: SessionOptions) -> None:
         self.calls.append(Call("start", (options,)))
-        self._queue.put_nowait(self.ready)
+        ready = self.ready
+        if self.history is not None and not ready.history_follows:
+            ready = dataclasses.replace(ready, history_follows=True)  # contract rule 11: the history is next
+        self._queue.put_nowait(ready)
         if self.history is not None:
             self._queue.put_nowait(self.history)  # contract rule 11: after SessionReady, before any turn
         for text in self.notices:

@@ -74,7 +74,12 @@ Rules every orchestrator keeps:
    are not included. It is sent at most once per session opened (at start, or by `open_session()`, rule
    13), after that session's first `SessionReady` and before any `TurnStarted`; a route with nothing to
    show sends none. It is not a turn: it opens no approval, starts no task, changes no usage, and nothing
-   in it can be answered, stopped or cancelled.
+   in it can be answered, stopped or cancelled. The `SessionReady` that opens a session (at start, or by
+   `open_session()`) says `history_follows` when one event stands right behind it in the history's place: the
+   `SessionHistory`, or the `Notice` a route sends instead when the history cannot be read. It is False when
+   nothing follows (a fresh session, a reopened one with nothing to show) and on every repeated `SessionReady`
+   of a session already open. The screen holds a message given on the command line until that event is shown,
+   so the message comes after the earlier conversation.
 12. A route's own commands. A route with `Capabilities.run_command` runs the commands it lists in
    `SessionReady.slash_commands` itself. `run_command(name, argument)` takes the name without its
    slash and the text typed after the name and the space that follows it, as typed (empty when nothing
@@ -239,6 +244,7 @@ class SessionReady:
     orchestrator: str = ""  # "claude", "codex", "agy", ...
     version: str | None = None  # the CLI's own version, when it reports one
     name: str | None = None  # the session's own name, when it has one
+    history_follows: bool = False  # one event, its history or the Notice in its place, comes right after (rule 11)
 
 
 @dataclass(frozen=True)

@@ -1994,7 +1994,7 @@ class CodexOrchestrator:
         self._mcp = {name: NOT_REPORTED for name in self._mcp}
         for params in statuses:
             self._mcp[str(params["name"])] = _str(params.get("status")) or ""
-        self._send_ready()
+        self._send_ready(history_follows=history is not None)
         for event in [*([history] if history is not None else []), *switch.after]:
             self._emit(event)
         self._held_server_lines(statuses)
@@ -2266,10 +2266,8 @@ class CodexOrchestrator:
         assert self._thread_id is not None
 
         def done(first: ChatEvent | None, saved: dict[str, Saved]) -> None:
-            if first is not None:
-                self._after_ready.insert(0, first)
             self._children.remember(saved)
-            self._now_ready()
+            self._now_ready(first)
 
         self._fetch_history(self._thread_id, done, lambda: not self._ready)
 
@@ -2303,12 +2301,14 @@ class CodexOrchestrator:
         except RpcClosed:
             pass  # the process is gone; `on_exit` reports it
 
-    def _now_ready(self) -> None:
+    def _now_ready(self, history: ChatEvent | None = None) -> None:
+        """`SessionReady`, then `history` (a reopened session's `SessionHistory`, or the `Notice` in its place) right
+        behind it, then what waited for the session to be ready."""
         self._ready = True
-        self._send_ready()
+        self._send_ready(history_follows=history is not None)
         after, self._after_ready = self._after_ready, []
         held, self._held = self._held, []
-        for event in [*after, *held]:
+        for event in [*([history] if history is not None else []), *after, *held]:
             self._emit(event)
 
     def _fail_start(self, message: str) -> None:
@@ -2316,7 +2316,9 @@ class CodexOrchestrator:
             self._closing = True  # nothing more is handled; the task closes the process, then ends the session
             self._shutdown_task = asyncio.ensure_future(self._shutdown("failed_to_start", message))
 
-    def _send_ready(self) -> None:
+    def _send_ready(self, *, history_follows: bool = False) -> None:
+        """`SessionReady` as things stand. `history_follows` only on the one that opens a session whose history, or
+        the `Notice` in its place, is emitted right after it (contract rule 11)."""
         assert self._options is not None
         self._mcp_sent = self._mcp_servers()
         self._emit(SessionReady(
@@ -2331,6 +2333,7 @@ class CodexOrchestrator:
             orchestrator=self.name,
             version=self._version,
             name=self._name,
+            history_follows=history_follows,
         ))
 
     def _capabilities(self) -> Capabilities:

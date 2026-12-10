@@ -21,14 +21,24 @@ ORCHESTRATORS = {
 }
 
 
+# `-r` with no id: open the session picker. Never a session id.
+PICK = object()
+
+
 def build_parser() -> argparse.ArgumentParser:
+    from agent_bridge import __version__
+
     parser = argparse.ArgumentParser(prog="abc", description="Chat with an agent through the agent bridge.")
+    parser.add_argument("message", nargs="?", help="a message to send as soon as the session is open")
+    parser.add_argument("-v", "--version", action="version", version=f"abc {__version__}")
     parser.add_argument("--orchestrator", default="claude", choices=sorted(ORCHESTRATORS), help="the agent to talk to")
     parser.add_argument("--model", help="model to start with")
     parser.add_argument("--effort", help="reasoning effort to start with")
-    parser.add_argument("--mode", help="permission mode to start in")
-    parser.add_argument("--continue", dest="continue_last", action="store_true", help="reopen the last session")
-    parser.add_argument("--resume", metavar="ID", help="reopen the session with this id")
+    parser.add_argument("--mode", "--permission-mode", dest="mode", help="permission mode to start in")
+    parser.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="reopen the last session")
+    parser.add_argument("-r", "--resume", metavar="ID", nargs="?", const=PICK,
+                        help="reopen the session with this id; with no id, pick one from a list. "
+                             "A word right after -r is read as the id")
     parser.add_argument("--dangerously-skip-permissions", dest="skip_permissions", action="store_true",
                         help="let the agent act without asking")
     parser.add_argument("--chrome", action="store_true", help="let the agent use the browser extension")
@@ -81,7 +91,7 @@ def session_options(args: argparse.Namespace, cwd: str | None = None) -> Any:
         model=args.model,
         effort=args.effort,
         mode=args.mode,
-        resume=args.resume,
+        resume=None if args.resume is PICK else args.resume,
         continue_last=args.continue_last,
         skip_permissions=args.skip_permissions,
         chrome=args.chrome,
@@ -103,8 +113,22 @@ def reopen_line(orchestrator: str, session_id: str | None) -> str | None:
     return REOPEN.format(command=" ".join(parts))
 
 
+def start_asks(args: argparse.Namespace) -> dict[str, Any]:
+    """What the screen is asked to do at start beyond the session's options: send a message, open the session
+    picker. Empty when neither, so the screen is made as it always was."""
+    asks: dict[str, Any] = {}
+    if args.message is not None and args.message.strip():
+        asks["first_message"] = args.message
+    if args.resume is PICK:
+        asks["pick_session"] = True
+    return asks
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.resume is PICK and args.continue_last:
+        parser.error("-r with no id and -c (--continue) ask for two different sessions: give one of them")
     if not textual_available():
         print(INSTALL_HINT, file=sys.stderr)
         return 1
@@ -122,7 +146,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     from agent_bridge.chat.app import ChatApp
 
-    app = ChatApp(orchestrator, options)
+    app = ChatApp(orchestrator, options, **start_asks(args))
     app.run()
     if not args.demo:  # the demo plays a script: there is nothing to reopen
         line = reopen_line(args.orchestrator, app.session_to_reopen())

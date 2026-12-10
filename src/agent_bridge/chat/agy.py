@@ -1242,7 +1242,7 @@ class AgyOrchestrator:
         self._name = self._name or switch.name
         moved = self._take_folder(lookup.folder, lookup.title) if lookup is not None and lookup.done else False
         self._ready = True
-        self._send_ready()
+        self._send_ready(history_follows=history is not None)
         if history is not None:
             self._emit(history)
         for event in switch.after:
@@ -1272,7 +1272,9 @@ class AgyOrchestrator:
             return self._fail_start if start else None
         return lambda message: self._switch_refused(switch, message)
 
-    def _send_ready(self) -> None:
+    def _send_ready(self, *, history_follows: bool = False) -> None:
+        """`SessionReady` as things stand. `history_follows` only on the one that opens a session whose
+        `SessionHistory` is emitted right after it (contract rule 11)."""
         assert self._options is not None
         self._emit(SessionReady(
             session_id=self._session_id,
@@ -1284,6 +1286,7 @@ class AgyOrchestrator:
             orchestrator=self.name,
             version=self._version,
             name=self._name,
+            history_follows=history_follows,
         ))
 
     def _capabilities(self) -> Capabilities:
@@ -1328,7 +1331,7 @@ class AgyOrchestrator:
         self._mode_hold = switch.refused_mode  # the set-up asked for the mode a hold waited for, if there was one
         self._models, self._flat, self._modes = switch.models, switch.flat, switch.modes
         moved = self._take_folder(switch.folder, None)
-        self._send_ready()
+        self._send_ready(history_follows=history is not None)
         if history is not None:
             self._emit(history)
         for event in switch.problems:

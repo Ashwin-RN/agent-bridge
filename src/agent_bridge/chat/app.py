@@ -116,6 +116,8 @@ NO_MCP = "This session has no MCP servers."
 # and /resume opens a saved one. The menu and /help show them only there.
 RESUME_ITEM = MenuItem("resume", "Open a saved session of this folder")
 CLEAR_FRESH = "Clear the conversation and start a fresh session"
+NO_SESSION_LIST = ("This agent keeps no list of saved sessions abc can show: this is a new session. "
+                   "Give an id with -r ID, or reopen the last one with -c.")
 HELP_SESSIONS = ("\n  /resume: pick a saved session of this folder · /resume ID: open that session"
                  "\n  /clear: start a fresh session in this window; the one you leave stays saved")
 NO_SESSIONS = "There is no saved session in this folder yet."
@@ -196,6 +198,8 @@ class ChatApp(App[int]):
         ansi_color: bool = True,
         tick: float = 0.12,
         state_dir: Path | None = None,
+        first_message: str | None = None,
+        pick_session: bool = False,
     ) -> None:
         super().__init__(ansi_color=ansi_color)
         warm_markdown()  # before any text row is on screen (see transcript.warm_markdown)
@@ -229,6 +233,11 @@ class ChatApp(App[int]):
         self._sessions: list[SessionInfo] = []  # the saved sessions listed so far, for the picker
         self._sessions_next: str | None = None  # the cursor of the next page, when there is one
         self.wall_clock: Callable[[], float] = time.time  # for how long ago a saved session was used
+        # Start-up asks from the command line (see Start-up asks): a message to send once the session is open and
+        # its earlier conversation shown, and whether to open the session picker instead of sending anything.
+        self._first_message = first_message if first_message and first_message.strip() else None
+        self._picker_at_start = pick_session
+        self._send_after_next = False  # the first message goes once the event behind `SessionReady` is shown
         self.ended = False
         # turn state
         self.busy = False
@@ -351,6 +360,7 @@ class ChatApp(App[int]):
         try:
             await self.orchestrator.start(self.options)
         except Exception as exc:  # noqa: BLE001 - every failure is shown, none ends the app
+            self._keep_first_message()
             await self.show_error(f"Could not start the session: {exc}")
         try:
             async for event in self.orchestrator.events():
@@ -365,6 +375,18 @@ class ChatApp(App[int]):
             await self.show_error(f"The session's events stopped: {exc}")
 
     async def handle_event(self, event: Any) -> None:
+        if self._send_after_next and not isinstance(event, SessionReady):
+            # The event right behind the opening `SessionReady` is its history, or the line in its place (contract
+            # rule 11): the message from the command line goes once it is shown.
+            self._send_after_next = False
+            await self._show_event(event)
+            self._send_first_message()
+            return
+        await self._show_event(event)
+        if isinstance(event, SessionReady):
+            await self._session_opened(event)
+
+    async def _show_event(self, event: Any) -> None:
         if isinstance(event, SessionReady):
             if self._switching is not None and self.ready is not None and event.session_id != self.ready.session_id:
                 await self._switched()  # only a switch this screen asked for clears it: never an id change alone
@@ -408,6 +430,51 @@ class ChatApp(App[int]):
             await self._ev_session_ended(event)
         else:
             await self.add_row(NoticeRow(f"Unknown event {type(event).__name__}"))
+
+    # --- start-up asks ---
+    #
+    # `abc "message"` sends the message as if it were typed, once: right after the first `SessionReady`, or, when
+    # that says its history follows, right after the history is shown, so the message comes below the earlier
+    # conversation. `abc -r` with no id opens the session picker at the first `SessionReady`, as `/resume` would,
+    # and a message given with it is left in the prompt box: it is never sent into a session the user has not
+    # chosen. On a route with no saved-session list one line says so and the session is a fresh one. A session
+    # that does not start, or ends before it is ready, leaves the message in the prompt box.
+    # Both asks are cleared once acted on, so a later `SessionReady` (/clear, /resume) finds nothing to do.
+
+    async def _session_opened(self, ready: SessionReady) -> None:
+        if self._picker_at_start:
+            self._picker_at_start = False
+            self._keep_first_message()
+            if ready.capabilities.sessions:
+                await self._list_sessions(None)
+            else:
+                await self.add_row(NoticeRow(NO_SESSION_LIST))
+            return
+        if self._first_message is None:
+            return
+        if ready.history_follows:
+            self._send_after_next = True
+        else:
+            self._send_first_message()
+
+    def _send_first_message(self) -> None:
+        if self.ended:
+            self._keep_first_message()
+            return
+        text, self._first_message = self._first_message, None
+        if text is None:
+            return
+        self.history.add(text)
+        self.run_worker(self.submit(text), group="submit", exit_on_error=False)
+
+    def _keep_first_message(self) -> None:
+        """The message from the command line goes to the prompt box, ahead of anything typed since, unsent."""
+        text, self._first_message = self._first_message, None
+        self._send_after_next = False
+        if text is None:
+            return
+        draft = self.prompt.text
+        self.prompt.set_text(f"{text}\n{draft}" if draft else text)
 
     def _ev_ready(self, ready: SessionReady) -> None:
         self.ready = ready
@@ -572,6 +639,7 @@ class ChatApp(App[int]):
 
     async def _ev_session_ended(self, event: SessionEnded) -> None:
         self.ended = True
+        self._keep_first_message()
         self.busy = False
         self._draw_working()
         for step in self.open_steps:
