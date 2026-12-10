@@ -391,6 +391,8 @@ The test suite uses stand-ins for the CLIs, a throwaway state folder, and spends
 | `stream_events.py` | Reads a job's stream log and turns the `codex`, `claude` and `agy` stream formats into one event shape |
 | `watch_cmd.py` | `agent-bridge watch`: follows one job's stream log and prints a line per event |
 | `chat/claude.py` | The chat orchestrator for Claude Code: one long-running `claude -p` session behind the chat contract |
+| `chat/claude_sessions.py` | Claude Code's saved sessions of a folder, read only from its own files, for `abc -r` and `-c` |
+| `chat/doctor.py` | `abc doctor`: read-only checks of abc, the terminal, each agent and the bridge each starts, reusing `install_cmd`'s rows and host checks; dispatched by `chat/cli.py` before the Textual check |
 | `chat/subagent.py`, `chat/activity.py` | A sub-agent's transcript read from its stream log or kept from its events, and the painter that draws stream events as rows |
 | `chat/codex_children.py` | Codex's own sub-agents on the Codex route: their rows, their work as task events, their answers, and stopping them |
 | `server.py` | The five MCP tools |

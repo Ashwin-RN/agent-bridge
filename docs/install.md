@@ -298,6 +298,12 @@ With pip, install `agent-bridge[chat]`. Without the extra, `abc` prints one line
 | `--demo` | Play the built-in script |
 | `-v`, `--version` | Print abc's version and exit |
 
+### abc doctor
+
+`abc doctor` checks what abc needs and changes nothing. It runs even where abc cannot open its screen (no Textual), and spends no quota. One row each: abc itself (its version, where its code came from, Python, Textual, every `abc` on PATH), the terminal, each agent (the CLI abc would start, found as abc finds it, with its version against the oldest that works and the one abc was checked on; whether Claude Code and Codex are signed in), NVIDIA's settings (its key named by its variable, set or not set, never shown; its endpoint and model), the bridge each agent starts for abc's sub-agents (the registration `agent-bridge doctor` checks, and whether it runs the same code as abc), the bridge's state folder, and the nesting marker. `abc doctor --json` prints the same rows as JSON.
+
+An agent that is not set up is a warning, so an install that uses one agent passes. It fails, and exits with 1, when abc cannot start (Textual missing, Python too old), when no agent CLI is found at all, or when a CLI is older than the oldest version abc works with. A message that is the word doctor goes after two dashes: `abc -- doctor`.
+
 `--orchestrator codex` talks to `codex app-server` and needs Codex logged in (`codex login`) or set up with an API-key provider. You can switch the model, the effort and the mode during a session, and each switch counts from the next turn. `full-access` can be switched to only in a session started with `--dangerously-skip-permissions`. abc sets Codex's approval policy and sandbox from the mode:
 
 | Mode | What it means for you |

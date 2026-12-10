@@ -126,6 +126,13 @@ def start_asks(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["doctor"]:
+        # Before the Textual check: doctor runs where abc cannot start. A message that is the word doctor goes
+        # after `--` (`abc -- doctor`).
+        from agent_bridge.chat.doctor import run
+
+        return run(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.resume is PICK and args.continue_last:
