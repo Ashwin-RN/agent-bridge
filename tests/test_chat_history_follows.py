@@ -110,3 +110,80 @@ async def test_agy_a_session_opened_in_the_window_says_its_history_follows(tmp_p
     assert isinstance(ready, SessionReady) and ready.history_follows is True
     assert isinstance(history, SessionHistory)
     await o.s.close()
+
+
+# --- fresh_instead: a new session at start in place of the one --continue asked for ---------------------------------
+
+
+async def test_codex_continue_with_nothing_to_reopen_says_fresh_instead_and_a_reopen_does_not(tmp_path: Path) -> None:
+    from test_chat_codex import _steps
+    from test_chat_codex_resume import _then_new_thread
+
+    s = Session(tmp_path, _then_new_thread(_steps("continue_none")))
+    await s.start(continue_last=True)
+    got = await s.until(lambda e: isinstance(e, Notice))
+    assert isinstance(got[0], SessionReady) and got[0].fresh_instead is True and got[0].history_follows is False
+    await s.close()
+    again = tmp_path / "again"
+    again.mkdir()
+    s = Session(again, _resume_steps(again))
+    await s.start(resume=THREAD)
+    got = await _settled(s)
+    assert isinstance(got[0], SessionReady) and got[0].fresh_instead is False
+    await s.close()
+
+
+async def test_agy_continue_with_nothing_to_reopen_says_fresh_instead(tmp_path: Path) -> None:
+    from test_chat_agy import _steps
+    from test_chat_agy_sessions import _continued, _error
+
+    s, got = await _continued(tmp_path, _steps("continue_none"))
+    assert isinstance(got[0], SessionReady) and got[0].fresh_instead is True and isinstance(got[1], Notice)
+    await s.close()
+    steps = _steps("continue_none")
+    steps[3] = _error(4, -32603, "the list is broken")
+    s, got = await _continued(tmp_path, steps)
+    assert isinstance(got[0], SessionReady) and got[0].fresh_instead is True
+    await s.close()
+
+
+async def test_agy_continue_that_reopens_does_not_say_fresh_instead(tmp_path: Path) -> None:
+    from test_chat_agy_sessions import _continued
+
+    s, got = await _continued(tmp_path)
+    ready = next(e for e in got if isinstance(e, SessionReady))
+    assert ready.fresh_instead is False and ready.history_follows is True
+    await s.close()
+
+
+# --- the scripted stand-in ---------------------------------------------------------------------------------------
+
+
+async def test_scripted_sessions_it_makes_itself_never_carry_the_opening_flags() -> None:
+    """A scripted switch is played as written; the sessions the stand-in makes itself, a fresh one and a listed one
+    opened, carry neither flag of the `SessionReady` that opened the window."""
+    from test_chat_app import ready
+
+    from agent_bridge.chat.contract import Capabilities, PastTurn, SessionOptions, UserMessage
+    from agent_bridge.chat.scripted import ScriptedOrchestrator
+
+    caps = Capabilities(resume=True, sessions=True)
+    past = SessionHistory(turns=(PastTurn((UserMessage("earlier"),)),))
+    opened = ready(caps)
+    import dataclasses
+    opened = dataclasses.replace(opened, session_id="s2")
+    from agent_bridge.chat.contract import SessionInfo
+
+    opened = dataclasses.replace(opened, history_follows=True)
+    orch = ScriptedOrchestrator(ready(caps, history_follows=True, fresh_instead=True), [],
+                                switches={"s2": [opened, past]}, sessions=[[SessionInfo("s3", name="listed")]])
+    await orch.start(SessionOptions(cwd="/w"))
+    await orch.open_session("s3")  # made from the opening SessionReady, which carries both flags
+    await orch.open_session("s2")
+    await orch.new_session()  # made from s2's, which says its history follows
+    got = []
+    while not orch._queue.empty():
+        got.append(orch._queue.get_nowait())
+    readies = [e for e in got if isinstance(e, SessionReady)]
+    assert [(r.session_id, r.history_follows, r.fresh_instead) for r in readies][1:] == [
+        ("s3", False, False), ("s2", True, False), ("new-1", False, False)]

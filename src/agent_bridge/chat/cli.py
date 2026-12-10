@@ -115,9 +115,9 @@ def reopen_line(orchestrator: str, session_id: str | None) -> str | None:
 
 def start_asks(args: argparse.Namespace) -> dict[str, Any]:
     """What the screen is asked to do at start beyond the session's options: send a message, open the session
-    picker. Empty when neither, so the screen is made as it always was."""
+    picker. Empty when neither, so the screen is made as it always was. A blank message is the screen's to drop."""
     asks: dict[str, Any] = {}
-    if args.message is not None and args.message.strip():
+    if args.message is not None:
         asks["first_message"] = args.message
     if args.resume is PICK:
         asks["pick_session"] = True
@@ -129,6 +129,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.resume is PICK and args.continue_last:
         parser.error("-r with no id and -c (--continue) ask for two different sessions: give one of them")
+    if isinstance(args.resume, str) and not args.resume.strip():
+        parser.error("-r was given an empty session id: give an id, or -r alone to pick one from a list")
     if not textual_available():
         print(INSTALL_HINT, file=sys.stderr)
         return 1

@@ -539,6 +539,7 @@ class _Switch:
     early: list[tuple[str, dict[str, Any]]] = field(default_factory=list)  # updates before agy named a new session
     folder: str | None = None  # the folder agy keeps it in, when a list already said (as agy writes it)
     lookup: _Lookup | None = None  # the list that tells its folder, written with the load
+    fresh_instead: bool = False  # a new session at start in place of the one `--continue` asked for
     model: str | None = None
     effort: str | None = None
     mode: str | None = None
@@ -1029,8 +1030,9 @@ class AgyOrchestrator:
             self._start_new()
 
     def _start_new(self, after: Sequence[ChatEvent] = ()) -> None:
-        """`session/new` at start; `after` is sent right after its `SessionReady` (the notices of `--continue`)."""
-        switch = _Switch("start", None, after=list(after))
+        """`session/new` at start; `after` is sent right after its `SessionReady`: the notice of a `--continue` that
+        opens a new session in place of the one it looked for, which that `SessionReady` marks `fresh_instead`."""
+        switch = _Switch("start", None, after=list(after), fresh_instead=bool(after))
         self._switch = switch
         self._call(NEW_SESSION, {"cwd": self._window_cwd(), "mcpServers": []},
                    lambda reply: self._switch_started(switch, reply),
@@ -1242,7 +1244,7 @@ class AgyOrchestrator:
         self._name = self._name or switch.name
         moved = self._take_folder(lookup.folder, lookup.title) if lookup is not None and lookup.done else False
         self._ready = True
-        self._send_ready(history_follows=history is not None)
+        self._send_ready(history_follows=history is not None, fresh_instead=switch.fresh_instead)
         if history is not None:
             self._emit(history)
         for event in switch.after:
@@ -1272,9 +1274,10 @@ class AgyOrchestrator:
             return self._fail_start if start else None
         return lambda message: self._switch_refused(switch, message)
 
-    def _send_ready(self, *, history_follows: bool = False) -> None:
+    def _send_ready(self, *, history_follows: bool = False, fresh_instead: bool = False) -> None:
         """`SessionReady` as things stand. `history_follows` only on the one that opens a session whose
-        `SessionHistory` is emitted right after it (contract rule 11)."""
+        `SessionHistory` is emitted right after it, `fresh_instead` only on a new one in place of the one
+        `--continue` looked for (contract rule 11)."""
         assert self._options is not None
         self._emit(SessionReady(
             session_id=self._session_id,
@@ -1287,6 +1290,7 @@ class AgyOrchestrator:
             version=self._version,
             name=self._name,
             history_follows=history_follows,
+            fresh_instead=fresh_instead,
         ))
 
     def _capabilities(self) -> Capabilities:

@@ -373,14 +373,18 @@ class ChatApp(App[int]):
                     await self.show_error(f"Could not show an event ({type(event).__name__}): {exc}")
         except Exception as exc:  # noqa: BLE001
             await self.show_error(f"The session's events stopped: {exc}")
+        if not self._quitting:
+            self._keep_first_message()  # the events ended with it still waiting for its history
 
     async def handle_event(self, event: Any) -> None:
         if self._send_after_next and not isinstance(event, SessionReady):
             # The event right behind the opening `SessionReady` is its history, or the line in its place (contract
-            # rule 11): the message from the command line goes once it is shown.
+            # rule 11): the message from the command line goes once it is shown, or once drawing it has failed.
             self._send_after_next = False
-            await self._show_event(event)
-            self._send_first_message()
+            try:
+                await self._show_event(event)
+            finally:
+                self._send_first_message()
             return
         await self._show_event(event)
         if isinstance(event, SessionReady):
@@ -438,10 +442,14 @@ class ChatApp(App[int]):
     # conversation. `abc -r` with no id opens the session picker at the first `SessionReady`, as `/resume` would,
     # and a message given with it is left in the prompt box: it is never sent into a session the user has not
     # chosen. On a route with no saved-session list one line says so and the session is a fresh one. A session
-    # that does not start, or ends before it is ready, leaves the message in the prompt box.
+    # that does not start, or ends before it is ready, leaves the message in the prompt box, as does one that
+    # ends, or whose events stop, before the message goes; so does a new session opened in place of the one asked
+    # for (`SessionReady.fresh_instead`), and a switch (/clear, /resume) begun while the message waits.
     # Both asks are cleared once acted on, so a later `SessionReady` (/clear, /resume) finds nothing to do.
 
     async def _session_opened(self, ready: SessionReady) -> None:
+        if self._send_after_next:
+            return  # a repeated `SessionReady` before the history: the message still waits for the history
         if self._picker_at_start:
             self._picker_at_start = False
             self._keep_first_message()
@@ -452,20 +460,27 @@ class ChatApp(App[int]):
             return
         if self._first_message is None:
             return
-        if ready.history_follows:
+        if ready.fresh_instead:
+            self._keep_first_message()  # it was meant for the session that was not found (the notice says why)
+        elif ready.history_follows:
             self._send_after_next = True
         else:
             self._send_first_message()
 
     def _send_first_message(self) -> None:
+        text, self._first_message = self._first_message, None
+        if text is not None:
+            self.run_worker(self._submit_first(text), group="submit", exit_on_error=False)
+
+    async def _submit_first(self, text: str) -> None:
+        """The message from the command line, as if typed; a session that ended before this ran leaves it in the
+        prompt box."""
         if self.ended:
+            self._first_message = text
             self._keep_first_message()
             return
-        text, self._first_message = self._first_message, None
-        if text is None:
-            return
         self.history.add(text)
-        self.run_worker(self.submit(text), group="submit", exit_on_error=False)
+        await self.submit(text)
 
     def _keep_first_message(self) -> None:
         """The message from the command line goes to the prompt box, ahead of anything typed since, unsent."""
@@ -566,6 +581,7 @@ class ChatApp(App[int]):
         if self._switching is not None:
             await self.add_row(NoticeRow(SWITCHING_LINE))
             return
+        self._keep_first_message()  # it is never sent into a session it was not given for
         self._switching = call
         try:
             await getattr(self.orchestrator, call)(*args)

@@ -79,7 +79,10 @@ Rules every orchestrator keeps:
    `SessionHistory`, or the `Notice` a route sends instead when the history cannot be read. It is False when
    nothing follows (a fresh session, a reopened one with nothing to show) and on every repeated `SessionReady`
    of a session already open. The screen holds a message given on the command line until that event is shown,
-   so the message comes after the earlier conversation.
+   so the message comes after the earlier conversation. The `SessionReady` that opens a new session at start
+   in place of the one asked for (`continue_last` that found none to reopen, or could not tell) says
+   `fresh_instead`, with the `Notice` that says why right behind it; the screen then sends no message given on
+   the command line, which was meant for the session that was not found, and leaves it in the prompt box.
 12. A route's own commands. A route with `Capabilities.run_command` runs the commands it lists in
    `SessionReady.slash_commands` itself. `run_command(name, argument)` takes the name without its
    slash and the text typed after the name and the space that follows it, as typed (empty when nothing
@@ -245,6 +248,7 @@ class SessionReady:
     version: str | None = None  # the CLI's own version, when it reports one
     name: str | None = None  # the session's own name, when it has one
     history_follows: bool = False  # one event, its history or the Notice in its place, comes right after (rule 11)
+    fresh_instead: bool = False  # a new session in place of the one asked for at start (rule 11)
 
 
 @dataclass(frozen=True)

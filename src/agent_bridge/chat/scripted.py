@@ -255,7 +255,7 @@ class ScriptedOrchestrator:
 
     def _play_switch(self, events: list[ChatEvent]) -> None:
         if events and isinstance(events[0], SessionReady):
-            self.ready = events[0]
+            self.ready = events[0]  # a scripted switch is played as written: its script says `history_follows`
             self._running_tasks.clear()  # the old session's tasks are not this one's
         for event in events:
             self._queue.put_nowait(event)
@@ -266,7 +266,8 @@ class ScriptedOrchestrator:
         events = list(self.switches.get(NEW, ()))
         if not events:
             self._fresh += 1
-            events = [dataclasses.replace(self.ready, session_id=f"new-{self._fresh}", name=None)]
+            events = [dataclasses.replace(self.ready, session_id=f"new-{self._fresh}", name=None,
+                                          history_follows=False, fresh_instead=False)]  # nothing follows
         self._play_switch(events)
 
     async def open_session(self, session_id: str) -> None:
@@ -277,7 +278,9 @@ class ScriptedOrchestrator:
         events = list(self.switches.get(session_id, ()))
         if not events:
             listed = next((info for page in self.sessions for info in page if info.session_id == session_id), None)
-            events = ([dataclasses.replace(self.ready, session_id=session_id, name=listed.name)] if listed is not None
+            events = ([dataclasses.replace(self.ready, session_id=session_id, name=listed.name, history_follows=False,
+                                           fresh_instead=False)]
+                      if listed is not None
                       else [CallFailed("open_session", f"There is no session {session_id}.")])
         self._play_switch(events)
 

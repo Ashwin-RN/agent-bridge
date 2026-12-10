@@ -17,6 +17,7 @@ from agent_bridge.chat import cli
 from agent_bridge.chat.app import NO_SESSION_LIST, NO_SESSIONS, SESSIONS_TITLE, ChatApp
 from agent_bridge.chat.contract import (
     Capabilities,
+    Notice,
     PastTurn,
     SessionEnded,
     SessionHistory,
@@ -215,7 +216,7 @@ def test_the_short_flags_and_the_message_reach_the_session_and_the_screen() -> N
     options = cli.session_options(args, cwd="/w")
     assert options.continue_last and options.mode == "plan" and options.resume is None
     assert cli.start_asks(args) == {"first_message": "fix the tests"}
-    assert cli.start_asks(cli.build_parser().parse_args(["  "])) == {}
+    assert cli.start_asks(cli.build_parser().parse_args(["  "])) == {"first_message": "  "}  # the screen drops it
 
 
 def test_version_prints_abcs_version_and_exits_0(capsys: pytest.CaptureFixture[str]) -> None:
@@ -254,3 +255,128 @@ def test_main_hands_the_asks_to_the_screen(monkeypatch: pytest.MonkeyPatch) -> N
     assert cli.main(["-r", "fix the tests"]) == 0
     assert cli.main(["fix the tests", "-r"]) == 0
     assert made == [{}, {"first_message": "fix the tests", "pick_session": True}]
+
+
+# --- the message: what the reviews of the first part found -------------------------------------------------------
+
+
+def _waiting(**ready_fields: Any) -> tuple[ChatApp, ScriptedOrchestrator]:
+    """A reopened session whose history the test sends itself, late."""
+    orch = ScriptedOrchestrator(ready(SESSIONS, history_follows=True, **ready_fields), [ANSWER, ANSWER])
+    return _make(orch=orch, first_message="go on")
+
+
+async def _settle(pilot) -> None:
+    for _ in range(5):
+        await pilot.pause()
+
+
+async def test_the_message_waits_for_a_line_in_place_of_the_history_that_comes_late() -> None:
+    app, orch = _waiting()
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        await _settle(pilot)
+        assert _sent(orch) == []
+        orch._queue.put_nowait(Notice("no history"))
+        await wait_until(pilot, lambda: _sent(orch) == ["go on"])
+
+
+async def test_a_repeated_session_ready_before_the_history_does_not_send_the_message() -> None:
+    app, orch = _waiting()
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        orch._queue.put_nowait(ready(SESSIONS))  # the same session again, say with its servers ready
+        await _settle(pilot)
+        assert _sent(orch) == []
+        orch._queue.put_nowait(PAST)
+        await wait_until(pilot, lambda: _sent(orch) == ["go on"] and not app.busy)
+        assert _users(app) == ["an earlier question", "go on"]
+
+
+async def test_a_history_that_fails_to_draw_still_lets_the_message_go() -> None:
+    orch = ScriptedOrchestrator(ready(SESSIONS), [ANSWER], history=PAST)
+    app, _ = _make(orch=orch, first_message="go on")
+
+    async def broken(event: Any) -> None:
+        raise RuntimeError("cannot draw it")
+
+    app._ev_history = broken  # type: ignore[method-assign]
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        await wait_until(pilot, lambda: _sent(orch) == ["go on"])
+
+
+async def test_clear_while_the_message_waits_leaves_it_in_the_prompt_box_unsent() -> None:
+    app, orch = _waiting()
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        await pilot.press(*"/clear", "enter")
+        await wait_until(pilot, lambda: app.ready is not None and app.ready.session_id == "new-1")
+        await _settle(pilot)
+        assert _sent(orch) == [] and app.prompt.text == "go on"
+
+
+class _ReadyThenEnds(ScriptedOrchestrator):
+    async def start(self, options: SessionOptions) -> None:
+        await super().start(options)
+        self._queue.put_nowait(SessionEnded("crashed", error="gone"))
+
+
+async def test_a_session_that_ends_right_after_it_opens_leaves_the_message_in_the_prompt_box() -> None:
+    app, orch = _make(orch=_ReadyThenEnds(ready(SESSIONS), [ANSWER]), first_message="fix the tests")
+    async with app.run_test(size=SIZE) as pilot:
+        await wait_until(pilot, lambda: app.ended)
+        await _settle(pilot)
+        assert _sent(orch) == [] and app.prompt.text == "fix the tests"
+
+
+async def test_a_session_that_ends_while_the_message_waits_puts_it_ahead_of_the_draft() -> None:
+    app, orch = _waiting()
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        await pilot.press(*"draft")
+        orch._queue.put_nowait(SessionEnded("crashed", error="gone"))
+        await wait_until(pilot, lambda: app.ended)
+        await _settle(pilot)
+        assert _sent(orch) == [] and app.prompt.text == "go on\ndraft"
+
+
+async def test_events_that_stop_while_the_message_waits_leave_it_in_the_prompt_box() -> None:
+    app, orch = _waiting()
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        orch._queue.put_nowait(None)  # the stream ends with no SessionEnded
+        await wait_until(pilot, lambda: app.prompt.text == "go on")
+        assert _sent(orch) == []
+
+
+async def test_a_new_session_in_place_of_the_one_asked_for_leaves_the_message_unsent() -> None:
+    orch = ScriptedOrchestrator(ready(SESSIONS, fresh_instead=True), [ANSWER], notices=["no earlier session"])
+    app, _ = _make(orch=orch, first_message="go on")
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        await wait_until(pilot, lambda: any("no earlier session" in plain(r) for r in app.transcript.query(".row")))
+        await _settle(pilot)
+        assert _sent(orch) == [] and app.prompt.text == "go on"
+
+
+async def test_a_sent_message_can_be_called_back_from_the_prompt_history() -> None:
+    app, orch = _make(first_message="fix the tests")
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        await wait_until(pilot, lambda: _sent(orch) == ["fix the tests"])
+        assert app.history.entries[-1:] == ["fix the tests"]
+
+
+@pytest.mark.parametrize("argv", [["-r", ""], ["--resume=", "fix it"], ["-r", "  "]])
+def test_an_empty_session_id_is_refused(argv: list[str], capsys: pytest.CaptureFixture[str],
+                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "load_orchestrator", lambda name: pytest.fail("an empty id went on to start a session"))
+    with pytest.raises(SystemExit) as done:
+        cli.main(argv)
+    assert done.value.code == 2 and "empty session id" in capsys.readouterr().err
+
+
+def test_r_then_two_dashes_picks_and_keeps_the_message() -> None:
+    args = cli.build_parser().parse_args(["-r", "--", "fix the tests"])
+    assert cli.start_asks(args) == {"first_message": "fix the tests", "pick_session": True}

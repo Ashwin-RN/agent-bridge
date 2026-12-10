@@ -1106,6 +1106,7 @@ class CodexOrchestrator:
         self._mcp_sent: tuple[McpServer, ...] = ()
         self._resumed = False  # the thread was reopened with `thread/resume`, not started
         self._after_ready: list[ChatEvent] = []  # the history and the lines sent right after the first SessionReady
+        self._fresh_instead = False  # `--continue` found no session to reopen: the first SessionReady says so
         self._name: str | None = None  # the thread's name, from the start-up reply or the last /rename
         # `turn/start` carries the effort last asked for: in a session started with one, and in a fresh session
         # started in the window, whose effort can go nowhere else (see Sessions in one window)
@@ -2216,6 +2217,7 @@ class CodexOrchestrator:
                 return
             line = CONTINUE_TOO_FAR.format(count=page * CONTINUE_PAGE) if more else CONTINUE_NONE
             self._after_ready.append(Notice(line))
+            self._fresh_instead = True
             self._open_thread("thread/start", {})
 
         self._call(LIST, params, listed)
@@ -2305,7 +2307,8 @@ class CodexOrchestrator:
         """`SessionReady`, then `history` (a reopened session's `SessionHistory`, or the `Notice` in its place) right
         behind it, then what waited for the session to be ready."""
         self._ready = True
-        self._send_ready(history_follows=history is not None)
+        self._send_ready(history_follows=history is not None, fresh_instead=self._fresh_instead)
+        self._fresh_instead = False
         after, self._after_ready = self._after_ready, []
         held, self._held = self._held, []
         for event in [*([history] if history is not None else []), *after, *held]:
@@ -2316,9 +2319,10 @@ class CodexOrchestrator:
             self._closing = True  # nothing more is handled; the task closes the process, then ends the session
             self._shutdown_task = asyncio.ensure_future(self._shutdown("failed_to_start", message))
 
-    def _send_ready(self, *, history_follows: bool = False) -> None:
+    def _send_ready(self, *, history_follows: bool = False, fresh_instead: bool = False) -> None:
         """`SessionReady` as things stand. `history_follows` only on the one that opens a session whose history, or
-        the `Notice` in its place, is emitted right after it (contract rule 11)."""
+        the `Notice` in its place, is emitted right after it, and `fresh_instead` only on the first, when it is a
+        new session in place of the one `--continue` asked for (contract rule 11)."""
         assert self._options is not None
         self._mcp_sent = self._mcp_servers()
         self._emit(SessionReady(
@@ -2334,6 +2338,7 @@ class CodexOrchestrator:
             version=self._version,
             name=self._name,
             history_follows=history_follows,
+            fresh_instead=fresh_instead,
         ))
 
     def _capabilities(self) -> Capabilities:
