@@ -257,7 +257,8 @@ class ClaudeOrchestrator:
     """`Orchestrator` for Claude Code over its stream-json route. See the module docstring.
 
     `command` is the argv that starts Claude Code (a test passes a stand-in script); by default it is
-    found the way the bridge finds `claude`, or from `claude_bin`. `base_env` replaces this process's
+    found the way the bridge finds `claude`: from `claude_bin`, else `AGENT_BRIDGE_CLAUDE_BIN` (from `base_env`
+    when given, else this process's environment), else PATH. `base_env` replaces this process's
     environment as the base of the child's. `wire_log` is called with `("in"|"out", object)` for every
     JSON line read or written, for a live check to print.
     """
@@ -339,6 +340,14 @@ class ClaudeOrchestrator:
             return JOB_UNSETTLED.format(job=job.unsettled, id=session_id)
         return None
 
+    def configured_claude_bin(self) -> str | None:
+        """The Claude Code binary named for this route: `claude_bin`, else `AGENT_BRIDGE_CLAUDE_BIN` as the bridge's own
+        Claude jobs read it, else None (found on PATH)."""
+        if self._claude_bin:
+            return self._claude_bin
+        env = os.environ if self._base_env is None else self._base_env
+        return (env.get("AGENT_BRIDGE_CLAUDE_BIN") or "").strip() or None
+
     async def _nothing_to_continue(self, options: SessionOptions) -> bool:
         """Whether the folder was read cleanly and holds no saved session (see `--continue` above)."""
         from agent_bridge.chat import claude_sessions
@@ -384,14 +393,14 @@ class ClaudeOrchestrator:
 
         from agent_bridge.process_control import spawn_managed_process
 
-        argv: list[str] = list(self._command or [self._claude_bin or "claude"])
+        argv: list[str] = list(self._command or [self.configured_claude_bin() or "claude"])
         try:
             if self._command:
                 base = list(self._command)
             else:
                 from agent_bridge.backends.claude import resolve_claude_command
 
-                base = resolve_claude_command(self._claude_bin)
+                base = resolve_claude_command(self.configured_claude_bin())
             argv = [*base, *build_args(options, session_id=session_id)]
             env = host_env(self._base_env, options.env)
             self._proc, self._managed = await spawn_managed_process(
