@@ -10,8 +10,9 @@ The route, as recorded against agy 1.5.26 (the sanitised recordings are in `test
 Both flags are agy's own. JSON-RPC 2.0 goes both ways, one object per line, with `"jsonrpc": "2.0"` on every line
 (`rpc.RpcPeer` with `jsonrpc_field`).
 
-Start-up. agy is started and its session asked for at once; nothing else is looked up or awaited first, but for
-`--resume`, whose bridge jobs are read before agy is started (see Sessions):
+Start-up. agy is started and its session asked for at once; nothing else is looked up or awaited first, but the
+bridge's jobs: `--resume` reads them before agy is started and again right before the load, and `--continue` once
+its list is answered (see Sessions):
 
 1. request `initialize` with `protocolVersion` 1, `clientCapabilities` with `fs.readTextFile`, `fs.writeTextFile`
    and `terminal` all false (so agy runs its own tools and asks abc for no file or terminal), and `clientInfo`
@@ -32,10 +33,11 @@ Start-up. agy is started and its session asked for at once; nothing else is look
    and a level), the effort as `configId` `thought_level`, the mode as `session/set_mode {"sessionId", "modeId"}`.
    A value abc can tell agy does not offer is not written, and one agy refuses is left as agy has it; either way
    the start goes on, and one `CallFailed` per problem follows `SessionReady`. A value already in force is not
-   written again. A mode agy refuses holds every message (its turn opens and waits, with one line saying so;
-   steers wait behind it, and Stop ends it with nothing written) until agy confirms a mode the user picks with
-   `/mode`, whichever it is, so that nothing runs in agy's own mode (perhaps auto) unasked; a session switch keeps
-   the hold. A mode agy does not list, and a refused model or level, hold nothing;
+   written again. A mode agy refuses, or one it does not list, holds every message (its turn opens and waits, with
+   one line saying so; steers wait behind it, and Stop ends it with nothing written) until agy confirms a mode the
+   user picks with `/mode`, whichever it is, so that nothing runs in agy's own mode (perhaps auto) unasked. A
+   session switch keeps the hold, asking the new session for the mode held for, and a switch whose new session
+   refuses or does not list the window's mode holds the same way. A refused model or level holds nothing;
 4. `SessionReady`. `available_commands_update` and `usage_update` notifications may come before it, and before or
    after the later replies: they are applied to abc's state, and the last context reading goes out as one
    `UsageUpdated` right after `SessionReady`. With `--dangerously-skip-permissions` agy asks nothing and still
@@ -136,7 +138,9 @@ Stop. `interrupt()` closes every open approval as cancelled, then writes the not
 between them, so that neither a pipe agy does not empty nor a `close()` can come between them; then it waits for
 agy to take them, `close_grace_seconds` at most. agy then fails the running call (`Command was terminated by signal
 or canceled.`; the command's process was gone 4 s later) and replies `cancelled` to every prompt of the turn at
-once, also when an approval was still open: the last reply ends the turn, interrupted. `close()` with a turn open
+once, also when an approval was still open: the last reply ends the turn, interrupted. When every prompt written
+in the turn has already replied (a steer agy refused waits to be written again), no reply is on its way, so Stop
+ends the turn itself, interrupted, once what it owed agy is written. `close()` with a turn open
 does the same first (or waits on the Stop already on its way, the same bounded wait), then ends the turn and the
 session (contract rule 9) and ends the process tree (`RpcPeer.close`: stdin first, the tree after the grace), also
 when agy does not read its input. agy exiting by itself ends an open turn
@@ -151,9 +155,10 @@ chain of prompts, and it ends once every prompt written in it has replied. What 
   Otherwise the message is written now, or held (below).
 - Delivered: on evidence of its own. When a prompt of the chain replies with anything but `cancelled` or an error,
   the prompt written next after it is likely agy's, but a refusal of it may still come; it is delivered once agy
-  acts after that reply (a piece of text, a tool step or a permission request: the text streaming is closed first,
-  then `SteerDelivered`), or at its own reply. A prompt written again after every other prompt of the turn replied
-  is delivered the same way. So `SteerDelivered` always comes before `TurnEnded`.
+  acts on it after that reply (a piece of text, or a tool step or a permission request of a call agy had not shown
+  by then: the text streaming is closed first, then `SteerDelivered`), or at its own reply. An update or a request
+  of a call already shown may be the earlier prompt's, and delivers nothing. A prompt written again after every
+  other prompt of the turn replied is delivered the same way. So `SteerDelivered` always comes before `TurnEnded`.
 - After Stop every prompt replies `cancelled` (a steer's reply has no usage): each steer not delivered is
   `SteerReturned(stopped)` before `TurnEnded`. Steers still held come back at the Stop.
 - Held: agy refuses a prompt while a permission request waits for its answer, with -32603 "Can't add this prompt
@@ -185,7 +190,8 @@ stayed in plan and wrote `walkthrough.md` beside the plan. So abc shows plan as 
 but for one thing: agy's text links the plan (`[implementation_plan.md](file:///C:/.../brain/<id>/...)`) and asks
 for `/artifact`, and the screen shows a link's words and not where it leads, while agy's commands do not run in abc.
 So in the whole text of a message (live, and in a reopened session's history) a link into agy's `brain` folder is
-its path, in backticks; other links stay as agy wrote them. The plan itself is shown as the file edit that wrote it.
+its path, in backticks; other links stay as agy wrote them, and so does one that cannot be read as a URL. The plan
+itself is shown as the file edit that wrote it.
 
 Sessions (contract rules 11 and 13), as agy 1.5.27 was recorded (`resume_history`, `resume_moved`,
 `continue_found`, `continue_none`, `load_unknown`, `new_session`, `open_session`):
@@ -211,9 +217,10 @@ What is built on that:
 - Folders. A folder of agy's and one of abc's are the same when they are equal once the slash before a drive letter
   is dropped, normalised and compared as the system compares paths. This folder is the window's.
 - `--resume ID` (the id without the spaces around it): the bridge's jobs are read (see Bridge jobs) before agy is
-  started, then on the `initialize` reply `session/load` of ID with this folder. A session a running bridge job
-  holds, or one abc cannot tell about because the database cannot be read, ends the start with agy never started
-  and nothing written. The replay is kept, not shown; on the reply the start options are written where they
+  started, then on the `initialize` reply read again, and then `session/load` of ID with this folder. A session a
+  running bridge job holds, one the bridge would not resume, or one abc cannot tell about because the database
+  cannot be read, ends the start with nothing loaded (at the first read with agy never started). The replay is
+  kept, not shown; on the reply the start options are written where they
   differ, then `SessionReady`, its `SessionHistory`, and what a new session sends after it. The history is built on
   the load's reply, so a replay abc cannot read fails the start without one. -32002 is "agy has no session ID.";
   another error names agy's message.
@@ -228,20 +235,24 @@ What is built on that:
   changes nothing else: `FOLDER_UNCONFIRMED` in the turn when a message waited and now goes, else `FOLDER_UNKNOWN`
   (in the turn when one is open, else a `Notice`; after `SessionReady` when the list written with the load ended
   before it). A list that comes once the window left the session changes nothing.
-- `--continue`: `session/list`, then the newest session of this folder (agy's order breaks a tie) that no bridge
-  job made, reopened as `--resume` does, named by the list, with no list after. With none, or a list error, a new
-  session and one `Notice` saying why.
+- `--continue`: `session/list`, then the bridge's jobs read once the list is answered, right before the load, then
+  the newest session of this folder (agy's order breaks a tie) that no bridge job made, reopened as `--resume`
+  does, named by the list, with no list after. With none, a list error, or jobs that cannot be known (`--continue`
+  cannot tell which session is free), a new session and one `Notice` saying why.
 - `list_sessions(cursor)`: the first page writes `session/list`, keeps this folder's sessions newest first (one whose
   time cannot be read goes last) and the bridge's marks, and sends `SESSIONS_PAGE` of them. abc's own cursor is the
   offset as text and is served from what was kept, with no call; one abc did not give is a `CallFailed`. Each row is
   agy's title, or a bridge job's own name, `made_by` `BRIDGE_JOB` for a job's session, and `current`. The folder and
-  title of every session any list named, whatever its folder, are kept for the window's life.
+  title of every session any list named, whatever its folder, are kept for the window's life. The page is made in
+  a task of its own once the bridge's jobs are read, so agy's other lines are read meanwhile; a list asked for in a
+  session the window has left by then is not kept, and one `CallFailed` (`LIST_STALE`) says so.
 - `new_session()` and `open_session(id)`: refused (`Busy`) while a turn runs or a switch is on its way; while one is
   on its way, `send`, the `set_*` calls and the session calls raise `Busy(SWITCHING)`. `open_session` first reads
   the bridge's jobs, right before the load. `session/new` (or the load, its replay kept) with this folder, then the
   window's model, effort and mode written where the reply differs, checked against what the new session offers (a
-  model or level still on its way counts as the window's; after a model asked for with no level, agy picks the
-  level), then `session/close` of the session left (not waited for), then everything of it reset (its name,
+  model, level or mode still in line, or a model or level on its way, counts as the window's, and so does the mode
+  a hold waits for; after a model asked for with no level, agy picks the level), then `session/close` of the
+  session left (not waited for), then everything of it reset (its name,
   context reading, the kept page list, the text and call state), and `SessionReady` with the new id: for an opened
   session its name and folder from what a list said, then its `SessionHistory`. Problems with the options follow as
   `CallFailed`, then the new session's updates that came on the way (also those before agy named a new session),
@@ -267,10 +278,11 @@ when it ends on a command whose output starts `Command was terminated by signal 
 else `completed`. The newest whole turns are
 kept as the Codex route keeps them (`codex_history._newest`: their entries add up to at most `HISTORY_ENTRIES`, at
 most `HISTORY_TURNS` of them, and the newest is cut when it alone is over), chosen by counting each turn's entries
-before any is built, so no diff is made for a turn left out.
+before any is built, so no diff is made for a turn left out, nor for the steps the cut leaves out of the newest.
 
-Bridge jobs. `bridge_state_dir/bridge.db` is read once per list, `--continue` or reopen, never during a turn, in a
-thread off the event loop (beside the list when there is one; for `--resume` before agy is started). The file itself
+Bridge jobs. `bridge_state_dir/bridge.db` is read once per picker list, `--continue` or `open_session`, and twice
+for `--resume`, never during a turn, in a thread off the event loop (beside the picker's list; for `--continue` once
+its list is answered; for `--resume` before agy is started and again right before the load). The file itself
 is never opened: it is copied with its `-wal` into a temp folder, the sizes and times of both are compared before
 and after, and a copy that changed is taken again, up to `COPY_TRIES` times; the copy is read with `sqlite3`, then
 deleted. Every agy job is stored with backend `neon`; a session is a job's when its `session_id` or
@@ -280,8 +292,14 @@ that is gone or names another process, and ended too when the job's owner has no
 owner before any job. A job's session is named by its newest job with a label, else by its newest job's first prompt
 line cut to 60 characters, else by agy's title (agy titles a read-only job's session with the bridge's read-only
 guard). The bridge keeps its last 500 jobs, so an older job's session is not marked. No folder or no file is no job
-at all. A database that cannot be read, or a copy that never settles, is unknown: the list marks nothing, and
-`--resume` or `open_session` of a session refuses with one line (`JOBS_UNKNOWN`).
+at all. A database that cannot be read, or a copy that never settles, is unknown: the list marks nothing,
+`--resume` or `open_session` of a session refuses with one line (`JOBS_UNKNOWN`), and `--continue` starts a new
+session (`CONTINUE_UNCHECKED`). The bridge's own check of whether a session may be resumed
+(`storage._reconcile_session_safety_cur`) is run on the same copy with `persist=False`, for each agy session its
+`session_safety_state` table names (it outlives the jobs the bridge prunes) and each whose stopped job left
+`provider_state` possibly_running or unknown: a session it blocks (the stopped job's turn may still run at agy) is
+a bridge job's session in the list, and reopening it is refused with one line (`JOB_UNSETTLED`). Nothing is ever
+written to `bridge.db`, so a bridge job started between abc's last read and its load can still take the session.
 
 Not built yet: images, agy's own slash commands, bridge jobs as task rows, sub-agents and usage limits. `send()` and
 `steer()` with images raise `Unsupported`, and so do `refresh_usage` (the screen takes that quietly), `stop_task` and
@@ -316,7 +334,7 @@ from agent_bridge.chat.codex import (
     child_env,
     same_folder,
 )
-from agent_bridge.chat.codex_history import _newest
+from agent_bridge.chat.codex_history import HISTORY_ENTRIES, _newest
 from agent_bridge.chat.contract import (
     Activity,
     ApprovalClosed,
@@ -350,7 +368,7 @@ from agent_bridge.chat.contract import (
 from agent_bridge.chat.rpc import METHOD_NOT_FOUND, Reply, RequestId, RpcClosed, RpcError, RpcPeer, RpcStartError
 from agent_bridge.nesting import process_identity
 from agent_bridge.process_control import is_pid_alive
-from agent_bridge.storage import _is_owner_row_alive
+from agent_bridge.storage import _is_owner_row_alive, _reconcile_session_safety_cur
 from agent_bridge.stream_events import StreamEvent
 
 ROUTE_ARGS: tuple[str, ...] = ("acp", "--disable-telemetry")
@@ -407,9 +425,11 @@ LOAD_REFUSED = "agy did not reopen session {id}: {message}"
 NEW_REFUSED = "agy did not start a new session: {message}"
 LIST_REFUSED = "agy did not list the sessions: {message}"
 NO_PAGE = "abc has no page {cursor} of the sessions: open the list again."
+LIST_STALE = "The session changed while abc listed the sessions: open the list again."
 MOVED = "This session works in {folder}, where it was made: agy keeps each session in its own folder."
 CONTINUE_NONE = "There is no earlier agy session in this folder, so this is a new session."
 CONTINUE_UNLISTED = "agy did not list its sessions ({message}), so this is a new session."
+CONTINUE_UNCHECKED = "abc could not check the bridge's jobs, so this is a new session."
 FOLDER_WAIT = 15.0  # seconds a prompt waits for the list that tells the session's folder (152 sessions took 4.3 s)
 HELD_FOR_FOLDER = "Your message goes once agy says which folder this session works in."
 HELD_FOR_MODE = "agy did not switch to {mode} mode, so your message waits. Pick a mode with /mode."
@@ -427,6 +447,9 @@ JOBS_QUERY = ("SELECT j.session_id, j.requested_session_id, j.status, j.label, j
 COPY_TRIES = 4  # copies of bridge.db made before it counts as unknown, while a bridge keeps writing it
 COPY_PAUSE = 0.05  # seconds between two copies
 JOBS_UNKNOWN = "abc could not check whether a bridge job is running in agy session {id}, so it did not reopen it."
+JOB_UNSETTLED = ("Bridge job {job} was stopped, but its turn may still be running in agy session {id}, so abc did not "
+                 "reopen it.")
+SAFETY_BACKEND = "neon"  # the backend name the bridge keys an agy session's safety state by, as its jobs
 
 # agy's refusal of a prompt written while a permission request waits (see Steering): both are checked.
 WAITING_CODE = -32603
@@ -456,7 +479,8 @@ class _Prompt:
     message_id: str | None = None  # the screen's id for a steer; None for the others
     order: int = 0  # when steer() or the note asked for it: held prompts are written in this order
     answered: bool = False  # its reply came
-    likely: bool = False  # the prompt before it replied: agy's next act, or its own reply, delivers it
+    likely: bool = False  # the prompt before it replied: agy's next act of its own, or its own reply, delivers it
+    known: frozenset[str] = frozenset()  # the turn's calls when it became likely: their updates are not its acts
     delivered: bool = False  # agy has it (the message that opened the turn has it from the start)
     settled: bool = False  # its one outcome was given
     reason: str | None = None  # the `stopReason` of its reply
@@ -542,6 +566,7 @@ class _JobSession:
 
     running: bool  # a job of it is queued or running
     name: str | None  # the job's own name: its label, else the first line of its prompt
+    unsettled: str | None = None  # the stopped job whose turn may still run at agy, as the bridge's check says
 
 
 @dataclass(frozen=True)
@@ -620,7 +645,7 @@ class AgyOrchestrator:
         self._wanted_model: str | None = None  # the model last asked for, while its reply is on its way
         self._wanted_effort: str | None = None  # the level last asked for, until it is answered or not written
         self._settings: list[_Setting] = []  # the switches asked for, in order; only the first is on the wire
-        self._mode_hold: str | None = None  # the start's mode agy refused: prompts wait until agy confirms a mode
+        self._mode_hold: str | None = None  # a mode the session did not take: prompts wait until agy confirms one
         self._context: tuple[int, int] | None = None  # the last context reading: used, size
         self._tasks: set[asyncio.Task[Any]] = set()  # the adapter's own tasks (a read of the bridge's jobs)
 
@@ -852,18 +877,25 @@ class AgyOrchestrator:
         self._switch = switch  # on its way from here: the other calls are Busy while the bridge's jobs are read
         self._spawn(self._check_then_load(switch))
 
-    async def _check_then_load(self, switch: _Switch) -> None:
-        """The bridge's jobs, read off the event loop right before the load: a session one of them holds, or one
-        abc cannot tell about, is refused with nothing written."""
+    async def _check_then_load(self, switch: _Switch, *, list_too: bool = False) -> None:
+        """The bridge's jobs, read off the event loop right before the load, for `open_session` and `--resume`
+        (whose jobs were read before agy was started too): a session one of them holds, one the bridge would not
+        resume, or one abc cannot tell about, is refused with nothing written (the start fails). With `list_too`
+        the list that tells the session's folder is written beside the load."""
         jobs = await self._jobs()
-        if self._switch is not switch or self._ended or self._closing:
+        if self._ended or self._closing or (switch.call != "start" and self._switch is not switch):
             return
         assert switch.target is not None
         problem = _job_problem(jobs, switch.target)
         if problem is not None:
-            self._switch_refused(switch, problem)
+            if switch.call == "start":
+                self._fail_start(problem)
+            else:
+                self._switch_refused(switch, problem)
             return
         self._load(switch)
+        if list_too:
+            switch.lookup = self._find_folder(switch.target)
 
     async def list_sessions(self, cursor: str | None = None) -> None:
         """One page of this folder's saved sessions, newest first, `SESSIONS_PAGE` at a time, and returns at once:
@@ -878,17 +910,36 @@ class AgyOrchestrator:
             self._emit(self._page(cursor, offset))
             return
 
-        async def listed(reply: Reply) -> None:
-            self._remember(reply.result)
-            self._listed = _rows(reply.result, self._window_cwd(), await jobs or {})
-            self._emit(self._page(None, 0))
+        generation = self._generation
 
         def refused(message: str) -> None:
             self._emit(CallFailed("list_sessions", LIST_REFUSED.format(message=message)))
 
+        def listed(reply: Reply) -> None:
+            self._remember(reply.result)
+            self._spawn(self._finish_list(reply.result, jobs, generation, refused))  # the reader goes on meanwhile
+
         self._call(LIST_SESSIONS, {"cwd": self._window_cwd()}, listed,
                    on_error=lambda error: refused(error.message or "no reason given"), fail=refused)
         jobs = self._spawn(self._jobs())  # read while agy lists
+
+    async def _finish_list(self, listed: Any, jobs: asyncio.Task[dict[str, _JobSession] | None], generation: int,
+                           refused: Callable[[str], None]) -> None:
+        """The first page of the picker, once the bridge's jobs are read: in a task of its own, so that agy's other
+        lines are read meanwhile. A list asked for in a session the window has left by then is not kept: one line
+        says so, as the screen waits for one outcome."""
+        known = await jobs
+        if self._ended or self._closing:
+            return
+        if generation != self._generation:
+            self._emit(CallFailed("list_sessions", LIST_STALE))
+            return
+        try:
+            self._listed = _rows(listed, self._window_cwd(), known or {})
+        except Exception as exc:  # the peer is not here to swallow it: say so
+            refused(f"abc could not read agy's reply to {LIST_SESSIONS}: {type(exc).__name__}: {exc}")
+            return
+        self._emit(self._page(None, 0))
 
     def _page(self, cursor: str | None, offset: int) -> SessionList:
         """One page of the kept list, `current` marking the window's session as it is now."""
@@ -958,10 +1009,10 @@ class AgyOrchestrator:
             if not wanted:
                 self._fail_start(NO_SESSION_ID)
                 return
-            switch = _Switch("start", wanted, find_folder=offered.sessions)  # the bridge's jobs were read at start()
-            self._load(switch)
-            if switch.find_folder and not (options.model or options.effort or options.mode):
-                switch.lookup = self._find_folder(wanted)  # no option to write first: listed while agy loads
+            switch = _Switch("start", wanted, find_folder=offered.sessions)
+            # read at start(), and again right before the load; with no option to write first, listed while agy loads
+            self._spawn(self._check_then_load(switch, list_too=switch.find_folder and not (
+                options.model or options.effort or options.mode)))
         elif options.continue_last:
             if not (offered.resume and offered.sessions):
                 self._fail_start(CANNOT_REOPEN)
@@ -980,20 +1031,34 @@ class AgyOrchestrator:
 
     def _continue(self) -> None:
         """`--continue`: the newest session of this folder that no bridge job made, else a new session with a notice
-        saying why. The bridge's jobs are read off the event loop once the list is written, while agy works on it."""
+        saying why. The bridge's jobs are read once the list is answered, right before the load, off the reader."""
 
-        async def listed(reply: Reply) -> None:
+        def listed(reply: Reply) -> None:
             self._remember(reply.result)
-            rows = [row for row in _rows(reply.result, self._window_cwd(), await jobs or {}) if not row.job]
-            if not rows:
-                self._start_new([Notice(CONTINUE_NONE)])
-                return
-            self._load(_Switch("start", rows[0].session_id, name=rows[0].name))  # in this folder: no list after
+            self._spawn(self._continue_with(reply.result))
 
         self._call(LIST_SESSIONS, {"cwd": self._window_cwd()}, listed,
                    on_error=lambda error: self._start_new([Notice(CONTINUE_UNLISTED.format(
                        message=error.message or "no reason given"))]))
-        jobs = self._spawn(self._jobs())
+
+    async def _continue_with(self, listed: Any) -> None:
+        """The rest of `--continue`, in a task of its own so that the reader goes on while the jobs are read. Jobs
+        abc cannot read leave it no way to tell a bridge job's session from the user's: a new session, and one
+        notice saying so."""
+        jobs = await self._jobs()
+        if self._ended or self._closing:
+            return
+        try:
+            if jobs is None:
+                self._start_new([Notice(CONTINUE_UNCHECKED)])
+                return
+            rows = [row for row in _rows(listed, self._window_cwd(), jobs) if not row.job]
+            if not rows:
+                self._start_new([Notice(CONTINUE_NONE)])
+                return
+            self._load(_Switch("start", rows[0].session_id, name=rows[0].name))  # in this folder: no list after
+        except Exception as exc:  # nothing else would end the start
+            self._fail_start(f"agy start-up failed at {LIST_SESSIONS}: {type(exc).__name__}: {exc}")
 
     def _load(self, switch: _Switch) -> None:
         """`session/load` of `switch.target`: agy replays the session's conversation first, kept in `switch.replay`,
@@ -1052,7 +1117,7 @@ class AgyOrchestrator:
                          lambda: self._now_ready(switch))
         else:
             model, effort = self._asked()
-            self._set_up(switch, model, effort, self._mode, lambda: self._switch_done(switch))
+            self._set_up(switch, model, effort, self._asked_mode(), lambda: self._switch_done(switch))
 
     def _asked(self) -> tuple[str | None, str | None]:
         """The window's model and effort as last asked for, for the session switched to: a model or level whose
@@ -1063,6 +1128,13 @@ class AgyOrchestrator:
         if model != self._model:
             return model, None
         return model, self._effort
+
+    def _asked_mode(self) -> str | None:
+        """The window's mode as last asked for, for the session switched to: the last `/mode` still in line (one
+        already written belongs to the session it was written to, whose reply decides it there), else the mode a
+        hold waits for, else the window's mode. It stays in line until the switch is confirmed."""
+        in_line = [s.value for s in self._settings if s.call == "set_mode" and not s.written]
+        return in_line[-1] if in_line else self._mode_hold or self._mode
 
     def _set_up(self, switch: _Switch, model: str | None, effort: str | None, mode: str | None,
                 done: Callable[[], None]) -> None:
@@ -1118,18 +1190,20 @@ class AgyOrchestrator:
                    fail=self._fail_of(switch))
 
     def _set_up_mode(self, switch: _Switch, mode: str | None, done: Callable[[], None]) -> None:
+        """The mode, last. One the session does not list, or that agy refuses, leaves the session in agy's own mode
+        (perhaps auto): messages then wait until agy confirms a mode the user picks (see Start-up)."""
         if not mode or mode == switch.mode:
             done()
             return
         if not any(choice.id == mode for choice in switch.modes):
             switch.problems.append(CallFailed("set_mode", NO_MODE.format(mode=mode)))
+            switch.refused_mode = mode
             done()
             return
 
         def refused(error: RpcError) -> None:
             switch.problems.append(CallFailed("set_mode", SWITCH_REFUSED.format(what="mode", message=error.message)))
-            if switch.call == "start":
-                switch.refused_mode = mode  # messages wait until agy confirms a mode (see Start-up)
+            switch.refused_mode = mode
             done()
 
         def answered(reply: Reply) -> None:
@@ -1236,9 +1310,10 @@ class AgyOrchestrator:
         self._end_lookup()
         self._name, self._context, self._listed, self._cwd = switch.name, None, None, None
         self._wanted_model = self._wanted_effort = None  # a reply of the session left is not applied
-        self._settings.clear()  # what was in line went to the new session's set-up (`_asked`)
+        self._settings.clear()  # what was in line went to the new session's set-up (`_asked`, `_asked_mode`)
         self._session_id = switch.target
         self._model, self._effort, self._mode = switch.model, switch.effort, switch.mode
+        self._mode_hold = switch.refused_mode  # the set-up asked for the mode a hold waited for, if there was one
         self._models, self._flat, self._modes = switch.models, switch.flat, switch.modes
         moved = self._take_folder(switch.folder, None)
         self._send_ready()
@@ -1621,7 +1696,7 @@ class AgyOrchestrator:
         call_id = _str(update.get("toolCallId"))
         if not call_id or self._turn_id is None:
             return
-        self._acted()
+        self._acted(call_id, tool=True)
         fields = self._calls.setdefault(call_id, {})
         fields.update({k: v for k, v in update.items() if k != "sessionUpdate"})
         status = _str(update.get("status"))
@@ -1664,11 +1739,15 @@ class AgyOrchestrator:
         call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
         if self._turn_id is None or self._stopping or self._switch is not None \
                 or params.get("sessionId") != self._session_id:
-            # nothing to show it in, or a session the window left (its close is not waited for): never waited on
-            await peer.respond(request_id, CANCELLED)
+            # nothing to show it in, or a session the window left (its close is not waited for): never waited on,
+            # nor the pipe either, since the reader, which reads every reply, waits on this
+            try:
+                peer.respond_now(request_id, CANCELLED)
+            except RpcClosed:
+                pass  # agy is gone: `on_exit` reports it
             return
-        self._acted()
         call_id = _str(call.get("toolCallId"))
+        self._acted(call_id, tool=True)
         if call_id:
             self._waiting.add(call_id)
             self._unpark()
@@ -1720,8 +1799,12 @@ class AgyOrchestrator:
                 peer.respond_now(wire_id, CANCELLED)
         except RpcClosed:
             return None  # agy is gone: `on_exit` ends the turn
-        self._stop_drain = asyncio.ensure_future(self._taken(peer))
-        return self._stop_drain
+        drain = self._stop_drain = asyncio.ensure_future(self._taken(peer))
+        if all(prompt.answered for prompt in self._chain):
+            # every prompt written has replied (a refused steer waited to be written again): no reply is on its way
+            # to end the turn, so it ends here, once what it owed agy is written
+            self._close_turn("interrupted")
+        return drain
 
     async def _taken(self, peer: RpcPeer) -> None:
         """Waits for agy to take what was written, at most `close_grace_seconds`: an agy that does not read its
@@ -1741,8 +1824,15 @@ class AgyOrchestrator:
         self._peer.request(PROMPT, {"sessionId": self._session_id, "prompt": [{"type": "text", "text": prompt.text}]},
                            on_reply=lambda reply: self._on_prompt_reply(turn, prompt, reply))
         # written again after every other prompt of the turn replied (a refused steer): no other prompt is open
-        prompt.likely = bool(self._chain) and all(p.answered for p in self._chain)
+        prompt.likely = False
+        if self._chain and all(p.answered for p in self._chain):
+            self._become_likely(prompt)
         self._chain.append(prompt)
+
+    def _become_likely(self, prompt: _Prompt) -> None:
+        """The prompt before `prompt` replied, or none is open: agy's next act of its own delivers it (`_acted`)."""
+        prompt.likely = True
+        prompt.known = frozenset(self._calls)
 
     def _add_prompt(self, prompt: _Prompt) -> None:
         self._orders += 1
@@ -1790,7 +1880,7 @@ class AgyOrchestrator:
                 self._deliver(prompt)
                 later = self._chain.index(prompt) + 1
                 if later < len(self._chain):
-                    self._chain[later].likely = True  # delivered once agy acts, or at its own reply
+                    self._become_likely(self._chain[later])  # delivered once agy acts on it, or at its own reply
                 if prompt.reason != "end_turn":
                     self._close_text()
                     self._notice(STOP_REASON.format(reason=prompt.reason), PROMPT)
@@ -1849,11 +1939,14 @@ class AgyOrchestrator:
             self._waiting.clear()  # agy said nothing more of them: they no longer hold what is held
             self._flush()
 
-    def _acted(self) -> None:
-        """agy acts (a piece of text, a tool step, a permission request): a prompt whose predecessor already replied
-        is one agy has, since no other prompt of the turn is open."""
+    def _acted(self, call_id: str | None = None, *, tool: bool = False) -> None:
+        """agy acts: a prompt whose predecessor already replied is one agy has, since no other prompt of the turn is
+        open, when the act is its own. A piece of text is; a tool step or a permission request is only for a call
+        agy had not shown when the prompt became likely (`known`): an update of a call already known may be the
+        earlier prompt's (agy sent one after that prompt had replied), and agy can still refuse the prompt after
+        it."""
         for prompt in list(self._chain):
-            if prompt.likely and not prompt.delivered:
+            if prompt.likely and not prompt.delivered and not (tool and (call_id is None or call_id in prompt.known)):
                 self._deliver(prompt)
 
     def _deliver(self, prompt: _Prompt) -> None:
@@ -1954,9 +2047,8 @@ class AgyOrchestrator:
                 await self._peer.close()
             return
         if reason == "closed" and self._turn_id is not None and self._peer is not None and self._peer.running:
-            if not self._stopping:
-                self._begin_stop()  # agy is told, as Stop tells it, before it is ended
-            drain = self._stop_drain
+            # agy is told, as Stop tells it, before it is ended (a Stop that ends the turn itself gives back its wait)
+            drain = self._begin_stop() if not self._stopping else self._stop_drain
             if drain is not None:
                 await asyncio.shield(drain)  # bounded; a Stop on its way has written all its lines already
         self._closing = True
@@ -2229,10 +2321,14 @@ def _path(path: str) -> str:
 def _shown(text: str) -> str:
     """agy's whole message as abc shows it. A Markdown link to a file of agy's own folder (its plan, its
     walkthrough) shows the file's path in its place: the screen shows a link's words and not where it leads, and
-    agy's `/artifact`, which opens such a file, does not run in abc. Every other link stays as agy wrote it."""
+    agy's `/artifact`, which opens such a file, does not run in abc. Every other link stays as agy wrote it, and so
+    does one abc cannot read as a URL (`file://[x` is no URL to `urlsplit`)."""
 
     def one(found: re.Match[str]) -> str:
-        url = urlsplit(found.group(1))
+        try:
+            url = urlsplit(found.group(1))
+        except ValueError:
+            return found.group(0)
         if url.netloc not in ("", "localhost"):
             return found.group(0)
         path = _path(unquote(url.path))
@@ -2338,7 +2434,7 @@ def _read_jobs(state_dir: Path | None) -> dict[str, _JobSession] | None:
             try:
                 if not _copy_settled(database, folder):
                     continue
-                return _jobs_of(_query_jobs(folder / database.name))
+                return _jobs_of(*_query_jobs(folder / database.name))
             except FileNotFoundError:
                 if _stat(database) is None:
                     return {}
@@ -2374,20 +2470,44 @@ def _copy_settled(database: Path, folder: Path) -> bool:
     return (_stat(database), _stat(wal)) == before
 
 
-def _query_jobs(copy: Path) -> list[tuple[Any, ...]]:
-    """The agy jobs' rows of a copy of `bridge.db`, newest first, each with its owner's row when there is one."""
+def _query_jobs(copy: Path) -> tuple[list[tuple[Any, ...]], dict[str, str]]:
+    """The agy jobs' rows of a copy of `bridge.db`, newest first, each with its owner's row when there is one; and
+    the agy sessions the bridge would not resume (`_unsettled`), read on the same connection."""
     connection = sqlite3.connect(str(copy), timeout=0, isolation_level=None)
     try:
         columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(owners)")}
         identity = "o.process_identity" if "process_identity" in columns else "NULL"  # added by a later migration
-        return connection.execute(JOBS_QUERY.format(identity=identity)).fetchall()
+        rows = connection.execute(JOBS_QUERY.format(identity=identity)).fetchall()
+        return rows, _unsettled(connection)
     finally:
         connection.close()
 
 
-def _jobs_of(rows: list[tuple[Any, ...]]) -> dict[str, _JobSession]:
+def _unsettled(connection: sqlite3.Connection) -> dict[str, str]:
+    """The agy sessions whose last stopped job's turn may still run at agy, each with that job's id, as the bridge
+    judges them before it lets a job resume a session: its own check, `storage._reconcile_session_safety_cur`, run
+    read-only (`persist=False`) on the copy for every agy session its safety table names (it outlives the jobs the
+    bridge prunes) and every agy session whose stopped job left `provider_state` possibly_running or unknown."""
+    connection.row_factory = sqlite3.Row
+    cursor = connection.cursor()
+    sessions = {str(row[0]) for row in cursor.execute(
+        "SELECT session_id FROM session_safety_state WHERE backend = ?", (SAFETY_BACKEND,))}
+    sessions |= {str(row[0]) for row in cursor.execute(
+        "SELECT DISTINCT session_id FROM jobs WHERE backend = ? AND session_id IS NOT NULL "
+        "AND provider_state IN ('possibly_running', 'unknown')", (SAFETY_BACKEND,))}
+    unsettled = {}
+    for session_id in sorted(sessions):
+        block = _reconcile_session_safety_cur(cursor, SAFETY_BACKEND, session_id, persist=False)
+        if block is not None:
+            unsettled[session_id] = block[0]
+    return unsettled
+
+
+def _jobs_of(rows: list[tuple[Any, ...]], unsettled: Mapping[str, str] | None = None) -> dict[str, _JobSession]:
     """Each session's jobs merged, every key on its own: held while any of its queued or running jobs has a live
-    owner, and named by its newest job with a label, else by its newest job's first prompt line."""
+    owner, and named by its newest job with a label, else by its newest job's first prompt line. A session the bridge
+    would not resume (`unsettled`) carries the job that blocks it, and is a bridge job's session even when the bridge
+    has pruned its jobs."""
     held: dict[str, bool] = {}
     labels: dict[str, str] = {}
     lines: dict[str, str] = {}
@@ -2401,7 +2521,9 @@ def _jobs_of(rows: list[tuple[Any, ...]]) -> dict[str, _JobSession]:
                 labels.setdefault(key, named)
             if line is not None:
                 lines.setdefault(key, line)
-    return {key: _JobSession(running, labels.get(key) or lines.get(key)) for key, running in held.items()}
+    unsettled = unsettled or {}
+    return {key: _JobSession(held.get(key, False), labels.get(key) or lines.get(key), unsettled.get(key))
+            for key in {*held, *unsettled}}
 
 
 def _owner_alive(owner: Any, pid: Any, exited_at: Any, identity: Any) -> bool:
@@ -2414,11 +2536,16 @@ def _owner_alive(owner: Any, pid: Any, exited_at: Any, identity: Any) -> bool:
 
 
 def _job_problem(jobs: Mapping[str, _JobSession] | None, session_id: str) -> str | None:
-    """Why the session cannot be reopened now: a running bridge job holds it, or the jobs cannot be known."""
+    """Why the session cannot be reopened now: a running bridge job holds it, a stopped one's turn may still run at
+    agy (the bridge would not resume it either), or the jobs cannot be known."""
     if jobs is None:
         return JOBS_UNKNOWN.format(id=session_id)
     job = jobs.get(session_id)
-    return JOB_HOLDS.format(id=session_id) if job is not None and job.running else None
+    if job is not None and job.running:
+        return JOB_HOLDS.format(id=session_id)
+    if job is not None and job.unsettled is not None:
+        return JOB_UNSETTLED.format(job=job.unsettled, id=session_id)
+    return None
 
 
 def _job_name(label: Any, preview: Any) -> str | None:
@@ -2495,8 +2622,8 @@ def _history(updates: list[dict[str, Any]]) -> SessionHistory | None:
     if not turns:
         return None
     sizes = [PastTurn((None,) * _entry_count(*raw), "completed") for raw in turns]  # type: ignore[arg-type]
-    chosen = len(_newest(sizes))
-    kept = _newest([_past_turn(*raw) for raw in turns[len(turns) - chosen:]])
+    chosen = turns[len(turns) - len(_newest(sizes)):]
+    kept = _newest([*(_past_turn(*raw) for raw in chosen[:-1]), _past_turn(*chosen[-1], newest=True)])
     return SessionHistory(tuple(kept), older=len(kept) < len(turns))
 
 
@@ -2521,29 +2648,52 @@ def _result_count(call: dict[str, Any]) -> int:
     return 1
 
 
-def _past_turn(raw: list[Any], calls: dict[str, dict[str, Any]]) -> PastTurn:
+def _past_turn(raw: list[Any], calls: dict[str, dict[str, Any]], *, newest: bool = False) -> PastTurn:
     """One turn of the replay as the screen shows it: `interrupted` when it ends on a command Stop ended, with no
-    text after it (agy keeps no stop reason), else `completed`."""
-    entries: list[StreamEvent | UserMessage] = []
-    last: dict[str, Any] | None = None
-    for entry in raw:
+    text after it (agy keeps no stop reason), else `completed`. For the `newest` turn kept, which `_newest` cuts when
+    it alone is over `HISTORY_ENTRIES`, the entries the cut leaves out are not built: each is a None that the cut
+    counts and drops, so a long turn makes no diff it does not show."""
+    head, first, skipped = 0, 0, 0  # `raw[:head]` is built, then `skipped` Nones, then `raw[first:]`
+    if newest:
+        total = _entry_count(raw, calls)
+        if total > HISTORY_ENTRIES:
+            head = 1 if raw and isinstance(raw[0], UserMessage) else 0  # what `_cut` keeps first
+            shown, first = 0, len(raw)
+            while first > head and shown < HISTORY_ENTRIES - head:  # the newest entries, as many as `_cut` keeps
+                first -= 1
+                shown += _entry_count([raw[first]], calls)
+            skipped = total - head - shown
+    built = [*raw[:head], *raw[first:]] if skipped else raw
+    entries: list[StreamEvent | UserMessage | None] = []
+    for n, entry in enumerate(built):
+        if n == head and skipped:
+            entries += [None] * skipped
         if isinstance(entry, _Text):
             whole = "".join(entry.pieces)
             entries.append(StreamEvent(entry.kind, text=_shown(whole) if entry.kind == "message" else whole,
                                        item_id=entry.item_id, raw_type=f"{LOAD_SESSION}:agent_{entry.kind}_chunk"))
-            last = None  # the turn went on after the command
         elif isinstance(entry, tuple):
             call_id = entry[1]
             call = calls[call_id]
             entries.append(_start_event(call_id, call, LOAD_SESSION))
             if call.get("status") in ("completed", "failed"):
                 entries += _result_events(call_id, call, LOAD_SESSION)
-                last = call
         else:
             entries.append(entry)
-    stopped = last is not None and isinstance(last.get("rawOutput"), dict) \
-        and str(last["rawOutput"].get("output") or "").startswith(STOPPED_OUTPUT)
-    return PastTurn(tuple(entries), "interrupted" if stopped else "completed")
+    return PastTurn(tuple(entries), "interrupted" if _stopped(raw, calls) else "completed")  # type: ignore[arg-type]
+
+
+def _stopped(raw: list[Any], calls: dict[str, dict[str, Any]]) -> bool:
+    """Whether a turn ends on a command Stop ended, with no text after it. Only its newest entries tell."""
+    for entry in reversed(raw):
+        if isinstance(entry, _Text):
+            return False  # the turn went on after the command
+        if isinstance(entry, tuple):
+            call = calls[entry[1]]
+            if call.get("status") in ("completed", "failed"):
+                output = call.get("rawOutput")
+                return isinstance(output, dict) and str(output.get("output") or "").startswith(STOPPED_OUTPUT)
+    return False
 
 
 def _ignore(_: Any) -> None:
