@@ -380,3 +380,29 @@ def test_an_empty_session_id_is_refused(argv: list[str], capsys: pytest.CaptureF
 def test_r_then_two_dashes_picks_and_keeps_the_message() -> None:
     args = cli.build_parser().parse_args(["-r", "--", "fix the tests"])
     assert cli.start_asks(args) == {"first_message": "fix the tests", "pick_session": True}
+
+
+async def test_a_switch_asked_while_the_message_is_on_its_way_waits_for_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    app, orch = _make(orch=ScriptedOrchestrator(ready(SESSIONS), [ANSWER, ANSWER], sessions=[PAGE]),
+                      first_message="for s1 only")
+    gate = asyncio.Event()
+    real = app.add_row
+
+    async def held(row: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(row, UserRow):
+            await gate.wait()
+        return await real(row, *args, **kwargs)
+
+    monkeypatch.setattr(app, "add_row", held)
+    async with app.run_test(size=SIZE) as pilot:
+        await wait_until(pilot, lambda: app.ready is not None)
+        await pilot.pause()
+        app.run_worker(app.submit("/resume s2"), group="submit", exit_on_error=False)
+        for _ in range(5):
+            await pilot.pause()
+        gate.set()
+        await wait_until(pilot, lambda: orch.called("send") and orch.called("open_session"))
+        order = [c.name for c in orch.calls if c.name in ("send", "open_session")]
+        assert order == ["send", "open_session"] and _sent(orch) == ["for s1 only"]

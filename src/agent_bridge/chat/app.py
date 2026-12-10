@@ -124,6 +124,7 @@ NO_SESSIONS = "There is no saved session in this folder yet."
 NO_SESSIONS_START = "There is no saved session in this folder yet, so this is a new session."
 START_PICK = "start-sessions"  # the purpose of the picker `abc -r` opens before the session starts
 PICK_FIRST = "Pick a session to reopen, or press Esc for a new one."
+STARTING = "The session is starting: send it once it is ready."
 SESSIONS_TITLE = "Open a saved session"
 SESSIONS_NOTE = "Newest first. The window keeps its permission mode."
 SESSIONS_WINDOW = 8  # the picker shows this many sessions at a time
@@ -241,6 +242,9 @@ class ChatApp(App[int]):
         self._first_message = first_message if first_message and first_message.strip() else None
         self._picker_at_start = pick_session
         self._before_start = False  # the picker before start is open or loading: no session has started
+        self._starting = False  # the picker before start settled: the session starts, its SessionReady not yet in
+        self._start_settled = False  # a pick or Esc in the picker before start was taken: keys after it are not
+        self._sending: asyncio.Event | None = None  # a message on its way to the route (`_send`), set once there
         self._send_after_next = False  # the first message goes once the event behind `SessionReady` is shown
         self.ended = False
         # turn state
@@ -390,13 +394,17 @@ class ChatApp(App[int]):
             return
         if refusal:
             await self.add_row(NoticeRow(refusal))
+            self._start_settled = False
             self.open_sessions_picker(purpose=START_PICK)
             return
         self._start_now(session_id)
 
     def _start_now(self, resume: str | None = None) -> None:
-        """Start the session the picker before start settled on: `resume`, or a new one."""
-        self._before_start = False
+        """Start the session the picker before start settled on: `resume`, or a new one. A message typed before its
+        `SessionReady` still goes back to the prompt box (`_before_start` holds until then)."""
+        if self._starting:
+            return
+        self._starting = True
         if resume is not None:
             self.options = dataclasses.replace(self.options, resume=resume, continue_last=False)
             self._reopenable = True
@@ -406,6 +414,7 @@ class ChatApp(App[int]):
         try:
             await self.orchestrator.start(self.options)
         except Exception as exc:  # noqa: BLE001 - every failure is shown, none ends the app
+            self._before_start = self._starting = False
             self._keep_first_message()
             await self.show_error(f"Could not start the session: {exc}")
         try:
@@ -423,6 +432,8 @@ class ChatApp(App[int]):
             self._keep_first_message()  # the events ended with it still waiting for its history
 
     async def handle_event(self, event: Any) -> None:
+        if self._before_start and isinstance(event, (SessionReady, SessionEnded)):
+            self._before_start = self._starting = False
         if self._send_after_next and not isinstance(event, SessionReady):
             # The event right behind the opening `SessionReady` is its history, or the line in its place (contract
             # rule 11): the message from the command line goes once it is shown, or once drawing it has failed.
@@ -629,6 +640,10 @@ class ChatApp(App[int]):
             return
         self._keep_first_message()  # it is never sent into a session it was not given for
         self._switching = call
+        if self._sending is not None:
+            # A message is on its way to this session (its row is being drawn): it goes first, so it is never sent
+            # into the one switched to; the route then refuses the switch while its turn runs.
+            await self._sending.wait()
         try:
             await getattr(self.orchestrator, call)(*args)
         except Busy as exc:
@@ -1400,11 +1415,11 @@ class ChatApp(App[int]):
 
     async def submit(self, text: str) -> None:
         if self._before_start and text.strip() != "/exit":
-            # No session yet: the picker before start is loading, or checking the one picked.
+            # No session yet: the picker before start is loading, checking the one picked, or it is starting.
             draft = self.prompt.text
             self._history_pos = None
             self.prompt.set_text(f"{text}\n{draft}" if draft else text)
-            self.flash(PICK_FIRST)
+            self.flash(STARTING if self._starting else PICK_FIRST)
             return
         if text.startswith("/") and await self.run_slash(text):
             return
@@ -1432,6 +1447,15 @@ class ChatApp(App[int]):
         await self._send(text)
 
     async def _send(self, text: str, *, front: int | None = None) -> None:
+        sending = self._sending = asyncio.Event()
+        try:
+            await self._send_now(text, front)
+        finally:
+            sending.set()
+            if self._sending is sending:
+                self._sending = None
+
+    async def _send_now(self, text: str, front: int | None) -> None:
         row = UserRow(text)
         await self.add_row(row)
         self.transcript.follow()
@@ -1727,6 +1751,10 @@ class ChatApp(App[int]):
         self.choice.open(purpose, title, items, current, enabled=enabled, note=note)
 
     async def on_choice_box_picked(self, event: ChoiceBox.Picked) -> None:
+        if event.purpose == START_PICK:
+            if self._start_settled:
+                return  # a second key of one burst: the first pick (or Esc) decided
+            self._start_settled = True
         self.choice.close()
         self._restore_prompt()
         if event.purpose == "model":
@@ -1738,7 +1766,8 @@ class ChatApp(App[int]):
         elif event.purpose == "sessions":
             await self._pick_session(event.item.id)
         elif event.purpose == START_PICK:
-            await self._start_picked(event.item.id)
+            # A worker, so keys (Ctrl+C) are read while the bridge's jobs are checked.
+            self.run_worker(self._start_picked(event.item.id), group="session", exit_on_error=False)
 
     async def _set_model(self, model: str) -> None:
         if not self.capabilities.switch_model:
@@ -1828,7 +1857,8 @@ class ChatApp(App[int]):
             purpose = self.choice.purpose
             self.choice.close()
             self._restore_prompt()
-            if purpose == START_PICK:
+            if purpose == START_PICK and not self._start_settled:
+                self._start_settled = True
                 self._start_now()  # no saved session picked: a new one
             return
         if self.approval.is_open:

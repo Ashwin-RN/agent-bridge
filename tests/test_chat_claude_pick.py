@@ -514,3 +514,172 @@ async def test_c_when_it_is_not_known_whether_the_folder_holds_a_session_is_clau
     got = await _opened(s)
     await s.close()
     assert s.records("start")[0]["argv"][-1] == "--continue" and not got[0].fresh_instead
+
+
+# --- review fixes: a message typed while it starts, quitting during the check, cut and torn records -----------------
+
+
+class _Gated(_Saved):
+    """The stand-in with the check of a pick, or the start, held until its gate opens."""
+
+    def __init__(self, *args: Any, check: asyncio.Event | None = None, begin: asyncio.Event | None = None,
+                 **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.check, self.begin = check, begin
+
+    async def refusal_to_reopen(self, session_id: str) -> str | None:
+        if self.check is not None:
+            await self.check.wait()
+        return await super().refusal_to_reopen(session_id)
+
+    async def start(self, options: SessionOptions) -> None:
+        if self.begin is not None:
+            await self.begin.wait()
+        await super().start(options)
+
+
+async def test_a_message_typed_while_the_picked_session_starts_waits_in_the_prompt_box() -> None:
+    from agent_bridge.chat.app import STARTING
+
+    begin = asyncio.Event()
+    orch = _Gated(dataclasses.replace(ready(CLAUDE), session_id=A), [], saved=PAGE, begin=begin)
+    app = _app(orch)
+    async with app.run_test(size=SIZE) as pilot:
+        await _picker(pilot, app)
+        await pilot.press("1")
+        await wait_until(pilot, lambda: not app.choice.is_open and app.focused is app.prompt)
+        await pilot.press(*"keep me", "enter")
+        await wait_until(pilot, lambda: app.prompt.text == "keep me")
+        assert app._flash_text == STARTING
+        assert orch.called("send") == []
+        begin.set()
+        await started(pilot, app)
+        await pilot.pause()
+        assert orch.called("send") == [] and app.prompt.text == "keep me"
+        assert STARTING == "The session is starting: send it once it is ready."
+
+
+async def test_ctrl_c_quits_while_a_pick_is_being_checked() -> None:
+    check = asyncio.Event()
+    orch = _Gated(ready(CLAUDE), [], saved=PAGE, check=check)
+    app = _app(orch)
+    held_up = False
+
+    async def watchdog() -> None:
+        # A screen stuck on the check reads no keys, and the test's own waits stall with it: let the check
+        # end after a while, so the test ends and fails rather than hangs.
+        nonlocal held_up
+        await asyncio.sleep(10)
+        held_up = True
+        check.set()
+
+    dog = asyncio.create_task(watchdog())
+    try:
+        async with app.run_test(size=SIZE) as pilot:
+            await _picker(pilot, app)
+            await pilot.press("1")
+            await pilot.press("ctrl+c")
+            await pilot.press("ctrl+c")
+            await wait_until(pilot, lambda: not app.is_running)
+    finally:
+        dog.cancel()
+        check.set()
+    assert not held_up, "Ctrl+C was read only once the check ended"
+    assert _starts(orch) == []
+
+
+def test_a_first_message_too_long_for_the_head_is_read_whole_from_the_tail(tmp_path: Path) -> None:
+    config, cwd = tmp_path / "claude", str(tmp_path / "work")
+    long = "explain this log\n" + "x" * (cs.HEAD_BYTES + 6000)
+    _file(config, cwd, A, [{"type": "mode", "mode": "default"}, _user(long, cwd), _assistant("ok", cwd)], at=1.0)
+    assert [(s.session_id, s.preview) for s in cs.saved_sessions(config, cwd)] == [(A, "explain this log")]
+    assert cs.any_saved_session(config, cwd) is True
+
+
+def test_a_record_not_yet_written_whole_leaves_it_unknown(tmp_path: Path) -> None:
+    config, cwd = tmp_path / "claude", str(tmp_path / "work")
+    torn = json.dumps(_user("half a message", cwd)).encode()[:60]
+    _file(config, cwd, A, [{"type": "mode", "mode": "default"}], at=1.0, raw=torn)
+    assert cs.saved_sessions(config, cwd) == []
+    assert cs.any_saved_session(config, cwd) is None
+
+
+def test_a_long_file_with_no_message_read_leaves_it_unknown(tmp_path: Path) -> None:
+    config, cwd = tmp_path / "claude", str(tmp_path / "work")
+    filler = [{"type": "progress", "cwd": cwd, "data": "y" * 1000} for _ in range(cs.HEAD_BYTES // 900)]
+    _file(config, cwd, A, [{"type": "mode", "mode": "default"}, *filler], at=1.0)
+    assert cs.any_saved_session(config, cwd) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="folder names differ only in case on Windows")
+def test_a_long_folder_path_in_another_case_is_the_same_folder(tmp_path: Path) -> None:
+    config, cwd = tmp_path / "claude", str(tmp_path / ("deep" * 60))
+    cut = cs.slug(cwd)[:cs.SLUG_MAX]
+    _file(config, cwd, A, [_user("deep work", cwd)], at=1.0, folder=cut.upper() + "-1a2b3c")
+    assert [s.session_id for s in cs.saved_sessions(config, cwd)] == [A]
+
+
+async def test_two_picks_in_one_burst_start_one_session() -> None:
+    from agent_bridge.chat.bottom import ChoiceBox
+
+    orch = _Saved(dataclasses.replace(ready(CLAUDE), session_id=B), [], saved=PAGE)
+    app = _app(orch)
+    async with app.run_test(size=SIZE) as pilot:
+        await _picker(pilot, app)
+        item = app.choice.items[1]
+        app.choice.post_message(ChoiceBox.Picked(app.choice, START_PICK, item))
+        app.choice.post_message(ChoiceBox.Picked(app.choice, START_PICK, item))
+        await started(pilot, app)
+        await pilot.pause()
+        assert [o.resume for o in _starts(orch)] == [B] and len(orch.called("refusal_to_reopen")) == 1
+
+
+async def test_a_pick_and_esc_in_one_burst_start_one_session() -> None:
+    from agent_bridge.chat.bottom import ChoiceBox
+
+    orch = _Saved(ready(CLAUDE), [], saved=PAGE)
+    app = _app(orch)
+    async with app.run_test(size=SIZE) as pilot:
+        await _picker(pilot, app)
+        app.choice.post_message(ChoiceBox.Picked(app.choice, START_PICK, app.choice.items[1]))
+        await app.action_escape()
+        await started(pilot, app)
+        await pilot.pause()
+        assert len(_starts(orch)) == 1
+
+
+async def test_a_digit_then_enter_leaves_the_command_line_message_unsent() -> None:
+    check = asyncio.Event()
+    orch = _Gated(dataclasses.replace(ready(CLAUDE), session_id=A), [], saved=PAGE, check=check)
+    app = _app(orch, first_message="go on")
+    async with app.run_test(size=SIZE) as pilot:
+        await _picker(pilot, app)
+        await pilot.press("1")
+        await wait_until(pilot, lambda: not app.choice.is_open and app.focused is app.prompt)
+        await pilot.press("enter")
+        await pilot.pause()
+        check.set()
+        await started(pilot, app)
+        await pilot.pause()
+        assert orch.called("send") == [] and app.prompt.text == "go on"
+
+
+def test_a_session_where_only_a_skill_ran_and_the_agent_answered_is_one_c_continues(tmp_path: Path) -> None:
+    config, cwd = tmp_path / "claude", str(tmp_path / "work")
+    skill = _user("<command-message>review is running</command-message>\n<command-name>/review</command-name>", cwd)
+    _file(config, cwd, A, [{"type": "mode", "mode": "default"}, skill,
+                           _user("the skill's prompt", cwd, isMeta=True), _assistant("reviewed", cwd)], at=1.0)
+    assert cs.saved_sessions(config, cwd) == []  # nothing to name it by in the picker
+    assert cs.any_saved_session(config, cwd) is True
+
+
+def test_a_folder_known_only_from_the_tail_leaves_it_unknown(tmp_path: Path) -> None:
+    config, cwd = tmp_path / "claude", str(tmp_path / "work")
+    first = {"type": "user", "message": {"role": "user", "content": "begun here"}}  # no folder in the head
+    filler = [{"type": "progress", "data": "y" * 1000} for _ in range(cs.HEAD_BYTES // 900)]
+    _file(config, cwd, A, [first, *filler, _assistant("ok", str(tmp_path / "work" / "sub"))], at=1.0)
+    assert cs.any_saved_session(config, cwd) is None  # the tail's folder is where it is now, after a cd
+
+
+def test_the_slug_counts_a_character_past_u_ffff_twice_as_claude_code_does() -> None:
+    assert cs.slug("C:\\a\U0001F600b_c\u00e9") == "C--a--b-c-"
