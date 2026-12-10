@@ -546,7 +546,7 @@ class ClaudeOrchestrator:
                 proc.stdin.close()
         except Exception:
             pass
-        from agent_bridge.process_control import _wait_for_leader_exit
+        from agent_bridge.process_control import _wait_for_leader_exit, close_transport
 
         try:
             await asyncio.wait_for(_wait_for_leader_exit(proc), timeout=self._close_grace)
@@ -564,6 +564,7 @@ class ClaudeOrchestrator:
                 await task
             except BaseException:
                 pass
+        close_transport(proc)
         self._end("closed", proc.returncode, None)
 
     # --- writing ------------------------------------------------------------------------------

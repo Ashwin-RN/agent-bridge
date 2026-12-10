@@ -1039,6 +1039,20 @@ async def spawn_managed_process(
     return result
 
 
+def close_transport(proc: asyncio.subprocess.Process) -> None:
+    """Close the subprocess transport once its process tree is ended. A descendant that inherited the pipes holds them
+    open past the leader's exit, so the transport may not have finished by itself when the caller is done with it;
+    closed later by the garbage collector, after the loop that owned it has closed (as when `asyncio.run` returns),
+    it prints "Exception ignored ... Event loop is closed". Closing it here, on its own loop, closes the pipes."""
+    transport = getattr(proc, "_transport", None)
+    if transport is None:
+        return
+    try:
+        transport.close()
+    except Exception:
+        pass
+
+
 async def _wait_for_leader_exit(proc: asyncio.subprocess.Process) -> int:
     """Wait for the subprocess leader itself to exit, independent of descendant-held pipe EOF.
 
