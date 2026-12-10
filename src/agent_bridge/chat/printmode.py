@@ -55,6 +55,8 @@ from agent_bridge.chat.contract import (
 SETTLE_SECONDS = 2.0  # how long a task that ended with no turn running is given to start the agent's own turn
 #                        (Claude Code 2.1.341 started it with no measurable gap: the same moment the task ended)
 DRAIN_SECONDS = 30.0  # how long the session is given to end once it is closed
+# The longest the interrupt of a stopped run is waited for before the session is closed anyway.
+INTERRUPT_SECONDS = 5.0
 
 # The calls print mode never makes: a CallFailed of one is a setting the start asked for, refused.
 START_SETTINGS = frozenset({"set_mode", "set_model", "set_effort"})
@@ -77,6 +79,7 @@ SCREEN_COMMANDS: dict[str, str | None] = {
     "clear": None,
 }
 
+STOPPED = "stopped (Ctrl+C): the turn is interrupted and the session closed."
 CLOSING = "closing the session: it ends within a few seconds."
 NOTHING_SENT = "nothing was sent: the message was meant for the session that was not found."
 TASK_HEADER = "--- Sub-agent {whose} ---"
@@ -109,6 +112,44 @@ def split_command(text: str) -> tuple[str, str]:
     return body[:end], body[end + 1:]
 
 
+class CtrlC:
+    """Ctrl+C for the whole of `abc -p`, set by the command line before stdin is read and kept until it returns:
+    before the run a press raises KeyboardInterrupt (the command line gives 130); while the run runs a press is given
+    to it; after the run a press is let go, so the code decided and the reopen line stand. (`asyncio.run` sets its
+    own handler only over Python's default one, so it leaves this one in place; its own would raise KeyboardInterrupt
+    at a second press and cut the close short.) Off the main thread it sets nothing."""
+
+    def __init__(self) -> None:
+        self.presses = 0
+        self._on_press: Any = None
+        self._over = False
+        self._previous: Any = None
+
+    def __enter__(self) -> CtrlC:
+        if threading.current_thread() is threading.main_thread():
+            self._previous = signal.signal(signal.SIGINT, self._handler)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._previous is not None:
+            signal.signal(signal.SIGINT, self._previous)
+            self._previous = None
+
+    def attach(self, on_press: Any) -> None:
+        self._on_press = on_press
+
+    def detach(self) -> None:
+        self._on_press = None
+        self._over = True
+
+    def _handler(self, _signum: int, _frame: Any) -> None:
+        self.presses += 1
+        if self._on_press is not None:
+            self._on_press()
+        elif not self._over:
+            raise KeyboardInterrupt
+
+
 async def run_print(
     orchestrator: Any,
     options: SessionOptions,
@@ -120,21 +161,21 @@ async def run_print(
     err: TextIO,
     settle: float = SETTLE_SECONDS,
     drain: float = DRAIN_SECONDS,
-    handle_ctrl_c: bool = False,
+    ctrl_c: CtrlC | None = None,
 ) -> PrintResult:
     """Run one message through a session with no screen and print its answer. Never raises for what the session
-    does; Ctrl+C (the task cancelled, or KeyboardInterrupt) stops the turn, closes the session and gives 130. With
-    `handle_ctrl_c` (the command line sets it) the run takes Ctrl+C over while it runs, so a second press while the
-    session closes says so instead of cutting the close short."""
+    does; Ctrl+C (the task cancelled, or KeyboardInterrupt) stops the turn, closes the session and gives 130. Given
+    `ctrl_c` (the command line's, set for the whole of `abc -p`), a press while the run runs comes through it, so a
+    press while the session closes says so instead of cutting the close short."""
     run = _PrintRun(orchestrator, options, message, output_format=output_format, verbose=verbose, out=out, err=err,
-                    settle=settle, drain=drain, handle_ctrl_c=handle_ctrl_c)
+                    settle=settle, drain=drain, ctrl_c=ctrl_c)
     return await run.run()
 
 
 class _PrintRun:
     def __init__(self, orchestrator: Any, options: SessionOptions, message: str, *, output_format: str,
                  verbose: bool, out: TextIO, err: TextIO, settle: float, drain: float,
-                 handle_ctrl_c: bool = False) -> None:
+                 ctrl_c: CtrlC | None = None) -> None:
         self.orchestrator = orchestrator
         self.options = options
         self.message = message
@@ -177,42 +218,32 @@ class _PrintRun:
         self.events_over = False
         self.refused_setting = False  # the route refused a setting the start asked for
         self.shown: list[str] = []  # the lines written on stderr
-        self.handle_ctrl_c = handle_ctrl_c
-        self.ctrl_c = 0  # Ctrl+C presses seen by the run's own handler
+        self.ctrl_c_source = ctrl_c
+        self.ctrl_c = 0  # Ctrl+C presses that came through `ctrl_c`
+        self.decided = False  # the run's code is decided and its output written
+        self.closing_said = False
 
     # --- the run ---
 
     async def run(self) -> PrintResult:
-        previous = self._take_ctrl_c() if self.handle_ctrl_c else None
+        source = self.ctrl_c_source
+        if source is not None:
+            task, loop = asyncio.current_task(), asyncio.get_running_loop()
+
+            def pressed() -> None:
+                self.ctrl_c += 1
+                if self.ctrl_c == 1 and task is not None:
+                    task.cancel()  # as asyncio.run would; once the code is decided the close takes it back
+                if (self.decided or self.ctrl_c >= 2) and not self.closing_said:
+                    self.closing_said = True
+                    self._line(CLOSING)
+
+            source.attach(lambda: loop.call_soon_threadsafe(pressed))
         try:
             return await self._run_and_close()
         finally:
-            if previous is not None:
-                signal.signal(signal.SIGINT, previous)
-
-    def _take_ctrl_c(self) -> Any:
-        """Ctrl+C becomes the run's own: the first press stops the run (its task is cancelled, as asyncio.run would),
-        and a press after it only says the session is closing. asyncio.run would instead raise KeyboardInterrupt at
-        a second press, cutting the close short, which can leave the agent's CLI running where no job object ends it
-        with abc. The handler it replaces, or None when it cannot be set (not the main thread)."""
-        if threading.current_thread() is not threading.main_thread():
-            return None
-        task = asyncio.current_task()
-        loop = asyncio.get_running_loop()
-        if task is None:
-            return None
-
-        def pressed() -> None:
-            self.ctrl_c += 1
-            if self.ctrl_c == 1:
-                task.cancel()
-            elif self.ctrl_c == 2:
-                self._line(CLOSING)
-
-        def on_sigint(_signum: int, _frame: Any) -> None:
-            loop.call_soon_threadsafe(pressed)
-
-        return signal.signal(signal.SIGINT, on_sigint)
+            if source is not None:
+                source.detach()
 
     async def _run_and_close(self) -> PrintResult:
         began = time.monotonic()
@@ -224,13 +255,15 @@ class _PrintRun:
             if isinstance(exc, asyncio.CancelledError) and task is not None:
                 task.uncancel()  # the cancel was Ctrl+C, and is handled here: what follows must still run
             self.stopped_by_user = True
-            self._line("stopped (Ctrl+C): the turn is interrupted and the session closed.")
+            self.errors.append(STOPPED)  # the JSON's error says why, as for any other run that did not complete
+            self._line(STOPPED)
             code, interrupted = EXIT_INTERRUPTED, True
         except BaseException:
             await self._close_to_the_end()
             raise
         # The code is decided: the output goes at once, before a close that may take seconds.
         self._print_output(code, time.monotonic() - began)
+        self.decided = True
         await self._close_to_the_end(interrupt=interrupted)
         return PrintResult(code, self.ready.session_id if self.ready else None)
 
@@ -596,9 +629,11 @@ class _PrintRun:
     # --- closing and output ---
 
     async def _interrupt_and_close(self) -> None:
+        """Interrupts the turn, for at most INTERRUPT_SECONDS (a route writing to an agent that no longer reads its
+        input would wait for ever), then closes the session whatever came of it."""
         try:
-            await self.orchestrator.interrupt()
-        except Exception:  # noqa: BLE001 - the session is closed next whatever happened here
+            await asyncio.wait_for(self.orchestrator.interrupt(), INTERRUPT_SECONDS)
+        except (Exception, asyncio.TimeoutError):  # noqa: BLE001 - the session is closed next whatever happened here
             pass
         await self._close()
 

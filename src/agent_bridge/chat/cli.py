@@ -223,9 +223,19 @@ def print_main(args: argparse.Namespace) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
         except Exception:  # noqa: BLE001 - a stream that cannot be reconfigured is written as it is
             pass
+    with printmode.CtrlC() as ctrl_c:
+        return _print_run(args, ctrl_c)
+
+
+def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
+    from agent_bridge.chat import printmode
+
     message = args.message
-    if message is None and sys.stdin is not None and not sys.stdin.isatty():
-        message = read_stdin_message(sys.stdin)
+    try:
+        if message is None and sys.stdin is not None and not sys.stdin.isatty():
+            message = read_stdin_message(sys.stdin)
+    except KeyboardInterrupt:  # Ctrl+C while the message was read: nothing was sent
+        return printmode.EXIT_INTERRUPTED
     if message is None or not message.strip():
         print(PRINT_USAGE, file=sys.stderr)
         return 2
@@ -240,8 +250,8 @@ def print_main(args: argparse.Namespace) -> int:
     try:
         result = asyncio.run(printmode.run_print(orchestrator, options, message,
                                                  output_format=args.output_format or "text", verbose=args.verbose,
-                                                 out=sys.stdout, err=sys.stderr, handle_ctrl_c=True))
-    except KeyboardInterrupt:  # a Ctrl+C before the run took Ctrl+C over
+                                                 out=sys.stdout, err=sys.stderr, ctrl_c=ctrl_c))
+    except KeyboardInterrupt:  # a Ctrl+C before the run had begun
         return printmode.EXIT_INTERRUPTED
     line = reopen_line(args.orchestrator, result.session_id)
     if line:
