@@ -61,7 +61,8 @@ def test_help_names_abc_doctor() -> None:
     from agent_bridge.chat import cli
 
     help_text = " ".join(cli.build_parser().format_help().split())
-    assert "To check what abc needs (it changes nothing): abc doctor" in help_text
+    assert ("To check what abc needs: abc doctor. It writes nothing itself (Codex, asked for its version and "
+            "sign-in, keeps its own helper files under its home, as any codex command does).") in help_text
 
 
 def test_the_install_hint_offers_no_install_by_a_package_index_name() -> None:

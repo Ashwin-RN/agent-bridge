@@ -1388,10 +1388,12 @@ async def review_check(orch: CodexOrchestrator, run: Run, reviews: ReviewCalls,
     mark, written = len(run.events), reviews.written
     await orch.run_command("review", REVIEW_NO_BRANCH)
     said = await run.until(lambda e: isinstance(e, (Notice, TurnStarted, CallFailed)), 30)
-    checks.append(("--review: a branch that does not exist gave the plain line",
-                   isinstance(said, Notice) and said.text == NO_BRANCH.format(name=REVIEW_NO_BRANCH)))
+    checks.append(("--review: a branch that does not exist was refused with the plain line",
+                   isinstance(said, CallFailed) and said.call == "run_command"
+                   and said.message == NO_BRANCH.format(name=REVIEW_NO_BRANCH)))
     checks.append(("--review: a branch that does not exist wrote nothing", reviews.written == written))
-    checks.append(("--review: no CallFailed", not any(isinstance(e, CallFailed) for e in run.events[first:])))
+    checks.append(("--review: no other CallFailed",
+                   [e for e in run.events[first:] if isinstance(e, CallFailed)] == [said]))
 
 
 async def plan_check(orch: CodexOrchestrator, run: Run, mode_now: str, cwd: Path,

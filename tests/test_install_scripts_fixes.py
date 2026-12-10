@@ -21,7 +21,7 @@ import test_install_scripts as base
 from test_install_scripts import QUESTION, ROOT, WINDOWS, Box, _install_line, _opt, _p, _write, box  # noqa: F401
 
 OURS = "agent-bridge v0.2.0\n- abc\n- agent-bridge\n"
-DOCTOR_LINE = "==> abc doctor (checks your setup; changes nothing)"
+DOCTOR_LINE = "==> abc doctor (checks your setup; writes nothing itself)"
 CONSTRAINTS = "textual==8.2.8\n"
 
 

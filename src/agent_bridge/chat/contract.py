@@ -491,6 +491,9 @@ class TurnEnded:
     error: str | None = None
     usage: dict[str, int] | None = None
     duration_s: float | None = None
+    # False when the turn ended before the agent took it (its write lost, not started in time, refused, never
+    # written): the session got no turn from it. Not compared.
+    taken: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True)

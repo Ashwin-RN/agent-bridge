@@ -548,10 +548,10 @@ def test_run_from_the_home_folder_codex_s_own_config_is_the_user_s(home: Path) -
     assert found is not None and found[0] == "user"
 
 
-@pytest.mark.parametrize(("parent", "own", "read"), [("trusted", None, True), ("trusted", "untrusted", False),
+@pytest.mark.parametrize(("parent", "own", "read"), [("trusted", None, False), ("trusted", "untrusted", False),
                                                      ("untrusted", "trusted", True)])
-def test_codex_trust_is_the_nearest_named_folder_s(home: Path, tmp_path: Path, parent: str, own: str | None,
-                                                   read: bool) -> None:
+def test_codex_trust_is_the_folder_s_own_never_a_folder_above_s(home: Path, tmp_path: Path, parent: str,
+                                                                own: str | None, read: bool) -> None:
     project = _codex_user_and_project(home, _python_at(tmp_path, "user"), _python_at(tmp_path, "proj"), own)
     with (home / ".codex" / "config.toml").open("a", encoding="utf-8") as f:
         f.write(f"\n[projects.'{os.path.normcase(str(home))}']\ntrust_level = '{parent}'\n")
@@ -563,3 +563,113 @@ def test_a_route_that_fails_its_own_check_is_not_named_for_plain_abc(home: Path)
     rows = _rows(_doctor(home, missing=("claude", "codex"), runner=Runner({(AGY, "--version"): "1.5.0"}))[1])
     assert rows["agy"]["status"] == "fail"
     assert rows["Claude Code"]["fix"] == "install claude, if you use this route"
+
+
+# --- Codex's config layers and trust, as Codex 0.172.0 loads them ------------------------------------------------
+
+
+def _git_checkout(folder: Path) -> None:
+    (folder / ".git").mkdir(parents=True)
+    (folder / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+
+def _codex_user(home: Path, command: str, trusted: Sequence[Path] = (), extra: str = "") -> Path:
+    path = home / ".codex" / "config.toml"
+    path.parent.mkdir(exist_ok=True)
+    text = extra + _codex_entry(command)  # extra: top-level keys, before any table
+    for folder in trusted:
+        text += f"\n[projects.'{os.path.normcase(str(folder))}']\ntrust_level = 'trusted'\n"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _codex_project(folder: Path, text: str) -> Path:
+    path = folder / ".codex" / "config.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _codex_rows(home: Path, project: Path) -> dict[str, Any]:
+    from agent_bridge.hosts import Roots
+
+    rows = doctor.check_bridges({}, Roots.for_home(home, project=project), lambda name: None, {"codex": True})
+    return {c.name: c for c in rows}
+
+
+@pytest.mark.parametrize(("trusted", "read"), [("work", False), ("newrepo", True)])
+def test_codex_a_trusted_folder_does_not_trust_a_separate_repository_inside_it(
+        home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted: str, read: bool) -> None:
+    own = _own_python(monkeypatch, tmp_path)
+    newrepo = home / "work" / "newrepo"
+    _git_checkout(newrepo)
+    user = _codex_user(home, own, [home / trusted if trusted == "work" else newrepo])
+    project = _codex_project(newrepo, _codex_entry(_python_at(tmp_path, "other")))
+    rows = _codex_rows(home, newrepo)
+    assert rows["Codex: registered"].detail == str(project if read else user)
+    assert (rows["Codex: bridge code"].detail == "the same as abc's") is not read
+
+
+@pytest.mark.parametrize("marker", ["git", "hg"])
+def test_codex_from_a_subfolder_the_trusted_project_root_s_registration_is_the_one_every_row_checks(
+        home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker: str) -> None:
+    own = _own_python(monkeypatch, tmp_path)
+    repo = home / "repo"
+    deep = repo / "src" / "deep"
+    deep.mkdir(parents=True)
+    if marker == "git":
+        _git_checkout(repo)
+        _codex_user(home, own, [repo])
+    else:
+        (repo / ".hg").mkdir()
+        _codex_user(home, own, [repo], extra="project_root_markers = ['.hg']\n")
+    gone = str(tmp_path / "gone" / "python.exe")
+    project = _codex_project(repo, _codex_entry(gone))
+    rows = _codex_rows(home, deep)
+    assert rows["Codex: registered"].detail == str(project)
+    assert rows["Codex: command"].detail == f"{gone} does not exist"
+    assert rows["Codex: command"].fix == f"agent-bridge install --host codex --scope project (in {repo})"
+    assert rows["Codex: bridge code"].status == "warn" and gone in rows["Codex: bridge code"].detail
+
+
+@pytest.mark.parametrize("main_trusted", [True, False])
+def test_codex_a_linked_worktree_is_trusted_by_its_main_checkout(home: Path, tmp_path: Path,
+                                                                monkeypatch: pytest.MonkeyPatch,
+                                                                main_trusted: bool) -> None:
+    own = _own_python(monkeypatch, tmp_path)
+    main, worktree = home / "main", home / "wt"
+    _git_checkout(main)
+    (main / ".git" / "worktrees" / "wt").mkdir(parents=True)
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {main / '.git' / 'worktrees' / 'wt'}\n", encoding="utf-8")
+    user = _codex_user(home, own, [main] if main_trusted else [])
+    project = _codex_project(worktree, _codex_entry(_python_at(tmp_path, "other")))
+    assert _codex_rows(home, worktree)["Codex: registered"].detail == str(project if main_trusted else user)
+
+
+def test_codex_merges_its_layers_entries_and_the_registered_row_says_so(home: Path, tmp_path: Path,
+                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bridge import hosts as hosts_mod
+    from agent_bridge.hosts import Roots
+
+    own = _own_python(monkeypatch, tmp_path)
+    user = _codex_user(home, own, [home / "project"])
+    other = _python_at(tmp_path, "other")
+    project = _codex_project(home / "project", f"[mcp_servers.agent-bridge]\ncommand = '{other}'\n")
+    codex = next(h for h in hosts_mod.HOSTS if h.name == "codex")
+    found = doctor.effective_registration(codex, Roots.for_home(home))
+    assert found is not None and found.path == project
+    assert found.entry["command"] == other and found.entry["tool_timeout_sec"] == 600  # the user's, merged in
+    rows = _codex_rows(home, home / "project")
+    assert rows["Codex: registered"].detail.startswith(f"{project} (Codex merges it with the entry in {user};")
+    assert other in rows["Codex: bridge code"].detail
+
+
+def test_codex_a_subfolder_s_own_config_is_trusted_through_its_project_root(home: Path, tmp_path: Path,
+                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    own = _own_python(monkeypatch, tmp_path)
+    repo = home / "repo"
+    _git_checkout(repo)
+    _codex_user(home, own, [repo])
+    project = _codex_project(repo / "pkg", _codex_entry(_python_at(tmp_path, "other")))
+    assert _codex_rows(home, repo / "pkg")["Codex: registered"].detail == str(project)

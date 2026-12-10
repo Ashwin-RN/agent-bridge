@@ -14,6 +14,8 @@ from agent_bridge.chat.contract import (
     Notice,
     SessionOptions,
     SlashCommand,
+    TurnEnded,
+    TurnStarted,
 )
 from agent_bridge.chat.printmode import PrintResult, run_print
 from agent_bridge.chat.scripted import Call, ScriptedOrchestrator
@@ -59,3 +61,10 @@ async def test_a_session_to_reopen_when_a_turn_started_or_an_earlier_one_was_ope
     continued = await _run(ScriptedOrchestrator(ready()), "/model other", continue_last=True)
     assert [r.session_id for r in (turned, resumed, continued)] == ["s-1", "s-1", "s-1"]
     assert turned.code == 0
+
+
+async def test_no_session_to_reopen_when_the_only_turn_ended_before_the_agent_took_it() -> None:
+    """A new session whose first message's write was lost: the turn started on this side only (`taken=False`)."""
+    lost = [TurnStarted("t1"), TurnEnded("t1", "failed", "Not sent: the agent stopped reading.", taken=False)]
+    result = await _run(ScriptedOrchestrator(ready(), [lost]), "hi")
+    assert (result.code, result.session_id) == (1, None)

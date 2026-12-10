@@ -16,7 +16,15 @@ from test_chat_agy import AgySession
 from test_chat_agy_sessions import S1, S2, _ask, _continued, _in_folder, _settle, _steps
 from test_chat_codex import until
 
-from agent_bridge.chat.agy import CONTINUE_UNLISTED, LIST_ENDED, LIST_REFUSED, NEW_REFUSED, NO_REPLY, REPLY_WAIT
+from agent_bridge.chat.agy import (
+    CONTINUE_UNLISTED,
+    LIST_ENDED,
+    LIST_REFUSED,
+    LIST_UNANSWERED,
+    NEW_REFUSED,
+    NO_REPLY,
+    REPLY_WAIT,
+)
 from agent_bridge.chat.contract import Busy, CallFailed, Notice, SessionEnded, SessionList, SessionReady
 
 WAIT = 0.3
@@ -37,7 +45,7 @@ async def test_a_list_that_does_not_come_in_time_is_one_call_failed_and_a_late_o
     await s.ready()
     await s.orch.list_sessions()
     got = await s.until(lambda e: isinstance(e, (SessionList, CallFailed)))
-    assert got[-1] == CallFailed("list_sessions", LIST_REFUSED.format(message=NO_REPLY.format(seconds=WAIT)))
+    assert got[-1] == CallFailed("list_sessions", LIST_UNANSWERED.format(message=NO_REPLY.format(seconds=WAIT)))
     await s.until(lambda e: False, timeout=1.5)
     assert any(way == "in" and "sessions" in (m.get("result") or {}) for way, m in s.wire)  # the late reply came
     assert not [e for e in s.events if isinstance(e, (SessionList, CallFailed))][1:]

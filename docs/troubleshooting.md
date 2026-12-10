@@ -2,7 +2,7 @@
 
 Run `agent-bridge doctor` first to check backend CLIs, host registrations, timeouts, headless approval rules, the `bridge-usage` and `bridge-routing` skills, the state database and `AGENT_BRIDGE_PARENT_JOB`.
 
-For abc, the terminal chat app, run `abc doctor` first: it checks abc itself, the terminal, each agent CLI and its sign-in, and the bridge each agent starts, and gives a fix for each row that needs one (see [abc doctor](install.md#abc-doctor)). It changes nothing.
+For abc, the terminal chat app, run `abc doctor` first: it checks abc itself, the terminal, each agent CLI and its sign-in, and the bridge each agent starts, and gives a fix for each row that needs one (see [abc doctor](install.md#abc-doctor)). It writes nothing itself (Codex, asked for its version and sign-in, keeps its own helper files under its home, as any `codex` command does).
 
 ## Common problems
 

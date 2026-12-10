@@ -299,7 +299,7 @@ function Install-Abc([hashtable]$Result, [string]$Ref, [string]$Source, [bool]$N
         }
 
         # 7. Check. Its rows say what is missing; the install itself worked.
-        Write-Host '==> abc doctor (checks your setup; changes nothing)'
+        Write-Host '==> abc doctor (checks your setup; writes nothing itself)'
         Invoke-AbcNative { & $abc doctor }
         $doctorCode = $LASTEXITCODE
         Write-Host "${start}: abc (Claude Code) or abc --orchestrator codex|nvidia|agy."

@@ -30,7 +30,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
 from agent_bridge.install_cmd import Check, parse_version
@@ -363,12 +363,14 @@ def check_bridges(env: Mapping[str, str], roots: Any, path_lookup: Callable[[str
             continue
         host = by_name[host_name]
         # One registration for every row: the one the agent itself uses (`effective_registration`). The install
-        # module's host check reads the user's file first, so it is handed the host with only that scope's file.
+        # module's host check reads the user's file first, and a project's file in the current folder, so it is
+        # handed the host with only that scope's file, and the folder whose file was found.
         found = effective_registration(host, roots)
-        scope, entry = (found[0], found[2]) if found else ("user", None)
+        scope, entry = (found.scope, found.entry) if found else ("user", None)
         seen_as = dataclasses.replace(host, **{"user_config" if scope == "project" else "project_config": None})
+        seen_roots = dataclasses.replace(roots, project=found.folder) if found and found.folder else roots
         plain = f"agent-bridge install --host {host.name}"
-        install = plain + (f" --scope project (in {roots.project})" if scope == "project" else "")
+        install = plain + (f" --scope project (in {seen_roots.project})" if scope == "project" else "")
         # Only a row read from the entry is fixed at the entry's scope: a setting kept in a user file (Claude Code's
         # timeout and approval in its settings.json) is written by the user-scope install alone.
         from_entry = [": command"]
@@ -377,11 +379,13 @@ def check_bridges(env: Mapping[str, str], roots: Any, path_lookup: Callable[[str
         if host.approval is not None and host.approval.kind == "entry":
             from_entry.append(": approval")
         # A registration that does not work breaks only sub-agent jobs through that agent, never abc's chat.
-        for c in install_cmd.check_host(seen_as, roots, path_lookup, skills):
-            fix = c.fix
+        for c in install_cmd.check_host(seen_as, seen_roots, path_lookup, skills):
+            fix, detail = c.fix, c.detail
             if c.name.endswith(tuple(from_entry)) and fix.startswith(plain):
                 fix = install + fix[len(plain):]
-            rows.append(Check(c.name, "warn" if c.status == "fail" else c.status, c.detail, fix))
+            if found and found.note and c.name.endswith(": registered"):
+                detail = f"{detail} ({found.note})"
+            rows.append(Check(c.name, "warn" if c.status == "fail" else c.status, detail, fix))
         if entry is None:
             continue
         command = install_cmd._entry_command(host, entry)
@@ -398,16 +402,24 @@ def check_bridges(env: Mapping[str, str], roots: Any, path_lookup: Callable[[str
     return rows
 
 
-def effective_registration(host: Any, roots: Any) -> tuple[str, Path, Any] | None:
-    """The bridge registration the agent itself uses, as (scope, file, entry), or None.
+class Registration(NamedTuple):
+    scope: str  # "user" or "project"
+    path: Path  # the file that holds it (for Codex, the nearest of the layers that do)
+    entry: Any  # the entry the agent uses (for Codex, the layers' entries merged)
+    folder: Path | None  # the project folder whose file holds it; None at user scope
+    note: str = ""  # what doctor reads otherwise than the agent does
 
-    A project's registration wins over the user's, as the agents read them: Claude Code puts a project's `.mcp.json`
-    over `~/.claude.json`, and Codex puts a project's `.codex/config.toml` over the user's `config.toml`, but reads it
-    only when the project is trusted (`trust_level = "trusted"` under `[projects.'<folder>']` in the user's
-    `config.toml`, for the folder or the nearest one above it that is named there)."""
+
+def effective_registration(host: Any, roots: Any) -> Registration | None:
+    """The bridge registration the agent itself uses, or None.
+
+    Claude Code (and Antigravity, read the same way here) puts a project's file in the current folder over the
+    user's. Codex is read as Codex loads its config (`_codex_registration`)."""
     from agent_bridge import install_cmd
 
-    found: dict[str, tuple[str, Path, Any]] = {}
+    if host.name == "codex":
+        return _codex_registration(host, roots)
+    found: dict[str, Registration] = {}
     user_path, _ = install_cmd.config_path(host, roots, "user")
     for scope in ("project", "user"):
         path, why_not = install_cmd.config_path(host, roots, scope)
@@ -420,37 +432,163 @@ def effective_registration(host: Any, roots: Any) -> tuple[str, Path, Any] | Non
         except install_cmd.Unsafe:
             continue
         if entry is not None:
-            found[scope] = (scope, path, entry)
-    if "project" in found and (host.name != "codex" or _codex_trusts(roots, user_path)):
-        return found["project"]
-    return found.get("user")
+            found[scope] = Registration(scope, path, entry, Path(roots.project) if scope == "project" else None)
+    return found.get("project") or found.get("user")
 
 
 def _same_file(a: Path, b: Path) -> bool:
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
-def _codex_trusts(roots: Any, user_config: Path | None) -> bool:
-    """Whether Codex reads the project folder's own config: the nearest of the folder and those above it that the
-    user's config.toml names under [projects] is marked trusted."""
+def _codex_registration(host: Any, roots: Any) -> Registration | None:
+    """As Codex 0.172.0 loads its config layers (codex-rs/config/src/loader/mod.rs): the user's config.toml, then
+    each `.codex/config.toml` from the project root down to the current folder, nearer ones over farther ones, each
+    only when Codex trusts its folder; Codex's own home is never a project layer. The project root is the nearest
+    folder holding one of `project_root_markers` (default `.git`, a folder of that name counting only with a HEAD
+    in it), else the current folder. A folder is trusted by the first of its own key, the project root's and the
+    repository root's (for a linked worktree, its main checkout) that `[projects]` in the user's config.toml names
+    with a trust level: never by any other folder above it. Keys are the path as given and resolved, compared
+    without ASCII case on Windows. The entry is the layers' entries merged, tables into tables, as Codex merges
+    them. Only the user's config.toml is read for markers and trust (not a system or managed config)."""
+    from agent_bridge import install_cmd
+
+    server = install_cmd.entry_path(host)
+    user_path, why_not = install_cmd.config_path(host, roots, "user")
+    user = _toml_at(user_path) if user_path is not None and why_not is None else None
+    layers: list[tuple[str, Path, Path | None, dict[str, Any]]] = []
+    if user is not None and isinstance(install_cmd.get_path(user, server), dict):
+        layers.append(("user", user_path, None, install_cmd.get_path(user, server)))
+    user = user or {}
+    markers = user.get("project_root_markers")
+    if not (isinstance(markers, list) and all(isinstance(m, str) for m in markers)):
+        markers = [".git"]
+    cwd = Path(os.path.abspath(roots.project))
+    project_root = _marked_root(cwd, markers) or cwd
+    repo_root = _repo_root_for_trust(cwd)
+    projects = user.get("projects") if isinstance(user.get("projects"), dict) else {}
+    trust = {key: value["trust_level"] for key, value in projects.items()
+             if isinstance(value, dict) and value.get("trust_level") in ("trusted", "untrusted")}
+    shared = [*_trust_keys(project_root), *(_trust_keys(repo_root) if repo_root is not None else [])]
+    folders: list[Path] = []
+    for folder in (cwd, *cwd.parents):
+        folders.append(folder)
+        if folder == project_root:
+            break
+    own_home = _canonical(Path(roots.codex_home))
+    for folder in reversed(folders):
+        dot = folder / ".codex"
+        if not install_cmd._is_dir(dot) or _canonical(dot) == own_home:
+            continue
+        if _trust_level(trust, [*_trust_keys(folder), *shared]) != "trusted":
+            continue
+        data = _toml_at(dot / "config.toml")
+        entry = install_cmd.get_path(data, server) if data is not None else None
+        if isinstance(entry, dict):
+            layers.append(("project", dot / "config.toml", folder, entry))
+    if not layers:
+        return None
+    merged: dict[str, Any] = {}
+    for *_, entry in layers:
+        merged = _merged(merged, entry)
+    scope, path, folder, top = layers[-1]
+    note = ""
+    if merged != top:
+        others = ", ".join(str(layer[1]) for layer in layers[:-1])
+        note = (f"Codex merges it with the entry in {others}; the command, tool-call limit and approval rows read "
+                "this file alone")
+    return Registration(scope, path, merged, folder, note)
+
+
+def _toml_at(path: Path) -> dict[str, Any] | None:
     import tomllib
 
     from agent_bridge import install_cmd
 
-    raw = install_cmd._read_bytes(user_config) if user_config is not None else None
+    raw = install_cmd._read_bytes(path)
     try:
-        data = tomllib.loads(raw.decode("utf-8-sig")) if raw else {}
+        return tomllib.loads(raw.decode("utf-8-sig")) if raw is not None else None
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return False
-    projects = data.get("projects") if isinstance(data.get("projects"), dict) else {}
-    levels = {os.path.normcase(os.path.abspath(key)): value.get("trust_level")
-              for key, value in projects.items() if isinstance(value, dict)}
-    folder = Path(os.path.abspath(roots.project))
-    for candidate in (folder, *folder.parents):
-        level = levels.get(os.path.normcase(str(candidate)))
-        if level is not None:
-            return level == "trusted"
-    return False
+        return None
+
+
+def _merged(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for key, value in over.items():
+        out[key] = _merged(out[key], value) if isinstance(out.get(key), dict) and isinstance(value, dict) else value
+    return out
+
+
+def _canonical(path: Path) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _trust_keys(path: Path) -> list[str]:
+    """Codex's lookup keys for a folder: its resolved path, then the path as given; in ASCII lower case on Windows."""
+    keys = [os.path.realpath(path), str(path)]
+    if os.name == "nt":
+        keys = [key.translate(_ASCII_LOWER) for key in keys]
+    return list(dict.fromkeys(keys))
+
+
+def _trust_level(trust: Mapping[str, str], keys: Sequence[str]) -> str | None:
+    for key in keys:
+        if key in trust:
+            return trust[key]
+        if os.name == "nt":
+            same = sorted(name for name in trust if name.translate(_ASCII_LOWER) == key.translate(_ASCII_LOWER))
+            if same:
+                return trust[same[0]]
+    return None
+
+
+# Codex finds the project and repository roots by looking at what exists in each folder up to the filesystem's root,
+# as these do: they only look (exists, is a folder), and read nothing, so they are not the install module's reads.
+
+def _marked_root(cwd: Path, markers: Sequence[str]) -> Path | None:
+    for folder in (cwd, *cwd.parents):
+        for marker in markers:
+            path = folder / marker
+            if not path.exists():
+                continue
+            if marker == ".git" and path.is_dir() and not (path / "HEAD").exists():
+                continue
+            return folder
+    return None
+
+
+def _repo_root_for_trust(cwd: Path) -> Path | None:
+    """The folder whose key trusts a repository (codex-rs/git-utils/src/trust.rs): the nearest checkout's own
+    folder, or for a linked worktree (a `.git` file naming `<main>/.git/worktrees/<name>`) the main checkout's.
+    Codex also checks that the worktree and the main checkout name each other; doctor does not."""
+    from agent_bridge import install_cmd
+
+    base = cwd
+    while True:
+        found = next((folder for folder in (base, *base.parents) if (folder / ".git").exists()), None)
+        if found is None:
+            return None
+        dot = found / ".git"
+        if not dot.is_dir() or (dot / "HEAD").exists():
+            break
+        if found.parent == found:
+            return None
+        base = found.parent
+    if dot.is_dir():
+        return found
+    if not dot.is_file() or dot.is_symlink():
+        return None
+    raw = install_cmd._read_bytes(dot) or b""
+    text = raw[:64 * 1024].decode("utf-8", "replace").strip()
+    if not text.startswith("gitdir:"):
+        return None
+    git_dir = Path(text[len("gitdir:"):].strip())
+    git_dir = git_dir if git_dir.is_absolute() else found / git_dir
+    if not git_dir.is_dir() or Path(os.path.realpath(git_dir)).parent.name != "worktrees":
+        return None
+    return git_dir.parent.parent.parent
 
 
 # --- the bridge's state folder ---------------------------------------------------------------------------------

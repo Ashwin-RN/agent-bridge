@@ -215,7 +215,7 @@ class _PrintRun:
         self.command_name = ""  # the command it is: only a Notice naming it is its outcome (contract rule 12)
         self.command_done = False  # a command ended in a Notice or CallFailed
         self.started: set[str] = set()  # turns started since the message was sent
-        self.had_turn = False  # a turn started in the session: it has a conversation to reopen
+        self.taken: set[str] = set()  # turns started that the agent took (all but those ended `taken=False`)
         self.statuses: list[str] = []
         self.usage: dict[str, int] | None = None
         self.texts: list[str] = []  # the agent's messages since the message was sent, in order
@@ -285,14 +285,15 @@ class _PrintRun:
         return PrintResult(code, self._session_to_reopen())
 
     def _session_to_reopen(self) -> str | None:
-        """The session for the reopen line, as the screen offers it: one with a conversation, a turn started in it or
-        an earlier one reopened (`resume`, or a `continue_last` that found one). A session nothing was sent to (a
-        new one `continue_last` started instead, a screen command, a setting of the start refused) has none."""
+        """The session for the reopen line, as the screen offers it: one with a conversation, a turn the agent took
+        in it (one that ended `taken=False`, its write lost or never started, is none) or an earlier one reopened
+        (`resume`, or a `continue_last` that found one). A session nothing was sent to (a new one `continue_last`
+        started instead, a screen command, a setting of the start refused) has none."""
         ready = self.ready
         if ready is None or not ready.session_id:
             return None
         reopened = bool(self.options.resume) or (self.options.continue_last and not ready.fresh_instead)
-        return ready.session_id if self.had_turn or reopened else None
+        return ready.session_id if self.taken or reopened else None
 
     async def _close_to_the_end(self, *, interrupt: bool = False) -> None:
         """Closes the session (after Ctrl+C, the turn is interrupted first) in a task of its own, which a Ctrl+C
@@ -544,7 +545,7 @@ class _PrintRun:
             self._raw_line(f"{event.call} failed: {event.message}")
 
     def _turn_started(self, event: TurnStarted) -> None:
-        self.had_turn = True
+        self.taken.add(event.turn_id)
         self.turn = event.turn_id
         if not self.sent:
             return
@@ -557,6 +558,8 @@ class _PrintRun:
             self._raw_line(f"turn started by the {event.origin}")
 
     def _turn_ended(self, event: TurnEnded) -> None:
+        if not event.taken:
+            self.taken.discard(event.turn_id)  # its write lost, or never started: the session got no turn from it
         if self.turn == event.turn_id:
             self.turn = None
         self.open_items.clear()

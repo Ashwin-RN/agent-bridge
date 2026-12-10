@@ -49,7 +49,10 @@ and `/resume` keep Claude Code's own behaviour. For `abc -r` with no id the scre
 `saved_sessions(options)`: the folder's sessions as Claude Code's own files say (`claude_sessions`, read only, in a
 thread), from the config folder the child would use, with the sessions of the bridge's own Claude jobs named and
 marked; and once one is picked, for `refusal_to_reopen(id)`, read again then: a line when a bridge job is running
-in it, its stopped job's turn may still be running, or the bridge's jobs cannot be read, else None.
+in it, its stopped job's turn may still be running, or the bridge's jobs cannot be read, else None. `start()` with
+`resume` checks the same before Claude Code starts: an id, or a session file's path, as a picked session; a name
+(Claude Code also resumes by name, with matching abc cannot reproduce) is refused (`NAME_HELD`) when it matches, in
+any case, all or part of the title of a session of this folder a bridge job holds, and is otherwise passed on.
 
 `--continue` is Claude Code's own: it reopens the folder's newest session. Before passing it, `start()` reads
 whether the folder holds any saved session at all (`claude_sessions.any_saved_session`). Only when the folder was
@@ -150,6 +153,10 @@ ENDED_UNCONFIRMED = "The session ended before Claude Code confirmed the {what}."
 _ENDED_WHAT = {"set_model": "model", "set_permission_mode": "mode", "apply_flag_settings": "thinking level"}
 JOBS_UNKNOWN = ("abc could not check whether a bridge job is running in Claude Code session {id}, so it did not "
                 "reopen it.")
+# `-r NAME`: Claude Code finds a session by its name in ways abc cannot match exactly, so a name that matches the
+# title of a session a bridge job holds is refused (see Saved sessions)
+NAME_HELD = ("A bridge job is using the Claude Code session {id}, whose name matches {name}, so abc did not reopen "
+             "it. Give the id of the session you want with -r.")
 
 # The Orchestrator method behind each control request, for `CallFailed.call`.
 _CALL_OF_REQUEST = {
@@ -347,6 +354,32 @@ class ClaudeOrchestrator:
             return (JOB_ORPHANED if job.ended else JOB_UNSETTLED).format(job=job.unsettled, id=session_id)
         return None
 
+    async def _refusal_to_resume(self, wanted: str, options: SessionOptions) -> str | None:
+        """Why `--resume wanted` is not to be started now, or None. Claude Code takes a session id, a session file's
+        path or a session's name. An id, or a path named by its id, is checked as a picked session is. A name is
+        refused when it matches, ignoring case, all or part of the title of a session of this folder that a bridge
+        job is running in or has not settled, read from the session's own file; jobs that cannot be read refuse it
+        as they refuse an id."""
+        session_id = _session_id(wanted)
+        if session_id is not None:
+            return await self.refusal_to_reopen(session_id)
+        jobs = await self._jobs()
+        if jobs is None:
+            return JOBS_UNKNOWN.format(id=wanted)
+        held = [sid for sid, job in jobs.items() if job.running or job.unsettled]
+        if not held:
+            return None
+        from agent_bridge.chat import claude_sessions
+
+        config = claude_sessions.config_dir(host_env(self._base_env, options.env))
+        titles = await asyncio.to_thread(_titles_of, config, options.cwd, held)
+        name = wanted.casefold()
+        for sid in held:
+            title = titles.get(sid)
+            if title and name in title.casefold():
+                return NAME_HELD.format(id=sid, name=wanted)
+        return None
+
     def configured_claude_bin(self) -> str | None:
         """The Claude Code binary named for this route: `claude_bin`, else `AGENT_BRIDGE_CLAUDE_BIN` as the bridge's own
         Claude jobs read it, else None (found on PATH)."""
@@ -393,8 +426,8 @@ class ClaudeOrchestrator:
             self._fresh_instead = True
             options = self._options = replace(options, continue_last=False)
         if options.resume:
-            # an id given at start is checked as a picked one is (`refusal_to_reopen`), before anything starts
-            refusal = await self.refusal_to_reopen(options.resume.strip())
+            # an id given at start is checked as a picked one is, before anything starts; a name as it can be
+            refusal = await self._refusal_to_resume(options.resume.strip(), options)
             if self._ended or self._closing:
                 return  # closed meanwhile: nothing is started
             if refusal is not None:
@@ -1079,9 +1112,11 @@ class ClaudeOrchestrator:
             return
         facts.model, facts.effort, facts.mode = model or facts.model, effort or facts.effort, mode or facts.mode
         self._emit(StateChanged(model=model, effort=effort, mode=mode))
-        if not always:  # a switch on its way to the value now reported has had its outcome
-            for request in self._pending.values():
-                if (request.subtype, request.value) in {("set_model", model), ("set_permission_mode", mode)}:
+        if not always:  # the first switch on its way to a value now reported has had its outcome; only that one
+            for subtype, value in (("set_model", model), ("set_permission_mode", mode)):
+                request = next((r for r in self._pending.values()
+                                if (r.subtype, r.value) == (subtype, value) and not r.told), None) if value else None
+                if request is not None:
                     request.told = True
 
     def _alias(self, model: str | None) -> str | None:
@@ -1196,6 +1231,31 @@ class ClaudeOrchestrator:
 
 
 # --- helpers ------------------------------------------------------------------------------------
+
+
+def _titles_of(config: Path, cwd: str, session_ids: list[str]) -> dict[str, str]:
+    """The title (the name given, else Claude Code's own title) of each of `session_ids` that has a file in the
+    folder's project folders, read as the picker reads it. Blocking: run it in a thread."""
+    from agent_bridge.chat import claude_sessions
+
+    titles: dict[str, str] = {}
+    for folder in claude_sessions._folders(config, cwd):
+        for session_id in session_ids:
+            saved = claude_sessions.read_saved(folder / f"{session_id}.jsonl")
+            if saved is not None and saved.title and session_id not in titles:
+                titles[session_id] = saved.title
+    return titles
+
+
+def _session_id(wanted: str) -> str | None:
+    """The session id `--resume wanted` names: an id, or a session file's path (its name is the id); None for a
+    name."""
+    for text in (wanted, Path(wanted).stem if wanted.endswith(".jsonl") else ""):
+        try:
+            return str(uuid.UUID(text))
+        except ValueError:
+            continue
+    return None
 
 
 def _str(value: Any) -> str | None:

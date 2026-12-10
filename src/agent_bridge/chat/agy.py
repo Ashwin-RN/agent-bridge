@@ -255,7 +255,8 @@ What is built on that:
   title of every session any list named, whatever its folder, are kept for the window's life. The page is made in
   a task of its own once the bridge's jobs are read, so agy's other lines are read meanwhile; a list asked for in a
   session the window has left by then is not kept, and one `CallFailed` (`LIST_STALE`) says so. A list that does not
-  come within `reply_wait_seconds` is one `CallFailed` (`NO_REPLY`) and a later reply is not shown; one still on its
+  come within `reply_wait_seconds` is one `CallFailed` (`LIST_UNANSWERED`, which says to try again) and a later
+  reply is not shown; one still on its
   way when the session ends is one `CallFailed` (`LIST_ENDED`) before `SessionEnded`.
 - `new_session()` and `open_session(id)`: refused (`Busy`) while a turn runs or a switch is on its way; while one is
   on its way, `send`, the `set_*` calls and the session calls raise `Busy(SWITCHING)`. `open_session` first reads
@@ -456,6 +457,7 @@ NO_SUCH_SESSION = "agy has no session {id}."
 LOAD_REFUSED = "agy did not reopen session {id}: {message}"
 NEW_REFUSED = "agy did not start a new session: {message}"
 LIST_REFUSED = "agy did not list the sessions: {message}"
+LIST_UNANSWERED = "agy did not list the sessions: {message}. Try again."  # the wait ran out: the next step too
 LIST_ENDED = "the session ended first"  # a list still on its way at the end: its one outcome (contract rule 8)
 NO_PAGE = "abc has no page {cursor} of the sessions: open the list again."
 LIST_STALE = "The session changed while abc listed the sessions: open the list again."
@@ -970,17 +972,18 @@ class AgyOrchestrator:
         call = object()
         self._lists.add(call)
 
-        def refused(message: str) -> None:
+        def refused(message: str, line: str = LIST_REFUSED) -> None:
             if call in self._lists:  # one outcome: a reply after the wait, or after the end, is dropped
                 self._lists.discard(call)
-                self._emit(CallFailed("list_sessions", LIST_REFUSED.format(message=message)))
+                self._emit(CallFailed("list_sessions", line.format(message=message)))
 
         def listed(reply: Reply) -> None:
             self._remember(reply.result)
             self._spawn(self._finish_list(reply.result, jobs, generation, refused, call))  # the reader goes on
 
         self._call(LIST_SESSIONS, {"cwd": self._window_cwd()}, listed,
-                   on_error=lambda error: refused(error.message or "no reason given"), fail=refused, on_timeout=refused)
+                   on_error=lambda error: refused(error.message or "no reason given"), fail=refused,
+                   on_timeout=lambda message: refused(message, LIST_UNANSWERED))
         jobs = self._spawn(self._jobs())  # read while agy lists
 
     async def _finish_list(self, listed: Any, jobs: asyncio.Task[dict[str, _JobSession] | None], generation: int,

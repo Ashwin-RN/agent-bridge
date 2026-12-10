@@ -39,7 +39,9 @@ def build_parser() -> argparse.ArgumentParser:
     from agent_bridge import __version__
 
     parser = argparse.ArgumentParser(prog="abc", description="Chat with an agent through the agent bridge.",
-                                     epilog="To check what abc needs (it changes nothing): abc doctor")
+                                     epilog="To check what abc needs: abc doctor. It writes nothing itself (Codex, "
+                                            "asked for its version and sign-in, keeps its own helper files under its "
+                                            "home, as any codex command does).")
     parser.add_argument("message", nargs="?", help="a message to send as soon as the session is open")
     parser.add_argument("-v", "--version", action="version", version=f"abc {__version__}")
     parser.add_argument("--orchestrator", default="claude", choices=sorted(ORCHESTRATORS), help="the agent to talk to")

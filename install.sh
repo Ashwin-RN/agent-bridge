@@ -385,7 +385,7 @@ main() {
     fi
 
     # 7. Check. Its rows say what is missing; the install itself worked.
-    say "==> abc doctor (checks your setup; changes nothing)"
+    say "==> abc doctor (checks your setup; writes nothing itself)"
     doctor_code=0
     "$abc" doctor </dev/null || doctor_code=$?
     say "$start: abc (Claude Code) or abc --orchestrator codex|nvidia|agy."
