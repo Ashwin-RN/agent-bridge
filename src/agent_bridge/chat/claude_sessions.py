@@ -19,7 +19,12 @@ in binary, and a line cut at either edge, or one that is not JSON, is passed ove
 
 Claude Code appends its title records again as a session goes on (seen within the last 40 KB of files up to 35 MB),
 so the tail holds the newest. A file with no real message, in head or tail, is not listed: nothing was said in it.
-Files are taken newest first by their modification time, and reading stops at `SHOWN` listed sessions."""
+Files are taken newest first by their modification time, and reading stops at `SHOWN` listed sessions.
+
+`any_saved_session` answers `--continue`'s question, whether the folder holds a session at all, on the lenient
+side: only a folder read cleanly that holds none is False. No `projects` folder (a config folder never used, or not
+the one Claude Code uses), a folder or file that cannot be read, or a session file whose folder cannot be told, is
+None: not known."""
 
 from __future__ import annotations
 
@@ -80,6 +85,26 @@ def saved_sessions(config: Path, cwd: str, jobs: Mapping[str, Any] | None = None
     return rows
 
 
+def any_saved_session(config: Path, cwd: str) -> bool | None:
+    """Whether the folder holds a saved session with a real message: True, False, or None when that cannot be
+    told (see the module's notes). Blocking: run it in a thread."""
+    try:
+        if not (config / "projects").is_dir():
+            return None
+        unsure = False
+        for _used_at, path in _files(config, cwd, strict=True):
+            saved = read_saved(path, strict=True)
+            if saved is None:
+                continue
+            if saved.cwd is None:
+                unsure = True
+            elif same_folder(saved.cwd, cwd):
+                return True
+        return None if unsure else False
+    except OSError:
+        return None
+
+
 def same_folder(a: str, b: str) -> bool:
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
@@ -88,7 +113,7 @@ def slug(cwd: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", cwd)
 
 
-def _folders(config: Path, cwd: str) -> list[Path]:
+def _folders(config: Path, cwd: str, *, strict: bool = False) -> list[Path]:
     projects = config / "projects"
     name = slug(cwd)
     if len(name) <= SLUG_MAX:
@@ -97,17 +122,21 @@ def _folders(config: Path, cwd: str) -> list[Path]:
     try:
         return [p for p in projects.iterdir() if p.is_dir() and p.name.startswith(name[:SLUG_MAX])]
     except OSError:
+        if strict:
+            raise
         return []
 
 
-def _files(config: Path, cwd: str) -> list[tuple[float, Path]]:
+def _files(config: Path, cwd: str, *, strict: bool = False) -> list[tuple[float, Path]]:
     """The session files of the folder's project folders, newest first: top level only (a session's own
-    sub-folders hold its sub-agents' files)."""
+    sub-folders hold its sub-agents' files). `strict` raises what could not be read instead of passing it over."""
     found: list[tuple[float, Path]] = []
-    for folder in _folders(config, cwd):
+    for folder in _folders(config, cwd, strict=strict):
         try:
             entries = list(folder.iterdir())
         except OSError:
+            if strict:
+                raise
             continue
         for path in entries:
             if path.suffix != ".jsonl" or path.name.startswith("agent-"):
@@ -116,14 +145,16 @@ def _files(config: Path, cwd: str) -> list[tuple[float, Path]]:
                 if path.is_file():
                     found.append((path.stat().st_mtime, path))
             except OSError:
+                if strict:
+                    raise
                 continue
     found.sort(key=lambda pair: pair[0], reverse=True)
     return found
 
 
-def read_saved(path: Path) -> Saved | None:
+def read_saved(path: Path, *, strict: bool = False) -> Saved | None:
     """What the file's head and tail say of its session, or None when it holds no real message or cannot be
-    read."""
+    read (`strict` raises that instead)."""
     try:
         with open(path, "rb") as fh:
             size = os.fstat(fh.fileno()).st_size
@@ -134,6 +165,8 @@ def read_saved(path: Path) -> Saved | None:
             else:
                 tail = head
     except OSError:
+        if strict:
+            raise
         return None
     head_lines = head.split(b"\n")
     if size > HEAD_BYTES:

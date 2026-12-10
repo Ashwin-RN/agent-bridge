@@ -290,7 +290,7 @@ With pip, install `agent-bridge[chat]`. Without the extra, `abc` prints one line
 | `--orchestrator NAME` | The agent to talk to: `claude` (the default), `codex`, `nvidia` or `agy` |
 | `--model M`, `--effort E` | The model and reasoning effort to start with |
 | `--mode MODE`, `--permission-mode MODE` | The permission mode to start in (two names for one option) |
-| `-c`, `--continue` | Reopen the last session |
+| `-c`, `--continue` | Reopen the last session. Where the folder has none, a new session starts, one line says so, and a message given with it waits in the prompt box |
 | `-r ID`, `--resume ID` | Reopen the session with this id. The word right after `-r` is always read as the id, so `abc -r "fix the tests"` looks for a session called that: put a message before `-r`, or after `-r ID`. An empty id is refused |
 | `-r` with no id | Pick a saved session of this folder from a list, as `/resume` does (Codex, NVIDIA and agy). On Claude Code the list comes before the session starts, from Claude Code's own saved sessions of this folder (its newest 50, named by their title or first message): Enter starts Claude Code in the one picked, Esc starts a new session, and a session a bridge job is running in is refused with one line. A message given with it is left in the prompt box, unsent, so it never goes to a session you did not choose; to give one after `-r`, put `--` between them: `abc -r -- "fix the tests"`. Where abc has no list of the agent's sessions, one line says so and the session is a new one. `-r` with no id and `-c` together are refused |
 | `--dangerously-skip-permissions` | Let the agent act without asking |

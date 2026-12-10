@@ -44,6 +44,14 @@ def _own_state_folder(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path_factory.mktemp("own") / "state"))
 
 
+@pytest.fixture(autouse=True)
+def _own_claude_config(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Give every test its own Claude Code config folder (`CLAUDE_CONFIG_DIR`), not yet made, so nothing a test does
+    reads the real `~/.claude`: abc reads Claude Code's saved sessions there. A test that needs another folder sets
+    `CLAUDE_CONFIG_DIR` itself."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path_factory.mktemp("claude") / "config"))
+
+
 @pytest.fixture
 def plain_host_env(tmp_path: Path, _external_bridge_pids: set[int]) -> dict[str, str]:
     """For stdio tests that need a plain host, mask only bridges above the test process."""

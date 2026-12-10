@@ -415,3 +415,102 @@ async def test_a_route_with_no_list_before_start_keeps_the_line_after_start() ->
         await started(pilot, app)
         await wait_until(pilot, lambda: bool(_notices(app)))
         assert len(_starts(orch)) == 1
+
+
+# --- -c: Claude Code's own --continue, unless the folder holds no session ------------------------------------------
+
+
+def test_whether_the_folder_holds_a_session_is_known_only_from_a_clean_read(tmp_path: Path) -> None:
+    config, cwd = tmp_path / "claude", str(tmp_path / "work")
+    assert cs.any_saved_session(config, cwd) is None  # no projects folder: perhaps not Claude Code's
+    (config / "projects").mkdir(parents=True)
+    assert cs.any_saved_session(config, cwd) is False
+    _file(config, cwd, A, [_user("<command-name>/clear</command-name>", cwd)], at=1.0)
+    _session(config, str(tmp_path / "work-other"), B, "another folder's", at=2.0)
+    assert cs.any_saved_session(config, cwd) is False  # only a command here
+    _file(config, cwd, C, [{"type": "last-prompt", "lastPrompt": "a question"}], at=3.0)
+    assert cs.any_saved_session(config, cwd) is None  # a session whose folder cannot be told
+    _session(config, cwd, D, "a real one", at=4.0)
+    assert cs.any_saved_session(config, cwd) is True
+
+
+def test_a_file_that_cannot_be_read_leaves_it_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, cwd = tmp_path / "claude", str(tmp_path / "work")
+    _session(config, cwd, A, "hello", at=1.0)
+    real_open = open
+
+    def refuse(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if str(path).endswith(".jsonl"):
+            raise PermissionError("locked")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", refuse)
+    assert cs.any_saved_session(config, cwd) is None
+    assert cs.saved_sessions(config, cwd) == []  # the picker passes it over
+
+
+def _claude_session(tmp_path: Path) -> Any:
+    from test_chat_claude import Session
+
+    return Session(tmp_path, "permission")
+
+
+async def _opened(s: Any) -> list[Any]:
+    from agent_bridge.chat.contract import Notice, SessionEnded, SessionReady
+
+    await s.start(continue_last=True)
+    got = await s.until(lambda e: isinstance(e, (SessionReady, SessionEnded)))
+    return got + await s.until(lambda e: isinstance(e, Notice), timeout=0.5)
+
+
+async def test_c_in_a_folder_with_no_saved_session_starts_a_new_one_and_says_so(tmp_path: Path) -> None:
+    from agent_bridge.chat.claude import CONTINUE_NONE
+    from agent_bridge.chat.contract import Notice, SessionReady
+
+    (Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects").mkdir(parents=True)
+    s = _claude_session(tmp_path)
+    got = await _opened(s)
+    await s.close()
+    argv = s.records("start")[0]["argv"]
+    assert "--continue" not in argv and "--session-id" in argv
+    assert isinstance(got[0], SessionReady) and got[0].fresh_instead and got[0].session_id is not None
+    assert got[1] == Notice(CONTINUE_NONE)
+    assert CONTINUE_NONE == "There is no earlier Claude Code session in this folder, so this is a new session."
+
+
+async def test_c_with_a_saved_session_in_the_folder_is_claude_codes_own_continue(tmp_path: Path) -> None:
+    from agent_bridge.chat.contract import Notice, SessionReady
+
+    _session(Path(os.environ["CLAUDE_CONFIG_DIR"]), str(tmp_path), A, "an earlier question", at=1.0)
+    s = _claude_session(tmp_path)
+    got = await _opened(s)
+    await s.close()
+    assert s.records("start")[0]["argv"][-1] == "--continue"
+    assert isinstance(got[0], SessionReady) and not got[0].fresh_instead and not any(isinstance(e, Notice) for e in got)
+
+
+async def test_c_when_the_folder_cannot_be_read_is_claude_codes_own_continue(tmp_path: Path,
+                                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(config: Path, cwd: str) -> bool | None:
+        raise RuntimeError("cannot tell")
+
+    (Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects").mkdir(parents=True)
+    monkeypatch.setattr(cs, "any_saved_session", broken)
+    s = _claude_session(tmp_path)
+    got = await _opened(s)
+    await s.close()
+    assert s.records("start")[0]["argv"][-1] == "--continue" and not got[0].fresh_instead
+
+
+def test_no_test_reads_the_real_claude_config_folder() -> None:
+    assert Path(os.environ["CLAUDE_CONFIG_DIR"]) != Path.home() / ".claude"
+
+
+async def test_c_when_it_is_not_known_whether_the_folder_holds_a_session_is_claude_codes_own_continue(
+        tmp_path: Path) -> None:
+    config = Path(os.environ["CLAUDE_CONFIG_DIR"])
+    assert cs.any_saved_session(config, str(tmp_path)) is None  # no projects folder: not known
+    s = _claude_session(tmp_path)
+    got = await _opened(s)
+    await s.close()
+    assert s.records("start")[0]["argv"][-1] == "--continue" and not got[0].fresh_instead

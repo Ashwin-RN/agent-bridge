@@ -50,6 +50,12 @@ and `/resume` keep Claude Code's own behaviour. For `abc -r` with no id the scre
 thread), from the config folder the child would use, with the sessions of the bridge's own Claude jobs named and
 marked; and once one is picked, for `refusal_to_reopen(id)`, read again then: a line when a bridge job is running
 in it, its stopped job's turn may still be running, or the bridge's jobs cannot be read, else None.
+
+`--continue` is Claude Code's own: it reopens the folder's newest session. Before passing it, `start()` reads
+whether the folder holds any saved session at all (`claude_sessions.any_saved_session`). Only when the folder was
+read cleanly and holds none does it start a new session instead, without `--continue`, and say so: its
+`SessionReady` carries `fresh_instead` (contract rule 11), with a `Notice` right after it. Anything not known
+passes `--continue` as asked.
 """
 
 from __future__ import annotations
@@ -62,7 +68,7 @@ import os
 import re
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +86,7 @@ from agent_bridge.chat.contract import (
     ImageAttachment,
     McpServer,
     ModelChoice,
+    Notice,
     OrchestratorError,
     Question,
     QuestionOption,
@@ -131,6 +138,7 @@ _MODE_FLAG = {"default": "manual"}
 EFFORT_SETTING_LEVELS = ("low", "medium", "high", "xhigh")
 
 BRIDGE_BACKEND = "claude"  # the backend name of the bridge's Claude jobs
+CONTINUE_NONE = "There is no earlier Claude Code session in this folder, so this is a new session."
 JOB_RUNNING = "A bridge job is running in Claude Code session {id}, so abc did not reopen it."
 JOB_UNSETTLED = ("Bridge job {job} was stopped, but its turn may still be running in Claude Code session {id}, so abc "
                  "did not reopen it.")
@@ -291,6 +299,7 @@ class ClaudeOrchestrator:
         self._facts = _Facts()
         self._requested_model: str | None = None
         self._ready_sent = False
+        self._fresh_instead = False  # `--continue` found no session: a new one, said at SessionReady
         self._init_seen = False
         self._started = False
         self._closing = False
@@ -330,6 +339,17 @@ class ClaudeOrchestrator:
             return JOB_UNSETTLED.format(job=job.unsettled, id=session_id)
         return None
 
+    async def _nothing_to_continue(self, options: SessionOptions) -> bool:
+        """Whether the folder was read cleanly and holds no saved session (see `--continue` above)."""
+        from agent_bridge.chat import claude_sessions
+
+        config = claude_sessions.config_dir(host_env(self._base_env, options.env))
+        try:
+            found = await asyncio.to_thread(claude_sessions.any_saved_session, config, options.cwd)
+        except Exception:  # noqa: BLE001 - not known: Claude Code's own --continue decides
+            return False
+        return found is False
+
     async def _jobs(self) -> dict[str, Any] | None:
         """The bridge's Claude jobs by session id, read in a thread; None when they cannot be known."""
         if self._bridge_state_dir is None:
@@ -353,6 +373,9 @@ class ClaudeOrchestrator:
         self._facts.effort = options.effort
         self._facts.mode = options.mode
         session_id = None
+        if options.continue_last and not options.resume and await self._nothing_to_continue(options):
+            self._fresh_instead = True
+            options = self._options = replace(options, continue_last=False)
         if options.resume:
             self._facts.session_id = options.resume
         elif not options.continue_last:
@@ -1058,7 +1081,11 @@ class ClaudeOrchestrator:
             tools=facts.tools,
             orchestrator=self.name,
             version=facts.version,
+            fresh_instead=self._fresh_instead,
         ))
+        if self._fresh_instead:
+            self._fresh_instead = False
+            self._emit(Notice(CONTINUE_NONE))
 
     def _capabilities(self) -> Capabilities:
         facts = self._facts
