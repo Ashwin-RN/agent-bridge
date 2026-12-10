@@ -362,7 +362,7 @@ AGENT_BRIDGE_DEFAULT_TIMEOUT = "900"
 | `AGENT_BRIDGE_QUOTA_TTL_SECONDS` | `120` | How long a quota reading is cached. At least 10 |
 | `AGENT_BRIDGE_HOST_LIMIT_SECONDS` | unset | The host's tool-call limit in seconds, taken before the host's config and for any host, read on every call. A value that is not a positive, finite number is ignored. abc's NVIDIA route sets it to 600 for the bridge it hands Codex |
 | `AGENT_BRIDGE_STATE_DIR` | `~/.agent-bridge` | Where the database, model cache, reply files and worktrees live |
-| `AGENT_BRIDGE_AGY_BIN` | found on `PATH` | The full path to `agy` |
+| `AGENT_BRIDGE_AGY_BIN` | found on `PATH` | The full path to `agy`, shared by the `agy` backend and abc on the agy route |
 | `AGENT_BRIDGE_CODEX_BIN` | found on `PATH` | The full path to `codex`, shared by the `codex` and `nvidia` backends and by abc on the Codex and NVIDIA routes |
 | `AGENT_BRIDGE_CLAUDE_BIN` | found on `PATH` | The full path to `claude` |
 | `AGENT_BRIDGE_DEFAULT_CWD` | where the bridge starts | The folder used when a call gives no `cwd` |
