@@ -29,10 +29,11 @@ do. The surface, for the screen that wires it in:
                         count: show the earlier prompt. The buffer is unchanged.
         "history_next"  the same for `j` or Down on the last line: show the later prompt.
         "bell"          vim refused the key (an unknown command, a motion that cannot move, `p` with an empty
-                        register, `u` with nothing to undo, Tab). What was pending is cleared; a visual
-                        selection stays. Mostly nothing else changed, but as in vim a `w`, `e` or `b` that runs
-                        into the end or the start of the text still moves there, and a counted `$` on the last
-                        line still makes `j` and `k` aim at line ends.
+                        register, `u` with nothing to undo, Tab, a control character), or the key would grow the
+                        text past its limit (see Limits). What was pending is cleared; a visual selection stays.
+                        Mostly nothing else changed, but as in vim a `w`, `e` or `b` that runs into the end or
+                        the start of the text still moves there, and a counted `$` on the last line still makes
+                        `j` and `k` aim at line ends.
 
     State is frozen and opaque except for these read-only facts:
         mode       "insert", "normal", "visual" or "visual_line"
@@ -47,11 +48,20 @@ do. The surface, for the screen that wires it in:
 Keys: a printable key is its one character ("a", "$", " "). Others are these names: "escape" (also
 "ctrl+["), "enter", "backspace", "delete", "left", "right", "up", "down", "home", "end", "tab". The characters
 "\\t", "\\n", "\\r" and "\\x1b" are taken as "tab", "enter", "enter" and "escape". Any other name ("ctrl+c",
-"shift+tab", "alt+m") is never vim's: `handled` is False and the state is the one given.
+"shift+tab", "alt+m") is never vim's: `handled` is False and the state is the one given (or, for a text that
+changed under the engine, that state made to fit it). A key of one control character (Unicode category Cc)
+that is no name above ("\\x03", "\\x7f") is no text: in insert mode it is the box's, in the other modes it
+rings the bell, and `r`, `f`, `F`, `t` and `T` refuse it with the bell.
 
-In insert mode every key but escape is the box's. Escape ends the insertion: the engine compares the box with
-what it was when insert mode began, makes the whole insertion one undo step, keeps the typed text for `.`,
-repeats it for a count (`3ia<Esc>`), moves the cursor one left as vim does and goes to normal mode.
+In insert mode every key but escape is the box's. The engine records what is typed key by key, from what each
+key did to the box: characters put in at the cursor, and what Backspace and Delete took away (as vim, a Delete
+with nothing to take is still repeated). A move (an arrow, a click; Home and End even where they do not move)
+or any change it did not see typed (a paste, a change the screen made) ends that recording and starts a new one
+there, as vim's `i`, with no count: `.` then repeats only what was typed since, and never touches what the user
+did not type in it. As in vim, until something is typed after a move `.` keeps the
+recording before it, with its count. Escape ends the insertion: the engine makes the whole insertion one undo
+step (one that typed and erased is one too), keeps the typed text for `.`, repeats it for a count
+(`3ia<Esc>`), moves the cursor one left as vim does and goes to normal mode.
 
 In normal and visual mode the keys are vim's, with vim's own meaning where it applies to a text box: the
 motions h j k l, space, backspace, the arrows, w b e W B E, 0 ^ $, Home, End, gg, G, f F t T ; , and %;
@@ -64,11 +74,33 @@ Escape with nothing pending, and Enter always, are the screen's; Enter first can
 keeps a visual selection. Where this differs from vim it is on purpose: the history effects, Escape and
 Enter, space and backspace moving as l and h only, indenting by two spaces (vim's `shiftwidth=2 expandtab`;
 `r` then Tab still puts a real tab), and `p` or `P` in a visual mode with an empty register, which rings the
-bell and changes nothing where vim deletes the selection.
+bell and changes nothing where vim deletes the selection. A counted `u` with fewer changes to undo than its
+count undoes what there is, with no bell; one with nothing to undo rings it. As in vim, a word also ends where
+the script changes (hiragana, katakana, han, hangul; CJK punctuation is punctuation), and `%` and the bracket
+objects do not count a bracket with an odd number of backslashes before it (for `%` from such a bracket, only
+those count), and `%` and the search for a bracket object's closing bracket not one inside a double-quoted
+string on a line with an even number of quotes (unless the search starts inside that string). A `.` that
+repeats a Backspace with nothing to take drops it, as vim; a Delete with nothing to take stays in what `.`
+repeats.
+
+Limits, so no key holds the window up whatever its count or the size of the text: a count is at most
+MAX_COUNT; a digit past it is taken and changes nothing, and at most MAX_COUNT_DIGITS digits of it are kept and
+shown. A put, a counted insertion, a `.` that repeats one, or a shift (`>>`, `>` with a motion, `>` in a visual
+mode, or `.` repeating one) that would grow the text by more than MAX_GROWTH characters is refused with the bell
+and changes nothing, except that a counted insertion just typed stays in once; a linewise put counts its line
+breaks, and a `.` counts all it would put in. The undo history keeps at most UNDO_LEVELS steps: the newest
+always, and behind it only as many as hold at most UNDO_SIZE characters together; the oldest go first.
+
+Every key takes the buffer it is given as the truth, even when the screen changed the text without `reset`: the
+cursor is clamped to it, a visual selection whose other end is outside the text is dropped (and Escape is then
+still handled), and a result's selection is always inside its buffer, as a handled result's cursor is always
+where its mode allows.
 """
 
 from __future__ import annotations
 
+import bisect
+import re
 import unicodedata
 from dataclasses import dataclass, replace
 
@@ -91,12 +123,15 @@ KEY_NAMES = frozenset({"escape", "enter", "backspace", "delete", "left", "right"
 SHIFT_WIDTH = 2  # what >> and << move a line by, in spaces
 TAB_STOP = 8  # how wide a tab is when columns are counted for j and k
 UNDO_LEVELS = 1000
+UNDO_SIZE = 8_000_000  # the undo steps kept hold at most this many characters together; the oldest go first
 MAX_COUNT = 99_999
-MAX_GROWTH = 1_000_000  # a put or a repeated insertion that would add more characters than this is refused
+MAX_COUNT_DIGITS = 10  # the digits of a count kept and shown; more are taken and change nothing
+MAX_GROWTH = 1_000_000  # a put, a repeated insertion or a shift that would add more characters than this is refused
 
 _LABELS = {INSERT: LABEL_INSERT, NORMAL: LABEL_NORMAL, VISUAL: LABEL_VISUAL, VISUAL_LINE: LABEL_VISUAL_LINE}
 _VISUALS = (VISUAL, VISUAL_LINE)
 _KEY_ALIASES = {"ctrl+[": "escape", "\x1b": "escape", "\t": "tab", "\n": "enter", "\r": "enter"}
+_MOVES = frozenset({"left", "right", "up", "down", "home", "end"})  # in insert mode they end what `.` repeats
 _MAXCOL = 1 << 30
 _BLANKS = " \t"
 
@@ -135,6 +170,9 @@ class _Typed:
     text: str
 
 
+_NOTHING = _Typed(0, 0, "")
+
+
 @dataclass(frozen=True)
 class _Visual:
     """How much text a visual operator worked on, for `.`: the mode, the number of lines, and the number of
@@ -153,11 +191,14 @@ class _Change:
     count: int | None
     typed: _Typed | None = None
     visual: _Visual | None = None
+    put: bool = False  # what was typed put a character in at some point, even if it was erased again
 
 
 @dataclass(frozen=True)
 class _Insert:
-    """An insertion in progress."""
+    """An insertion in progress. What is typed is recorded key by key: at each key the engine looks at what
+    the last one did to the box. Anything that is not typing (an arrow, a click, a paste, any change made
+    outside the engine) ends the recording there and starts a new one, as `i`, with no count."""
 
     start: Buffer | None  # the box when insert mode began; None until the engine has seen it
     undo: _Undo | None  # the text before the command that began the insertion
@@ -165,6 +206,14 @@ class _Insert:
     count: int = 1  # how many times the typed text goes in (i a I A o O with a count)
     command: str = "i"
     changed: bool = False  # the command made an undo step even if nothing is typed (o, O, c)
+    seen: Buffer | None = None  # the box at the last key the engine saw; None: the box at `start`
+    key: str | None = None  # that key, which the box has done since
+    typed: _Typed = _NOTHING  # what was typed since the recording began
+    first: bool = True  # the recording is the one the command began, not one a move began
+    typing: bool = False  # a key typed or erased something in this recording
+    put: bool = False  # a key put a character in, in this recording (it may have been erased since)
+    touched: bool = False  # a key typed or erased something in any recording of the insertion
+    kept: _Change | None = None  # what `.` repeats when the last recording has no typing in it (vim's redo)
 
 
 @dataclass(frozen=True)
@@ -179,6 +228,7 @@ class State:
     last_change: _Change | None = None
     undo: tuple[_Undo, ...] = ()
     want: int | None = None  # the screen column j and k aim for; None: the cursor's own
+    want_at: int | None = None  # where the cursor was when `want` was kept: a cursor moved since drops it
     find: tuple[str, str] | None = None  # the last f F t T and its character, for ; and ,
     insert: _Insert | None = None
     empty: bool = True  # the box is empty as vim's empty buffer is: never typed in, or all its lines deleted
@@ -222,31 +272,34 @@ def reset(state: State, insert: bool, buffer: Buffer | None = None) -> State:
 def press(buffer: Buffer, state: State, key: str) -> Result:
     """One key in the prompt box. See the module's docstring for what comes back."""
     name = _key(key)
-    if name is None:
-        return Result(buffer, state, False)
     clamped = _clamp(buffer)
+    was_visual = state.mode in _VISUALS
     state = _sane(state, clamped)
     if state.mode == INSERT:
+        insert = _follow(state.insert, clamped)
         if name == "escape":
-            work = _Work(clamped, state)
-            _leave_insert(work)
+            work = _Work(clamped, replace(state, insert=insert))
+            _leave_insert(work, insert.typed)
             return work.finish()
-        insert = state.insert or _Insert(None, None, _Change(("i",), None))
-        if insert.start is None:
-            undo = insert.undo or _undo_at(clamped)
-            state = replace(state, insert=replace(insert, start=clamped, undo=undo))
+        noted = name if name is not None else (key if isinstance(key, str) else "")
+        return Result(buffer, replace(state, insert=replace(insert, key=noted)), False)
+    if name is None:
         return Result(buffer, state, False)
     visual = state.mode in _VISUALS
     if name == "enter":
         return Result(buffer, replace(state, keys=()), False)
     if name == "escape":
-        if not state.keys and not visual:
+        if not state.keys and not visual and not was_visual:
             return Result(buffer, state, False)
         work = _Work(clamped, replace(state, keys=()))
+        if visual or was_visual:
+            work.want = None  # as vim's Escape out of a visual mode: j and k aim at the cursor's own column
         work.leave_visual()
         return work.finish()
     if name == "delete" and state.keys and all(k in _DIGITS for k in state.keys):
-        return Result(clamped, replace(state, keys=state.keys[:-1]), True)  # Del takes back a count's last digit
+        return _Work(clamped, replace(state, keys=state.keys[:-1])).finish()  # Del takes back a count's last digit
+    if name in _DIGITS and _count_digits(state.keys) >= MAX_COUNT_DIGITS:
+        return _Work(clamped, state).finish()  # the count is at its cap long before: the digit changes nothing
     keys = state.keys + (name,)
     parsed = _parse(keys, visual)
     if parsed is _INCOMPLETE:
@@ -261,8 +314,10 @@ def press(buffer: Buffer, state: State, key: str) -> Result:
 
 
 def _key(key: str) -> str | None:
+    if not isinstance(key, str):
+        return None
     key = _KEY_ALIASES.get(key, key)
-    if key in KEY_NAMES or (isinstance(key, str) and len(key) == 1):
+    if key in KEY_NAMES or len(key) == 1:
         return key
     return None
 
@@ -277,14 +332,102 @@ def _undo_at(buffer: Buffer) -> _Undo:
     return _Undo(buffer.text, row, col)
 
 
+def _count_digits(keys: tuple[str, ...]) -> int:
+    """How many digits the keys of a half-typed command end in: those of the count being typed."""
+    n = 0
+    while n < len(keys) and keys[-1 - n] in _DIGITS:
+        n += 1
+    return n
+
+
+def _selection(text: str, mode: str, anchor: int, cursor: int) -> tuple[int, int]:
+    """What a visual mode covers, end exclusive: a selection that reaches past the end of a line includes its
+    "\\n"; a linewise one runs from the start of its first line to the "\\n" after its last."""
+    first, second = min(anchor, cursor), max(anchor, cursor)
+    if mode == VISUAL_LINE:
+        first = text.rfind("\n", 0, first) + 1
+        end = text.find("\n", second)
+        second = len(text) if end < 0 else end
+    return first, min(second + 1, len(text))
+
+
 def _sane(state: State, buffer: Buffer) -> State:
-    """Make any state usable with any buffer: an unknown mode is normal mode, a visual selection whose other
-    end is outside the text is dropped."""
+    """Make any state usable with any buffer, for a text that changed under the engine: an unknown mode is
+    normal mode, a visual selection whose other end is outside the text is dropped, and one inside it is
+    worked out again for this text and cursor. A state that needs nothing is given back as it is."""
     if state.mode not in _LABELS:
         return replace(state, mode=NORMAL, keys=(), anchor=None, selection=None, insert=None)
-    if state.mode in _VISUALS and (state.anchor is None or not 0 <= state.anchor <= len(buffer.text)):
-        return replace(state, mode=NORMAL, keys=(), anchor=None, selection=None)
-    return state
+    if state.mode in _VISUALS:
+        if state.anchor is None or not 0 <= state.anchor <= len(buffer.text):
+            return replace(state, mode=NORMAL, keys=(), anchor=None, selection=None)
+        selection = _selection(buffer.text, state.mode, state.anchor, buffer.cursor)
+        return state if selection == state.selection else replace(state, selection=selection)
+    return state if state.selection is None else replace(state, selection=None)
+
+
+def _follow(insert: _Insert | None, now: Buffer) -> _Insert:
+    """The insertion with what the last key did to the box added to what was typed, or, when the box is not
+    what typing that key makes of it, a new recording that starts here."""
+    insert = insert or _Insert(None, None, _Change(("i",), None))
+    if insert.start is None:
+        return replace(insert, start=now, undo=insert.undo or _undo_at(now), seen=now, key=None)
+    seen = insert.seen if insert.seen is not None else insert.start
+    step, moved = _step(seen, now, insert.key)
+    if step is not None and step != _NOTHING:
+        insert = replace(insert, typed=_add(insert.typed, step), typing=True, touched=True,
+                         put=insert.put or bool(step.text))
+    if step is None or moved:
+        # As vim: the recording that ends is what `.` repeats until something is typed in the new one, unless
+        # a move began it and nothing was typed in it.
+        kept = insert.kept
+        if (insert.first or insert.typing) and insert.change is not None:
+            kept = replace(insert.change, typed=insert.typed, put=insert.put)
+        return replace(insert, seen=now, key=None, typed=_NOTHING, count=1, command="i", change=_Change(("i",), None),
+                       first=False, typing=False, put=False, kept=kept)
+    return replace(insert, seen=now, key=None)
+
+
+def _step(seen: Buffer, now: Buffer, key: str | None) -> tuple[_Typed | None, bool]:
+    """What a key typed, from the box before it and after it: characters put in at the cursor (for a key that
+    is text, or Enter, that text itself), or for Backspace and Delete characters taken away before or after it;
+    and True when, beyond that, the cursor moved or more was put in with no key (a click, a paste). None for
+    anything else: a move, or a change no key of the user's made."""
+    if now == seen:
+        if key in ("home", "end"):
+            return None, False  # as vim: Home and End end the recording even where they do not move
+        if key == "delete":
+            return _Typed(0, 1, ""), False  # as vim: a Delete with nothing to take is still repeated
+        return _NOTHING, False
+    if key is None or key in _MOVES:
+        return None, False
+    old, new, at = seen.text, now.text, seen.cursor
+    grown = len(new) - len(old)
+    if grown > 0 and new.startswith(old[:at]) and new.endswith(old[at:]):
+        put = new[at:at + grown]
+        own = "\n" if key == "enter" else key if _is_char(key) else None  # what the key itself puts in, if known
+        if own is None or put == own:
+            return _Typed(0, 0, put), now.cursor != at + grown
+        if put.startswith(own) and now.cursor == at + grown:
+            return _Typed(0, 0, own), True  # the key's own text, then a paste after it
+        return None, False
+    if grown < 0 and key == "backspace" and at + grown >= 0 and new == old[:at + grown] + old[at:]:
+        return _Typed(-grown, 0, ""), now.cursor != at + grown
+    if grown < 0 and key == "delete" and new == old[:at] + old[at - grown:]:
+        return _Typed(0, -grown, ""), now.cursor != at
+    if new == old:
+        return _NOTHING, True  # the key did nothing; the cursor moved without one
+    return None, False
+
+
+def _add(typed: _Typed, step: _Typed) -> _Typed:
+    """What was typed, and then one key more. The cursor is always at the end of what was typed: a backspace
+    takes away from it first, then from the text before it."""
+    text, before = typed.text, typed.before
+    if step.before:
+        kept = len(text) - step.before
+        before += max(0, -kept)
+        text = text[:max(0, kept)]
+    return _Typed(before, typed.after + step.after, text + step.text)
 
 
 # --- Text helpers ---------------------------------------------------------------------------------------
@@ -319,8 +462,11 @@ def _char_class(ch: str, big: bool) -> int:
         cls = 2 if (ch.isascii() and (ch.isalnum() or ch == "_")) or code >= 192 else 1
     else:
         category = unicodedata.category(ch)
+        script = _script_class(code)
         if category.startswith("Z"):
             cls = 0
+        elif script is not None:
+            cls = script
         elif 0x1F000 <= code <= 0x1FAFF or 0x2600 <= code <= 0x27BF:
             cls = 3
         elif category[0] in "PS":
@@ -328,6 +474,21 @@ def _char_class(ch: str, big: bool) -> int:
         else:
             cls = 2
     return 1 if big and cls else cls
+
+
+# Scripts that make words of their own, as vim's utf_class(): a word ends where the script changes.
+_SCRIPTS = ((0x3000, 0x303F, 1), (0xFF00, 0xFF0F, 1),  # CJK punctuation
+            (0x3040, 0x309F, 0x3040),  # hiragana
+            (0x30A0, 0x30FF, 0x30A0), (0x31F0, 0x31FF, 0x30A0),  # katakana
+            (0x3400, 0x4DBF, 0x4E00), (0x4E00, 0x9FFF, 0x4E00), (0xF900, 0xFAFF, 0x4E00),  # han ideographs
+            (0x1100, 0x11FF, 0xAC00), (0x3130, 0x318F, 0xAC00), (0xAC00, 0xD7AF, 0xAC00))  # hangul
+
+
+def _script_class(code: int) -> int | None:
+    for low, high, cls in _SCRIPTS:
+        if low <= code <= high:
+            return cls
+    return None
 
 
 def _char(lines: list[str], pos: tuple[int, int]) -> str:
@@ -384,8 +545,11 @@ def _width(ch: str, vcol: int) -> int:
 
 def _vcol(line: str, col: int) -> int:
     """The screen column where the character at `col` starts."""
+    before = line[:col]
+    if before.isascii() and "\t" not in before:
+        return len(before)  # every character one column wide: no need to count them one by one
     vcol = 0
-    for ch in line[:col]:
+    for ch in before:
         vcol += _width(ch, vcol)
     return vcol
 
@@ -561,42 +725,156 @@ _OPENING = {")": "(", "]": "[", "}": "{"}
 _BRACKETS = "()[]{}"
 
 
-def _findmatch(lines: list[str], pos: tuple[int, int], target: str) -> tuple[int, int] | None:
-    """The unmatched `target` bracket before (an opening one) or after (a closing one) `pos`, not counting the
-    character at `pos`."""
-    if target in _PAIRS:
-        nest, step = _PAIRS[target], _dec
+class _Flat:
+    """The lines as one text, with where each line starts and each line's double quotes, for bracket searches:
+    made once a key, so a counted search that finds many levels does not go over the whole text for each."""
+
+    def __init__(self, lines: list[str]) -> None:
+        self.text = "\n".join(lines)
+        self.starts = [0]
+        for line in lines[:-1]:
+            self.starts.append(self.starts[-1] + len(line) + 1)
+        self.backslashes = "\\" in self.text
+        self.plain = not self.backslashes and '"' not in self.text  # no bracket is left out: no filter needed
+        self._quotes: dict[int, list[int] | None] = {}
+        self._all_quotes: list[int] | None = None
+
+    def offset(self, pos: tuple[int, int]) -> int:
+        return self.starts[pos[0]] + pos[1]
+
+    def row(self, offset: int) -> int:
+        return bisect.bisect_right(self.starts, offset) - 1
+
+    def pos(self, offset: int) -> tuple[int, int]:
+        row = self.row(offset)
+        return row, offset - self.starts[row]
+
+    def bounds(self, row: int) -> tuple[int, int]:
+        """Where the line starts and where it ends (its line break, or the end of the text)."""
+        end = self.starts[row + 1] - 1 if row + 1 < len(self.starts) else len(self.text)
+        return self.starts[row], end
+
+    def quotes(self, row: int) -> list[int] | None:
+        """The offsets of the line's double quotes that vim counts (not escaped, not '"'), or None when there
+        are none or an odd number of them."""
+        if row not in self._quotes:
+            start, end = self.bounds(row)
+            text = self.text
+            found: list[int] = []
+            if text.find('"', start, end) < 0:
+                pass
+            elif "\\" not in text[start:end] and "'\"'" not in text[start:end]:
+                i = text.find('"', start, end)
+                while i >= 0:
+                    found.append(i)
+                    i = text.find('"', i + 1, end)
+            else:
+                for m in _QUOTE_OR_ESCAPE.finditer(text, start, end):
+                    i = m.start()
+                    if m.group() == '"' and not (i > start and text[i - 1:i + 2] == "'\"'"):  # '"' is no quote
+                        found.append(i)
+            self._quotes[row] = found if found and len(found) % 2 == 0 else None
+        return self._quotes[row]
+
+    def all_quotes(self) -> list[int]:
+        """The quotes of every line that has an even number of them, in order: as each line's pair up within
+        it, a bracket is inside a quoted string when an odd number of these come before it."""
+        if self._all_quotes is None:
+            found: list[int] = []
+            text = self.text
+            i = text.find('"')
+            while i >= 0:
+                row = self.row(i)
+                found.extend(self.quotes(row) or ())
+                i = text.find('"', self.bounds(row)[1])
+            self._all_quotes = found
+        return self._all_quotes
+
+
+def _scan(flat: _Flat, pos: tuple[int, int], target: str, nest: str, forward: bool, quotes: bool = True,
+          from_bracket: bool = False, levels: int = 1) -> list[tuple[int, int]]:
+    """The first `target` after (or before) `pos`, not counting the character at `pos`, that no `nest` on the
+    way pairs with; with `levels`, up to that many, each the first from the one before, as a search started
+    there again finds it. It goes from bracket to bracket with find, so a long text without them is quick, and
+    once over the text for all the levels. As vim's findmatchlimit(), a bracket escaped otherwise than the
+    start is left out (see _BracketFilter), and with `quotes` one in a quoted string; `from_bracket`: the
+    search starts on a bracket (`%`), and only brackets escaped as it is count, otherwise only ones not."""
+    text = flat.text
+    at = flat.offset(pos)
+    counts = None
+    if not flat.plain:
+        counts = _BracketFilter(flat, at, from_bracket and flat.backslashes and _escaped(text, at), quotes)
+    found: list[tuple[int, int]] = []
+    depth = 0
+    if forward:
+        t, n = text.find(target, at + 1), text.find(nest, at + 1)
     else:
-        nest, step = _OPENING[target], _inc
-    depth = 0
-    while True:
-        pos, r = step(lines, pos)
-        if r == -1:
-            return None
-        ch = _char(lines, pos)
-        if ch == nest:
-            depth += 1
-        elif ch == target:
+        t, n = text.rfind(target, 0, at), text.rfind(nest, 0, at)
+    while t >= 0:
+        if n >= 0 and (n < t if forward else n > t):
+            if counts is None or counts.counts(n):
+                depth += 1
+            n = text.find(nest, n + 1) if forward else text.rfind(nest, 0, n)
+            continue
+        if counts is None or counts.counts(t):
             if depth == 0:
-                return pos
-            depth -= 1
+                found.append(flat.pos(t))
+                if len(found) == levels:
+                    break
+                if counts is not None and counts.inside and counts.home_start <= t <= counts.home_end:
+                    counts = _BracketFilter(flat, t, counts.escaped, quotes)  # a search from t: is t in a string?
+            else:
+                depth -= 1
+        t = text.find(target, t + 1) if forward else text.rfind(target, 0, t)
+    return found
 
 
-def _find_forward(lines: list[str], pos: tuple[int, int], opening: str) -> tuple[int, int] | None:
-    """The next `opening` bracket after `pos` that no closing one before it pairs with."""
-    closing = _PAIRS[opening]
-    depth = 0
-    while True:
-        pos, r = _inc(lines, pos)
-        if r == -1:
-            return None
-        ch = _char(lines, pos)
-        if ch == closing:
-            depth += 1
-        elif ch == opening:
-            if depth == 0:
-                return pos
-            depth -= 1
+_QUOTE_OR_ESCAPE = re.compile(r'\\.|"', re.S)
+
+
+def _escaped(text: str, at: int) -> bool:
+    """True when an odd number of backslashes stands right before `at`."""
+    n = 0
+    while at - n > 0 and text[at - n - 1] == "\\":
+        n += 1
+    return bool(n & 1)
+
+
+class _BracketFilter:
+    """Which brackets a search from `at` counts, as vim's findmatchlimit(): one escaped as `escaped` says (an
+    odd number of backslashes before it, or not), and with `in_strings` on a line with an even number of double
+    quotes not one inside a quoted string, except on the start's own line when the start is inside one there."""
+
+    def __init__(self, flat: _Flat, at: int, escaped: bool, in_strings: bool) -> None:
+        self.escaped = escaped
+        self.home_start, self.home_end = home_start, home_end = flat.bounds(flat.row(at))
+        quotes = flat.all_quotes() if in_strings else []
+        self.inside = inside = bisect.bisect_left(quotes, at) % 2 == 1 and flat.text[at:at + 1] != '"'
+        text, backslashes, find = flat.text, flat.backslashes, bisect.bisect_left
+
+        def counts(offset: int) -> bool:
+            if backslashes and _escaped(text, offset) != escaped:
+                return False
+            if inside and home_start <= offset <= home_end:
+                return True
+            return not quotes or find(quotes, offset) % 2 == 0
+        self.counts = counts
+
+
+def _findmatch(flat: _Flat, pos: tuple[int, int], target: str, from_bracket: bool = False, levels: int = 1,
+               quotes: bool = True) -> list[tuple[int, int]]:
+    """The unmatched `target` bracket before (an opening one) or after (a closing one) `pos`, not counting the
+    character at `pos`; with `levels`, up to that many, each around the one before."""
+    if target in _PAIRS:
+        return _scan(flat, pos, target, _PAIRS[target], False, quotes, from_bracket, levels)
+    return _scan(flat, pos, target, _OPENING[target], True, quotes, from_bracket, levels)
+
+
+def _find_forward(flat: _Flat, pos: tuple[int, int], opening: str, levels: int = 1) -> list[tuple[int, int]]:
+    """The next `opening` bracket after `pos` that no closing one before it pairs with; with `levels`, up to that
+    many, each the next from the one before. As vim, a bracket in a quoted string counts here: the search from
+    it then matches inside the string."""
+    return _scan(flat, pos, opening, _PAIRS[opening], True, quotes=False, levels=levels)
 
 
 # --- Parsing the keys of a command ----------------------------------------------------------------------
@@ -628,10 +906,15 @@ class _Parsed:
     keys: tuple[str, ...]  # the keys without the counts, for `.`
 
 
+def _is_char(key: str) -> bool:
+    """True for a key of one character that is not a control character (Unicode category Cc): text."""
+    return len(key) == 1 and unicodedata.category(key) != "Cc"
+
+
 def _char_arg(key: str) -> str | None:
     if key == "tab":
         return "\t"
-    return key if len(key) == 1 else None
+    return key if _is_char(key) else None
 
 
 def _read_count(keys: tuple[str, ...], i: int) -> tuple[int | None, int]:
@@ -732,7 +1015,8 @@ class _Work:
         self.register = state.register
         self.last_change = state.last_change
         self.undo = list(state.undo)
-        self.want = state.want
+        # As vim's click: a cursor the screen moved (no key) aims j and k at its own column.
+        self.want = state.want if state.want_at == buffer.cursor else None
         self.find = state.find
         self.insert = state.insert
         self.effects: list[str] = []
@@ -824,14 +1108,24 @@ class _Work:
             row = min(self.anchor[0], self.last)
             self.anchor = (row, min(self.anchor[1], len(self.lines[row])))
             anchor = self.offset(self.anchor)
-            first, second = sorted((self.anchor, self.pos))
-            if self.mode == VISUAL_LINE:
-                first, second = (first[0], 0), (second[0], len(self.lines[second[0]]))
-            selection = (self.offset(first), min(self.offset(second) + 1, len(text)))
+            selection = _selection(text, self.mode, anchor, buffer.cursor)
         state = State(mode=self.mode, keys=self.keys, selection=selection, anchor=anchor, register=self.register,
-                      last_change=self.last_change, undo=tuple(self.undo[-UNDO_LEVELS:]), want=self.want,
-                      find=self.find, insert=insert, empty=self.empty and not text, last_visual=self.last_visual)
+                      last_change=self.last_change, undo=_kept_undo(self.undo), want=self.want,
+                      want_at=buffer.cursor if self.want is not None else None, find=self.find, insert=insert,
+                      empty=self.empty and not text, last_visual=self.last_visual)
         return Result(buffer, state, True, tuple(self.effects))
+
+
+def _kept_undo(steps: list[_Undo]) -> tuple[_Undo, ...]:
+    """The newest undo steps, at most UNDO_LEVELS of them: the newest always, and behind it only as many as hold
+    at most UNDO_SIZE characters together."""
+    steps = steps[-UNDO_LEVELS:]
+    size = 0
+    for i in range(len(steps) - 1, -1, -1):
+        size += len(steps[i].text)
+        if size > UNDO_SIZE:
+            return tuple(steps[min(i + 1, len(steps) - 1):])
+    return tuple(steps)
 
 
 def _execute(work: _Work, parsed: _Parsed) -> None:
@@ -926,7 +1220,8 @@ def _motion(work: _Work, name: str, arg: str | None, count: int, has_count: bool
         if at >= size:
             return None
         ch = line[at]
-        pos = _findmatch(lines, (row, at), _PAIRS[ch] if ch in _PAIRS else _OPENING[ch])
+        found = _findmatch(_Flat(lines), (row, at), _PAIRS[ch] if ch in _PAIRS else _OPENING[ch], from_bracket=True)
+        pos = found[0] if found else None
         return _Move(pos, inclusive=True) if pos is not None else None
     return None
 
@@ -1224,27 +1519,17 @@ def _current_block(work: _Work, count: int, include: bool, what: str, other: str
     elif work.anchor is not None:
         old_end = work.anchor
     start_pos = cur
-    pos = _findmatch(lines, cur, what)
-    if pos is not None:
-        while count > 0:
-            count -= 1
-            pos = _findmatch(lines, cur, what)
-            if pos is None:
-                break
-            cur = start_pos = pos
-    else:
-        while count > 0:
-            count -= 1
-            pos = _find_forward(lines, cur, what)
-            if pos is None:
-                break
-            cur = start_pos = pos
-    if pos is None:
+    flat = _Flat(lines)
+    # As vim, the count's levels one after the other, each searched from the one before, all in one pass; as
+    # vim, the search for them counts brackets in quoted strings, and the one for the closing bracket does not.
+    found = _findmatch(flat, cur, what, levels=count, quotes=False) or _find_forward(flat, cur, what, levels=count)
+    if len(found) < count:
         return None
-    end_pos = _findmatch(lines, cur, other)
-    if end_pos is None:
+    cur = start_pos = found[-1]
+    found = _findmatch(flat, cur, other)
+    if not found:
         return None
-    cur = end_pos
+    cur = found[0]
     sol = False
     while not include:
         start_pos, _ = _incl(lines, start_pos)
@@ -1258,14 +1543,14 @@ def _current_block(work: _Work, count: int, include: bool, what: str, other: str
         if visual and not start_pos < old_start and not old_end < cur and start_pos != cur:
             # The selection already covers the inside of this block: take the block around it.
             cur, _ = _decl(lines, old_start)
-            pos = _findmatch(lines, cur, what)
-            if pos is None:
+            found = _findmatch(flat, cur, what)
+            if not found:
                 return None
-            start_pos = cur = pos
-            end_pos = _findmatch(lines, cur, other)
-            if end_pos is None:
+            start_pos = cur = found[0]
+            found = _findmatch(flat, cur, other)
+            if not found:
                 return None
-            cur = end_pos
+            cur = found[0]
         else:
             break
     if visual:
@@ -1336,6 +1621,20 @@ def _join(work: _Work, row: int, count: int) -> None:
     work.pos = (row, col)
 
 
+def _shift_growth(lines: list[str], first: int, last: int, left: bool, amount: int) -> int:
+    """How many characters a shift would add to the text (fewer than none when it takes some away)."""
+    grown = 0
+    for row in range(first, last + 1):
+        line = lines[row]
+        if not line:
+            continue
+        old = _indent_len(line)
+        indent = _vcol(line, old)
+        indent = max(0, indent - SHIFT_WIDTH * amount) if left else indent + SHIFT_WIDTH * amount
+        grown += indent - old
+    return grown
+
+
 def _shift(work: _Work, first: int, last: int, left: bool, amount: int) -> None:
     for row in range(first, last + 1):
         line = work.lines[row]
@@ -1383,6 +1682,8 @@ def _operate(work: _Work, op: str, start: tuple[int, int], end: tuple[int, int],
         work.want = None
         return
     if op in ("<", ">"):
+        if _shift_growth(lines, first[0], second[0], op == "<", 1) > MAX_GROWTH:
+            return work.bell()
         work.mark(first)
         _shift(work, first[0], second[0], op == "<", 1)
         work.want = None
@@ -1515,10 +1816,18 @@ def _cmd_insert(command: str):
     return handler
 
 
+def _put_size(reg: _Register, count: int) -> int:
+    """How many characters putting the register `count` times adds, line breaks of a linewise one included."""
+    return (len(reg.text) + (1 if reg.linewise else 0)) * count
+
+
 def _cmd_put(work: _Work, parsed: _Parsed) -> None:
     reg = work.register
     count = parsed.count or 1
-    if reg is None or len(reg.text) * count > MAX_GROWTH:
+    if reg is None:
+        work.last_change = _Change(parsed.keys, parsed.count)  # as vim: still the change `.` repeats, as nothing
+        return work.bell()
+    if _put_size(reg, count) > MAX_GROWTH:
         return work.bell()
     work.mark()
     _put(work, reg, parsed.name == "p", count)
@@ -1528,14 +1837,15 @@ def _cmd_put(work: _Work, parsed: _Parsed) -> None:
 
 def _cmd_join(work: _Work, parsed: _Parsed) -> None:
     count = parsed.count if parsed.count is not None and parsed.count > 1 else 2
+    used = parsed.count
     if work.row + count - 1 > work.last:
         if count <= 2:
             return work.bell()
-        count = work.last - work.row + 1
+        count = used = work.last - work.row + 1  # as vim: `.` repeats the count that was used
     work.mark()
     _join(work, work.row, count)
     work.want = None
-    work.last_change = _Change(parsed.keys, parsed.count)
+    work.last_change = _Change(parsed.keys, used)
 
 
 def _cmd_tilde(work: _Work, parsed: _Parsed) -> None:
@@ -1592,8 +1902,7 @@ def _cmd_undo(work: _Work, parsed: _Parsed) -> None:
         return work.bell()
     for _ in range(parsed.count or 1):
         if not work.undo:
-            work.effects.append(BELL)
-            break
+            break  # a count past the oldest change undoes what there is, with no bell
         step = work.undo.pop()
         before = step.text.split("\n")
         work.pos = _undo_cursor(before, work.lines, (step.row, step.col))
@@ -1604,6 +1913,8 @@ def _cmd_undo(work: _Work, parsed: _Parsed) -> None:
 
 def _cmd_visual(mode: str):
     def handler(work: _Work, parsed: _Parsed) -> None:
+        if work.want is None:
+            work.want = _cursor_vcol(work)  # as vim: the column normal mode showed (a tab's last one)
         work.anchor = work.pos
         work.mode = mode
         count = parsed.count
@@ -1649,56 +1960,77 @@ def _apply_typed(work: _Work, typed: _Typed) -> None:
     work.set_offset(low + len(typed.text))
 
 
-def _diff(start: Buffer, now: Buffer) -> _Typed:
-    """What was typed since `start`, around the point where typing began. The cursor at the end is taken as
-    the end of the typed text when that fits, so a backspace across an equal character is told apart."""
-    old, new = start.text, now.text
-    point = min(start.cursor, len(old))
-    end = min(max(now.cursor, 0), len(new))
-    tail = len(new) - end
-    if len(old) - tail >= point and old.endswith(new[end:]):
-        prefix = 0
-        limit = min(point, end)
-        while prefix < limit and old[prefix] == new[prefix]:
-            prefix += 1
-        return _Typed(point - prefix, len(old) - tail - point, new[prefix:end])
-    prefix = 0
-    limit = min(point, len(new))
-    while prefix < limit and old[prefix] == new[prefix]:
-        prefix += 1
-    suffix = 0
-    limit = min(len(old) - point, len(new) - prefix)
-    while suffix < limit and old[len(old) - 1 - suffix] == new[len(new) - 1 - suffix]:
-        suffix += 1
-    return _Typed(point - prefix, len(old) - suffix - point, new[prefix:len(new) - suffix])
+def _too_big(typed: _Typed, times: int, opens: bool) -> bool:
+    """True when putting the typed text in `times` more times would add more than MAX_GROWTH characters."""
+    return times * (len(typed.text) + (1 if opens else 0)) > MAX_GROWTH
 
 
-def _leave_insert(work: _Work) -> None:
+def _repeated(text: str, at: int, typed: _Typed, times: int, opens: bool) -> tuple[str, int]:
+    """The text and cursor after the typed text goes in `times` more times at the cursor `at`, each on a line
+    of its own after the cursor's line when `opens` (o and O), as `_apply_typed` that many times would make
+    them. Worked out once rather than one repeat at a time, so a large count is quick."""
+    body, before, after = typed.text, typed.before, typed.after
+    if opens:
+        if not before and not after:
+            end = text.find("\n", at)
+            end = len(text) if end < 0 else end
+            unit = "\n" + body
+            return text[:end] + unit * times + text[end:], end + len(unit) * times
+        # Characters taken away around a line of its own: rare, done one repeat at a time on a list.
+        head, tail, i = list(text[:at]), text, at
+        for _ in range(times):
+            end = tail.find("\n", i)
+            end = len(tail) if end < 0 else end
+            head.extend(tail[i:end])
+            head.append("\n")
+            i = min(len(tail), end + after)
+            del head[max(0, len(head) - before):]
+            head.extend(body)
+        return "".join(head) + tail[i:], len(head)
+    head, tail = text[:at], text[min(len(text), at + after * times):]
+    if before <= len(body):
+        # Each repeat takes its characters away from the end of the one before.
+        head = head[:max(0, len(head) - before)] + body[:len(body) - before] * (times - 1) + body
+    else:
+        # Each repeat takes away more than it puts in: the text before shrinks by the difference each time.
+        head = head[:max(0, len(head) - before - (times - 1) * (before - len(body)))] + body
+    return head + tail, len(head)
+
+
+def _leave_insert(work: _Work, typed: _Typed | None) -> bool:
     """Escape in insert mode: one undo step for the whole insertion, the typed text kept for `.` and repeated
-    for a count, the cursor one left, normal mode."""
+    for a count, the cursor one left, normal mode. A count whose repeats would grow the text past MAX_GROWTH
+    is refused whole: the bell, and the text as typed once stays. False when it was refused."""
     insert = work.insert or _Insert(None, None, _Change(("i",), None))
-    typed = None
-    if insert.start is not None:
-        typed = _diff(insert.start, Buffer(work.text(), work.offset()))
+    done = True
+    if typed is not None:
         if typed.text or typed.before or typed.after:
             work.empty = False
         extra = insert.count - 1
-        if extra > 0 and (len(typed.text) + 1) * extra <= MAX_GROWTH:
-            for _ in range(extra):
-                if insert.command in ("o", "O"):
-                    work.lines.insert(work.row + 1, "")
-                    work.pos = (work.row + 1, 0)
-                _apply_typed(work, typed)
+        opens = insert.command in ("o", "O")
+        if extra > 0 and _too_big(typed, extra, opens):
+            work.bell()
+            done = False
+        elif extra > 0:
+            text, at = _repeated(work.text(), work.offset(), typed, extra, opens)
+            work.set_text(text)
+            work.set_offset(at)
     if work.col > 0:
         work.col -= 1
     work.mode = NORMAL
     work.insert = None
     work.want = None
-    if insert.undo is not None and (work.text() != insert.undo.text or insert.changed):
-        work.undo.append(insert.undo)
+    if insert.undo is not None and (work.text() != insert.undo.text or insert.changed or insert.touched):
+        work.undo.append(insert.undo)  # as vim: typing that came to nothing is a change too
     work.undo_done = True
-    if insert.change is not None:
-        work.last_change = replace(insert.change, typed=typed)
+    if not insert.first and not insert.typing and insert.kept is not None:
+        work.last_change = insert.kept
+    elif insert.change is not None:
+        work.last_change = replace(insert.change, typed=typed, put=insert.put)
+    return done
+
+
+_REPEATED_INSERTS = frozenset({("i",), ("a",), ("I",), ("A",), ("o",), ("O",)})  # their count repeats the text
 
 
 def _cmd_repeat(work: _Work, parsed: _Parsed) -> None:
@@ -1709,21 +2041,43 @@ def _cmd_repeat(work: _Work, parsed: _Parsed) -> None:
         _replay_visual(work, change)
     else:
         count = parsed.count if parsed.count is not None else change.count
+        repeated = change.keys in _REPEATED_INSERTS
+        if change.typed is not None and _too_big(change.typed, (count or 1) if repeated else 1,
+                                                 repeated and change.keys[0] in ("o", "O")):
+            return work.bell()  # refused whole, before anything changes
         again = _parse((tuple(str(count)) if count else ()) + change.keys, False)
         if not isinstance(again, _Parsed):
             return work.bell()
         _normal(work, again)
     if work.mode == INSERT and BELL not in work.effects and work.insert is not None:
         work.insert = replace(work.insert, start=Buffer(work.text(), work.offset()))
+        typed = _NOTHING
         if change.typed is not None:
-            _apply_typed(work, change.typed)
-        _leave_insert(work)
+            # As vim: a Backspace with nothing to take does nothing and is not repeated again; a Delete with
+            # nothing to take does nothing and is.
+            at = work.offset()
+            typed = replace(change.typed, before=min(change.typed.before, at))
+            # As typing: an insertion that came to nothing is still a change to undo, and so is one whose
+            # typing put a character in and erased it again (vim types it again: "x", then Backspace).
+            if typed != _NOTHING or change.put:
+                work.insert = replace(work.insert, touched=True, put=change.put)
+            _apply_typed(work, replace(typed, after=min(typed.after, len(work.text()) - at)))
+        _leave_insert(work, typed)
 
 
 def _replay_visual(work: _Work, change: _Change) -> None:
-    """`.` after a visual operator: the same operator on as much text from the cursor (vim's redo_VIsual)."""
+    """`.` after a visual operator: the same operator on as much text from the cursor (vim's redo_VIsual). One
+    the operator refuses leaves the cursor where it was, in normal mode."""
     size = change.visual
     assert size is not None
+    start, want = work.pos, work.want
+    _replay_visual_from(work, change, size)
+    if work.mode in _VISUALS:
+        work.leave_visual()
+        work.pos, work.want = start, want
+
+
+def _replay_visual_from(work: _Work, change: _Change, size: _Visual) -> None:
     start = work.pos
     row = min(work.row + size.lines - 1, work.last)
     col = work.col
@@ -1738,7 +2092,7 @@ def _replay_visual(work: _Work, change: _Change) -> None:
                 want = size.vcol
         else:
             want = _MAXCOL
-        col = _coladvance(work.lines[row], want, False)
+        col = _coladvance(work.lines[row], want, size.mode == VISUAL)  # charwise may take the line break
     work.anchor = start
     work.pos = (row, col)
     work.mode = size.mode
@@ -1793,6 +2147,7 @@ def _visual(work: _Work, parsed: _Parsed) -> None:
     if len(name) == 2 and name[0] in ("i", "a"):
         if _text_object(work, name, count) is not True:
             work.bell()
+        work.want = None  # j and k aim at the column the object left the cursor in
         return
     if name in ("v", "V"):
         mode = VISUAL if name == "v" else VISUAL_LINE
@@ -1826,19 +2181,22 @@ def _visual_operate(work: _Work, op: str, linewise: bool, parsed: _Parsed) -> No
     assert work.anchor is not None
     mode = VISUAL_LINE if linewise else work.mode
     first, second = sorted((work.anchor, work.pos))
+    count = parsed.count or 1
+    if op in ("<", ">") and _shift_growth(work.lines, first[0], second[0], op == "<", count) > MAX_GROWTH:
+        return work.bell()  # refused before anything changes; the selection stays
     size = work.vrec or _visual_size(work, mode, first, second)
-    if work.vrec is None:
+    replay = work.vrec is not None
+    if not replay:
         work.last_visual = size
     work.vrec = None
-    count = parsed.count or 1
     lines = work.lines
     full = work.text()
     low = high = 0
     # Where the cursor goes: the start of the selection; linewise, column 0 of the anchor's line unless the
-    # cursor is on a line above it, then the cursor itself (vim's oap->start).
+    # cursor is on a line above it, then the cursor itself, and for `.` where it was (vim's oap->start).
     start = first
     if mode == VISUAL_LINE:
-        start = (work.anchor[0], 0) if work.anchor[0] <= work.row else work.pos
+        start = work.anchor if replay else (work.anchor[0], 0) if work.anchor[0] <= work.row else work.pos
         first = (first[0], 0)
     else:
         low, high = work.offset(first), min(work.offset(second) + 1, len(full))
@@ -1881,7 +2239,7 @@ def _visual_operate(work: _Work, op: str, linewise: bool, parsed: _Parsed) -> No
         work.set_text(full[:low] + middle + full[high:])
         work.pos = first if op == "r" else start
     elif mode == VISUAL_LINE:
-        work.mark((first[0] + 1, first[1]) if op == "c" and second[0] > first[0] else first)
+        work.mark((first[0] + 1, first[1]) if op == "c" and second[0] > first[0] else first if op == "c" else start)
         work.register = _Register("\n".join(lines[first[0]:second[0] + 1]), True)
         if op == "c":
             lines[first[0]:second[0] + 1] = [""]
@@ -1910,7 +2268,7 @@ def _visual_put(work: _Work, parsed: _Parsed) -> None:
     was selected; after P it keeps what it had."""
     reg = work.register
     count = parsed.count or 1
-    if reg is None or len(reg.text) * count > MAX_GROWTH:
+    if reg is None or _put_size(reg, count) > MAX_GROWTH:
         return work.bell()
     assert work.anchor is not None
     mode = work.mode
