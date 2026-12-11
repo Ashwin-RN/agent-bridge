@@ -237,6 +237,14 @@ class ImageAttachment:
     media_type: str = "image/png"
 
 
+# The size of what a message may carry as images, in bytes as they are before they are encoded for the agent. A route
+# refuses a larger image, or a message whose images together are larger, before it reads or writes anything, so an
+# attachment can never hold the event loop for long or grow without bound. Encoding 20 MiB for an agent's input took
+# about a second on the machine these were set on, 5 MiB a quarter of one.
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_MESSAGE_IMAGE_BYTES = 20 * 1024 * 1024
+
+
 # --- Events ---------------------------------------------------------------------------------------
 
 

@@ -337,3 +337,132 @@ async def test_a_reopened_session_shows_the_text_agy_replays_and_no_image(tmp_pa
     assert [t.status for t in history.turns] == ["completed"] * 3
     await s.close()
     assert s.records("mismatch") == []
+
+
+# --- after the reviews --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("which", ["data too large", "file too large", "together too large", "empty data",
+                                   "empty file", "a path no file can have"])
+async def test_an_image_abc_does_not_send_raises_before_the_turn_opens_and_nothing_is_written(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str) -> None:
+    """`images`' first turn: the message is first sent with an image abc refuses, then as recorded. The limits are
+    made small, so the test writes no large file."""
+    import agent_bridge.chat.agy as agy_mod
+
+    steps = _steps("images")
+    good = _image(steps, FIRST)
+    size = len(good.data or b"")
+    monkeypatch.setattr(agy_mod, "MAX_IMAGE_BYTES", size)
+    monkeypatch.setattr(agy_mod, "MAX_MESSAGE_IMAGE_BYTES", size * 2)
+    s = AgySession(tmp_path, steps[:_reply_to(steps, FIRST) + 1])
+    await s.ready(**SONNET)
+    large, empty = tmp_path / "large.png", tmp_path / "empty.png"
+    large.write_bytes((good.data or b"") + b"\0")
+    empty.write_bytes(b"")
+    opened: list[str] = []
+    real = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda self: opened.append(self.name) or real(self))
+    bad, line = {
+        "data too large": ([ImageAttachment(data=large.read_bytes())],
+                           f"The image given is larger than abc sends ({size + 1} bytes; the limit is {size})."),
+        "file too large": ([ImageAttachment(path=str(large))],
+                           f"The image {large} is larger than abc sends ({size + 1} bytes; the limit is {size})."),
+        "together too large": ([good, good, good], "The images of this message are larger together than abc sends "
+                                                   f"({size * 3} bytes; the limit is {size * 2})."),
+        "empty data": ([ImageAttachment(data=b"")], "The image given is empty."),
+        "empty file": ([ImageAttachment(path=str(empty))], f"The image {empty} is empty."),
+        "a path no file can have": ([ImageAttachment(path="pic\0ture.png")], None),
+    }[which]
+    opened.clear()
+    with pytest.raises(OrchestratorError) as raised:
+        await s.orch.send(_text(steps, FIRST), bad)
+    assert type(raised.value) is OrchestratorError and "\n" not in str(raised.value)
+    if line is None:
+        assert str(raised.value).startswith("Could not read the image pic\0ture.png: ")
+    else:
+        assert str(raised.value) == line
+    if which == "file too large":
+        assert opened == []  # refused by its size: the file was never read
+    assert not _of(await s.until(lambda e: True, timeout=0.3), TurnStarted) and _prompts(s) == []
+    events = await s.turn(_text(steps, FIRST), attachments=[good])  # an image of exactly the limit goes
+    assert events[-1].status == "completed" and _prompts(s) == [_recorded(steps, FIRST)["prompt"]]
+    await s.close()
+    assert s.records("mismatch") == []
+
+
+async def test_an_earlier_message_agy_refused_is_said_when_a_later_one_ends_the_turn(tmp_path: Path) -> None:
+    """`images` without its first two turns, the reply to the turn's first prompt made an error (what a model that
+    takes no images would answer; not recorded): the steer's reply still ends the turn completed, and the refusal
+    is one notice before it."""
+    steps = copy.deepcopy(_steps("images"))
+    reply = steps[_reply_to(steps, COUNT)]["msg"]
+    reply.pop("result")
+    reply["error"] = {"code": -32603, "message": "The model takes no images."}
+    s = AgySession(tmp_path, steps[:FIRST] + steps[COUNT:])
+    await s.ready(**SONNET)
+    await s.orch.send(_text(steps, COUNT))
+    await s.until(lambda e: _activity([e], "message_delta"))
+    await s.orch.steer("m1", _text(steps, STEERED), [_image(steps, STEERED)])
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    notices = [n.text for n in _activity(s.events, "notice")]
+    assert notices == ["agy refused an earlier message of this turn: The model takes no images."]
+    assert events[-1].status == "completed" and events[-1].error is None
+    await s.close()
+    assert s.records("mismatch") == []
+
+
+async def test_a_message_agy_refuses_alone_fails_the_turn_with_agys_line_and_no_second_notice(tmp_path: Path) -> None:
+    """`images`' first turn, its prompt's reply made an error: the turn fails with agy's message, said once."""
+    steps = copy.deepcopy(_steps("images"))
+    at = _reply_to(steps, FIRST)
+    steps[at]["msg"].pop("result")
+    steps[at]["msg"]["error"] = {"code": -32603, "message": "The model takes no images."}
+    s = AgySession(tmp_path, steps[:at + 1])
+    await s.ready(**SONNET)
+    events = await s.turn(_text(steps, FIRST), attachments=[_image(steps, FIRST)])
+    assert events[-1].status == "failed" and events[-1].error == "The model takes no images."
+    assert [n.text for n in _activity(s.events, "notice")] == []
+    await s.close()
+    assert s.records("mismatch") == []
+
+
+async def test_an_image_goes_with_its_own_media_type(tmp_path: Path) -> None:
+    """`images`' first turn, its image given as a JPEG (the stand-in matches by method, so the turn goes on)."""
+    steps = _steps("images")
+    s = AgySession(tmp_path, steps[:_reply_to(steps, FIRST) + 1])
+    await s.ready(**SONNET)
+    data = _image(steps, FIRST).data or b""
+    await s.turn(_text(steps, FIRST), attachments=[ImageAttachment(data=data, media_type="image/jpeg")])
+    assert _prompts(s)[0][1] == {"type": "image", "mimeType": "image/jpeg",
+                                 "data": base64.b64encode(data).decode("ascii")}
+    await s.close()
+
+
+async def test_a_steer_that_comes_back_at_once_is_not_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`images`' start-up: with no turn open a steer comes back `no_turn`, whatever its image: nothing is read."""
+    s = AgySession(tmp_path, _steps("images")[:START_STEPS])
+    await s.ready(**SONNET)
+    read: list[str] = []
+    monkeypatch.setattr(Path, "stat", lambda self, **kw: read.append(self.name) or (_ for _ in ()).throw(OSError(2)))
+    await s.orch.steer("m0", "look", [ImageAttachment(path=str(tmp_path / "pictures" / "gone.png"))])
+    monkeypatch.undo()
+    assert (await s.until(lambda e: isinstance(e, SteerReturned)))[-1] == SteerReturned("m0", "no_turn")
+    assert read == [] and _prompts(s) == []
+    await s.close()
+
+
+async def test_a_steer_of_an_image_alone_is_the_image_block_alone(tmp_path: Path) -> None:
+    """`images` without its first two turns: the steer is the recorded image with no text."""
+    steps = _steps("images")
+    s = AgySession(tmp_path, steps[:FIRST] + steps[COUNT:])
+    await s.ready(**SONNET)
+    await s.orch.send(_text(steps, COUNT))
+    await s.until(lambda e: _activity([e], "message_delta"))
+    image = _image(steps, STEERED)
+    await s.orch.steer("m1", "", [image])
+    events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert _prompts(s)[1] == [{"type": "image", "mimeType": "image/png",
+                               "data": base64.b64encode(image.data or b"").decode("ascii")}]
+    assert SteerDelivered("m1") in events and events[-1].status == "completed"
+    await s.close()

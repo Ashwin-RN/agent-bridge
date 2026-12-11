@@ -84,10 +84,14 @@ A turn. `send()` opens it (its `TurnStarted` queued before it returns) and write
 "prompt": [{"type": "text", "text"}]}`. Each image of the message is one more block after the text, in the order
 given: `{"type": "image", "mimeType": <its media_type>, "data": <the base64 of its bytes, or of the file at its
 path>}`; a message of images alone has no text block, and one with neither is the text block as it is. agy 1.5.27
-answered about the image either way (`images`), and nothing echoed the message. The file is read at the call, as the
-Claude route reads one, with no limit on its size: one that cannot be read, or an attachment with neither path nor
-data, raises `OrchestratorError` with one line naming it, before the turn is opened and before anything is written,
-and an image on an agy that does not offer them raises `Unsupported` (`NO_IMAGES`). The prompt's reply ends it:
+answered about the image either way (`images`), and nothing echoed the message. A file is read at the call, on the
+event loop as the Claude route reads one, so what is read is bounded first: an image larger than the contract's
+`MAX_IMAGE_BYTES` (a file by its size, before it is read), a message whose images are larger together than
+`MAX_MESSAGE_IMAGE_BYTES`, an image with no bytes, a file that cannot be read (a path no file can have too), and an
+attachment with neither path nor data each raise `OrchestratorError` with one line naming it, before the turn is
+opened and before anything is written. A screen reads its images off the loop and gives their bytes, so the path is
+for a caller that can wait for a local file. An image on an agy that does not offer them raises `Unsupported`
+(`NO_IMAGES`). The prompt's reply ends it:
 `{"stopReason", "usage"}` with `stopReason` `end_turn` (completed), `cancelled` (interrupted) or another
 (completed, with one notice naming it), or an error (failed, with agy's message: `-32002 Session not found` was
 recorded). `TurnEnded.usage` is the integer counts of `usage` (`inputTokens`, `outputTokens`, `cachedReadTokens`,
@@ -200,6 +204,9 @@ built on that:
   open with nothing on its way. Any other error to a steer not yet delivered is `SteerReturned(failed)` too.
   When the last prompt replies with steers still held that agy never refused, each is `SteerReturned(no_turn)`
   before `TurnEnded`.
+- The last prompt written says how the turn ended. A message agy took into the turn and then refused with an error
+  (a model that takes no images, say), when a later prompt of the turn ended it, is one notice before `TurnEnded`,
+  "agy refused an earlier message of this turn: ...": the turn's own ending would not say it.
 - The note with No: `answer(request_id, <a No option>, message=note)` answers No, then sends the note as a steer
   of abc's own by the same path (held until the refused call's next update). Delivered, it is one notice, "Your
   note with the refusal: ..."; when it cannot go, one notice saying why. It sends no `SteerDelivered` or
@@ -393,6 +400,8 @@ from agent_bridge.chat.contract import (
     ChatEvent,
     Choice,
     ImageAttachment,
+    MAX_IMAGE_BYTES,
+    MAX_MESSAGE_IMAGE_BYTES,
     ModelChoice,
     Notice,
     OrchestratorError,
@@ -452,6 +461,10 @@ NOT_RUNNING = "The agy session is not running."
 NO_IMAGES = "This agy does not take images, so this message cannot carry one. Send it without the image."
 IMAGE_UNREADABLE = "Could not read the image {path}: {error}"  # before anything is written or a turn is opened
 IMAGE_EMPTY = "An image attachment needs a path or data."
+IMAGE_NO_BYTES = "The image {name} is empty."
+IMAGE_TOO_LARGE = "The image {name} is larger than abc sends ({size} bytes; the limit is {limit})."
+IMAGES_TOO_LARGE = "The images of this message are larger together than abc sends ({size} bytes; the limit is {limit})."
+EARLIER_REFUSED = "agy refused an earlier message of this turn: {message}"
 NOT_YET = "abc cannot do that on agy yet."
 NO_MODEL = "agy offers no model {model}."
 NO_LEVEL = "{label} offers no thinking level {effort}."
@@ -2026,7 +2039,15 @@ class AgyOrchestrator:
             return ()
         if not self._capabilities().images:
             raise Unsupported(NO_IMAGES)
-        return tuple(_image_block(attachment) for attachment in attachments)
+        blocks, total = [], 0
+        for attachment in attachments:
+            data = _image_bytes(attachment)
+            total += len(data)
+            if total > MAX_MESSAGE_IMAGE_BYTES:
+                raise OrchestratorError(IMAGES_TOO_LARGE.format(size=total, limit=MAX_MESSAGE_IMAGE_BYTES))
+            blocks.append({"type": "image", "mimeType": attachment.media_type,
+                           "data": base64.b64encode(data).decode("ascii")})
+        return tuple(blocks)
 
     def _write_prompt(self, prompt: _Prompt) -> None:
         """Writes the prompt: its text, then its images. A message of images alone has no text block. Each write is
@@ -2204,14 +2225,19 @@ class AgyOrchestrator:
         if self._stopping and not any(p.answered_in_stop for p in self._chain):
             self._close_turn("interrupted")
             return
-        status, error = "completed", None
+        status, error, last = "completed", None, None
         for prompt in reversed(self._chain):
             if prompt.error is not None:
-                status, error = "failed", prompt.error
+                status, error, last = "failed", prompt.error, prompt
                 break
             if prompt.reason is not None:
-                status = "interrupted" if prompt.reason == "cancelled" else "completed"
+                status, last = "interrupted" if prompt.reason == "cancelled" else "completed", prompt
                 break
+        # An earlier message of the turn that agy refused (a model that takes no images, say) is said too: the
+        # turn's ending is the last prompt's, and would hide it.
+        for prompt in self._chain:
+            if prompt.error is not None and prompt is not last:
+                self._notice(EARLIER_REFUSED.format(message=prompt.error), PROMPT)
         self._close_turn(status, error=error)
 
     def _close_turn(self, status: str, *, error: str | None = None) -> None:
@@ -2620,19 +2646,35 @@ def _counts(raw: Any) -> dict[str, int] | None:
     return out or None
 
 
-def _image_block(attachment: ImageAttachment) -> dict[str, Any]:
-    """ACP's image block for one attachment: the base64 of its bytes held in memory, else of the file at its path,
-    read now (as the Claude route reads one), with its media type."""
+def _image_bytes(attachment: ImageAttachment) -> bytes:
+    """One attachment's bytes: those held in memory, else the file at its path, read now (as the Claude route reads
+    one). An image that is empty or larger than `MAX_IMAGE_BYTES` is refused, a file before it is read."""
+    name = attachment.path or "given"
     if attachment.data is not None:
         data = attachment.data
+        size = len(data)
     elif attachment.path:
         try:
-            data = Path(attachment.path).read_bytes()
-        except OSError as exc:
-            raise OrchestratorError(IMAGE_UNREADABLE.format(path=attachment.path, error=exc.strerror or exc)) from exc
+            size = Path(attachment.path).stat().st_size
+        except (OSError, ValueError) as exc:  # ValueError: a path no file can have (a NUL in it)
+            raise OrchestratorError(IMAGE_UNREADABLE.format(path=attachment.path,
+                                                            error=getattr(exc, "strerror", None) or exc)) from exc
+        data = b""
     else:
         raise OrchestratorError(IMAGE_EMPTY)
-    return {"type": "image", "mimeType": attachment.media_type, "data": base64.b64encode(data).decode("ascii")}
+    if size > MAX_IMAGE_BYTES:
+        raise OrchestratorError(IMAGE_TOO_LARGE.format(name=name, size=size, limit=MAX_IMAGE_BYTES))
+    if attachment.data is None:
+        try:
+            data = Path(attachment.path).read_bytes()  # type: ignore[arg-type]
+        except (OSError, ValueError) as exc:
+            raise OrchestratorError(IMAGE_UNREADABLE.format(path=attachment.path,
+                                                            error=getattr(exc, "strerror", None) or exc)) from exc
+        if len(data) > MAX_IMAGE_BYTES:  # it grew between the two looks
+            raise OrchestratorError(IMAGE_TOO_LARGE.format(name=name, size=len(data), limit=MAX_IMAGE_BYTES))
+    if not data:
+        raise OrchestratorError(IMAGE_NO_BYTES.format(name=name))
+    return data
 
 
 def _apply_to(switch: _Switch, reply: Reply) -> None:
