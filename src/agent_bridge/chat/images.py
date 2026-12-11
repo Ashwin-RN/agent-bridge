@@ -18,7 +18,7 @@ going into a turn). Nothing is written to disk.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -28,9 +28,13 @@ from agent_bridge.chat.contract import ImageAttachment, MAX_IMAGE_BYTES, MAX_MES
 
 MARK = "[Image #{number}]"
 MARKS_COUNTED = 1_000_000  # a mark with a number from here on was not given by abc: it does not move the numbering
-MARK_RE = re.compile(r"\[Image #(\d+)\]")
-MARK_BEFORE = re.compile(r"\[Image #\d+\]$")  # a mark that ends right where the cursor is
-MARK_AFTER = re.compile(r"^\[Image #\d+\]")  # a mark that starts right where the cursor is
+# A mark's number has at most nine digits: abc gives none longer, and text written like a mark with more is plain
+# text everywhere (it is never read as a number, however many digits it has).
+_MARK = r"\[Image #(\d{1,9})\]"
+MARK_RE = re.compile(_MARK)
+MARK_BEFORE = re.compile(_MARK + "$")  # a mark that ends right where the cursor is
+MARK_AFTER = re.compile("^" + _MARK)  # a mark that starts right where the cursor is
+_MARK_AND_SPACE = re.compile(_MARK + " ?")
 MAX_HELD = 20  # images held at once
 MAX_HELD_BYTES = 60 * 1024 * 1024
 # The image files a pasted path may name, and the media type each is sent as.
@@ -70,7 +74,7 @@ def numbers_in(text: str) -> list[int]:
 
 def without_marks(text: str) -> str:
     """`text` with every mark taken out, with one space that follows it."""
-    return re.sub(r"\[Image #\d+\] ?", "", text)
+    return _MARK_AND_SPACE.sub("", text)
 
 
 def first_number(recalled: Iterable[str]) -> int:
@@ -93,13 +97,18 @@ class Resolved:
 
 
 class ImageStore:
-    """The window's images by number, oldest first. Everything held is in memory only."""
+    """The window's images by number, oldest first. Everything held is in memory only. A number given to an image
+    stands in none of the texts `recalled` returns then (the prompt history, with what this window sent) nor in a
+    text still waiting: a mark typed by hand, or one past the numbers `first_number` counts, would otherwise come to
+    name a picture put in later, and a recalled message would carry it."""
 
-    def __init__(self, max_count: int = MAX_HELD, max_bytes: int = MAX_HELD_BYTES, first: int = 1) -> None:
+    def __init__(self, max_count: int = MAX_HELD, max_bytes: int = MAX_HELD_BYTES, first: int = 1,
+                 recalled: Callable[[], Iterable[str]] | None = None) -> None:
         self.max_count = max_count
         self.max_bytes = max_bytes
         self._images: dict[int, ImageAttachment] = {}
         self._next = first  # see `first_number`
+        self._recalled = recalled
 
     def __len__(self) -> int:
         return len(self._images)
@@ -126,8 +135,11 @@ class ImageStore:
             if oldest is None:
                 return None
             del self._images[oldest]
+        taken = keep.union(*(numbers_in(text) for text in (self._recalled() if self._recalled is not None else ())))
         number = self._next
-        self._next += 1
+        while number in taken:
+            number += 1
+        self._next = number + 1
         self._images[number] = image
         return number
 
@@ -180,7 +192,10 @@ def pasted_path(text: str) -> str | None:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
         value = value[1:-1].strip()
     if value.lower().startswith("file://"):
-        parsed = urlparse(value)
+        try:
+            parsed = urlparse(value)
+        except ValueError:  # `file://[` and the like: no URL, so no path
+            return None
         if parsed.netloc and parsed.netloc.lower() != "localhost":
             return None
         value = url2pathname(parsed.path)  # unquotes it too

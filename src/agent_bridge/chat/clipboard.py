@@ -225,14 +225,16 @@ def dib_to_png(data: bytes) -> bytes:
         raise PictureRefused(TOO_MANY_PIXELS.format(width=width, height=abs(height), limit=MAX_PIXELS))
     offset = header_size
     alpha_mask = 0
+    repeat = 0  # the bytes of the masks repeated after the header, when the rows fit behind them
     if compression == BI_BITFIELDS:
         if header_size >= 52:  # BITMAPV2INFOHEADER and later hold the masks
             masks = struct.unpack_from("<III", data, 40)
             # The bitmap Windows makes by itself from another format (a screenshot key's picture asked for as
-            # `CF_DIBV5`) repeats the three masks after the header, and its rows start after them. A bitmap whose
-            # first three pixels are those very twelve bytes is not a picture anyone copies.
+            # `CF_DIBV5`) repeats the three masks after the header, and its rows start after them. A picture whose
+            # first three pixels are those very twelve bytes (red, green, blue) is told from it by its length: the
+            # masks are repeated only when the rows fit behind them.
             if data[header_size:header_size + 12] == data[40:52]:
-                offset += 12
+                repeat = 12
         else:  # BITMAPINFOHEADER: three masks follow it
             if len(data) < header_size + 12:
                 raise PictureRefused(NOT_READ)
@@ -252,6 +254,8 @@ def dib_to_png(data: bytes) -> bytes:
     rows = abs(height)
     step = bits // 8
     stride = (width * step + 3) & ~3
+    if repeat and offset + repeat + stride * rows <= len(data):
+        offset += repeat
     if offset + stride * rows > len(data):
         raise PictureRefused(NOT_READ)
     order = range(rows - 1, -1, -1) if height > 0 else range(rows)  # bottom-up when the height is positive

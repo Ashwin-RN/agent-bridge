@@ -518,7 +518,8 @@ class ChatApp(App[int]):
         self._fast_label = FAST_LABEL  # the tier's name as the route last gave it
         # Images pasted into the prompt box (see images.py): held by number while a text of the window marks them,
         # and the reader the paste-image key uses (a test gives its own: none may touch the real clipboard).
-        self.image_store = images.ImageStore(first=images.first_number(self.history.entries))
+        self.image_store = images.ImageStore(first=images.first_number(self.history.entries),
+                                              recalled=lambda: self.history.entries)
         self.clipboard_reader: Callable[[], ImageAttachment | None] = clipboard.read_image
 
     @property
@@ -2433,7 +2434,9 @@ class ChatApp(App[int]):
         if self.approval.is_open:
             self._mcp_drop(MCP_APPROVAL)
             return
-        if self.choice.is_open:  # a list opened meanwhile: a key meant for it must never answer this question
+        if self.choice.is_open or self.menu.is_open:
+            # A list opened meanwhile, the command menu too: a key meant for it (Down, Enter) must never answer
+            # this question.
             self._mcp_drop(MCP_PICKER)
             return
         self._mcp_stage, self._mcp_id = "asking", event.change_id
@@ -2445,10 +2448,9 @@ class ChatApp(App[int]):
         await self.add_row(NoticeRow("\n".join([title, *lines])))
         if self._mcp_stage != "asking" or self._mcp_id != event.change_id:
             return  # dropped while the row was drawn
-        if self.approval.is_open or self.choice.is_open:
+        if self.approval.is_open or self.choice.is_open or self.menu.is_open:
             self._mcp_drop(MCP_APPROVAL if self.approval.is_open else MCP_PICKER)
             return
-        self.menu.close()
         self._set_prompt_visible(False)
         self.choice.open(MCP_CHANGE, MCP_ADD_ASK if change.action == "add" else MCP_REMOVE_ASK,
                          [ChoiceItem(MCP_NO, MCP_NO_LABEL), ChoiceItem(MCP_YES, MCP_YES_LABEL)],

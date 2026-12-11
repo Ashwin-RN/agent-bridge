@@ -48,8 +48,11 @@ _EDIT = re.compile(r"\s*/\s*mcp\s+(add|remove)(?=\s|$)", re.IGNORECASE)
 # What may stand before the slash of a held line: whitespace, and characters that show nothing (a byte order mark, a
 # zero-width space, a direction mark, a soft hyphen: Unicode's format and control characters and its separators).
 _UNSEEN = ("Cf", "Cc", "Zs", "Zl", "Zp")
-# `/mcp` (any case, spaces allowed after the slash) and no letter, digit, `_` or `-` right after it.
-_HELD = re.compile(r"/\s*mcp(?![A-Za-z0-9_-])", re.IGNORECASE)
+# `/mcp` (any case, spaces allowed after the slash) and no letter, digit, `_` or `-` right after it. `_UNSEEN_MARK`
+# stands for a character that shows nothing (`_marked`), which may be nothing or a space, each by itself: any number
+# of them may stand after the slash and between the word's letters, and one right after the word ends it.
+_UNSEEN_MARK = "\x00"
+_HELD = re.compile(r"/[\s\x00]*m\x00*c\x00*p(?:(?=\x00)|(?![A-Za-z0-9_-]))", re.IGNORECASE)
 _ASCII_PASSED = re.compile(r"[\x00-\x08\x0e-\x1b\x7f]")  # the ASCII characters `_passed` is true of
 EDIT, OTHER, MIXED = "edit", "other", "mixed"  # what `mcp_kind` finds
 CAP = 300  # an agent's text is cut to this many characters in a line, after masking
@@ -111,28 +114,27 @@ def _passed(ch: str) -> bool:
     return kind == "Cf" or (kind == "Cc" and not ch.isspace())
 
 
-def _readings(lines: list[str]) -> list[list[str]]:
-    """The lines as they may be read: once as they are, and when any holds a character that is looked past, twice,
-    with each such character as nothing and as a space."""
-    as_nothing, as_space, differ = [], [], False
+def _marked(lines: list[str]) -> list[str]:
+    """The lines with every character that is looked past written as `_UNSEEN_MARK`. `_holds` reads each of them as
+    nothing or as a space, whichever makes an `/mcp` line: two readings of the whole line (all as nothing, all as
+    spaces) missed `/m?cp?add`, which is `/mcp add` only with the first as nothing and the second as a space."""
+    marked = []
     for line in lines:
         if line.isascii() and _ASCII_PASSED.search(line) is None:
-            as_nothing.append(line)
-            as_space.append(line)
-            continue
-        flags = [_passed(ch) for ch in line]
-        if not any(flags):
-            as_nothing.append(line)
-            as_space.append(line)
-            continue
-        differ = True
-        as_nothing.append("".join(ch for ch, flag in zip(line, flags) if not flag))
-        as_space.append("".join(" " if flag else ch for ch, flag in zip(line, flags)))
-    return [as_nothing, as_space] if differ else [lines]
+            marked.append(line)
+        else:
+            marked.append("".join(_UNSEEN_MARK if _passed(ch) else ch for ch in line))
+    return marked
+
+
+def _blank(text: str) -> bool:
+    """Whether nothing in `text` shows: whitespace and `_UNSEEN_MARK` only."""
+    return not text.replace(_UNSEEN_MARK, "").strip()
 
 
 def _holds(lines: Sequence[str]) -> bool:
-    """Whether the text of these lines holds an `/mcp` line with something after it, a line break read as a space:
+    """Whether the text of these lines (`_marked`) holds an `/mcp` line with something after it, a line break read
+    as a space:
     `/mcp` and what follows it may stand on later lines. The work grows with the text's length and no faster: each
     line is looked at as a start once, with only the blank lines after a lone slash and the line after them."""
     visible = [bool(_lead(line)) for line in lines]
@@ -143,8 +145,8 @@ def _holds(lines: Sequence[str]) -> bool:
         if not visible[at]:
             continue  # a start here reads as the start at the next line that shows something
         head, after = _lead(line), at + 1
-        if head[:1] == "/" and not head[1:].strip():  # a slash alone: `mcp` may open the next line that is not blank
-            while after < len(lines) and not lines[after].strip():
+        if head[:1] == "/" and _blank(head[1:]):  # a slash alone: `mcp` may open the next line that is not blank
+            while after < len(lines) and _blank(lines[after]):
                 after += 1
             if after < len(lines):
                 head, after = f"/ {lines[after]}", after + 1
@@ -168,9 +170,9 @@ def mcp_kind(text: str) -> str | None:
     if "/" not in text:
         return None
     lines = text.splitlines()
-    # Characters that show nothing are read both as nothing and as a space, so one before the slash, inside the
-    # word or right after it hides nothing.
-    if not any(_holds(reading) for reading in _readings(lines)):
+    # Characters that show nothing are read both as nothing and as a space, each by itself, so none before the
+    # slash, inside the word or right after it hides anything.
+    if not _holds(_marked(lines)):
         return None
     shown = [_lead(line) for line in lines if _lead(line)]
     if len(shown) > 1:

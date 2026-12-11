@@ -2501,7 +2501,8 @@ class CodexOrchestrator:
             self._mcp[str(params["name"])] = _str(params.get("status")) or ""
         self._fast_switched(switch, facts)  # the new thread's tier; a call of the old one ends after its SessionReady
         self._send_ready(history_follows=history is not None)
-        for event in [*([history] if history is not None else []), *switch.after]:
+        self._history_behind_ready(history)
+        for event in switch.after:
             self._emit(event)
         self._held_server_lines(statuses)
         for method, params in held:
@@ -2863,10 +2864,18 @@ class CodexOrchestrator:
         self._ready = True
         self._send_ready(history_follows=history is not None, fresh_instead=self._fresh_instead)
         self._fresh_instead = False
+        self._history_behind_ready(history)
         after, self._after_ready = self._after_ready, []
         held, self._held = self._held, []
-        for event in [*([history] if history is not None else []), *after, *held]:
+        for event in [*after, *held]:
             self._emit(event)
+
+    def _history_behind_ready(self, history: ChatEvent | None) -> None:
+        """A reopened session's history (or the line in its place) right behind its `SessionReady`, with nothing
+        between the two (contract rule 11); then the line about another tier, which `_send_ready` held back."""
+        if history is not None:
+            self._emit(history)
+            self._tell_other_tier()
 
     def _fail_start(self, message: str) -> None:
         if self._shutdown_task is None and not self._ended:
@@ -2898,7 +2907,8 @@ class CodexOrchestrator:
             fresh_instead=fresh_instead,
             fast=self._fast,
         ))
-        self._tell_other_tier()
+        if not history_follows:  # else behind the history: `_history_behind_ready`
+            self._tell_other_tier()
 
     def _capabilities(self) -> Capabilities:
         """What `SessionReady` says the route can do. A route built on this one may take something away."""
@@ -3143,9 +3153,14 @@ class CodexOrchestrator:
             message = reply.error.message or "no reason given"
             self._fast_outcome(key, CallFailed("set_fast", FAST_REFUSED.format(state=_on_off(on), message=message)))
             return
-        self._tier, self._fast = self._fast_calls[key][2], on
+        # The thread is on the tier that was written. Whether that is the faster tier is asked of the model in
+        # force now: a model switch answered before this reply may offer another one, and then it is named.
+        self._tier = self._fast_calls[key][2]
+        self._fast = bool(self._fast_now())
         self._fast_seen = None  # the reply is the newer word
-        self._fast_outcome(key, StateChanged(fast=on))
+        self._fast_outcome(key, StateChanged(fast=self._fast))
+        if not self._fast_calls:
+            self._tell_other_tier()
 
     def _fast_outcome(self, key: object, event: ChatEvent) -> None:
         """The one outcome of the call `key`; nothing when it has had one. A call that failed or was given up on
@@ -3189,14 +3204,29 @@ class CodexOrchestrator:
         return self._fast_now()
 
     def _fast_now(self) -> bool | None:
-        """Whether the faster tier is on: the thread is on the tier the model in force offers, or on any tier when
-        the model offers none (one left on from a model that did, which can still be turned off). Another tier of
-        Codex's (a slower one set in its config) is not the faster tier: it is named once (`_tell_other_tier`).
-        None on a route that offers no tier."""
+        """Whether the faster tier is on: the thread is on the tier the model in force offers, or, when the model
+        offers none, on the tier another model of the list offers (one left on from a model that did, which can
+        still be turned off). Another tier of Codex's (a slower one set in its config) is not the faster tier: where
+        a tier is offered it is named once (`_tell_other_tier`), and `/fast` never writes over it. None on a route
+        that offers no tier."""
         if not self._offers_fast:
             return None
         choice = self._fast_choice()
-        return self._tier is not None and (choice is None or self._tier == choice.id)
+        if choice is not None:
+            return self._tier == choice.id
+        return self._tier is not None and self._tier in self._fast_tiers()
+
+    def _fast_tiers(self) -> set[str]:
+        """The first tier of each model in the list: every tier `/fast` can have turned on."""
+        data = self._model_list.get("data") if isinstance(self._model_list, dict) else None
+        found: set[str] = set()
+        for entry in data if isinstance(data, list) else ():
+            tiers = entry.get("serviceTiers") if isinstance(entry, dict) else None
+            first = next((t for t in tiers if isinstance(t, dict) and _str(t.get("id"))), None) if isinstance(
+                tiers, list) else None
+            if first is not None:
+                found.add(str(first["id"]))
+        return found
 
     def _tell_other_tier(self) -> None:
         """One line, once per tier, when the thread is on a tier that is not the one `/fast` switches here: it is
@@ -4192,15 +4222,15 @@ class CodexOrchestrator:
 
 def _hiding_config(log: Callable[[str, Any], None]) -> Callable[[str, Any], None]:
     """The wire log, given copies without the values a change may hold: a `config/read` reply's `result` (every
-    server's entry) and a `config/value/write`'s `params.value` become `WIRE_HIDDEN`, and an error reply to either
-    keeps its code only. The message itself is never changed. Request ids are matched to their method as they are
+    server's entry) and a `config/value/write`'s `params.value` become `WIRE_HIDDEN`, and an error reply to either,
+    or to the reload that follows a change, keeps its code only. The message itself is never changed. Request ids are matched to their method as they are
     written."""
     asked: dict[Any, str] = {}
 
     def logged(direction: str, msg: Any) -> None:
         if isinstance(msg, dict):
             method = msg.get("method")
-            if direction == "out" and method in (CONFIG_READ, CONFIG_WRITE) and "id" in msg:
+            if direction == "out" and method in (CONFIG_READ, CONFIG_WRITE, MCP_RELOAD) and "id" in msg:
                 asked[msg["id"]] = method
                 if method == CONFIG_WRITE and isinstance(msg.get("params"), dict):
                     msg = {**msg, "params": {**msg["params"], "value": WIRE_HIDDEN}}
