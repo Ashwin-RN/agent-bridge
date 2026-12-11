@@ -1238,14 +1238,9 @@ class ClaudeOrchestrator:
             self._close_turn("interrupted" if reason == "closed" else "failed", error=error)
         self._close_approvals("cancelled")
         pending, self._pending = self._pending, {}
-        held, self._held_state = self._held_state, {}
-        for request in pending.values():  # each switch still on its way: its one outcome (contract rule 8)
-            if request.subtype not in _ENDED_WHAT:
-                continue
-            if held.get(request.subtype) == request.value:  # no reply comes now: Claude Code's own line stands in
-                del held[request.subtype]
-                self._emit(StateChanged(**{"model" if request.subtype == "set_model" else "mode": request.value}))
-            else:
+        self._held_state = {}
+        for request in pending.values():  # each switch with no reply: its one CallFailed (contract rule 8); a line of
+            if request.subtype in _ENDED_WHAT:  # Claude Code's own never confirms a call, whenever it came
                 self._report(request.subtype, ENDED_UNCONFIRMED.format(what=_ENDED_WHAT[request.subtype]))
         self._queue.put_nowait(SessionEnded(reason, code, error))
         self._ended = True

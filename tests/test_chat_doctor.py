@@ -734,3 +734,50 @@ def test_a_host_settings_file_that_is_a_folder_is_one_row_and_no_crash(home: Pat
     code, lines = _doctor(home)
     row = _only_config_row(_rows(lines), "Antigravity")
     assert code == 0 and row["status"] == "warn" and row["detail"].startswith(f"{bad} cannot be read (")
+
+
+# --- doctor never raises --------------------------------------------------------------------------------------------
+
+
+class _Boom(Exception):
+    """An exception no check expects."""
+
+
+def _raise_boom(*args: Any, **kwargs: Any) -> Any:
+    raise _Boom("boom marker")
+
+
+@pytest.mark.parametrize(("check", "row"), [
+    ("check_abc", "abc check"), ("check_terminal", "terminal check"), ("check_claude", "Claude Code check"),
+    ("check_codex", "Codex check"), ("check_agy", "agy check"), ("check_nvidia", "NVIDIA check"),
+    ("check_bridges", "bridges check"), ("check_state", "state folder check"),
+])
+def test_a_check_that_raises_anything_is_one_warning_row_and_the_others_still_run(
+        home: Path, monkeypatch: pytest.MonkeyPatch, check: str, row: str) -> None:
+    monkeypatch.setattr(doctor, check, _raise_boom)
+    _code, lines = _doctor(home)
+    rows = _rows(lines)
+    assert rows[row]["status"] == "warn" and "_Boom: boom marker" in rows[row]["detail"]
+    assert "nesting" in rows and len(rows) > 5
+
+
+def test_one_agent_s_bridge_check_that_raises_leaves_the_other_agents_rows(home: Path,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    real = doctor.effective_registration
+    monkeypatch.setattr(doctor, "effective_registration",
+                        lambda host, roots: _raise_boom() if host.name == "antigravity" else real(host, roots))
+    code, lines = _doctor(home)
+    rows = _rows(lines)
+    assert code == 0 and "_Boom: boom marker" in rows["Antigravity: bridge checks"]["detail"]
+    assert "Codex: registered" in rows and "Claude Code: registered" in rows
+
+
+def test_antigravity_settings_in_utf16_is_one_warning_row_not_a_crash(home: Path) -> None:
+    settings = home / ".gemini" / "antigravity-cli" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_bytes(json.dumps({"permissions": {"allow": ["mcp(agent-bridge/*)"]}}).encode("utf-16"))
+    code, lines = _doctor(home)
+    rows = _rows(lines)
+    row = rows["Antigravity: bridge checks"]
+    assert code == 0 and row["status"] == "warn" and "Unsafe: cannot decode as UTF-8" in row["detail"]
+    assert "Codex: registered" in rows

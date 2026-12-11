@@ -1,6 +1,6 @@
 """Claude Code route: each setting call is settled by its own reply (contract rule 8). A `status` line that reports
-a mode a switch on its way asked for is held for that switch's reply, and stands in for it only when no reply can
-come any more (the session ends). And `-r NAME` is refused only for a name equal, ignoring case, to the title of a
+a mode a switch on its way asked for is held for that switch's reply and never confirms a call; a switch with no
+reply when the session ends fails. And `-r NAME` is refused only for a name equal, ignoring case, to the title of a
 session a bridge job holds (Claude Code resumes by exact match), with a line true whatever the job's state.
 
 The switches are played over `tests/chat_standin.py` from `live_controls` (Claude Code 2.1.337), as the status-credit
@@ -52,7 +52,7 @@ async def test_a_status_line_then_a_refused_first_switch_gives_each_switch_one_o
     assert s.records("mismatch") == []
 
 
-async def test_at_the_end_a_held_status_line_stands_in_for_one_switch_and_the_other_fails(tmp_path: Path) -> None:
+async def test_at_the_end_a_held_status_line_confirms_no_switch_and_each_fails(tmp_path: Path) -> None:
     s = Session(tmp_path, _plan_twice(replies=False))
     await _ready(s)
     await s.orch.set_mode("plan")
@@ -60,7 +60,7 @@ async def test_at_the_end_a_held_status_line_stands_in_for_one_switch_and_the_ot
     assert not _of(await s.until(lambda e: False, timeout=0.5), StateChanged)  # held for the replies
     rest = await s.close()
     assert [e for e in rest if isinstance(e, (StateChanged, CallFailed))] == [
-        StateChanged(mode="plan"), CallFailed("set_mode", ENDED_UNCONFIRMED.format(what="mode"))]
+        CallFailed("set_mode", ENDED_UNCONFIRMED.format(what="mode"))] * 2
     assert isinstance(rest[-1], SessionEnded)
 
 

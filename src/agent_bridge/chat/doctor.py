@@ -362,59 +362,91 @@ def check_bridges(env: Mapping[str, str], roots: Any, path_lookup: Callable[[str
         if not routes_found.get(route):
             continue
         host = by_name[host_name]
-        # One registration for every row: the one the agent itself uses (`effective_registration`). The install
-        # module's host check reads the user's file first, and a project's file in the current folder, so it is
-        # handed the host with only that scope's file, and the folder whose file was found.
         try:
-            found = effective_registration(host, roots)
-        except ConfigUnreadable as exc:
-            # The agent cannot use a file it cannot read: Codex refuses to start with it. No other row is read
-            # from another file in its place.
-            status = "fail" if host.name == "codex" else "warn"
-            refuses = f"; {host.label} refuses to start with it" if host.name == "codex" else ""
-            rows.append(Check(f"{host.label}: config", status, f"{exc.path} {exc.reason}{refuses}",
-                              "fix the file, or move it away"))
-            continue
-        scope, entry = (found.scope, found.entry) if found else ("user", None)
-        seen_as = dataclasses.replace(host, **{"user_config" if scope == "project" else "project_config": None})
-        seen_roots = dataclasses.replace(roots, project=found.folder) if found and found.folder else roots
-        plain = f"agent-bridge install --host {host.name}"
-        install = plain + (f" --scope project (in {seen_roots.project})" if scope == "project" else "")
-        # Only a row read from the entry is fixed at the entry's scope: a setting kept in a user file (Claude Code's
-        # timeout and approval in its settings.json) is written by the user-scope install alone.
-        from_entry = [": command"]
-        if not host.timeout.file:
-            from_entry.append(": tool-call limit")
-        if host.approval is not None and host.approval.kind == "entry":
-            from_entry.append(": approval")
-        # A registration that does not work breaks only sub-agent jobs through that agent, never abc's chat.
-        try:
-            host_rows = install_cmd.check_host(seen_as, seen_roots, path_lookup, skills)
-        except OSError as exc:
-            rows.append(Check(f"{host.label}: config", "warn", f"{exc.filename or 'a file'} {_unreadable(exc)}",
-                              "fix the file, or move it away"))
-            continue
-        for c in host_rows:
-            fix, detail = c.fix, c.detail
-            if c.name.endswith(tuple(from_entry)) and fix.startswith(plain):
-                fix = install + fix[len(plain):]
-            if found and found.note and c.name.endswith(": registered"):
-                detail = f"{detail} ({found.note})"
-            rows.append(Check(c.name, "warn" if c.status == "fail" else c.status, detail, fix))
-        if entry is None:
-            continue
-        command = install_cmd._entry_command(host, entry)
-        label = f"{host.label}: bridge code"
-        if not command or not Path(command).is_absolute():
-            rows.append(Check(label, "warn", f"cannot tell which code `{command or '(none)'}` runs",
-                              f"{install}, run from this install"))
-        elif os.path.normcase(os.path.abspath(command)) == own:
-            rows.append(Check(label, "ok", "the same as abc's"))
-        else:
-            rows.append(Check(label, "warn", f"{command}, not abc's {sys.executable}: sub-agent jobs run that code",
-                              f"leave it if you mean it; else {install}, run from this install"))
+            rows += _host_bridge_rows(host, roots, path_lookup, skills, own)
+        except Exception as exc:  # noqa: BLE001 - doctor reports what it cannot check, and never raises
+            rows.append(_could_not_run(f"{host.label}: bridge checks", exc))
     rows.append(Check("NVIDIA: bridge", "ok", "abc hands its own bridge (the same code) to Codex"))
     return rows
+
+
+def _host_bridge_rows(host: Any, roots: Any, path_lookup: Callable[[str], str | None], skills: Mapping[str, bytes],
+                      own: str) -> list[Check]:
+    """One agent's rows of `check_bridges`."""
+    from agent_bridge import install_cmd
+
+    rows: list[Check] = []
+    # One registration for every row: the one the agent itself uses (`effective_registration`). The install
+    # module's host check reads the user's file first, and a project's file in the current folder, so it is
+    # handed the host with only that scope's file, and the folder whose file was found.
+    try:
+        found = effective_registration(host, roots)
+    except ConfigUnreadable as exc:
+        # The agent cannot use a file it cannot read: Codex refuses to start with it. No other row is read
+        # from another file in its place.
+        status = "fail" if host.name == "codex" else "warn"
+        refuses = f"; {host.label} refuses to start with it" if host.name == "codex" else ""
+        rows.append(Check(f"{host.label}: config", status, f"{exc.path} {exc.reason}{refuses}",
+                          "fix the file, or move it away"))
+        return rows
+    scope, entry = (found.scope, found.entry) if found else ("user", None)
+    seen_as = dataclasses.replace(host, **{"user_config" if scope == "project" else "project_config": None})
+    seen_roots = dataclasses.replace(roots, project=found.folder) if found and found.folder else roots
+    plain = f"agent-bridge install --host {host.name}"
+    install = plain + (f" --scope project (in {seen_roots.project})" if scope == "project" else "")
+    # Only a row read from the entry is fixed at the entry's scope: a setting kept in a user file (Claude Code's
+    # timeout and approval in its settings.json) is written by the user-scope install alone.
+    from_entry = [": command"]
+    if not host.timeout.file:
+        from_entry.append(": tool-call limit")
+    if host.approval is not None and host.approval.kind == "entry":
+        from_entry.append(": approval")
+    # A registration that does not work breaks only sub-agent jobs through that agent, never abc's chat.
+    try:
+        host_rows = install_cmd.check_host(seen_as, seen_roots, path_lookup, skills)
+    except OSError as exc:
+        rows.append(Check(f"{host.label}: config", "warn", f"{exc.filename or 'a file'} {_unreadable(exc)}",
+                          "fix the file, or move it away"))
+        return rows
+    for c in host_rows:
+        fix, detail = c.fix, c.detail
+        if c.name.endswith(tuple(from_entry)) and fix.startswith(plain):
+            fix = install + fix[len(plain):]
+        if found and found.note and c.name.endswith(": registered"):
+            detail = f"{detail} ({found.note})"
+        rows.append(Check(c.name, "warn" if c.status == "fail" else c.status, detail, fix))
+    if entry is None:
+        return rows
+    command = install_cmd._entry_command(host, entry)
+    label = f"{host.label}: bridge code"
+    if not command or not Path(command).is_absolute():
+        rows.append(Check(label, "warn", f"cannot tell which code `{command or '(none)'}` runs",
+                          f"{install}, run from this install"))
+    elif os.path.normcase(os.path.abspath(command)) == own:
+        rows.append(Check(label, "ok", "the same as abc's"))
+    else:
+        rows.append(Check(label, "warn", f"{command}, not abc's {sys.executable}: sub-agent jobs run that code",
+                          f"leave it if you mean it; else {install}, run from this install"))
+    return rows
+
+
+def _could_not_run(name: str, exc: BaseException) -> Check:
+    """The one row for a check that raised: its name, the file when the error names one, and the error."""
+    where = getattr(exc, "filename", None)
+    text = f"{type(exc).__name__}: {exc}"
+    if where and str(where) not in text:
+        text = f"{where}: {text}"
+    return Check(name, "warn", f"the check could not run ({text[:300]})", "run `abc doctor` again; if it says the "
+                 "same, report it with this line")
+
+
+def _guarded(name: str, check: Callable[[], Any], fallback: Callable[[Check], Any]) -> Any:
+    """Run one check. Any exception it raises becomes one warning row naming the check and the error, built into
+    what the check returns by `fallback`, so doctor itself never raises."""
+    try:
+        return check()
+    except Exception as exc:  # noqa: BLE001 - doctor reports what it cannot check, and never raises
+        return fallback(_could_not_run(name, exc))
 
 
 class ConfigUnreadable(Exception):
@@ -722,23 +754,30 @@ def run(
             size = None
         terminal = (is_tty, size, getattr(sys.stdout, "encoding", None) or "")
 
-    checks = check_abc(env, lookup_all or (lambda name: path_lookup_all(name, env)), textual_version)
-    checks += check_terminal(env, *terminal)
-    claude_rows, claude_found = check_claude(env, runner, resolvers["claude"])
-    codex_rows, codex_found = check_codex(env, runner, resolvers["codex"])
-    agy_rows, agy_found = check_agy(env, runner, resolvers["agy"])
+    # Each check runs under `_guarded`: one that raises is one warning row, and the others still run.
+    rows = _guarded("abc check", lambda: check_abc(env, lookup_all or (lambda name: path_lookup_all(name, env)),
+                                             textual_version), lambda row: [row])
+    checks: list[Check] = list(rows)
+    checks += _guarded("terminal check", lambda: check_terminal(env, *terminal), lambda row: [row])
+    claude_rows, claude_found = _guarded("Claude Code check", lambda: check_claude(env, runner, resolvers["claude"]),
+                                         lambda row: ([row], False))
+    codex_rows, codex_found = _guarded("Codex check", lambda: check_codex(env, runner, resolvers["codex"]),
+                                       lambda row: ([row], False))
+    agy_rows, agy_found = _guarded("agy check", lambda: check_agy(env, runner, resolvers["agy"]), lambda row: ([row], False))
     works = {route: found and not any(c.status == "fail" for c in rows)
              for route, found, rows in (("codex", codex_found, codex_rows), ("agy", agy_found, agy_rows))}
     claude_rows = _default_route_missing(claude_rows, {"claude": claude_found}, works)
     checks += claude_rows + codex_rows + agy_rows
-    checks += check_nvidia(env, settings_from_env or Settings.from_env, codex_found)
+    checks += _guarded("NVIDIA check", lambda: check_nvidia(env, settings_from_env or Settings.from_env, codex_found),
+                       lambda row: [row])
     if not (claude_found or codex_found or agy_found):
         checks.append(Check("agents", "fail", "none of claude, codex, agy was found: abc has no agent to talk to",
                             "install at least one of them"))
-    checks += check_bridges(env, roots, path_lookup, {"claude": claude_found, "codex": codex_found, "agy": agy_found})
+    found = {"claude": claude_found, "codex": codex_found, "agy": agy_found}
+    checks += _guarded("bridges check", lambda: check_bridges(env, roots, path_lookup, found), lambda row: [row])
     raw_state = (env.get("AGENT_BRIDGE_STATE_DIR") or "").strip()
     state_dir = Path(raw_state).expanduser() if raw_state else roots.home / ".agent-bridge"
-    checks += check_state(state_dir)
+    checks += _guarded("state folder check", lambda: check_state(state_dir), lambda row: [row])
     if (env.get(install_cmd.ENV_PARENT_JOB) or "").strip():
         checks.append(Check("nesting", "warn", f"{install_cmd.ENV_PARENT_JOB} is set: abc runs inside a bridge job, "
                                                "and its own bridge refuses to start jobs",

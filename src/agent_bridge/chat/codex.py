@@ -544,7 +544,7 @@ from agent_bridge.chat.codex_children import (
     task_label,
 )
 from agent_bridge.chat.codex_history import HISTORY_TURNS, history_event, saved_sub_agents
-from agent_bridge.chat.codex_holds import MODE, PREPARE, SECONDS, SETTLE, SETUP, START, STRAY, SWITCH, TURN, Holds
+from agent_bridge.chat.codex_holds import MODE, PREPARE, SECONDS, SETTLE, SETUP, START, SWITCH, TURN, Holds
 from agent_bridge.chat.codex_review import (
     CHECK_SECONDS,
     REVIEW,
@@ -771,16 +771,14 @@ NOT_SENT_WAITING = "Not sent: Codex has not answered the mode switch yet. Try ag
 WRITE_LOST = "Codex stopped reading its input. Quit abc and reopen the session with --resume."
 NOT_SENT_WRITE = f"Not sent: {WRITE_LOST}"
 # The call that starts a turn had neither its reply nor the turn's `turn/started` within the bound (`START`).
-START_UNANSWERED = ("Codex did not start the turn in time, so it ended here. Should Codex start it later, abc stops "
-                    "it while this window stays in the session. Send it again, or quit abc and reopen the session "
-                    "with --resume if Codex stays silent.")
-# A message, review or compaction asked for while a start given up on (`START_UNANSWERED`) is not yet settled.
-STRAY_GIVEN_UP = ("abc no longer waits for the turn Codex did not start in time, and takes new turns again. Should "
-                  "Codex start that turn, abc stops it.")
+START_UNANSWERED = ("Codex did not start the turn in time, so it ended here. This session takes no new turn until "
+                    "Codex settles it (should Codex start it, abc stops it). /clear for a fresh session, or quit abc "
+                    "and reopen the session with --resume.")
 RENAME_UNCONFIRMED = ("Codex has not confirmed the new name “{name}” in time, so it is not shown. Should Codex confirm "
                       "it later, the session shows it.")
-STRAY_WAIT = ("Codex has not settled the turn it did not start in time. Wait a moment and try again, or /clear for a "
-              "fresh session.")
+# A message, review or compaction asked for while a start given up on (`START_UNANSWERED`) is not yet settled.
+STRAY_WAIT = ("Codex has not settled the turn it did not start in time, so this session takes no new turn. /clear for "
+              "a fresh session, or quit abc and reopen the session with --resume.")
 RENAME_LEFT = "Codex did not rename the session: the window moved to another session first."
 RENAME_ENDED = "Codex did not rename the session: the session ended first."
 # `--continue` asked Codex for the folder's sessions and had no answer within the bound: as when it finds none.
@@ -1216,14 +1214,15 @@ class CodexOrchestrator:
         # turn only while it is the latest and not taken; one not taken within the bound ends it too (`_start_call`).
         self._start_attempt = 0
         self._start_heard = False
-        self._start_method = ""  # the latest call that starts a turn (`_stray_line`)
         # The pages of the session list asked for and not yet given (`list_sessions`), each owed one outcome.
         self._lists: dict[object, bool] = {}
         # `/rename` calls written and not yet answered, each owed one outcome (`_rename`).
         self._renames: dict[object, bool] = {}
         # Each start given up on at its bound (its number), with the ids Codex gave its turn once known (the turn's
         # own and its root, which a review's `turn/completed` names): its turn is stopped and never taken for an abc
-        # turn's, and its lines are dropped, until it ends. While one is held (`STRAY` in `_holds`) no turn starts.
+        # turn's, and its lines are dropped, until it ends. While there is one, the thread takes no new turn: no abc
+        # turn is open when its lines come, so none can take them. Leaving the thread (`/clear`, `/resume`) or
+        # closing forgets it: the thread left is no longer read.
         self._strays: dict[int, set[str]] = {}
         # `/rename` calls given up on at their bound: a late success still shows the name (`_rename`).
         self._late_renames: dict[object, int] = {}
@@ -1328,7 +1327,7 @@ class CodexOrchestrator:
     def _require_no_stray(self) -> None:
         """No turn starts while a start given up on is not settled: the turn Codex starts for it would be taken for
         the new one's (see `_start_call`)."""
-        if self._holds.count(STRAY):
+        if self._strays:
             raise NotNow(STRAY_WAIT)  # no turn runs: not `Busy` (contract rule 7)
 
     def _mode_asked(self) -> str:
@@ -1441,7 +1440,6 @@ class CodexOrchestrator:
         ends `failed` with one line (`START_UNANSWERED`). Raises `RpcClosed` as `request` does."""
         self._start_attempt += 1
         attempt, self._start_heard = self._start_attempt, False
-        self._start_method = method
 
         def replied(reply: Reply) -> Any:
             if attempt in self._strays:
@@ -1462,9 +1460,8 @@ class CodexOrchestrator:
             if attempt == self._start_attempt and not self._start_heard:
                 if self._write_failed(turn, START_UNANSWERED, START_UNANSWERED):
                     # Codex may still take it (it can wait for an auth refresh first): until it says, nothing else
-                    # starts a turn, so the turn it starts is never taken for a later one's; for a bound, not for good.
+                    # starts a turn, so the turn it starts is never taken for a later one's.
                     self._strays[attempt] = set()
-                    self._holds.hold(STRAY, attempt, self._stray_given_up)
 
         self._holds.hold(START, attempt, unanswered)
         return self._watch_write(future, lost)
@@ -1477,15 +1474,8 @@ class CodexOrchestrator:
         if started and self._turn_id is not None:
             self._turn_taken = True
 
-    def _stray_given_up(self) -> None:
-        """A start given up on was not settled within its own bound either: turns start again, with one line. It
-        stays known, so a turn of it that comes later is still stopped and never taken for another."""
-        if not (self._ended or self._closing):
-            self._emit(Notice(STRAY_GIVEN_UP))
-
     def _stray_settled(self, attempt: int) -> None:
         self._strays.pop(attempt, None)
-        self._holds.release(STRAY, attempt)
 
     def _stray_replied(self, attempt: int, method: str, reply: Reply) -> None:
         """The reply to a start given up on. Refused: nothing started, and it is settled. A `turn/start` reply
@@ -1517,12 +1507,9 @@ class CodexOrchestrator:
             pass  # the process is gone; `on_exit` ends the session
 
     def _stray_line(self, method: str, params: dict[str, Any]) -> bool:
-        """True when a line of the main thread is a stray turn's (see `_strays`), handled here and not read on. A
-        `turn/started` names the oldest stray not yet named when no abc turn is open, when the open one's Codex turn
-        is known and is another, or when the open one was started by `turn/start` and has no turn id yet: Codex
-        answers `turn/start` before its `turn/started` (every recording), so that line is not its turn's. An abc
-        turn started by `/review` or `/compact` learns its turn only from `turn/started`: one asked for while a
-        stray past its bound is still not named takes that line as its own, the one case a stray can be taken."""
+        """True when a line of the main thread is a stray turn's (see `_strays`), handled here and not read on. No
+        abc turn starts while there is a stray, so a `turn/started` of no stray named yet is the oldest unnamed
+        one's."""
         if not self._strays:
             return False
         codex_turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
@@ -1530,8 +1517,7 @@ class CodexOrchestrator:
         owner = next((attempt for attempt, ids in self._strays.items() if turn_id and turn_id in ids), None)
         if method == "turn/started" and owner is None and turn_id:
             unnamed = [attempt for attempt, ids in self._strays.items() if not ids]
-            if unnamed and (self._turn_id is None or (self._codex_turn is not None and self._codex_turn != turn_id)
-                            or (self._codex_turn is None and self._start_method == "turn/start")):
+            if unnamed:
                 self._stray_started(min(unnamed), turn_id, _str(codex_turn.get("rootTurnId")))
                 return True
             return False
