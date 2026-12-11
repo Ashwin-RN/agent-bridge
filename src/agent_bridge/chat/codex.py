@@ -523,6 +523,20 @@ and `wait`) and never with `subAgentActivity`, and `codex_children.py` says how 
   session (not done). A `sendInput` before a gap, a late `spawnAgent`, a sub-agent of a saved turn given work
   again and both item shapes for one thread are composed from the recordings in the tests, not seen from Codex.
 
+MCP servers (contract rule 16). `/mcp add` and `/mcp remove` change the servers in Codex's own config file, through the
+running app-server, never by writing the file here (`codex mcp add` is never run). `prepare_mcp_change` asks
+`config/read {"includeLayers": true}` and takes the user layer's `file` and `version`; a server of that name in that
+layer's `mcp_servers` is one an add replaces, and a remove of a name not there is refused (one from a plugin or a system
+file is not abc's to remove). `apply_mcp_change` writes `config/value/write` with `keyPath` `mcp_servers.<name>`, the
+entry (stdio `command`, `args` and `env`; HTTP `url` and `http_headers`; `null` to remove), `mergeStrategy` `replace`,
+that file and `expectedVersion`: a file changed since gives `configVersionConflict`, and the change is refused with
+nothing written. Then `config/mcpServer/reload`, and one line says whether Codex confirmed it; a reload that fails or is
+not answered after the write is a change made that Codex did not confirm. Nothing reads the servers' status back:
+`mcpServerStatus/list` starts every configured server. Codex loads the change for the next turn. The wire log is given
+copies in which a `config/read` reply's `result`, a `config/value/write`'s `params.value` and its error's `message` are
+a fixed placeholder (`_hiding_config`). Each reply is bounded as the route's other held replies are (`hold_seconds`).
+NVIDIA runs the same calls against its own app-server, whose home is the NVIDIA one. The name `agent-bridge` is refused
+(`mcp_edit.check`).
 Not built yet: loading turns older than the newest `HISTORY_TURNS`, a `/review` of a commit or with instructions
 of the user's own, and searching the saved sessions.
 """
@@ -539,6 +553,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from agent_bridge.chat import mcp_edit
 from agent_bridge.chat.bridge_tasks import BridgeTasks
 from agent_bridge.chat.codex_children import (
     Child,
@@ -573,6 +588,9 @@ from agent_bridge.chat.contract import (
     ChatEvent,
     Choice,
     ImageAttachment,
+    McpChange,
+    McpChanged,
+    McpChangeReady,
     McpServer,
     ModelChoice,
     Notice,
@@ -812,6 +830,38 @@ SWITCH_PLAN_UNANSWERED = ("Codex did not answer in time when abc set up plan mod
 PREPARE_UNANSWERED = "Codex did not answer in time, so the plan was not carried out. The session stays in plan mode."
 # A switch of session (`/clear`, `/resume`) one of whose calls Codex did not answer within the bound.
 SWITCH_UNANSWERED = "Codex did not answer in time, so the window stays in this session. Try again."
+
+# The agent's own MCP servers (see MCP servers): Codex's calls, and every line the two calls send.
+CONFIG_READ = "config/read"
+CONFIG_WRITE = "config/value/write"
+MCP_RELOAD = "config/mcpServer/reload"
+VERSION_CONFLICT = "configVersionConflict"
+MCP_NO_SCOPE = "Codex keeps its MCP servers in one place, its own config file: leave out --scope."
+MCP_WRITES = "Codex writes [mcp_servers.{name}] in {file}:"
+MCP_REMOVES = "Codex removes [mcp_servers.{name}] from {file}."
+MCP_NEXT_TURN = "Codex loads it for the next turn."
+MCP_GONE_NEXT_TURN = "Codex stops using it from the next turn."
+MCP_NOT_IN_FILE = ("There is no server {name} in Codex's own config file; one that comes from a plugin or a system "
+                   "file is not abc's to remove.")
+MCP_NO_FILE = "Codex did not name its own config file and its version, so abc asked it to write nothing."
+MCP_READ_REFUSED = "Codex did not read its config: {message}. Nothing was written."
+MCP_READ_UNANSWERED = "Codex did not read its config in time. Nothing was written."
+MCP_READ_ENDED = "The session ended before Codex read its config. Nothing was written."
+MCP_READ_LOST = f"Nothing was written: {WRITE_LOST}"
+MCP_CONFLICT = ("Codex's config changed since abc asked, so nothing was written. Ask again to see the change as it is "
+                "now.")
+MCP_WRITE_REFUSED = "Codex refused the change: {message}"
+MCP_WRITE_UNANSWERED = "Codex did not answer in time, so the change is not confirmed: it may or may not be written."
+MCP_WRITE_ENDED = "The session ended before Codex answered, so the change is not confirmed."
+MCP_WRITE_LOST = f"The change did not reach Codex: {WRITE_LOST}"
+MCP_WRITTEN = "Codex wrote [mcp_servers.{name}] in {file}."
+MCP_REMOVED = "Codex removed [mcp_servers.{name}] from {file}."
+MCP_ANSWERED = "Codex answered: {status}."
+MCP_RELOADED = "Codex reloaded its MCP servers."
+MCP_LOAD_UNCONFIRMED = "Codex did not confirm reloading its MCP servers: {why}"
+WIRE_HIDDEN = "(not logged by abc: it may hold secret values)"
+MCP_NO_ANSWER = "it did not answer in time."
+MCP_ENDED_AFTER_WRITE = "the session ended first."
 
 _COMMAND_APPROVAL = "item/commandExecution/requestApproval"
 _FILE_APPROVAL = "item/fileChange/requestApproval"
@@ -1122,6 +1172,7 @@ class CodexOrchestrator:
                                    self._cancel_job, self._bridge_state_dir)
         self._steers = Steers(self._emit, lambda text: self._notice(text, STEER), self._write_steer)
         self._children = self._new_children()
+        self._changes = mcp_edit.Changes(self._emit, self._hold_seconds)  # `/mcp add` and `/mcp remove` (rule 16)
 
         self._queue: asyncio.Queue[ChatEvent] = asyncio.Queue()
         self._peer: RpcPeer | None = None
@@ -1275,7 +1326,7 @@ class CodexOrchestrator:
             on_request=self._on_request,
             on_unreadable=self._on_unreadable,
             on_exit=self._on_exit,
-            wire_log=self._wire_log,
+            wire_log=_hiding_config(self._wire_log) if self._wire_log is not None else None,
             close_grace_seconds=self._close_grace,
         )
         try:
@@ -1967,6 +2018,136 @@ class CodexOrchestrator:
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc
 
+    # --- the agent's own MCP servers (see MCP servers) -----------------------------------------
+
+    def _require_mcp(self) -> RpcPeer:
+        """The checks of both MCP calls (contract rule 16): a running, ready session, no switch of session on its way,
+        no turn open (the plan approval included) and no other MCP call unanswered."""
+        peer = self._require_switchable()
+        if self._turn_id is not None:
+            raise Busy(mcp_edit.MCP_TURN)
+        self._changes.check_free()
+        return peer
+
+    async def prepare_mcp_change(self, change: McpChange) -> None:
+        """`config/read` with its layers: the user layer's file and version, and whether the name is there. Answered
+        by one `McpChangeReady`, or one `CallFailed`. Writes nothing."""
+        peer = self._require_mcp()
+        mcp_edit.check(change)
+        if change.scope is not None:
+            raise OrchestratorError(MCP_NO_SCOPE)
+        changes = self._changes
+        change_id = changes.begin_prepare(change, MCP_READ_ENDED)
+
+        def fail(line: str) -> None:
+            changes.finish(change_id, CallFailed(mcp_edit.PREPARE, line))
+
+        def replied(reply: Reply) -> None:
+            if not changes.live(change_id) or self._ended or self._closing:
+                return  # given up on, or closing: its one outcome was said
+            if reply.error is not None:
+                fail(MCP_READ_REFUSED.format(message=mcp_edit.agent_text(reply.error.message or "no reason given",
+                                                                         change)))
+                return
+            try:
+                file, version, names = _user_layer(reply.result)
+            except Exception as exc:  # the peer would swallow it and leave the call with no outcome
+                fail(MCP_READ_REFUSED.format(message=mcp_edit.agent_text(f"{type(exc).__name__}: {exc}", change)))
+                return
+            if not file or not version:
+                fail(MCP_NO_FILE)
+                return
+            replaces = change.name in names
+            where = file  # the config file's path, as Codex gives it: not masked, a short value would blank it
+            if change.action == "remove":
+                if not replaces:
+                    fail(MCP_NOT_IN_FILE.format(name=change.name))
+                    return
+                lines: tuple[str, ...] = (MCP_REMOVES.format(name=change.name, file=where), MCP_GONE_NEXT_TURN)
+            else:
+                shown = json.dumps(codex_entry(mcp_edit.masked(change)), ensure_ascii=False)
+                lines = (MCP_WRITES.format(name=change.name, file=where), f"  {shown}", MCP_NEXT_TURN)
+            changes.ready(change_id, McpChangeReady(change_id, lines, replaces, "next_turn"), (file, version))
+
+        try:
+            future = peer.request(CONFIG_READ, {"includeLayers": True}, on_reply=replied)
+        except RpcClosed as exc:
+            changes.abandon(change_id)
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc
+        changes.bound(change_id, MCP_READ_UNANSWERED)
+        self._watch_write(future, lambda why: fail(MCP_READ_LOST))
+
+    async def apply_mcp_change(self, change_id: str) -> None:
+        """`config/value/write` of the prepared entry (or `null` to remove it) to the file and version
+        `prepare_mcp_change` read, then `config/mcpServer/reload` (see MCP servers). Answered by one `McpChanged`, or
+        one `CallFailed` when nothing is known to be written."""
+        peer = self._require_mcp()
+        changes = self._changes
+        change, kept = changes.begin_apply(change_id, MCP_WRITE_ENDED)
+        file, version = kept
+
+        def fail(line: str) -> None:
+            changes.finish(change_id, CallFailed(mcp_edit.APPLY, line))
+
+        def written(reply: Reply) -> None:
+            if not changes.live(change_id) or self._ended or self._closing:
+                return
+            error = reply.error
+            if error is not None:
+                data = error.data if isinstance(error.data, dict) else {}
+                if data.get("config_write_error_code") == VERSION_CONFLICT:
+                    fail(MCP_CONFLICT)
+                else:
+                    fail(MCP_WRITE_REFUSED.format(message=mcp_edit.agent_text(error.message or "no reason given",
+                                                                              change)))
+                return
+            result = reply.result if isinstance(reply.result, dict) else {}
+            path = _str(result.get("filePath")) or file  # a path, not masked (see the question's)
+            head = [(MCP_WRITTEN if change.action == "add" else MCP_REMOVED).format(name=change.name, file=path)]
+            status = _str(result.get("status"))
+            if status and status != "ok":
+                head.append(MCP_ANSWERED.format(status=mcp_edit.agent_text(status, change)))  # written, as Codex says
+            ended = MCP_LOAD_UNCONFIRMED.format(why=MCP_ENDED_AFTER_WRITE)
+            changes.on_end(change_id, McpChanged(change_id, (*head, ended)))
+            self._mcp_reload(peer, change_id, change, head)
+
+        value = codex_entry(change) if change.action == "add" else None
+        params = {"keyPath": f"mcp_servers.{change.name}", "value": value, "mergeStrategy": "replace",
+                  "filePath": file, "expectedVersion": version}
+        try:
+            future = peer.request(CONFIG_WRITE, params, on_reply=written)
+        except RpcClosed as exc:
+            changes.abandon(change_id)
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc
+        changes.bound(change_id, MCP_WRITE_UNANSWERED)
+        self._watch_write(future, lambda why: fail(MCP_WRITE_LOST))
+
+    def _mcp_reload(self, peer: RpcPeer, change_id: str, change: McpChange, head: list[str]) -> None:
+        """After a write Codex confirmed: `config/mcpServer/reload`. Whatever fails from here, the change was
+        written: the outcome is `McpChanged`, saying Codex did not confirm the reload. Nothing reads the servers'
+        status back: `mcpServerStatus/list` starts every configured server to list its tools."""
+        changes = self._changes
+
+        def unconfirmed(why: str) -> None:
+            line = MCP_LOAD_UNCONFIRMED.format(why=why)
+            changes.finish(change_id, McpChanged(change_id, (*head, line)))
+
+        def reloaded(reply: Reply) -> None:
+            if not changes.live(change_id) or self._ended or self._closing:
+                return
+            if reply.error is not None:
+                unconfirmed(mcp_edit.agent_text(reply.error.message or "no reason given", change))
+                return
+            changes.finish(change_id, McpChanged(change_id, (*head, MCP_RELOADED)))
+
+        try:
+            future = peer.request(MCP_RELOAD, on_reply=reloaded)
+        except RpcClosed as exc:
+            unconfirmed(mcp_edit.agent_text(str(exc), change))
+            return
+        changes.bound(change_id, "", then=lambda: unconfirmed(MCP_NO_ANSWER))
+        self._watch_write(future, lambda why: unconfirmed(WRITE_LOST))
+
     # --- sessions in one window ---------------------------------------------------------------
 
     def _require_sessions(self, *, switch: bool) -> RpcPeer:
@@ -2007,6 +2188,7 @@ class CodexOrchestrator:
         has started it, `SessionReady` with its id, then `thread/unsubscribe` of the old thread. A refusal is one
         `CallFailed("new_session")` and the window stays where it was."""
         self._require_sessions(switch=True)
+        self._changes.check_no_apply()  # a change being written: the window stays (contract rule 16)
         model = self._wanted.get("model")
         switch = _SessionSwitch("new_session", self._thread_id, None, self._mode, model=model)
         self._session_switch = switch
@@ -2023,6 +2205,7 @@ class CodexOrchestrator:
         with its id and its history, then `thread/unsubscribe` of the old thread. A refusal (`RESUME_REFUSALS`'
         lines) is one `CallFailed("open_session")` and the window stays where it was."""
         self._require_sessions(switch=True)
+        self._changes.check_no_apply()  # a change being written: the window stays (contract rule 16)
         wanted = session_id.strip()
         if not wanted:
             raise OrchestratorError(NO_SESSION_ID)
@@ -2178,6 +2361,7 @@ class CodexOrchestrator:
         old = self._thread_id
         self._session_switch = None
         self._generation += 1
+        self._changes.drop()  # a change prepared in the session left is confirmed again (contract rule 16)
         renames, self._renames = self._renames, {}
         for key in renames:
             self._holds.release(SETUP, key)
@@ -2642,7 +2826,8 @@ class CodexOrchestrator:
                             resume=True, context_meter=True, background_tasks=True, stop_task=True,
                             steer=True, run_command=True, sessions=True,
                             # `workspace` and `plan` ask nothing too, but the sandbox or the plan's approval holds them
-                            unattended_modes=(FULL_ACCESS,))
+                            unattended_modes=(FULL_ACCESS,),
+                            mcp_edit=True)
 
     def _mcp_servers(self) -> tuple[McpServer, ...]:
         return tuple(McpServer(name, status) for name, status in self._mcp.items())
@@ -3724,6 +3909,7 @@ class CodexOrchestrator:
         if self._limits_read is not None:
             self._limits_outcome(self._limits_read, CallFailed("read_limits", LIMITS_ENDED))  # contract rule 15
         self._late_renames.clear()
+        self._changes.end()  # an MCP call on its way: its CallFailed (contract rule 16)
         owed, self._owed_switches = self._owed_switches, {}
         for number in sorted(owed):
             call, changes = owed[number]
@@ -3775,6 +3961,57 @@ class CodexOrchestrator:
 
 
 # --- helpers ------------------------------------------------------------------------------------
+
+
+def _hiding_config(log: Callable[[str, Any], None]) -> Callable[[str, Any], None]:
+    """The wire log, given copies without the values a change may hold: a `config/read` reply's `result` (every
+    server's entry) and a `config/value/write`'s `params.value` become `WIRE_HIDDEN`, and an error reply to either
+    keeps its code only. The message itself is never changed. Request ids are matched to their method as they are
+    written."""
+    asked: dict[Any, str] = {}
+
+    def logged(direction: str, msg: Any) -> None:
+        if isinstance(msg, dict):
+            method = msg.get("method")
+            if direction == "out" and method in (CONFIG_READ, CONFIG_WRITE) and "id" in msg:
+                asked[msg["id"]] = method
+                if method == CONFIG_WRITE and isinstance(msg.get("params"), dict):
+                    msg = {**msg, "params": {**msg["params"], "value": WIRE_HIDDEN}}
+            elif direction == "in" and method is None and msg.get("id") in asked:
+                if asked.pop(msg["id"]) == CONFIG_READ and "result" in msg:
+                    msg = {**msg, "result": WIRE_HIDDEN}
+                elif isinstance(msg.get("error"), dict):  # its code only: the message and the data may echo values
+                    msg = {**msg, "error": {"code": msg["error"].get("code"), "message": WIRE_HIDDEN}}
+        log(direction, msg)
+
+    return logged
+
+
+def codex_entry(change: McpChange) -> dict[str, Any]:
+    """The `mcp_servers.<name>` entry Codex writes for an added server: a stdio server's `command`, `args` and `env`
+    (left out when empty), or an HTTP server's `url` and `http_headers` (left out when empty)."""
+    if change.url:
+        entry: dict[str, Any] = {"url": change.url}
+        if change.headers:
+            entry["http_headers"] = dict(change.headers)
+        return entry
+    entry = {"command": change.command, "args": list(change.args)}
+    if change.env:
+        entry["env"] = dict(change.env)
+    return entry
+
+
+def _user_layer(result: Any) -> tuple[str | None, str | None, set[str]]:
+    """From a `config/read` reply with its layers: the user layer's file, its version and the names of its
+    `mcp_servers`. (None, None, empty) when Codex names no user layer."""
+    layers = result.get("layers") if isinstance(result, dict) else None
+    for layer in layers if isinstance(layers, list) else []:
+        name = layer.get("name") if isinstance(layer, dict) else None
+        if isinstance(name, dict) and name.get("type") == "user":
+            config = layer.get("config") if isinstance(layer.get("config"), dict) else {}
+            servers = config.get("mcp_servers") if isinstance(config.get("mcp_servers"), dict) else {}
+            return _str(name.get("file")), _str(layer.get("version")), {str(key) for key in servers}
+    return None, None, set()
 
 
 def _approval_kind(method: str, params: dict[str, Any]) -> str | None:

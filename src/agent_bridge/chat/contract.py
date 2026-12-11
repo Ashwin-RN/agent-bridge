@@ -25,7 +25,7 @@ Rules every orchestrator keeps:
 3. `Activity` and `ApprovalRequested` arrive only inside a turn. A repeated `SessionReady`,
    `ApprovalClosed`, `TaskUpdated`, `TaskActivity`, `TaskAnswer`, `UsageUpdated`, `StateChanged`,
    `CommandsChanged`, `CallFailed`, `SteerDelivered`, `SteerReturned`, `Notice` and `SessionList` may
-   arrive at any time.
+   arrive at any time. So may `McpChangeReady` and `McpChanged` (rule 16).
 4. Streamed text: `Activity` events of kind `message_delta` (and `thinking_delta`) carry the next
    piece of text for one `item_id`; the `message` (or `thinking`) event with the same `item_id`
    carries the whole text and replaces what the pieces built. A route that does not stream sends
@@ -155,8 +155,29 @@ Rules every orchestrator keeps:
    switch (rule 13) neither cancels a read nor clears what is known. While one read is unanswered a second
    `read_limits()` raises `Busy` with a line fit to show. The screen calls it only for a typed command, never by
    itself after a turn (`refresh_usage` is the automatic one and is unchanged).
+16. The agent's own MCP servers. A route with `Capabilities.mcp_edit` changes them for the user, only through the
+   agent's own command or call, never by editing the agent's file. Both calls return at once (rule 8); neither is
+   allowed while a turn runs or a session switch is on its way (`Busy`, with a line fit to show), and one is taken at a
+   time: either raises `Busy` while the outcome of the other is still on its way. A route without the flag raises
+   `Unsupported`. `prepare_mcp_change(change)` writes nothing. A change the route can tell is impossible (a name it
+   cannot take, the bridge's own server, a scope it does not have, headers on a stdio server) raises `OrchestratorError`
+   with a line fit to show. Every call that did not raise ends in exactly one `McpChangeReady` or one
+   `CallFailed(call="prepare_mcp_change")`. `apply_mcp_change(change_id)` carries out exactly what that `McpChangeReady`
+   described and ends in exactly one `McpChanged` or one `CallFailed(call="apply_mcp_change")`; after a `CallFailed`
+   nothing is known to have changed unless its line says so. A `change_id` is good for one apply. A prepared change is
+   dropped, and its id refused with a line, at the next prepare, at a session switch and at close; so is one whose
+   ground moved (the agent's config changed since it was prepared, where the agent can tell): the user confirms again.
+   Calls still unanswered when the session ends get their `CallFailed` before `SessionEnded` (rule 9), and each is given
+   up on within a bound the route picks, with a `CallFailed` saying the change is not confirmed. While an apply is on
+   its way, `new_session` and `open_session` raise `Busy`; a close ends a command an unanswered call started and waits
+   for it, a few seconds at most, before `SessionEnded`. When the route loaded an added server into the running session,
+   the repeated `SessionReady` carrying it comes before the `McpChanged`. Secret values (environment values, header
+   values, a URL's user-info and query) are masked in every line a route sends; one of them typed again in the
+   command, its arguments or the URL is masked there too when it is long enough to be a credential, and a short one
+   (`1`, `true`) is not, so what will run stays readable; in an agent's own text a short one is masked where it
+   stands alone. A URL with an `@` after its host part is refused by every route (`mcp_edit.check`): a password
+   holding a `/`, `?` or `#` cannot be told from the host there.
 """
-
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -210,6 +231,8 @@ class Capabilities:
     # ids in `modes` in which the agent acts without asking for anything and is not held to the project folder. abc
     # never saves one as a default (see the user guide); a route lists every such mode it offers.
     unattended_modes: tuple[str, ...] = ()
+    mcp_edit: bool = False  # prepare_mcp_change() and apply_mcp_change() change the agent's own MCP servers (rule 16)
+    mcp_scopes: tuple[Choice, ...] = ()  # where the agent keeps them, its default first; empty: one place only
 
 
 @dataclass(frozen=True)
@@ -516,6 +539,39 @@ class SessionList:
 
 
 @dataclass(frozen=True)
+class McpChange:
+    """A change to the agent's own MCP servers the user asked for (rule 16): a server to add (a stdio server's
+    `command`, or an HTTP server's `url`, never both) or one to remove (its name alone)."""
+
+    action: Literal["add", "remove"]
+    name: str
+    command: str | None = None  # add: the program of a stdio server...
+    args: tuple[str, ...] = ()
+    url: str | None = None  # ...or the URL of an HTTP server; exactly one of command and url
+    env: tuple[tuple[str, str], ...] = ()  # stdio only
+    headers: tuple[tuple[str, str], ...] = ()  # HTTP only
+    scope: str | None = None  # the route's own word for where it is kept; None: the route's default
+
+
+@dataclass(frozen=True)
+class McpChangeReady:
+    """What `apply_mcp_change(change_id)` would do, for the user to confirm (rule 16). Nothing is written yet."""
+
+    change_id: str
+    lines: tuple[str, ...]  # what will be run or written and which file changes, secret values masked
+    replaces: bool | None = None  # a server of that name is there now (an add would replace it); None: not known
+    loads: str = "next_session"  # when the agent uses the change: "now", "next_turn" or "next_session"
+
+
+@dataclass(frozen=True)
+class McpChanged:
+    """A prepared change was carried out (rule 16)."""
+
+    change_id: str
+    lines: tuple[str, ...]  # what was done, as the agent said it, secret values masked
+
+
+@dataclass(frozen=True)
 class TurnEnded:
     turn_id: str
     status: Literal["completed", "interrupted", "failed"] = "completed"
@@ -555,6 +611,8 @@ ChatEvent = (
     | SessionList
     | TurnEnded
     | SessionEnded
+    | McpChangeReady
+    | McpChanged
 )
 
 
@@ -650,6 +708,14 @@ class Orchestrator(Protocol):
 
     async def close(self) -> None:
         """End the session and leave no process behind. Safe to call twice."""
+
+    async def prepare_mcp_change(self, change: McpChange) -> None:
+        """Say what adding or removing an MCP server of the agent would do, writing nothing, and return at once (rule
+        16); a `McpChangeReady` follows. Raises `Unsupported` on a route without `Capabilities.mcp_edit`."""
+
+    async def apply_mcp_change(self, change_id: str) -> None:
+        """Carry out the change a `McpChangeReady` described and return at once (rule 16); a `McpChanged` follows.
+        Raises `Unsupported` on a route without `Capabilities.mcp_edit`."""
 
 
 @dataclass

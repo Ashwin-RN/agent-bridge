@@ -24,7 +24,7 @@ from textual.content import Content
 from textual.widget import Widget
 from textual.widgets import Static
 
-from agent_bridge.chat import theme
+from agent_bridge.chat import mcp_edit, theme
 from agent_bridge.chat.activity import ActivityPainter
 from agent_bridge.chat.bottom import (
     ApprovalBox,
@@ -43,6 +43,9 @@ from agent_bridge.chat.contract import (
     CallFailed,
     Capabilities,
     CommandsChanged,
+    McpChange,
+    McpChanged,
+    McpChangeReady,
     Notice,
     OrchestratorError,
     RateLimit,
@@ -114,9 +117,34 @@ HELP_TEXT = """Shortcuts
   esc: leave the tasks, or close an open sub-agent
   ctrl+c: copy the selection, or twice to exit
 Commands
-  /model /effort /mode /status /usage /mcp /tasks /config /help /clear /exit, and the session's own commands"""
+  /model /effort /mode /status /usage /mcp /tasks /config /help /clear /exit, and the session's own commands
+  /mcp add [--env KEY=VALUE]... [--header "Key: Value"]... [--scope WORD] NAME COMMAND [ARGS...], or NAME URL
+  /mcp remove [--scope WORD] NAME: change the agent's own MCP servers; abc shows what will happen and asks first"""
 
 NO_MCP = "This session has no MCP servers."
+
+# `/mcp add` and `/mcp remove` (contract rule 16): the agent's own MCP servers, changed only after the user has seen
+# what will happen and answered Yes. The typed line is never saved, queued, drawn or sent to the agent.
+MCP_CHANGE = "mcp-change"  # the purpose of the box that asks
+MCP_YES, MCP_NO = "yes", "no"
+MCP_YES_LABEL, MCP_NO_LABEL = "Yes, do it", "No"
+MCP_ADD_TITLE = "Add the MCP server {name}?"
+MCP_REMOVE_TITLE = "Remove the MCP server {name}?"
+MCP_REPLACES = "Replaces the server of that name."
+MCP_ADD_ASK = "Add the MCP server shown above?"
+MCP_REMOVE_ASK = "Remove the MCP server shown above?"
+MCP_NOT_DONE = "Nothing was changed."
+MCP_NO_EDIT = "This session cannot add or remove the agent's MCP servers."
+MCP_ONE_PLACE = "This agent keeps its MCP servers in one place: leave out --scope."
+MCP_SCOPES = "--scope takes one of: {scopes}."
+MCP_STARTING = "The session is starting. Add or remove the server once it is ready."
+MCP_SWITCHING = "The window is switching sessions. Add or remove the server once it is done."
+MCP_GONE = "The MCP change was not made: the window moved to another session before it was confirmed."
+MCP_ENDED = "The MCP change was not made: the session ended before it was confirmed."
+MCP_UNCONFIRMED = "The session ended before the agent confirmed the MCP change."
+MCP_ANSWER_FIRST = "Answer the MCP question first: a sub-agent's transcript would cover what it asks"
+MCP_PICKER = "The MCP change was not made: another list was open when the agent answered. Ask again."
+MCP_APPROVAL = "The MCP change was not made: the agent asked for something first. Ask again once it is answered."
 
 # Sessions in one window (contract rule 13): on a route with `Capabilities.sessions`, /clear starts a fresh session
 # and /resume opens a saved one. The menu and /help show them only there.
@@ -449,6 +477,11 @@ class ChatApp(App[int]):
         self._quitting = False
         self.event_errors = 0
         self._usage_refresh_ok = True
+        # `/mcp add` and `/mcp remove`: the change asked about, its stage ("preparing", "asking" with the box open,
+        # "applying" after Yes) and its id once the route has said what it would do. One at a time.
+        self._mcp_change: McpChange | None = None
+        self._mcp_stage: str | None = None
+        self._mcp_id: str | None = None
 
     @property
     def items(self) -> dict[str, Widget]:
@@ -621,7 +654,10 @@ class ChatApp(App[int]):
 
     async def _show_event(self, event: Any) -> None:
         if isinstance(event, SessionReady):
-            if self._switching is not None and self.ready is not None and event.session_id != self.ready.session_id:
+            moved = self.ready is not None and event.session_id != self.ready.session_id
+            if moved and self._mcp_stage in ("preparing", "asking"):
+                self._mcp_drop(MCP_GONE)  # a change asked about in the session left is not made in this one
+            if self._switching is not None and moved:
                 await self._switched()  # only a switch this screen asked for clears it: never an id change alone
             self._ev_ready(event)
         elif isinstance(event, SessionList):
@@ -661,6 +697,10 @@ class ChatApp(App[int]):
             await self._ev_turn_ended(event)
         elif isinstance(event, SessionEnded):
             await self._ev_session_ended(event)
+        elif isinstance(event, McpChangeReady):
+            await self._ev_mcp_ready(event)
+        elif isinstance(event, McpChanged):
+            await self._ev_mcp_changed(event)
         else:
             await self.add_row(NoticeRow(f"Unknown event {type(event).__name__}"))
 
@@ -710,7 +750,8 @@ class ChatApp(App[int]):
             self._first_message = text
             self._keep_first_message()
             return
-        self.history.add(text)
+        if mcp_edit.mcp_kind(text) is None:
+            self.history.add(text)  # a text with an /mcp line is never saved: it may hold secret values
         await self.submit(text)
 
     def _unqueue(self) -> None:
@@ -801,6 +842,12 @@ class ChatApp(App[int]):
             if shown:
                 self._redraw_usage()
                 return
+        if event.call in (mcp_edit.PREPARE, mcp_edit.APPLY):
+            # It names no change: it is the outcome of the call on its way, or of one dropped (said nothing for).
+            if self._mcp_stage == ("preparing" if event.call == mcp_edit.PREPARE else "applying"):
+                self._mcp_clear()
+                await self.show_error(event.message)
+            return
         if event.call == "refresh_usage":
             if not self._usage_refresh_ok:
                 return
@@ -967,6 +1014,9 @@ class ChatApp(App[int]):
             self.run_worker(self.action_quit(), group="calls", exit_on_error=False)
             return
         await self._show_start_notices()
+        if self._mcp_stage is not None:
+            # A route gives a call on its way its CallFailed before this (rule 16); this is for one that did not.
+            self._mcp_drop(MCP_UNCONFIRMED if self._mcp_stage == "applying" else MCP_ENDED)
         if event.reason == "failed_to_start" and self.ready is None and self.failed_start_note:
             await self.add_row(NoticeRow(self.failed_start_note))
         self._keep_first_message()
@@ -1110,6 +1160,8 @@ class ChatApp(App[int]):
             self._show_approval(request)
 
     def _show_approval(self, request: ApprovalRequested) -> None:
+        if self._mcp_stage == "asking":
+            self._mcp_drop(MCP_APPROVAL)  # the approval takes the box's place: the change is not made unasked
         self.menu.close()
         self.choice.close()
         self._set_prompt_visible(False)
@@ -1382,6 +1434,9 @@ class ChatApp(App[int]):
         """Show a bridge job's transcript in place of the conversation, and follow it while it runs."""
         row = self.tasks.get(task_id)
         if row is None:
+            return
+        if self._mcp_stage == "asking":  # its transcript would cover the row that says what is asked
+            self.flash(MCP_ANSWER_FIRST)
             return
         if not row.job_id and row.activity:
             await self._open_events(row)
@@ -1695,6 +1750,22 @@ class ChatApp(App[int]):
         text = event.text
         if not text.strip():
             return
+        kind = mcp_edit.mcp_kind(text)
+        if kind is not None:
+            # Before anything else: never saved in the history, queued, steered, drawn or sent (it may hold secrets).
+            # Another word after /mcp gets the usage and stays in the box too: it may be a message that only starts
+            # like the command (a path, `/mcp.json`), or the command mistyped, and either is the user's to put right.
+            refusal = mcp_edit.MCP_IN_MESSAGE if kind == mcp_edit.MIXED else (
+                self._mcp_refusal() if kind == mcp_edit.EDIT else mcp_edit.USAGE)
+            if refusal is not None:
+                self.menu.close()
+                self.run_worker(self.add_row(NoticeRow(refusal)), group="submit", exit_on_error=False)
+                return  # left in the box as typed
+            self.prompt.set_text("")
+            self.menu.close()
+            self._history_pos = None
+            self.run_worker(self._mcp_command(text), group="submit", exit_on_error=False)
+            return
         self.prompt.set_text("")
         self.menu.close()
         self._history_pos = None
@@ -1702,6 +1773,9 @@ class ChatApp(App[int]):
         self.run_worker(self.submit(text), group="submit", exit_on_error=False)
 
     async def submit(self, text: str) -> None:
+        if mcp_edit.mcp_kind(text) is not None:
+            await self._mcp_typed(text)  # whichever way it came: never saved, queued, steered or sent
+            return
         if self._before_start and text.strip() != "/exit":
             # No session yet: the picker before start is loading, checking the one picked, or it is starting.
             draft = self.prompt.text
@@ -2124,6 +2198,147 @@ class ChatApp(App[int]):
             self._draw_working()
             await self.show_error(str(exc))
 
+    # --- /mcp add and /mcp remove (contract rule 16) ---
+    #
+    # The line is parsed here (`mcp_edit.parse`), the route says what it would do (`prepare_mcp_change`), and a box
+    # in the prompt's place shows that and asks; No is its first, default answer, Esc is No, and a digit picks
+    # nothing. Yes carries the change out (`apply_mcp_change`), and its outcome is one notice row. A refusal and every
+    # `CallFailed` of the two calls is one line. A change asked about is dropped, with one line, when the window moves
+    # to another session or the session ends before Yes, and when an approval takes the box's place; whatever comes
+    # for it later shows nothing. Every word about an agent comes from the events.
+
+    def _mcp_refusal(self) -> str | None:
+        """The line an `/mcp add` or `/mcp remove` line is refused with now (and left in the box), or None."""
+        if self._before_start or self.ready is None and not self.ended:
+            return MCP_STARTING
+        if self.busy:
+            return mcp_edit.MCP_TURN
+        if self._switching is not None:
+            return MCP_SWITCHING
+        return None
+
+    async def _mcp_typed(self, text: str) -> None:
+        """A text holding an /mcp line that came another way than Enter in the box (the message given on the command
+        line): a single other /mcp line shows the usage; that one, and one refused now, goes back to the prompt
+        box, unsaved, ahead of anything typed since."""
+        kind = mcp_edit.mcp_kind(text)
+        refusal = mcp_edit.MCP_IN_MESSAGE if kind == mcp_edit.MIXED else (
+            mcp_edit.USAGE if kind == mcp_edit.OTHER else self._mcp_refusal())
+        if refusal is not None:
+            draft = self.prompt.text
+            self._history_pos = None
+            self.prompt.set_text(f"{text}\n{draft}" if draft else text)
+            await self.add_row(NoticeRow(refusal))
+            return
+        await self._mcp_command(text)
+
+    async def _mcp_command(self, text: str) -> None:
+        if self.ended:
+            await self.show_error("The session has ended.")
+            return
+        try:
+            change = mcp_edit.parse(text)
+        except mcp_edit.McpParseError as exc:
+            await self.add_row(NoticeRow(str(exc)))  # why: option names and fixed words only
+            await self.add_row(NoticeRow(mcp_edit.USAGE))
+            return
+        caps = self.capabilities
+        if not caps.mcp_edit:
+            await self.show_error(MCP_NO_EDIT)
+            return
+        scopes = [choice.id for choice in caps.mcp_scopes]
+        if change.scope is not None and change.scope not in scopes:
+            await self.add_row(NoticeRow(MCP_SCOPES.format(scopes=", ".join(scopes)) if scopes else MCP_ONE_PLACE))
+            return
+        if self._mcp_stage is not None:
+            await self.add_row(NoticeRow(mcp_edit.MCP_BUSY))
+            return
+        self._mcp_change, self._mcp_stage, self._mcp_id = change, "preparing", None
+        try:
+            await self.orchestrator.prepare_mcp_change(change)
+        except Busy as exc:
+            self._mcp_clear()
+            await self.add_row(NoticeRow(str(exc)))
+        except OrchestratorError as exc:
+            self._mcp_clear()
+            await self.show_error(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            self._mcp_clear()
+            await self.show_error(f"prepare_mcp_change failed: {exc}")
+
+    async def _ev_mcp_ready(self, event: McpChangeReady) -> None:
+        """What the route would do: a row in the transcript, kept as the record of what was asked and scrollable on a
+        short window, then the box that asks, which holds a title pointing at it and No/Yes only. One for a change no
+        longer asked about shows nothing."""
+        change = self._mcp_change
+        if self._mcp_stage != "preparing" or change is None:
+            return
+        if self.approval.is_open:
+            self._mcp_drop(MCP_APPROVAL)
+            return
+        if self.choice.is_open:  # a list opened meanwhile: a key meant for it must never answer this question
+            self._mcp_drop(MCP_PICKER)
+            return
+        self._mcp_stage, self._mcp_id = "asking", event.change_id
+        self.close_task_view()  # the row that says what is asked is the conversation's: it must be the one on screen
+        lines = list(event.lines)
+        if change.action == "add" and event.replaces:
+            lines.append(MCP_REPLACES)
+        title = (MCP_ADD_TITLE if change.action == "add" else MCP_REMOVE_TITLE).format(name=change.name)
+        await self.add_row(NoticeRow("\n".join([title, *lines])))
+        if self._mcp_stage != "asking" or self._mcp_id != event.change_id:
+            return  # dropped while the row was drawn
+        if self.approval.is_open or self.choice.is_open:
+            self._mcp_drop(MCP_APPROVAL if self.approval.is_open else MCP_PICKER)
+            return
+        self.menu.close()
+        self._set_prompt_visible(False)
+        self.choice.open(MCP_CHANGE, MCP_ADD_ASK if change.action == "add" else MCP_REMOVE_ASK,
+                         [ChoiceItem(MCP_NO, MCP_NO_LABEL), ChoiceItem(MCP_YES, MCP_YES_LABEL)],
+                         None, enabled=True, select=0, numbers=False, wrap=False)
+
+    async def _mcp_answer(self, yes: bool) -> None:
+        """The box's answer, taken once: a second key of one burst finds the change no longer asked about."""
+        change_id = self._mcp_id
+        if self._mcp_stage != "asking" or change_id is None:
+            return
+        self.choice.close()
+        self._restore_prompt()
+        if not yes:
+            self._mcp_clear()
+            await self.add_row(NoticeRow(MCP_NOT_DONE))
+            return
+        self._mcp_stage = "applying"
+        try:
+            await self.orchestrator.apply_mcp_change(change_id)
+        except Busy as exc:
+            self._mcp_clear()
+            await self.add_row(NoticeRow(str(exc)))
+        except OrchestratorError as exc:
+            self._mcp_clear()
+            await self.show_error(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            self._mcp_clear()
+            await self.show_error(f"apply_mcp_change failed: {exc}")
+
+    async def _ev_mcp_changed(self, event: McpChanged) -> None:
+        if self._mcp_stage != "applying" or event.change_id != self._mcp_id:
+            return  # a change dropped before it was confirmed: nothing to show
+        self._mcp_clear()
+        await self.add_row(NoticeRow("\n".join(event.lines)))
+
+    def _mcp_clear(self) -> None:
+        self._mcp_change, self._mcp_stage, self._mcp_id = None, None, None
+
+    def _mcp_drop(self, line: str) -> None:
+        """The change asked about is not made: its box closes, and one line says why."""
+        asking = self._mcp_stage == "asking"
+        self._mcp_clear()
+        if asking and self.choice.is_open and self.choice.purpose == MCP_CHANGE:
+            self.choice.close()
+            self._restore_prompt()
+        self.run_worker(self.add_row(NoticeRow(line)), group="calls", exit_on_error=False)
+
     # --- pickers ---
 
     def _efforts_of(self, model: str | None) -> tuple[str, ...] | None:
@@ -2169,13 +2384,16 @@ class ChatApp(App[int]):
 
     def _open_choice(self, purpose: str, title: str, items: list[ChoiceItem], current: str | None,
                      enabled: bool, note: str) -> None:
-        if self.approval.is_open:
-            return
+        if self.approval.is_open or (self.choice.is_open and self.choice.purpose == MCP_CHANGE):
+            return  # the MCP question is answered first
         self.menu.close()
         self._set_prompt_visible(False)
         self.choice.open(purpose, title, items, current, enabled=enabled, note=note)
 
     async def on_choice_box_picked(self, event: ChoiceBox.Picked) -> None:
+        if event.purpose == MCP_CHANGE:
+            await self._mcp_answer(event.item.id == MCP_YES)
+            return
         if event.purpose == CONFIG:
             self._open_config_row(event.item.id)  # the box stays: it shows the row's choices
             return
@@ -2401,6 +2619,9 @@ class ChatApp(App[int]):
             if self.choice.picked:
                 return  # a pick made just before (one burst of keys) decides; Esc does not overtake it
             purpose = self.choice.purpose
+            if purpose == MCP_CHANGE:
+                await self._mcp_answer(False)  # Esc is No
+                return
             if purpose.startswith(CONFIG_ROW):
                 self.open_config(row=purpose[len(CONFIG_ROW):])  # back one level: the list of rows
                 return

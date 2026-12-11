@@ -369,6 +369,21 @@ process, before `SessionEnded`, with its `CallFailed`, and once it has begun no 
 it too. A session switch leaves it running.
 Nothing else starts that process: `refresh_usage` (asked after each turn) still raises `Unsupported`.
 
+MCP servers (contract rule 16). `/mcp add` and `/mcp remove` change agy's servers with its own commands, run as side
+processes with the program and child environment `agy acp` runs with, in the session's folder, each bounded, and
+never by writing agy's file here. `prepare_mcp_change` runs `agy mcp list` for whether the name is there (its table,
+`NAME  TYPE  STATUS  COMMAND/URL`, columns two or more spaces apart; no table, no servers); a list that fails leaves
+that unknown, with a line. `apply_mcp_change` runs `agy mcp list` again first, as agy's add replaces a server of that
+name without a word: a name whose presence is not what the question said, or a list that fails where the first worked,
+writes nothing. Then `agy mcp add [--env KEY=VALUE]... [--header "Key: Value"]... NAME
+COMMAND [ARGS...]` (or `NAME URL`), with `--` before the command when it or an argument starts with `-`, or `agy mcp
+remove NAME`, with none of the arguments abc starts agy with: agy 1.5.27 refuses `--gemini-dir` on its `mcp` commands,
+so they change agy's default folder, and a session started in a folder of its own is told so (`MCP_OTHER_FOLDER`).
+Success is exit 0 and a first line `Added MCP server ...` (`Removed MCP server ...`); any other line is the refusal.
+agy's command takes secret values only on its command line, and the confirmation says so. A change loads the next
+time abc starts agy. A batch file (`agy.cmd`) is refused: cmd.exe would read the server's settings. While an apply
+is on its way a switch of session is refused, and a close ends a command still running and waits for it.
+
 Not built yet: agy's own slash commands, bridge jobs as task rows and sub-agents. `refresh_usage` (the screen takes
 that quietly), `stop_task` and `run_command` raise `Unsupported`. Not done at all: audio and embedded context, which
 agy offers and abc has no attachment for, and images in a reopened session's history, which agy does not replay.
@@ -394,6 +409,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from agent_bridge.chat import mcp_edit
 from agent_bridge.chat.codex import (
     NO_SESSION_ID,
     SAME_SESSION,
@@ -417,6 +433,9 @@ from agent_bridge.chat.contract import (
     ImageAttachment,
     MAX_IMAGE_BYTES,
     MAX_MESSAGE_IMAGE_BYTES,
+    McpChange,
+    McpChanged,
+    McpChangeReady,
     ModelChoice,
     Notice,
     OrchestratorError,
@@ -492,6 +511,29 @@ SWITCH_REFUSED = "agy refused the {what}: {message}"
 NOT_SWITCHED = "agy answered but did not switch the {what} to {value}: it has {now}."
 # a call still on its way when the session ends: its one outcome (contract rule 8), before `SessionEnded`
 ENDED_UNCONFIRMED = "The session ended before agy confirmed the {what}."
+
+# The agent's own MCP servers (see MCP servers): every line the two calls send.
+MCP_NO_SCOPE = "agy keeps its MCP servers in one place: leave out --scope."
+MCP_RUNS = "agy runs: {command}"
+MCP_FILE = "agy keeps it in its MCP config file (mcp_config.json under its config folder)."
+MCP_ON_COMMAND_LINE = ("agy's own command takes secret values only on its command line: other programs you run can "
+                       "see them while it runs.")
+MCP_NEXT_START = "It loads the next time abc starts agy."
+MCP_OTHER_FOLDER = ("This session uses an agy folder of its own, which agy's command cannot be pointed at: the change "
+                    "is made in agy's default folder, and this session's agy does not see it.")
+MCP_GONE_NEXT_START = "The running session keeps it until abc starts agy again."
+MCP_UNKNOWN = "abc could not tell whether agy has a server of that name: {why}"
+MCP_LIST_UNANSWERED = "agy mcp list did not end in time"
+MCP_LIST_ENDED = "The session ended before agy listed its MCP servers. Nothing was written."
+MCP_LIST_CODE = "agy mcp list ended with exit code {code}"
+MCP_RUN_FAILED = "abc could not run agy's command: {message}. Nothing was written."
+MCP_RUN_UNANSWERED = "agy's command did not end in time, so abc stopped it: the change is not confirmed."
+MCP_RUN_ENDED = "The session ended before agy's command did, so the change is not confirmed."
+MCP_NO_OUTPUT = "agy's command ended with exit code {code} and said nothing, so the change is not confirmed."
+MCP_LIST_HEADER = ("NAME", "TYPE", "STATUS")
+MCP_CHANGED_SINCE = "agy's servers changed since you were asked, so nothing was written. Ask again."
+MCP_RELIST_FAILED = "abc could not list agy's servers again before writing, so nothing was written: {why}"
+MCP_RELIST_UNANSWERED = "agy mcp list did not end in time before writing, so nothing was written."
 # a model or level in line when the session switched that the session switched to does not have
 OPTION_REPLACED = "abc did not switch to {value}: the session switched to has {now}."
 MODE_REPLACED = "abc did not switch to {mode} mode: the session switched to was asked for {later}, asked after it."
@@ -735,6 +777,7 @@ class AgyOrchestrator:
         reply_wait_seconds: float = REPLY_WAIT,
         usage_command: Sequence[str] | None = None,
         limits_seconds: float = LIMITS_WAIT,
+        mcp_seconds: float = mcp_edit.SECONDS,
     ) -> None:
         self._command = list(command) if command else None
         self._usage_command = list(usage_command) if usage_command else None
@@ -807,6 +850,8 @@ class AgyOrchestrator:
         self._lists: set[object] = set()  # each `list_sessions` call whose outcome has not gone out
         self._requests: dict[str, _Request] = {}
         self._request_count = 0
+        self._changes = mcp_edit.Changes(self._emit, mcp_seconds)  # `/mcp add` and `/mcp remove` (rule 16)
+        self._base: list[str] | None = None  # the program `agy acp` was started with: its MCP commands use it
 
     # --- the Orchestrator methods -------------------------------------------------------------
 
@@ -836,6 +881,7 @@ class AgyOrchestrator:
             self._end("failed_to_start", None, f"could not start {name}: {type(exc).__name__}: {exc}")
             return
         skip = [SKIP_PERMISSIONS] if options.skip_permissions else []
+        self._base = list(base)
         argv = [*base, *ROUTE_ARGS, *skip, *self._agy_args, *options.extra_args]
         self._program, self._child_env = list(base), child_env(self._base_env, options.env)
         self._peer = RpcPeer(
@@ -1059,6 +1105,7 @@ class AgyOrchestrator:
         then the window's model, effort and mode where agy's reply differs, then `session/close` of the session
         left and `SessionReady` with the new id. A refusal is one `CallFailed("new_session")`."""
         self._require_sessions()
+        self._changes.check_no_apply()  # a change being written: the window stays (contract rule 16)
         switch = _Switch("new_session", None)
         self._switch = switch
         self._call(NEW_SESSION, {"cwd": self._window_cwd(), "mcpServers": []},
@@ -1074,6 +1121,7 @@ class AgyOrchestrator:
         Sessions): `session/load`, its replay kept, then as `new_session` does, then its `SessionHistory`. A session
         a running bridge job holds is refused with nothing written; a refusal is one `CallFailed("open_session")`."""
         self._require_sessions()
+        self._changes.check_no_apply()  # a change being written: the window stays (contract rule 16)
         wanted = session_id.strip()
         if not wanted:
             raise OrchestratorError(NO_SESSION_ID)
@@ -1166,6 +1214,117 @@ class AgyOrchestrator:
                                      current=row.session_id == self._session_id)
                          for row in rows[offset:end])
         return SessionList(sessions, cursor, str(end) if end < len(rows) else None)
+
+    # --- the agent's own MCP servers (see MCP servers) ------------------------------------------
+
+    def _require_mcp(self) -> list[str]:
+        self._require_settled()
+        if self._turn_id is not None:
+            raise Busy(mcp_edit.MCP_TURN)
+        self._changes.check_free()
+        assert self._base is not None
+        if mcp_edit.batch_launcher(self._base[0]):
+            raise OrchestratorError(mcp_edit.BATCH.format(program=self._base[0]))
+        return self._base
+
+    def _mcp_argv(self, base: list[str], change: McpChange) -> list[str]:
+        """agy's own command for the change: its options before the name, and `--` before a command that, or an
+        argument of which, starts with `-`. None of the arguments abc starts agy with: agy 1.5.27 refuses
+        `--gemini-dir` after `mcp add`, `mcp remove` and `mcp list`."""
+        if change.action == "remove":
+            return [*base, "mcp", "remove", change.name]
+        flags: list[str] = []
+        for key, value in change.env:
+            flags += ["--env", f"{key}={value}"]
+        for key, value in change.headers:
+            flags += ["--header", f"{key}: {value}"]
+        if change.url:
+            return [*base, "mcp", "add", *flags, change.name, change.url]
+        target = [change.command or "", *change.args]
+        dash = ["--"] if any(word.startswith("-") for word in target) else []
+        return [*base, "mcp", "add", *flags, change.name, *dash, *target]
+
+    async def prepare_mcp_change(self, change: McpChange) -> None:
+        """`agy mcp list` for whether the name is there, then what would be run. Writes nothing."""
+        base = self._require_mcp()
+        mcp_edit.check(change)
+        if change.scope is not None:
+            raise OrchestratorError(MCP_NO_SCOPE)
+        assert self._options is not None
+        change_id = self._changes.begin_prepare(change, MCP_LIST_ENDED)
+        argv = [*base, "mcp", "list"]
+        env = child_env(self._base_env, self._options.env)
+        task = asyncio.create_task(self._mcp_list(change_id, change, base, argv, env, self._options.cwd))
+        self._changes.attach(change_id, task)
+        self._changes.bound(change_id, "", then=lambda: self._mcp_prepared(change_id, change, base, None,
+                                                                           MCP_LIST_UNANSWERED))
+
+    async def _mcp_list(self, change_id: str, change: McpChange, base: list[str], argv: list[str],
+                        env: dict[str, str], cwd: str) -> None:
+        listed, why = await _list_mcp(argv, env, cwd, change)
+        self._mcp_prepared(change_id, change, base, listed, why)
+
+    def _mcp_prepared(self, change_id: str, change: McpChange, base: list[str], replaces: bool | None,
+                      why: str | None) -> None:
+        if not self._changes.live(change_id):
+            return
+        shown = self._mcp_argv(base, mcp_edit.masked(change))  # built from the masked change: no value to miss
+        lines = [MCP_RUNS.format(command=mcp_edit.shown_words(["agy", *shown[len(base):]])), MCP_FILE]
+        if change.env or change.headers:
+            lines.append(MCP_ON_COMMAND_LINE)
+        if self._own_folder():
+            lines.append(MCP_OTHER_FOLDER)  # the change is real, and this session's agy never sees it
+        else:
+            lines.append(MCP_NEXT_START if change.action == "add" else MCP_GONE_NEXT_START)
+        if why is not None:
+            lines.append(MCP_UNKNOWN.format(why=why))  # `why` is agy's text, masked and cut where it was read
+        self._changes.ready(change_id, McpChangeReady(change_id, tuple(lines), replaces, "next_session"), replaces)
+
+    async def apply_mcp_change(self, change_id: str) -> None:
+        """`agy mcp list` again, then agy's own `mcp add` or `mcp remove`, each bounded; the outcome comes as one
+        `McpChanged` or one `CallFailed`. agy's add replaces a server of that name without a word, so the list is read
+        again first: when whether the name is there is no longer what the question said, or the list that worked
+        then fails now, nothing is written. A question that said abc could not tell goes on."""
+        base = self._require_mcp()
+        assert self._options is not None
+        change, asked = self._changes.begin_apply(change_id, MCP_LIST_ENDED)
+        env = child_env(self._base_env, self._options.env)
+        task = asyncio.create_task(self._run_mcp(change_id, change, asked, base, env, self._options.cwd))
+        self._changes.attach(change_id, task)
+        self._changes.bound(change_id, MCP_RELIST_UNANSWERED)
+
+    async def _run_mcp(self, change_id: str, change: McpChange, asked: bool | None, base: list[str],
+                       env: dict[str, str], cwd: str) -> None:
+        changes = self._changes
+
+        def failed(line: str) -> None:
+            changes.finish(change_id, CallFailed(mcp_edit.APPLY, line))
+
+        listed, why = await _list_mcp([*base, "mcp", "list"], env, cwd, change)
+        if asked is not None and why is not None:
+            failed(MCP_RELIST_FAILED.format(why=why))
+            return
+        if asked is not None and listed != asked:
+            failed(MCP_CHANGED_SINCE)
+            return
+        changes.on_end(change_id, MCP_RUN_ENDED)
+        changes.bound(change_id, MCP_RUN_UNANSWERED)
+        try:
+            result = await mcp_edit.run_side(self._mcp_argv(base, change), cwd=cwd, env=env)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # the command could not be started: nothing was run
+            failed(MCP_RUN_FAILED.format(message=mcp_edit.agent_text(f"{type(exc).__name__}: {exc}", change)))
+            return
+        first = mcp_edit.first_line(result.out)
+        expected = "Added MCP server " if change.action == "add" else "Removed MCP server "
+        if result.code == 0 and first.startswith(expected):
+            said = (mcp_edit.agent_text(first, change), MCP_NEXT_START if change.action == "add" else
+                    MCP_GONE_NEXT_START)
+            changes.finish(change_id, McpChanged(change_id, said))
+            return
+        agent = first or mcp_edit.first_line(result.err)
+        failed(mcp_edit.agent_text(agent, change) if agent else MCP_NO_OUTPUT.format(code=result.code))
 
     async def close(self) -> None:
         if self._shutdown_task is None:
@@ -1563,6 +1722,7 @@ class AgyOrchestrator:
             # Each mode agy is known to list asks or plans (its skip is a start flag, reported as mode `default`).
             # One it lists that abc does not know is not offered for saving: abc cannot tell what it asks.
             unattended_modes=tuple(m.id for m in self._modes if m.id not in ASKING_MODES),
+            mcp_edit=True,
         )
 
     # --- sessions in one window ---------------------------------------------------------------
@@ -1585,6 +1745,7 @@ class AgyOrchestrator:
         self._waiting.clear()
         self._requests.clear()
         self._end_lookup()
+        self._changes.drop()  # a change prepared in the session left is confirmed again (contract rule 16)
         self._name, self._context, self._listed, self._cwd = switch.name, None, None, None
         self._wanted_model = self._wanted_effort = None  # a reply of the session left is not applied
         # the model and level calls in line with no outcome yet: the session switched to decides them (below)
@@ -2401,6 +2562,8 @@ class AgyOrchestrator:
     async def _shutdown(self, reason: str, error: str | None) -> None:
         self._shutting = True  # from here no read of the limits is started (see Limits)
         await self._stop_limits()  # its process ended first, its outcome before `SessionEnded` (see Limits)
+        self._changes.end()  # an MCP call on its way: its outcome, and its command ended and waited for (rule 16)
+        await self._changes.settle()
         if self._ended:
             if self._peer is not None:
                 await self._peer.close()
@@ -2435,6 +2598,7 @@ class AgyOrchestrator:
             self._limits_ending = limits  # `close()` waits for its process to be gone
             self._emit(CallFailed("read_limits", LIMITS_ENDED))
         self._fail_unresolved()
+        self._changes.end()  # an MCP call on its way: its CallFailed, its command stopped (contract rule 16)
         self._queue.put_nowait(SessionEnded(reason, code, error))
         self._ended = True
 
@@ -3200,3 +3364,34 @@ def _ignore(_: Any) -> None:
 async def _maybe(value: Any) -> None:
     if inspect.isawaitable(value):
         await value
+
+
+async def _list_mcp(argv: list[str], env: dict[str, str], cwd: str,
+                    change: McpChange) -> tuple[bool | None, str | None]:
+    """`agy mcp list`: whether the change's name is there, or None with why it is not known (agy's text, masked and
+    cut). Never its table in a line: it shows the other servers' commands and URLs."""
+    try:
+        result = await mcp_edit.run_side(argv, cwd=cwd, env=env)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # the list could not be run
+        return None, mcp_edit.agent_text(f"{type(exc).__name__}: {exc}", change)
+    if result.code != 0:
+        why = mcp_edit.first_line(result.err)
+        return None, mcp_edit.agent_text(why, change) if why else MCP_LIST_CODE.format(code=result.code)
+    return change.name in _listed_servers(result.out), None
+
+
+def _listed_servers(out: str) -> set[str]:
+    """The names in `agy mcp list`'s table: the first column of each row under its header, the columns two or more
+    spaces apart. No header, no servers."""
+    names: set[str] = set()
+    header = False
+    for line in out.splitlines():
+        cells = re.split(r"\s{2,}", line.strip())
+        if not header:
+            header = tuple(cell.upper() for cell in cells[:3]) == MCP_LIST_HEADER
+            continue
+        if cells and cells[0]:
+            names.add(cells[0])
+    return names

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from agent_bridge.chat.mcp_edit import mcp_kind
 from agent_bridge.config import state_dir_from_env
 
 KEEP = 1000
@@ -32,13 +33,13 @@ class History:
                 record = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(record, dict) and isinstance(record.get("text"), str):
-                entries.append(record["text"])
+            if isinstance(record, dict) and isinstance(record.get("text"), str) and mcp_kind(record["text"]) is None:
+                entries.append(record["text"])  # a text with an /mcp line is never recalled (it may hold secrets)
         return entries[-KEEP:]
 
     def add(self, text: str) -> None:
-        if not text.strip() or (self.entries and self.entries[-1] == text):
-            return
+        if not text.strip() or (self.entries and self.entries[-1] == text) or mcp_kind(text) is not None:
+            return  # a text with an /mcp line is never kept, in memory or on disk: it may hold secret values
         self.entries.append(text)
         if self.path is None:
             return

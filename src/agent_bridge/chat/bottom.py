@@ -154,7 +154,9 @@ class ChoiceBox(Widget, can_focus=True):
 
     With a `window`, only that many rows are drawn, the selected one among them, as the slash menu does: a long
     list (a page of sessions) stays inside the screen. Without one every row is drawn. `foot` is dim text under the
-    rows, to read only."""
+    rows, to read only. With `numbers` off the rows are drawn without numbers and a digit picks nothing: a question
+    whose answer changes something (an MCP change) is answered only with the arrows and Enter, so a digit typed ahead
+    is never taken for an answer. With `wrap` off, Up on the first row and Down on the last stay where they are."""
 
     class Picked(Message):
         def __init__(self, box: ChoiceBox, purpose: str, item: ChoiceItem) -> None:
@@ -174,6 +176,8 @@ class ChoiceBox(Widget, can_focus=True):
         self.selected = 0
         self.window: int | None = None
         self.foot = ""
+        self.numbers = True
+        self.wrap = True
         self.picked = False
         self.body = Static()
 
@@ -186,8 +190,9 @@ class ChoiceBox(Widget, can_focus=True):
 
     def open(self, purpose: str, title: str, items: Sequence[ChoiceItem], current: str | None,
              *, enabled: bool, note: str = "", window: int | None = None, select: int | None = None,
-             foot: str = "") -> None:
+             foot: str = "", numbers: bool = True, wrap: bool = True) -> None:
         self.purpose, self.title, self.items = purpose, title, list(items)
+        self.numbers, self.wrap = numbers, wrap
         self.picked = False  # a pick is on its way to the app: Esc no longer cancels this box
         self.current, self.enabled, self.note = current, enabled, note
         self.window, self.foot = window, foot
@@ -220,7 +225,7 @@ class ChoiceBox(Widget, can_focus=True):
             item = self.items[index]
             mark = " ✔" if item.id == self.current else ""
             pointer = theme.POINTER if index == self.selected else " "
-            line = f"{pointer} {index + 1}. {item.label}{mark}"
+            line = f"{pointer} {index + 1}. {item.label}{mark}" if self.numbers else f"{pointer} {item.label}{mark}"
             parts.append("\n")
             if not self.enabled:
                 parts.append((line, theme.DIM))
@@ -241,13 +246,14 @@ class ChoiceBox(Widget, can_focus=True):
             return
         key = event.key
         if key in ("up", "down"):
-            self.selected = (self.selected + (1 if key == "down" else -1)) % len(self.items)
+            moved = self.selected + (1 if key == "down" else -1)
+            self.selected = moved % len(self.items) if self.wrap else max(0, min(moved, len(self.items) - 1))
             self._draw()
         elif key == "enter":
             if self.enabled:
                 self.picked = True
                 self.post_message(self.Picked(self, self.purpose, self.items[self.selected]))
-        elif key.isdigit() and 1 <= int(key) <= len(self.items):
+        elif self.numbers and key.isdigit() and 1 <= int(key) <= len(self.items):
             self.selected = int(key) - 1
             self._draw()
             if self.enabled:

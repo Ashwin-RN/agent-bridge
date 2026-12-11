@@ -47,6 +47,14 @@ a route whose agent reports no limits does; an `OrchestratorError` is raised as 
 at once, an empty list queuing nothing, so a test settles the read later with `push()`. The read counts as
 unanswered until a `UsageUpdated` with `answers="read_limits"` or a `CallFailed("read_limits")` is queued (scripted
 or pushed): a second call meanwhile raises `Busy`, and `close()` gives it its `CallFailed` before `SessionEnded`.
+The agent's own MCP servers (contract rule 16) are off unless `ready.capabilities.mcp_edit` is set; the two calls then
+raise `Unsupported`. They keep the rule's checks (`mcp_edit.check`, a scope `mcp_scopes` does not list, `Busy` while a
+turn runs or another of the two is unanswered). `prepare_mcp_change()` answers at once with `McpChangeReady("mcp-N",
+mcp_lines, mcp_replaces)`, or `CallFailed` with `mcp_prepare_fails` when that is set; `apply_mcp_change(id)` answers
+with `McpChanged(id, mcp_done)`, or `CallFailed` with `mcp_apply_fails`. With `mcp_hold` neither answers: a test then
+pushes the outcome, and `mcp_settled()` lets the next call go; while a held apply waits, `new_session` and
+`open_session` raise `Busy`. Nothing is written anywhere. A prepared change is dropped at the next prepare, at a switch
+and at close.
 """
 
 from __future__ import annotations
@@ -56,6 +64,7 @@ import dataclasses
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
+from agent_bridge.chat import mcp_edit
 from agent_bridge.chat.contract import (
     ApprovalClosed,
     ApprovalRequested,
@@ -64,6 +73,9 @@ from agent_bridge.chat.contract import (
     CallFailed,
     ChatEvent,
     ImageAttachment,
+    McpChange,
+    McpChanged,
+    McpChangeReady,
     Notice,
     OrchestratorError,
     SessionEnded,
@@ -88,6 +100,10 @@ SWITCH_TASKS = "{count} bridge task(s) of this session still running."
 NO_LIMITS = "This session reports no limits."
 READING_LIMITS = "The limits are being read already."
 LIMITS_ENDED = "The session ended before the limits were read."
+MCP_LINES = ("The agent's own command would add or remove the server.", "It loads in the next session.")
+MCP_DONE = ("The agent changed its MCP servers.",)
+MCP_SCOPE = "This session keeps MCP servers in: {scopes}."
+MCP_ONE_PLACE = "This session keeps its MCP servers in one place: it takes no --scope."
 
 
 class ScriptedOrchestrator:
@@ -106,6 +122,12 @@ class ScriptedOrchestrator:
         sessions: Sequence[Sequence[SessionInfo]] = (),
         switches: Mapping[str, Sequence[ChatEvent]] | None = None,
         limits: Sequence[ChatEvent] | OrchestratorError | None = None,
+        mcp_lines: Sequence[str] = MCP_LINES,
+        mcp_replaces: bool | None = None,
+        mcp_done: Sequence[str] = MCP_DONE,
+        mcp_prepare_fails: str | None = None,
+        mcp_apply_fails: str | None = None,
+        mcp_hold: bool = False,
     ) -> None:
         self.ready = ready
         self.turns = [list(turn) for turn in turns]
@@ -128,6 +150,12 @@ class ScriptedOrchestrator:
         self._steering: list[str] = []  # messages sent into the running turn, waiting for their outcome
         self._command_turn = False  # the running turn is one a command started: it takes no messages
         self._closed = False
+        self.mcp_lines, self.mcp_replaces, self.mcp_done = tuple(mcp_lines), mcp_replaces, tuple(mcp_done)
+        self.mcp_prepare_fails, self.mcp_apply_fails, self.mcp_hold = mcp_prepare_fails, mcp_apply_fails, mcp_hold
+        self._mcp_count = 0
+        self._mcp_prepared: str | None = None  # the change id prepared and not yet applied
+        self._mcp_waiting = False  # a held call (`mcp_hold`) has not been settled
+        self._mcp_applying = False  # the held call is an apply
 
     # --- the Orchestrator methods ---
 
@@ -290,12 +318,14 @@ class ScriptedOrchestrator:
         if events and isinstance(events[0], SessionReady):
             self.ready = events[0]  # a scripted switch is played as written: its script says `history_follows`
             self._running_tasks.clear()  # the old session's tasks are not this one's
+            self._mcp_prepared = None  # contract rule 16: a switch drops the prepared change
         for event in events:
             self._queue.put_nowait(event)
 
     async def new_session(self) -> None:
         self.calls.append(Call("new_session"))
         self._check_sessions(switch=True)
+        self._check_no_apply()
         events = list(self.switches.get(NEW, ()))
         if not events:
             self._fresh += 1
@@ -306,6 +336,7 @@ class ScriptedOrchestrator:
     async def open_session(self, session_id: str) -> None:
         self.calls.append(Call("open_session", (session_id,)))
         self._check_sessions(switch=True)
+        self._check_no_apply()
         if session_id == self.ready.session_id:
             raise OrchestratorError("This window is in that session already.")
         events = list(self.switches.get(session_id, ()))
@@ -333,6 +364,53 @@ class ScriptedOrchestrator:
             else:
                 self._running_tasks.discard(event.task_id)
 
+    def _check_no_apply(self) -> None:
+        if self._mcp_waiting and self._mcp_applying:
+            raise Busy(mcp_edit.MCP_BUSY)  # contract rule 16: no switch while a change is being written
+
+    def _check_mcp(self) -> None:
+        if not self.ready.capabilities.mcp_edit:
+            raise Unsupported("This session cannot change the agent's MCP servers.")
+        if self._turn_task is not None and not self._turn_task.done():
+            raise Busy(mcp_edit.MCP_TURN)
+        if self._mcp_waiting:
+            raise Busy(mcp_edit.MCP_BUSY)
+
+    async def prepare_mcp_change(self, change: McpChange) -> None:
+        self.calls.append(Call("prepare_mcp_change", (change,)))
+        self._check_mcp()
+        mcp_edit.check(change)
+        scopes = [choice.id for choice in self.ready.capabilities.mcp_scopes]
+        mcp_edit.check_scope(change, scopes, MCP_SCOPE.format(scopes=", ".join(scopes)) if scopes else MCP_ONE_PLACE)
+        self._mcp_count += 1
+        self._mcp_prepared = None  # the next prepare drops the one before
+        change_id = f"mcp-{self._mcp_count}"
+        if self.mcp_hold:
+            self._mcp_waiting = True
+            self._mcp_prepared = change_id  # a test pushes its McpChangeReady
+        elif self.mcp_prepare_fails is not None:
+            self._queue.put_nowait(CallFailed(mcp_edit.PREPARE, self.mcp_prepare_fails))
+        else:
+            self._mcp_prepared = change_id
+            self._queue.put_nowait(McpChangeReady(change_id, self.mcp_lines, self.mcp_replaces))
+
+    async def apply_mcp_change(self, change_id: str) -> None:
+        self.calls.append(Call("apply_mcp_change", (change_id,)))
+        self._check_mcp()
+        if change_id != self._mcp_prepared:
+            raise OrchestratorError(mcp_edit.NOT_PREPARED)
+        self._mcp_prepared = None  # an id is good for one apply
+        if self.mcp_hold:
+            self._mcp_waiting = self._mcp_applying = True
+        elif self.mcp_apply_fails is not None:
+            self._queue.put_nowait(CallFailed(mcp_edit.APPLY, self.mcp_apply_fails))
+        else:
+            self._queue.put_nowait(McpChanged(change_id, self.mcp_done))
+
+    def mcp_settled(self) -> None:
+        """A held call's outcome was pushed: the next call may go."""
+        self._mcp_waiting = self._mcp_applying = False
+
     async def close(self) -> None:
         self.calls.append(Call("close"))
         if self._closed:
@@ -342,6 +420,10 @@ class ScriptedOrchestrator:
         if self._reading:
             self._reading = False
             self._queue.put_nowait(CallFailed("read_limits", LIMITS_ENDED))  # contract rule 15
+        self._mcp_prepared = None
+        if self._mcp_waiting:  # contract rule 16: an unanswered call ends before SessionEnded
+            self._mcp_waiting = False
+            self._queue.put_nowait(CallFailed(mcp_edit.APPLY, "The session ended first; the change is not confirmed."))
         self._queue.put_nowait(SessionEnded("closed", 0))
 
     # --- for tests ---

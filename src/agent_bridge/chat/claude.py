@@ -62,6 +62,18 @@ in it, its stopped job's turn may still be running, or the bridge's jobs cannot 
 its worktrees) is refused (`NAME_HELD`) when it equals, ignoring case, the title of a session of this folder a bridge
 job holds, and is otherwise passed on.
 
+MCP servers (contract rule 16). `/mcp add` and `/mcp remove` change Claude Code's servers with its own commands, never
+by writing its files here. `prepare_mcp_change` asks the running session which servers it has (the control request
+`mcp_status`, bounded). The list holds every scope's servers together, so a name in it may be kept in another scope:
+`replaces` is then not known, one line says so, and Claude Code decides at Yes. The reply's body is never given to the
+wire log, and a close ends and waits for a command still running. `apply_mcp_change` runs `claude mcp add-json --scope
+<scope> <name> -` with the entry as JSON on its input (so no secret value is on a command line), or `claude mcp remove
+--scope <scope> <name>`, as a side process with the binary and child environment the session runs with, in the session's
+folder, bounded. Success is exit 0 and a first line `Added ...` (`Removed ...`); Claude Code prints its refusals on
+stdout with exit 0 too, and any other first line is the refusal. Scopes `user` (the default), `local` and `project`. A
+change loads in
+the next session. `claude mcp get` and `claude mcp list` are never run.
+
 `--continue` is Claude Code's own: it reopens the folder's newest session. Before passing it, `start()` reads
 whether the folder holds any saved session at all (`claude_sessions.any_saved_session`). Only when the folder was
 read cleanly and holds none does it start a new session instead, without `--continue`, and say so: its
@@ -84,6 +96,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from agent_bridge.chat import mcp_edit
 from agent_bridge.chat.contract import (
     Activity,
     ApprovalClosed,
@@ -96,6 +109,9 @@ from agent_bridge.chat.contract import (
     Choice,
     CommandsChanged,
     ImageAttachment,
+    McpChange,
+    McpChanged,
+    McpChangeReady,
     McpServer,
     ModelChoice,
     Notice,
@@ -181,6 +197,34 @@ LIMITS_BUSY = "abc is reading the limits from Claude Code already: the answer co
 LIMITS_UNANSWERED = "Claude Code did not report the limits within {seconds:g} seconds, so they were not read."
 LIMITS_ENDED = "The session ended before Claude Code reported the limits."
 LIMITS_UNREADABLE = "Claude Code reported the limits in a form abc cannot read, so they were not read."
+# The agent's own MCP servers (see MCP servers): where Claude Code keeps them, and every line the two calls send.
+MCP_STATUS = "mcp_status"
+MCP_SCOPES: tuple[Choice, ...] = (
+    Choice("user", "User", "Every project of yours (.claude.json)"),
+    Choice("local", "Local", "This project, for you only (.claude.json)"),
+    Choice("project", "Project", "This project, for everyone who uses it (.mcp.json)"),
+)
+MCP_SCOPE_REFUSED = "Claude Code keeps MCP servers in these scopes: user (the default), local, project."
+MCP_RUNS_ADD = "Claude Code runs: claude mcp add-json --scope {scope} {name} -"
+MCP_ON_INPUT = "The entry is given on its input, not on the command line:"
+MCP_RUNS_REMOVE = "Claude Code runs: claude mcp remove --scope {scope} {name}"
+MCP_FILE = {
+    "user": "It is kept in .claude.json in Claude Code's config folder.",
+    "local": "It is kept in .claude.json in Claude Code's config folder, for this project only.",
+    "project": "It is kept in .mcp.json in the project folder, {cwd}.",
+}
+MCP_NEXT_SESSION = "It loads in the next session."
+MCP_GONE_NEXT_SESSION = "The running session keeps it until the next session."
+MCP_IN_SESSION = ("This session has a server named {name}; abc cannot tell in which scope it is kept. Claude Code "
+                  "decides: if it refuses, its line is shown and nothing is written.")
+WIRE_HIDDEN = "(not logged by abc: it may hold secret values)"
+MCP_LIST_REFUSED = "Claude Code did not list its MCP servers: {message}. Nothing was written."
+MCP_LIST_UNANSWERED = "Claude Code did not list its MCP servers in time. Nothing was written."
+MCP_LIST_ENDED = "The session ended before Claude Code listed its MCP servers. Nothing was written."
+MCP_RUN_FAILED = "abc could not run Claude Code's command: {message}. Nothing was written."
+MCP_RUN_UNANSWERED = "Claude Code's command did not end in time, so abc stopped it: the change is not confirmed."
+MCP_RUN_ENDED = "The session ended before Claude Code's command did, so the change is not confirmed."
+MCP_NO_OUTPUT = "Claude Code's command ended with exit code {code} and said nothing, so the change is not confirmed."
 
 # The Orchestrator method behind each control request, for `CallFailed.call`.
 _CALL_OF_REQUEST = {
@@ -316,6 +360,7 @@ class ClaudeOrchestrator:
         new_session_id: Callable[[], str] = lambda: str(uuid.uuid4()),
         bridge_state_dir: Path | None = None,
         limits_seconds: float = LIMITS_WAIT,
+        mcp_seconds: float = mcp_edit.SECONDS,
     ) -> None:
         self._command = list(command) if command else None
         self._bridge_state_dir = Path(bridge_state_dir) if bridge_state_dir is not None else None
@@ -362,6 +407,7 @@ class ClaudeOrchestrator:
         self._tool_parent: dict[str, str | None] = {}
         self._bridge_runs: dict[str, dict[str, str | None]] = {}
         self._task_info: dict[str, _Task] = {}
+        self._changes = mcp_edit.Changes(self._emit, mcp_seconds)  # `/mcp add` and `/mcp remove` (rule 16)
 
     # --- saved sessions, before start ---------------------------------------------------------
 
@@ -638,10 +684,113 @@ class ClaudeOrchestrator:
     async def open_session(self, session_id: str) -> None:
         raise Unsupported("This session cannot open another one in the same window.")
 
+    # --- the agent's own MCP servers (see MCP servers) ------------------------------------------
+
+    def _require_mcp(self) -> None:
+        self._require_running()
+        if self._turn_id is not None:
+            raise Busy(mcp_edit.MCP_TURN)
+        self._changes.check_free()
+
+    async def prepare_mcp_change(self, change: McpChange) -> None:
+        """Asks the running session for its servers (`mcp_status`), then says what would be run. Writes nothing."""
+        self._require_mcp()
+        mcp_edit.check(change)
+        mcp_edit.check_scope(change, [choice.id for choice in MCP_SCOPES], MCP_SCOPE_REFUSED)
+        change_id = self._changes.begin_prepare(change, MCP_LIST_ENDED)
+        try:
+            await self._control({"subtype": MCP_STATUS}, value=change_id)
+        except OrchestratorError:
+            self._changes.abandon(change_id)
+            raise
+        self._changes.bound(change_id, MCP_LIST_UNANSWERED)
+
+    def _on_mcp_status(self, change_id: str, resp: dict[str, Any], body: dict[str, Any]) -> None:
+        changes = self._changes
+        change = changes.change_of(change_id)
+        if change is None:
+            return  # given up on: its one outcome was said
+        assert self._options is not None
+        if resp.get("subtype") != "success":
+            message = mcp_edit.agent_text(_str(resp.get("error")) or "no reason given", change)
+            changes.finish(change_id, CallFailed(mcp_edit.PREPARE, MCP_LIST_REFUSED.format(message=message)))
+            return
+        servers = body.get("mcpServers")
+        names = {str(s.get("name")) for s in servers if isinstance(s, dict)} if isinstance(servers, list) else set()
+        # The list holds the servers of every scope together: a name in it may be kept in another scope than the
+        # one asked for, so whether the change replaces it is not known, and Claude Code decides.
+        replaces: bool | None = None if change.name in names else False
+        scope = change.scope or MCP_SCOPES[0].id
+        where = MCP_FILE[scope].format(cwd=self._options.cwd)
+        if change.action == "add":
+            shown = json.dumps(claude_entry(mcp_edit.masked(change)), ensure_ascii=False)
+            lines: tuple[str, ...] = (MCP_RUNS_ADD.format(scope=scope, name=change.name), MCP_ON_INPUT, f"  {shown}",
+                                      where, MCP_NEXT_SESSION)
+        else:
+            lines = (MCP_RUNS_REMOVE.format(scope=scope, name=change.name), where, MCP_GONE_NEXT_SESSION)
+        if replaces is None:
+            lines = (*lines, MCP_IN_SESSION.format(name=change.name))
+        changes.ready(change_id, McpChangeReady(change_id, lines, replaces, "next_session"), scope)
+
+    async def apply_mcp_change(self, change_id: str) -> None:
+        """Runs Claude Code's own `mcp add-json` (the entry on its input) or `mcp remove`, bounded; the outcome
+        comes as one `McpChanged` or one `CallFailed`."""
+        self._require_mcp()
+        assert self._options is not None
+        options = self._options
+        change, scope = self._changes.begin_apply(change_id, MCP_RUN_ENDED)
+        try:
+            if self._command:
+                base = list(self._command)
+            else:
+                from agent_bridge.backends.claude import resolve_claude_command
+
+                base = resolve_claude_command(self.configured_claude_bin())
+        except Exception as exc:  # no claude any more, a configured binary that is gone
+            self._changes.abandon(change_id)
+            raise OrchestratorError(MCP_RUN_FAILED.format(message=f"{type(exc).__name__}: {exc}")) from exc
+        if change.action == "add":
+            argv = [*base, "mcp", "add-json", "--scope", scope, change.name, "-"]
+            stdin: bytes | None = json.dumps(claude_entry(change)).encode("utf-8")
+        else:
+            argv, stdin = [*base, "mcp", "remove", "--scope", scope, change.name], None
+        env = host_env(self._base_env, options.env)
+        task = asyncio.create_task(self._run_mcp(change_id, change, argv, env, options.cwd, stdin))
+        self._changes.attach(change_id, task)
+        self._changes.bound(change_id, MCP_RUN_UNANSWERED)
+
+    async def _run_mcp(self, change_id: str, change: McpChange, argv: list[str], env: dict[str, str], cwd: str,
+                       stdin: bytes | None) -> None:
+        changes = self._changes
+
+        def failed(line: str) -> None:
+            changes.finish(change_id, CallFailed(mcp_edit.APPLY, line))
+
+        try:
+            result = await mcp_edit.run_side(argv, cwd=cwd, env=env, stdin=stdin)
+        except asyncio.CancelledError:
+            raise  # given up on, or the session ended: its one outcome was said
+        except Exception as exc:  # the command could not be started: nothing was run
+            failed(MCP_RUN_FAILED.format(message=mcp_edit.agent_text(f"{type(exc).__name__}: {exc}", change)))
+            return
+        lines = [line.strip() for line in result.out.splitlines() if line.strip()]
+        first = lines[0] if lines else ""
+        expected = "Added " if change.action == "add" else "Removed "
+        if result.code == 0 and first.startswith(expected):
+            said = [first] if change.action == "add" else lines  # a removal says which file it changed: shown too
+            said = [mcp_edit.agent_text(text, change) for text in said]
+            said.append(MCP_NEXT_SESSION if change.action == "add" else MCP_GONE_NEXT_SESSION)
+            changes.finish(change_id, McpChanged(change_id, tuple(said)))
+            return
+        agent = first or mcp_edit.first_line(result.err)
+        failed(mcp_edit.agent_text(agent, change) if agent else MCP_NO_OUTPUT.format(code=result.code))
+
     async def close(self) -> None:
         if self._closing:
             return
         self._closing = True
+        self._changes.end()  # an MCP call on its way: its outcome, and its command ended and waited for (rule 16)
+        await self._changes.settle()
         if self._proc is None:
             if not self._ended:
                 self._end("closed", None, None)
@@ -783,7 +932,7 @@ class ClaudeOrchestrator:
                 self._activity(self._parser.feed(text))
                 return
             if self._wire_log:
-                self._wire_log("in", obj)
+                self._wire_log("in", self._logged(obj))
             await self._dispatch(obj)
         except Exception as exc:  # a line this adapter cannot handle never stops the reader
             if self._turn_id is not None:
@@ -848,6 +997,9 @@ class ClaudeOrchestrator:
         body = resp.get("response") if isinstance(resp.get("response"), dict) else {}
         if pending.subtype == LIMITS_REQUEST["subtype"]:
             self._limits_settled()
+        if pending.subtype == MCP_STATUS:
+            self._on_mcp_status(str(pending.value), resp, body)  # its outcome is the prepare's (rule 16)
+            return
         if resp.get("subtype") != "success":
             if pending.subtype == "initialize":
                 self._send_ready()
@@ -992,6 +1144,8 @@ class ClaudeOrchestrator:
         facts.version = _str(obj.get("claude_code_version")) or facts.version
         first = not self._init_seen
         self._init_seen = True
+        if not first and session_id != facts.session_id:
+            self._changes.drop()  # another session (Claude Code's own /clear): a prepared change is confirmed again
         if first or session_id != facts.session_id:
             facts.session_id = session_id or facts.session_id
             facts.model = model or facts.model
@@ -1273,6 +1427,8 @@ class ClaudeOrchestrator:
             background_tasks=True,
             stop_task=True,
             unattended_modes=(UNATTENDED_MODE,),  # listed also when this session does not offer it
+            mcp_edit=True,
+            mcp_scopes=MCP_SCOPES,
         )
 
     def _commands(self) -> tuple[SlashCommand, ...]:
@@ -1282,6 +1438,12 @@ class ClaudeOrchestrator:
         return tuple(rich)
 
     # --- events -------------------------------------------------------------------------------
+
+    def _logged(self, obj: dict[str, Any]) -> dict[str, Any]:
+        """What the wire log is given for a line read: the reply to `mcp_status` without its body (see MCP servers)."""
+        resp = obj.get("response") if obj.get("type") == "control_response" else None
+        pending = self._pending.get(str(resp.get("request_id"))) if isinstance(resp, dict) else None
+        return _hide_reply(obj) if pending is not None and pending.subtype == MCP_STATUS else obj
 
     def _emit(self, event: ChatEvent) -> None:
         if not self._ended:
@@ -1313,6 +1475,7 @@ class ClaudeOrchestrator:
                 self._report(request.subtype, ENDED_UNCONFIRMED.format(what=_ENDED_WHAT[request.subtype]))
             elif request.subtype == LIMITS_REQUEST["subtype"]:  # a read of the limits, too (contract rule 15)
                 self._report(request.subtype, LIMITS_ENDED)
+        self._changes.end()  # an MCP call on its way: its CallFailed, its command stopped (contract rule 16)
         self._queue.put_nowait(SessionEnded(reason, code, error))
         self._ended = True
 
@@ -1362,6 +1525,27 @@ def _limit_name(kind: str, scope: Any) -> tuple[str, str]:
     if kind == SCOPED_WEEK and shown:
         return "seven_day_" + re.sub(r"[^a-z0-9]", "_", shown.lower()), SCOPED_LABEL.format(model=shown)
     return kind, kind.replace("_", " ")
+def _hide_reply(obj: dict[str, Any]) -> dict[str, Any]:
+    """A copy of a control reply with its body and its error replaced: the `mcp_status` reply lists the session's
+    servers, and a refusal may echo them."""
+    resp = obj.get("response")
+    if not isinstance(resp, dict) or not ({"response", "error"} & resp.keys()):
+        return obj
+    return {**obj, "response": {**resp, **{key: WIRE_HIDDEN for key in ("response", "error") if key in resp}}}
+
+
+def claude_entry(change: McpChange) -> dict[str, Any]:
+    """The JSON `claude mcp add-json` takes on its input for an added server: a stdio server's `command`, `args` and
+    `env` (left out when empty), or an HTTP server's `url` and `headers` (left out when empty)."""
+    if change.url:
+        entry: dict[str, Any] = {"type": "http", "url": change.url}
+        if change.headers:
+            entry["headers"] = dict(change.headers)
+        return entry
+    entry = {"type": "stdio", "command": change.command, "args": list(change.args)}
+    if change.env:
+        entry["env"] = dict(change.env)
+    return entry
 
 
 def _titles_of(config: Path, cwd: str, session_ids: list[str]) -> dict[str, str]:

@@ -44,7 +44,14 @@ CAPABILITIES = Capabilities(
     background_tasks=True,
     stop_task=True,
     unattended_modes=("bypass",),
+    mcp_edit=True,
+    mcp_scopes=(Choice("user", "User", "Every project"), Choice("project", "Project", "This folder only")),
 )
+
+# What the demo says for `/mcp add` and `/mcp remove` (contract rule 16): it writes nothing.
+MCP_LINES = ("The demo would run the agent's own command to add or remove the server.",
+             "Nothing is written: this is the demo.")
+MCP_DONE = ("Nothing was written: this is the demo.",)
 
 COMMANDS = (
     SlashCommand("compact", "Summarise the conversation to free context", source="builtin"),
@@ -191,6 +198,7 @@ def demo_orchestrator(cwd: str, *, delay: float = 0.05) -> ScriptedOrchestrator:
     )
     orchestrator = ScriptedOrchestrator(ready, demo_turns(), delay=delay,
                                         usage=UsageUpdated(context_used=30_000, context_size=200_000),
-                                        limits=[demo_limits()])
+                                        limits=[demo_limits()],
+                                        mcp_lines=MCP_LINES, mcp_done=MCP_DONE)
     orchestrator.push(UsageUpdated(context_used=30_000, context_size=200_000), *demo_tasks())
     return orchestrator

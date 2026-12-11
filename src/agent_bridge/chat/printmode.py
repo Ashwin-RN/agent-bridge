@@ -32,6 +32,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, TextIO
 
+from agent_bridge.chat import mcp_edit
 from agent_bridge.chat.contract import (
     Activity,
     ApprovalRequested,
@@ -81,6 +82,11 @@ SCREEN_COMMANDS: dict[str, str | None] = {
     "usage": None,
 }
 
+# `/mcp add` and `/mcp remove` change the agent's own config only once the user has confirmed on the screen (contract
+# rule 16). Print mode has none: such a line is refused whatever its case or spacing, and never sent to the agent.
+MCP_EDIT_REFUSED = ("/mcp add and /mcp remove need the chat screen, to show the change and ask before it is made. "
+                    "Nothing was sent.")
+MCP_OTHER_REFUSED = "/mcp is a command of the chat screen and does nothing in print mode. Nothing was sent."
 STOPPED = "stopped (Ctrl+C): the turn is interrupted and the session closed."
 CLOSING = "closing the session: it ends within a few seconds."
 NOTHING_SENT = "nothing was sent: the message was meant for the session that was not found."
@@ -370,6 +376,13 @@ class _PrintRun:
         if (code := await self._take_before_send()) is not None:
             return code
         caps = self.ready.capabilities
+        kind = mcp_edit.mcp_kind(text)  # before any other look at the text: a BOM may stand before the slash
+        if kind == mcp_edit.EDIT:
+            return self._fail(MCP_EDIT_REFUSED)
+        if kind == mcp_edit.MIXED:
+            return self._fail(mcp_edit.MCP_IN_MESSAGE)
+        if kind == mcp_edit.OTHER:
+            return self._fail(MCP_OTHER_REFUSED)
         if text.startswith("/"):
             name, argument = split_command(text)
             key = name.lower()
