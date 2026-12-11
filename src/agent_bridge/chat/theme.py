@@ -1,35 +1,146 @@
-"""The look: every colour and glyph the screen uses, in one place, and the stylesheet built from them."""
+"""The look: every colour and glyph the screen uses, in one place, and the stylesheet built from them.
+
+The colours come in palettes, one for each theme abc has: `dark` for a dark terminal background and `light` for a white
+or pale one. The screen never paints its own background (`background: ansi_default`): it draws on the terminal's, so the
+theme is the one that reads on it. `use(name)` sets the module's colour names (`TEXT`, `DIM`, ...) to that palette and
+builds again everything made from them (`MODE_COLOURS` and the stylesheet `CSS`). The rest of abc reads `theme.NAME`
+when it draws, never once at import, so the next draw after a switch has the new colours; the screen draws what is
+already up once more (`ChatApp.apply_theme`). The process has one theme at a time.
+"""
 
 from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 
 # --- Colours ---------------------------------------------------------------------------------------
 
 # Dark theme, the values Claude Code's own terminal UI uses.
-BRAND = "#D77757"  # rgb(215,119,87): working glyph, welcome box
-BRAND_SHIMMER = "#EB9F7F"  # rgb(235,159,127): the bright phase of the working glyph
-TEXT = "#FFFFFF"
-DIM = "#999999"  # rgb(153,153,153) "inactive": hints, result lines
-SUBTLE = "#505050"  # rgb(80,80,80): faint rules, separators, the scrollbar
-PROMPT_BORDER = "#888888"  # rgb(136,136,136): the prompt box in default mode
-ACCENT = "#B1B9F9"  # rgb(177,185,249) "permission"/"suggestion": approvals, selected menu rows
-PLAN = "#48968C"
-ACCEPT_EDITS = "#AF87FF"
-SHELL = "#FD5DB1"  # rgb(253,93,177): reserved for a shell-mode prompt
-SUCCESS = "#4EBA65"
-ERROR = "#FF6B80"
-WARNING = "#FFC107"
-BYPASS = ERROR
-DIFF_ADDED_BG = "#225C2B"
-DIFF_REMOVED_BG = "#7A2936"
-DIFF_ADDED_WORD = "#38A660"
-DIFF_REMOVED_WORD = "#B3596B"
-USER_BG = "#373737"  # rgb(55,55,55): behind a user message
-SELECTION_BG = "#264F78"
-METER_FILL = ACCENT
-METER_EMPTY = "#505370"
-SCROLLBAR = SUBTLE
-# One colour per background task row, in this order.
-TASK_COLOURS = ("#6A9BCC", "#16A34A", "#CA8A04", "#827DBD", "#D97757", "#C46686", "#0891B2", "#DC2626")
+DARK: Mapping[str, str | tuple[str, ...]] = MappingProxyType({
+    "BRAND": "#D77757",  # rgb(215,119,87): working glyph, welcome box
+    "BRAND_SHIMMER": "#EB9F7F",  # rgb(235,159,127): the bright phase of the working glyph
+    "TEXT": "#FFFFFF",
+    "DIM": "#999999",  # rgb(153,153,153) "inactive": hints, result lines
+    "SUBTLE": "#505050",  # rgb(80,80,80): faint rules, separators, the scrollbar
+    "PROMPT_BORDER": "#888888",  # rgb(136,136,136): the prompt box in default mode
+    "ACCENT": "#B1B9F9",  # rgb(177,185,249) "permission"/"suggestion": approvals, selected menu rows
+    "PLAN": "#48968C",
+    "ACCEPT_EDITS": "#AF87FF",
+    "SHELL": "#FD5DB1",  # rgb(253,93,177): reserved for a shell-mode prompt
+    "SUCCESS": "#4EBA65",
+    "ERROR": "#FF6B80",
+    "WARNING": "#FFC107",
+    "BYPASS": "#FF6B80",  # ERROR
+    "DIFF_ADDED_BG": "#225C2B",
+    "DIFF_REMOVED_BG": "#7A2936",
+    "DIFF_ADDED_WORD": "#38A660",
+    "DIFF_REMOVED_WORD": "#B3596B",
+    "USER_BG": "#373737",  # rgb(55,55,55): behind a user message
+    "SELECTION_BG": "#264F78",
+    "METER_FILL": "#B1B9F9",  # ACCENT
+    "METER_EMPTY": "#505370",
+    "SCROLLBAR": "#505050",  # SUBTLE
+    # One colour per background task row, in this order.
+    "TASK_COLOURS": ("#6A9BCC", "#16A34A", "#CA8A04", "#827DBD", "#D97757", "#C46686", "#0891B2", "#DC2626"),
+    # Text Textual coloured by itself before abc named the colour, kept as it was drawn: a code block's text (its
+    # stylesheet's rgb(210,210,210)), inline code (its dark theme's `$text-warning 95%`), its dark theme's
+    # `$foreground` (the text typed in a box, a plan's body in an approval), a link in Markdown (`link-color: auto
+    # 87%`, which Textual works out as for a dark background whatever the terminal's is), and a list's number or
+    # bullet in an approval's Markdown (its dark theme's `$text-primary`).
+    "CODE": "#D2D2D2",
+    "CODE_INLINE": "#F2BA6D",
+    "FOREGROUND": "#E0E0E0",
+    "LINK": "#DDDDDD",
+    "LIST_MARK": "#57A5E2",
+})
+
+# Light theme, for a white or pale terminal background: dark text, and every colour dark enough to read on white (a
+# contrast of at least 4.5:1 for text, 3:1 for marks and rules). Every text colour also reads at 4.5:1 on each pale
+# background text can sit on (a user message, a focused task row, the mouse selection, a diff's lines and words), so
+# no text colour is lighter than DIM and no background darker than the mouse selection.
+LIGHT: Mapping[str, str | tuple[str, ...]] = MappingProxyType({
+    "BRAND": "#A44A2B",
+    "BRAND_SHIMMER": "#C9633F",
+    "TEXT": "#1F1F1F",
+    "DIM": "#666666",
+    "SUBTLE": "#8F8F8F",
+    "PROMPT_BORDER": "#7A7A7A",
+    "ACCENT": "#4650C0",
+    "PLAN": "#2B6F66",
+    "ACCEPT_EDITS": "#7445CF",
+    "SHELL": "#B8236F",
+    "SUCCESS": "#287338",
+    "ERROR": "#C2253D",
+    "WARNING": "#875D00",
+    "BYPASS": "#C2253D",  # ERROR
+    "DIFF_ADDED_BG": "#EAF7EB",
+    "DIFF_REMOVED_BG": "#FCF1F3",
+    "DIFF_ADDED_WORD": "#CFEDD4",
+    "DIFF_REMOVED_WORD": "#FADFE4",
+    "USER_BG": "#EBEBEB",
+    "SELECTION_BG": "#D7E7FA",
+    "METER_FILL": "#4650C0",  # ACCENT
+    "METER_EMPTY": "#868AAB",
+    "SCROLLBAR": "#8F8F8F",  # SUBTLE
+    "TASK_COLOURS": ("#3A6796", "#137438", "#865D00", "#5D58A6", "#A84728", "#A33C63", "#0D6D88", "#B91C1C"),
+    "CODE": "#333333",
+    "CODE_INLINE": "#A1401F",
+    "FOREGROUND": "#1F1F1F",  # TEXT
+    "LINK": "#2457A6",
+    "LIST_MARK": "#2F5F8F",
+})
+
+
+@dataclass(frozen=True)
+class Theme:
+    """One theme: its name in /config, a line on what it suits, its palette, and Textual's own theme of the same kind,
+    for what Textual draws by itself (the text box's cursor, a code block's highlighting)."""
+
+    label: str
+    description: str
+    colours: Mapping[str, str | tuple[str, ...]]
+    textual: str
+
+
+# The themes, in the order /config lists them.
+THEMES: Mapping[str, Theme] = MappingProxyType({
+    "dark": Theme("Dark", "For a dark terminal background", DARK, "textual-dark"),
+    "light": Theme("Light", "For a white or pale terminal background", LIGHT, "textual-light"),
+})
+DEFAULT_THEME = "dark"
+
+# The colour names, set by `use` (the default theme's at import).
+BRAND: str
+BRAND_SHIMMER: str
+TEXT: str
+DIM: str
+SUBTLE: str
+PROMPT_BORDER: str
+ACCENT: str
+PLAN: str
+ACCEPT_EDITS: str
+SHELL: str
+SUCCESS: str
+ERROR: str
+WARNING: str
+BYPASS: str
+DIFF_ADDED_BG: str
+DIFF_REMOVED_BG: str
+DIFF_ADDED_WORD: str
+DIFF_REMOVED_WORD: str
+USER_BG: str
+SELECTION_BG: str
+METER_FILL: str
+METER_EMPTY: str
+SCROLLBAR: str
+TASK_COLOURS: tuple[str, ...]
+CODE: str
+CODE_INLINE: str
+FOREGROUND: str
+LINK: str
+LIST_MARK: str
+TEXTUAL_THEME: str  # Textual's own theme that goes with this one
 
 # --- Glyphs ----------------------------------------------------------------------------------------
 
@@ -53,13 +164,7 @@ MODE_ACCEPT = "accept"
 MODE_BYPASS = "bypass"
 MODE_OTHER = "other"
 
-MODE_COLOURS = {
-    MODE_DEFAULT: DIM,
-    MODE_PLAN: PLAN,
-    MODE_ACCEPT: ACCEPT_EDITS,
-    MODE_BYPASS: BYPASS,
-    MODE_OTHER: DIM,
-}
+MODE_COLOURS: dict[str, str]  # a mode's style -> its colour, built by `use`
 
 
 def mode_style(mode_id: str | None, label: str, *, is_first: bool, plan_mode_id: str | None) -> str:
@@ -75,7 +180,43 @@ def mode_style(mode_id: str | None, label: str, *, is_first: bool, plan_mode_id:
     return MODE_OTHER
 
 
-CSS = f"""
+def _mode_colours() -> dict[str, str]:
+    return {
+        MODE_DEFAULT: DIM,
+        MODE_PLAN: PLAN,
+        MODE_ACCEPT: ACCEPT_EDITS,
+        MODE_BYPASS: BYPASS,
+        MODE_OTHER: DIM,
+    }
+
+
+# --- Switching -------------------------------------------------------------------------------------
+
+_current = DEFAULT_THEME
+
+
+def current() -> str:
+    """The name of the theme in use."""
+    return _current
+
+
+def use(name: str) -> bool:
+    """Makes `name` the theme in use: the module's colour names take its palette's values, and what is made from them
+    (`MODE_COLOURS`, `CSS`) is built again. False, and nothing changes, for a name abc has no theme of."""
+    global _current, TEXTUAL_THEME, MODE_COLOURS, CSS
+    found = THEMES.get(name)
+    if found is None:
+        return False
+    globals().update(found.colours)
+    _current, TEXTUAL_THEME = name, found.textual
+    MODE_COLOURS = _mode_colours()
+    CSS = _css()
+    return True
+
+
+def _css() -> str:
+    """The stylesheet, from the colours in use."""
+    return f"""
 Screen {{
     background: ansi_default;
     color: {TEXT};
@@ -180,6 +321,19 @@ AssistantRow MarkdownBullet {{
 }}
 AssistantRow MarkdownHorizontalRule {{
     border-bottom: solid {SCROLLBAR};
+}}
+MarkdownFence {{
+    color: {CODE};
+}}
+/* Textual's light look paints a table's background (`white 30%`, laid over black): none, in either theme */
+MarkdownTable {{
+    background: ansi_default;
+}}
+MarkdownBlock > .code_inline {{
+    color: {CODE_INLINE};
+}}
+Markdown * {{
+    link-color: {LINK};
 }}
 
 StepRow {{
@@ -301,6 +455,7 @@ PromptArea {{
     border: none;
     padding: 0;
     background: ansi_default;
+    color: {FOREGROUND};
     scrollbar-size-vertical: 1;
 }}
 PromptArea:focus {{
@@ -331,8 +486,12 @@ ApprovalBox > .detail-scroll {{
 }}
 ApprovalBox Markdown {{
     background: ansi_default;
+    color: {FOREGROUND};
     padding: 0 1;
     margin: 0;
+}}
+ApprovalBox MarkdownBullet {{
+    color: {LIST_MARK};
 }}
 ApprovalBox Markdown > MarkdownBlock:last-child {{
     margin-bottom: 0;
@@ -346,8 +505,26 @@ ApprovalBox MarkdownH1, ApprovalBox MarkdownH2, ApprovalBox MarkdownH3 {{
 }}
 ApprovalBox > PromptArea, ApprovalBox > .edit {{
     border: round {DIM};
+    color: {FOREGROUND};
     max-height: 8;
     margin: 0 0 1 0;
+}}
+/* Textual paints the box behind its text box ($surface), the track of the scrollbars abc gives no colours of its own,
+and a matching bracket ($foreground 30%, laid over black): dark keeps the look it had, light draws on the terminal's
+background, with the screen's scrollbar and a pale mark behind the bracket */
+ApprovalBox > .edit:light, ApprovalBox > .edit:light .text-area--cursor-line {{
+    background: ansi_default;
+}}
+ApprovalBox > .edit:light .text-area--matching-bracket {{
+    background: {USER_BG};
+}}
+ApprovalBox > .edit:light, ApprovalBox > .detail-scroll:light, PromptArea:light {{
+    scrollbar-color: {SCROLLBAR};
+    scrollbar-color-hover: {DIM};
+    scrollbar-color-active: {DIM};
+    scrollbar-background: ansi_default;
+    scrollbar-background-hover: ansi_default;
+    scrollbar-background-active: ansi_default;
 }}
 
 #footer {{
@@ -385,3 +562,7 @@ Screen > .screen--selection {{
     background: {SELECTION_BG};
 }}
 """
+
+
+CSS: str  # the stylesheet, built by `use`
+use(DEFAULT_THEME)

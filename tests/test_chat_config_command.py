@@ -94,7 +94,7 @@ async def test_config_lists_one_row_per_setting_with_its_saved_value_and_the_oth
         await started(pilot, app)
         await _open(pilot, app)
         assert _labels(app) == ["Default agent: codex", "Model: Medium", "Effort: not saved",
-                                "Permission mode: not saved", "Vim mode: off"]
+                                "Permission mode: not saved", "Vim mode: off", "Theme: not saved"]
         assert app.choice.foot == f"codex: model gpt, mode ask\n{OTHER_AGENTS}"
         drawn = plain(app.choice.body)
         assert drawn.index("Permission mode: not saved") < drawn.index("codex: model gpt, mode ask") < drawn.index(
@@ -117,7 +117,7 @@ async def test_a_window_whose_agent_is_not_one_of_abcs_has_the_default_agent_row
     async with app.run_test(size=SIZE) as pilot:
         await started(pilot, app)
         await _open(pilot, app)
-        assert _labels(app) == ["Default agent: not saved", "Vim mode: off"]
+        assert _labels(app) == ["Default agent: not saved", "Vim mode: off", "Theme: not saved"]
         assert app.choice.foot == f"scripted: model large\n{OTHER_AGENTS}"
         await _row(pilot, app, 1, "default_agent")
         assert _labels(app) == [NO_SAVED_LABEL, "codex", "claude"]

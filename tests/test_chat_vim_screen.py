@@ -26,7 +26,7 @@ from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.chat.settings import load_settings
 from agent_bridge.chat.transcript import ErrorRow, NoticeRow
 
-NAMES = ("codex", "scripted")  # the window's agent ("scripted") is one of the agents abc has: five /config rows
+NAMES = ("codex", "scripted")  # the window's agent ("scripted") is one of abc's agents: six /config rows
 RUNNING = [TurnStarted("t1"), TurnEnded("t1")]  # with delay=30 the turn runs until the test ends
 VIM_ROW_NUMBER = 5
 
@@ -103,7 +103,7 @@ async def test_the_config_row_saves_vim_mode_and_turns_it_on_and_off_at_once(tmp
         assert not app.prompt.vim_on
         await pilot.press(*"/config", "enter")
         await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == CONFIG)
-        assert app.choice.items[-1].label == "Vim mode: off"  # nothing saved is off
+        assert app.choice.items[-2].label == "Vim mode: off"  # nothing saved is off
         for pick, on, line in (("2", True, "Saved: vim mode is on. It is on now."),
                                ("3", False, "Saved: vim mode is off. It is off now."),
                                ("2", True, "Saved: vim mode is on. It is on now."),
@@ -116,7 +116,7 @@ async def test_the_config_row_saves_vim_mode_and_turns_it_on_and_off_at_once(tmp
             await wait_until(pilot, lambda before=before: len(_notices(app)) > before)
             assert line in _notices(app)[-1]
             assert app.prompt.vim_on is on  # at once, in this window
-            assert app.choice.items[-1].label == f"Vim mode: {'on' if on else 'off'}"
+            assert app.choice.items[-2].label == f"Vim mode: {'on' if on else 'off'}"
             saved = json.loads(path.read_text(encoding="utf-8"))
             assert saved.get("vim") == (None if pick == "1" else on)
 
@@ -914,7 +914,7 @@ async def test_a_save_that_fails_still_turns_vim_mode_on_in_the_window(tmp_path:
         await _pick_vim_on(pilot, app)
         assert "holds for this window only" in plain(rows(app, ErrorRow)[-1])
         assert app.prompt.vim_on and app.prompt.vim_label == "-- INSERT --"
-        assert app.choice.items[-1].label == "Vim mode: on"
+        assert app.choice.items[-2].label == "Vim mode: on"
         assert "vim" not in json.loads(_path(tmp_path).read_text(encoding="utf-8"))
 
 
@@ -932,7 +932,7 @@ async def test_the_vim_row_shows_what_the_box_does_after_another_row_is_saved(tm
         await pilot.press("2")  # codex: written this time, and the file says vim mode is off
         await wait_until(pilot, lambda: len(_notices(app)) > before)
         assert json.loads(_path(tmp_path).read_text(encoding="utf-8"))["vim"] is False
-        assert app.prompt.vim_on and app.choice.items[-1].label == "Vim mode: on"
+        assert app.prompt.vim_on and app.choice.items[-2].label == "Vim mode: on"
 
 
 async def test_the_footer_after_vim_mode_is_turned_off_from_insert_normal_and_visual_mode(tmp_path: Path) -> None:

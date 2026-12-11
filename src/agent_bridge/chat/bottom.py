@@ -17,11 +17,12 @@ from textual.containers import Vertical, VerticalScroll
 from textual.content import Content
 from textual.message import Message
 from textual.widget import Widget
-from textual.widgets import Markdown, Static, TextArea
+from textual.widgets import Static, TextArea
 from textual.widgets.text_area import Selection
 
 from agent_bridge.chat import images, theme, vim
 from agent_bridge.chat.contract import ApprovalOption, ApprovalRequested, Question
+from agent_bridge.chat.transcript import ChatMarkdown
 
 
 def offset_location(text: str, offset: int) -> tuple[int, int]:
@@ -587,6 +588,11 @@ class SlashMenu(Static):
     def current(self) -> MenuItem | None:
         return self.items[self.selected] if self.items else None
 
+    def redraw(self) -> None:
+        """Draws the open menu again with the theme's colours now."""
+        if self.is_open:
+            self._draw()
+
     def _draw(self) -> None:
         if not self.items:
             self.update("")
@@ -680,6 +686,11 @@ class ChoiceBox(Widget, can_focus=True):
 
     def close(self) -> None:
         self.remove_class("on")
+
+    def redraw(self) -> None:
+        """Draws the open box again with the theme's colours now."""
+        if self.is_open:
+            self._draw()
 
     def _draw(self) -> None:
         parts: list[tuple[str, str] | str] = [(self.title, "bold")]
@@ -816,7 +827,7 @@ class ApprovalBox(Vertical, can_focus=True):
         self.title_view = Static(classes="title")
         self.detail_scroll = VerticalScroll(classes="detail-scroll")
         self.detail_text = Static()
-        self.detail_md = Markdown("")
+        self.detail_md = ChatMarkdown("")
         self.question = Static()
         self.options_view = Static()
         self.editor = LineEditor(classes="edit")
@@ -849,7 +860,7 @@ class ApprovalBox(Vertical, can_focus=True):
         self.edited = None
         self.error = ""
         self.editor.display = False
-        self.title_view.update(Content.styled(request.title or "Permission needed", f"bold {theme.ACCENT}"))
+        self._draw_title()
         detail = request.detail
         if detail is None and request.input is not None and not request.questions:
             detail, _ = editable_text(request.input)  # a question is shown as a question, not as its raw input
@@ -873,6 +884,16 @@ class ApprovalBox(Vertical, can_focus=True):
         self.request = None
         self.remove_class("on")
         self.editor.display = False
+
+    def redraw(self) -> None:
+        """Draws the open dialog again with the theme's colours now: its title, its choices and its hint."""
+        if self.request is not None:
+            self._draw_title()
+            self._draw()
+
+    def _draw_title(self) -> None:
+        if self.request is not None:
+            self.title_view.update(Content.styled(self.request.title or "Permission needed", f"bold {theme.ACCENT}"))
 
     @property
     def options(self) -> tuple[ApprovalOption, ...]:

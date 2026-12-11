@@ -23,14 +23,16 @@ from rich.console import Console, ConsoleOptions, RenderResult
 from rich.segment import Segment
 from rich.style import Style
 from textual.containers import Vertical, VerticalScroll
-from textual.content import Content
+from textual.content import Content, Span
 from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import Markdown, Static
+from textual.widgets.markdown import MarkdownFence
 
 from agent_bridge.chat import theme
 
 BLOCK_SIZE = 25
+TEXTUAL_TEXT = "$text"  # the style Textual's highlighter gives a code block's text (`CodeFence`)
 CUT_LINES = 1  # result lines shown under a step while collapsed
 EXPANDED_LINE_CAP = 400  # never build a row taller than this, even expanded
 DIFF_CUT = 12  # diff lines shown while collapsed
@@ -288,6 +290,10 @@ class Row:
     def set_expanded(self, expanded: bool) -> None:
         self.expanded = expanded
 
+    def redraw(self) -> None:
+        """Draws the row again with the theme's colours now (`ChatApp.apply_theme`). A row whose text carries no colour
+        of its own takes its colours from the stylesheet and has nothing to do here."""
+
 
 class WelcomeBox(Static, Row):
     def __init__(self) -> None:
@@ -304,6 +310,9 @@ class WelcomeBox(Static, Row):
                 parts.append("\n")
                 parts.append((f"  {key}: {value}", theme.DIM))
         self.update(Content.assemble(*parts))
+
+    def redraw(self) -> None:
+        self.show(self.facts)
 
 
 class UserRow(Static, Row):
@@ -348,6 +357,9 @@ class DimRow(Static, Row):
         super().__init__(Content.styled(f"  {text}", theme.DIM), classes="row")
         self.text = text
 
+    def redraw(self) -> None:
+        self.update(Content.styled(f"  {self.text}", theme.DIM))
+
 
 class TaskAnswerRow(Static, Row):
     """The answer a run of a sub-agent ended with (contract rule 14), in the conversation: a line naming whose it
@@ -375,6 +387,9 @@ class TaskAnswerRow(Static, Row):
         """The sub-agent's name came after this answer was posted: the line naming whose it is now has it."""
         self.named = True
         self._draw(who)
+
+    def redraw(self) -> None:
+        self._draw(self.who)
 
 
 class ErrorRow(Static, Row):
@@ -416,6 +431,26 @@ class ThinkingRow(Static, Row):
         self.update(Content("\n".join([head] + [f"  {line}" for line in lines])))
 
 
+class CodeFence(MarkdownFence):
+    """A code block whose plain text, what the highlighter gives no colour of its own, is drawn in the theme's text
+    colour. Textual gives it `$text`, a colour worked out to contrast with the background, and takes the terminal's
+    own background for black: white, the dark theme's text colour, and unreadable on a light terminal. It is
+    highlighted again, with the theme in use, each time its style changes (`notify_style_update`)."""
+
+    @classmethod
+    def highlight(cls, code: str, language: str, ansi: bool = False, dark: bool = False) -> Content:
+        content = super().highlight(code, language, ansi, dark)
+        spans = [Span(span.start, span.end, theme.TEXT) if span.style == TEXTUAL_TEXT else span
+                 for span in content.spans]
+        return Content(content.plain, spans)
+
+
+class ChatMarkdown(Markdown):
+    """Textual's Markdown with abc's code block. Every Markdown abc shows is one."""
+
+    BLOCKS = {**Markdown.BLOCKS, "fence": CodeFence, "code_block": CodeFence}
+
+
 class AssistantRow(Widget, Row):
     """`● ` and the Markdown of one assistant message. Only this row re-renders while it streams."""
 
@@ -423,7 +458,7 @@ class AssistantRow(Widget, Row):
         super().__init__(classes="row nested" if nested else "row")
         self.item_id = item_id
         self.text = text
-        self.markdown = Markdown(text)
+        self.markdown = ChatMarkdown(text)
         self._stream: Any = None
 
     def compose(self) -> Iterable[Widget]:
@@ -433,7 +468,7 @@ class AssistantRow(Widget, Row):
     def set_text_unmounted(self, text: str) -> None:
         """Give the row its text before it is on screen (a batch of rows built ahead of mounting)."""
         self.text = text
-        self.markdown = Markdown(text)
+        self.markdown = ChatMarkdown(text)
 
     async def add(self, delta: str) -> None:
         if not delta:
@@ -564,6 +599,9 @@ class StepRow(Vertical, Row):
         if expanded != self.expanded:
             self.expanded = expanded
             self._draw()
+
+    def redraw(self) -> None:
+        self._draw()
 
     # --- drawing ---
 

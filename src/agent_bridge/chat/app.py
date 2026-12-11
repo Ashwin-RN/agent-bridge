@@ -79,6 +79,7 @@ from agent_bridge.chat.transcript import (
     ErrorRow,
     MarkerRow,
     NoticeRow,
+    Row,
     StepRow,
     TaskAnswerRow,
     Transcript,
@@ -196,11 +197,12 @@ PAST_INTERRUPTED = "Interrupted"
 HISTORY_END = "─── the earlier conversation is above; this session goes on from here ───"
 
 # /config: abc's own settings (see `settings.py`), a list of rows, each opening its choices in the same box. A save
-# changes the next start only, never the running session; vim mode alone also changes in this window at once.
+# changes the next start only, never the running session; vim mode and the theme alone also change in this window at
+# once.
 CONFIG = "config"  # the purpose of the list of rows
 CONFIG_ROW = "config/"  # the purpose of one row's choices: this, then the row's id
 CONFIG_TITLE = "Settings"
-CONFIG_NOTE = "Each is saved for the next start. Only vim mode also changes in this session."
+CONFIG_NOTE = "Each is saved for the next start. Only vim mode and the theme also change in this session."
 NO_SAVED = "\x00none"  # the id of the choice "No saved default": no value has it
 NO_SAVED_LABEL = "No saved default"
 NOT_SAVED = "not saved"
@@ -227,6 +229,20 @@ VIM_ROW = "vim"
 VIM_ON, VIM_OFF = "on", "off"
 SAVED_VIM = "Saved: vim mode is {value}. It is {value} now."
 REMOVED_VIM = "Removed the saved vim mode, so it is off. It is off now."
+# The theme row: the themes of `theme.THEMES`, saved by name and put on in this window at once. Nothing saved is the
+# default theme. A saved name abc has no theme of is said once at start, and the default is used.
+THEME_ROW = "theme"
+SAVED_THEME = "Saved: the {value} theme. It is on now."
+REMOVED_THEME = "Removed the saved theme, so it is the {value} one. It is on now."
+UNKNOWN_THEME = "The saved theme {name} is not one abc has, so this window uses the {value} theme. /config picks one."
+# Putting a theme on restyles every widget in the window, shown or not, which blocks it for a time that grows with
+# their number (a Markdown answer is many widgets): measured, about 0.5 s with 400 widgets, 0.8 s with 750 and 2 s with
+# 1,850. Over this many, a theme picked in /config is saved and not put on, so a switch stays under half a second.
+THEME_SWITCH_MOST_WIDGETS = 400
+SAVED_THEME_LATER = ("Saved: the {value} theme. The conversation on screen is long, so this window keeps its colours "
+                     "and the theme is used from the next start.")
+REMOVED_THEME_LATER = ("Removed the saved theme, so it is the {value} one from the next start. The conversation on "
+                       "screen is long, so this window keeps its colours.")
 
 # /usage: one panel, filled in place as the answers come (contract rule 15). It shows what the route reported: the
 # context, each limit window with a bar, the last turn's token counts and the cost. The newest panel, and one still
@@ -358,6 +374,8 @@ def readable_key(key: str) -> str:
 
 
 class ChatApp(App[int]):
+    # The stylesheet Textual reads as the app starts: the default theme's, built at import. The window's theme is put on
+    # at mount (`apply_theme`), which puts the stylesheet of the theme in use in its place.
     CSS = theme.CSS
     TITLE = "abc"
     ENABLE_COMMAND_PALETTE = False
@@ -393,6 +411,7 @@ class ChatApp(App[int]):
         saved_start: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(ansi_color=ansi_color)
+        self._theme_css = self.CSS  # abc's stylesheet as Textual holds it: `apply_theme` finds it by this text
         # abc's settings (see /config), handed in by the command line: the settings read at start (None: this window
         # has none), the names of the agents abc has, the lines to show once the session is ready, and the values
         # of the start that came from the settings file (model, effort, mode). A start that used saved values and
@@ -576,9 +595,12 @@ class ChatApp(App[int]):
             yield self.task_list
 
     async def on_mount(self) -> None:
+        unknown = self._start_theme()
         self.welcome = WelcomeBox()
         await self.transcript.add_row(self.welcome)
         self.welcome.show(self._welcome_facts())
+        if unknown is not None:
+            await self.add_row(NoticeRow(UNKNOWN_THEME.format(name=unknown, value=theme.DEFAULT_THEME)))
         self.transcript.anchor()
         self.prompt.focus()
         self.prompt.set_vim(bool(self.settings is not None and self.settings.vim))
@@ -599,6 +621,73 @@ class ChatApp(App[int]):
             "model": self._model_label() or "",
             "cwd": (ready.cwd if ready else "") or self.options.cwd,
         }
+
+    # --- the theme (see theme.py) ---
+
+    def _start_theme(self) -> str | None:
+        """Puts the saved theme on as the window starts, the default with nothing saved or no settings at all. Returns
+        a saved name abc has no theme of, which is not used, for the screen to say so."""
+        saved = self.settings.theme if self.settings is not None else None
+        known = saved if saved in theme.THEMES else None
+        self.apply_theme(known or theme.DEFAULT_THEME)
+        return saved if known is None else None
+
+    def apply_theme(self, name: str) -> bool:
+        """Puts the theme `name` on at once: the module's colours (`theme.use`), abc's stylesheet in place of the one
+        Textual holds, Textual's own theme of the same kind for what it draws by itself, and everything already drawn
+        with a colour in its text drawn again. False, and nothing changes, for a name abc has no theme of."""
+        tasks = theme.TASK_COLOURS
+        if not theme.use(name):
+            return False
+        stale = self._theme_css != theme.CSS
+        # Textual keeps each stylesheet under where it was read from; abc's is found by its text, and the new one put
+        # under the same key, so it stands where the old one stood. Before the app runs there is none to replace: the
+        # mount puts the window's theme on.
+        sheet = self.stylesheet
+        for key, source in list(sheet.source.items()):
+            if source.content == self._theme_css:
+                sheet.add_source(theme.CSS, read_from=key, is_default_css=source.is_defaults,
+                                 tie_breaker=source.tie_breaker, scope=source.scope)
+                self._theme_css = theme.CSS
+        # A new Textual theme restyles every widget once, on Textual's next turn (`App._watch_theme` queues its
+        # `refresh_css`), with the new stylesheet. A switch that keeps Textual's theme and changes the stylesheet
+        # restyles here. Restyling is what takes time on a long conversation (`THEME_SWITCH_MOST_WIDGETS`).
+        if self.theme != theme.TEXTUAL_THEME:
+            self.theme = theme.TEXTUAL_THEME
+        elif stale and self.screen_stack:
+            self.refresh_css(animate=False)
+        if self.screen_stack:  # running: what carries a colour in its text is drawn again
+            self._redraw_colours(tasks)
+        return True
+
+    def _widget_count(self) -> int:
+        """The widgets in the window, shown or not: a restyle goes over each."""
+        return sum(1 for _ in self.walk_children(Widget))
+
+    def _redraw_colours(self, tasks: tuple[str, ...]) -> None:
+        """Draws again everything on screen whose text carries a colour, after a switch of theme: what takes its colours
+        from the stylesheet alone follows it by itself. A task's colour is its place in `theme.TASK_COLOURS`, so a row
+        and its answers keep their place in the new palette (`tasks` is the palette's before)."""
+
+        def moved(colour: str) -> str:
+            return theme.TASK_COLOURS[tasks.index(colour) % len(theme.TASK_COLOURS)] if colour in tasks else colour
+
+        for task in self.tasks.values():
+            task.colour = moved(task.colour)
+            task.draw()
+        for view in (self.transcript, self.sub_view):
+            for row in view.walk_children(Widget):
+                if isinstance(row, TaskAnswerRow):
+                    row.colour = moved(row.colour)
+                if isinstance(row, Row):
+                    row.redraw()
+        self.menu.redraw()
+        self.choice.redraw()
+        self.approval.redraw()
+        self._draw_footer()
+        self._draw_working()
+        self._draw_queue()
+        self._draw_sub_head()
 
     # --- the session ---
 
@@ -2597,9 +2686,12 @@ class ChatApp(App[int]):
                           choices([(name, name, "") for name in self.agent_names]), SAVED_AGENT, REMOVED_AGENT)]
         vim_row = ConfigRow(VIM_ROW, "Vim mode", ("vim",), choices([(VIM_ON, "On", ""), (VIM_OFF, "Off", "")]),
                             SAVED_VIM, REMOVED_VIM)
+        theme_row = ConfigRow(THEME_ROW, "Theme", ("theme",),
+                              choices([(name, one.label, one.description) for name, one in theme.THEMES.items()]),
+                              SAVED_THEME, REMOVED_THEME)
         agent = self._config_agent()
         if agent is None or self.settings is None:
-            return [*rows, vim_row]
+            return [*rows, vim_row, theme_row]
         caps = self.capabilities
         saved_model = self.settings.agent(agent).get("model")
         efforts = self._efforts_of(saved_model)  # of the saved model, when the session lists it
@@ -2615,6 +2707,7 @@ class ChatApp(App[int]):
                       choices([(m.id, m.label, m.description) for m in caps.modes if m.id not in unattended]),
                       SAVED_MODE, REMOVED_MODE),
             vim_row,
+            theme_row,
         ]
         return rows
 
@@ -2675,8 +2768,10 @@ class ChatApp(App[int]):
 
     async def _config_pick(self, row_id: str, choice_id: str) -> None:
         """Saves the choice (or removes the saved value), back to the list with the new value, and one line that
-        says so. The running session is not touched. Vim mode is also turned on or off in this window at once, even
-        when the file could not be written (the setting then holds for this window only)."""
+        says so. The running session is not touched. Vim mode is also turned on or off in this window at once, and the
+        theme put on (the default one for a removal), even when the file could not be written (the setting then holds
+        for this window only). A theme is not put on in a window that holds more than `THEME_SWITCH_MOST_WIDGETS`
+        widgets: it is saved for the next start, and its line says so."""
         row = next((r for r in self._config_rows() if r.id == row_id), None)
         if row is None or self.settings is None:
             return
@@ -2698,12 +2793,21 @@ class ChatApp(App[int]):
             problem = str(exc)
         if row.id == VIM_ROW:
             self.prompt.set_vim(value == VIM_ON)
+        later = False  # the theme is for the next start only: the window holds too many widgets to restyle at once
+        if row.id == THEME_ROW:
+            name = value or theme.DEFAULT_THEME
+            later = name != theme.current() and self._widget_count() > THEME_SWITCH_MOST_WIDGETS
+            if not later:
+                self.apply_theme(name)  # before the list is drawn again, so it has the new colours
         self.open_config(row=row.id)
         if problem:
             await self.show_error(problem)
             return
         line = row.removed_line if value is None else row.saved_line
-        await self.add_row(NoticeRow(line.format(agent=agent, value=self._config_value_text(row, value))))
+        if later:
+            line = REMOVED_THEME_LATER if value is None else SAVED_THEME_LATER
+        shown = (value or theme.DEFAULT_THEME) if row.id == THEME_ROW else self._config_value_text(row, value)
+        await self.add_row(NoticeRow(line.format(agent=agent, value=shown)))
         if stale:
             await self.add_row(NoticeRow(STALE_EFFORT.format(effort=stale, model=self._config_value_text(row, value))))
 
