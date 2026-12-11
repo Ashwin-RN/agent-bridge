@@ -622,6 +622,7 @@ from agent_bridge.chat.contract import (
     ChatEvent,
     Choice,
     ImageAttachment,
+    MAX_IMAGE_BYTES,
     McpChange,
     McpChanged,
     McpChangeReady,
@@ -922,6 +923,10 @@ _SESSION_ONLY = "Lasts until this session ends; nothing is saved."
 
 _IMAGE_SUFFIX = {"image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/gif": ".gif",
                  "image/webp": ".webp"}
+# An image held in memory that is empty or larger than `MAX_IMAGE_BYTES` is refused before a turn opens and before
+# any temp file is written, in the words the agy route uses.
+IMAGE_NO_BYTES = "The image {name} is empty."
+IMAGE_TOO_LARGE = "The image {name} is larger than abc sends ({size} bytes; the limit is {limit})."
 _TURN_STATUS = {"completed": "completed", "interrupted": "interrupted", "failed": "failed"}
 
 
@@ -1632,7 +1637,13 @@ class CodexOrchestrator:
 
     def _input(self, text: str, attachments: Sequence[ImageAttachment]) -> list[dict[str, Any]]:
         """Codex's input items for a message: the images as `localImage` items, then the text. `turn/start` and
-        `turn/steer` take the same."""
+        `turn/steer` take the same. Every image is checked before any is written."""
+        for attachment in attachments:
+            data = attachment.data
+            if data is not None and not data:
+                raise OrchestratorError(IMAGE_NO_BYTES.format(name="given"))
+            if data is not None and len(data) > MAX_IMAGE_BYTES:
+                raise OrchestratorError(IMAGE_TOO_LARGE.format(name="given", size=len(data), limit=MAX_IMAGE_BYTES))
         items: list[dict[str, Any]] = [{"type": "localImage", "path": self._image_path(a)} for a in attachments]
         items.append({"type": "text", "text": text})
         return items

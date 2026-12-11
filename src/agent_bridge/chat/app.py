@@ -10,6 +10,7 @@ import asyncio
 import bisect
 import dataclasses
 import gc
+import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -24,7 +25,7 @@ from textual.content import Content
 from textual.widget import Widget
 from textual.widgets import Static
 
-from agent_bridge.chat import mcp_edit, theme
+from agent_bridge.chat import clipboard, images, mcp_edit, theme
 from agent_bridge.chat.activity import ActivityPainter
 from agent_bridge.chat.bottom import (
     ApprovalBox,
@@ -43,6 +44,7 @@ from agent_bridge.chat.contract import (
     CallFailed,
     Capabilities,
     CommandsChanged,
+    ImageAttachment,
     McpChange,
     McpChanged,
     McpChangeReady,
@@ -110,6 +112,7 @@ HELP_TEXT = """Shortcuts
   enter send · shift+enter, ctrl+j or \\ then enter: new line
   enter while the agent works: into its turn when the session can take it, else sent after the turn
   up/down on the first or last line: history
+  alt+v, or ctrl+v where the terminal passes it on: paste the clipboard's image · a pasted image file path attaches it
   esc: close a menu, or interrupt the agent
   shift+tab or alt+m: next permission mode · alt+p: model
   ctrl+o: expand or collapse tool output · ctrl+end: newest text
@@ -240,6 +243,11 @@ FAST_ON = "Fast is on: {description}."
 FAST_ON_BARE = "Fast is on."
 FAST_OFF = "Fast is off."
 FAST_TAKES = "/fast takes on or off, or nothing to switch it."
+
+
+class _ClipboardUnread(images.ImageError):
+    """The clipboard could not be read at all (no tool for it, another program holds it): nothing is known of what it
+    holds."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -496,6 +504,10 @@ class ChatApp(App[int]):
         self._mcp_id: str | None = None
         self.fast: bool | None = None  # the agent's faster tier is on, as the route last said (contract rule 17)
         self._fast_label = FAST_LABEL  # the tier's name as the route last gave it
+        # Images pasted into the prompt box (see images.py): held by number while a text of the window marks them,
+        # and the reader the paste-image key uses (a test gives its own: none may touch the real clipboard).
+        self.image_store = images.ImageStore(first=images.first_number(self.history.entries))
+        self.clipboard_reader: Callable[[], ImageAttachment | None] = clipboard.read_image
 
     @property
     def items(self) -> dict[str, Widget]:
@@ -766,7 +778,7 @@ class ChatApp(App[int]):
             self._first_message = text
             self._keep_first_message()
             return
-        if mcp_edit.mcp_kind(text) is None:
+        if self._mcp_kind(text) is None:
             self.history.add(text)  # a text with an /mcp line is never saved: it may hold secret values
         await self.submit(text)
 
@@ -1113,16 +1125,27 @@ class ChatApp(App[int]):
         self._steer_count += 1
         number = self._steer_count
         message_id = f"steer-{number}"
+        carried = images.for_message(self.image_store, text, self.capabilities.images)  # its marks' images
+        if carried.refused:
+            self._give_back(number, text)
+            await self.show_error(carried.line or "")
+            return
         self.steering[message_id] = (number, text)
         self._draw_queue()
         try:
-            await self.orchestrator.steer(message_id, text)
+            if carried.attachments:
+                await self.orchestrator.steer(message_id, text, carried.attachments)
+            else:
+                await self.orchestrator.steer(message_id, text)
         except Exception as exc:  # noqa: BLE001 - nothing is lost: the message goes back to the prompt
             if self.steering.pop(message_id, None) is None:
                 return
             self._draw_queue()
             self._give_back(number, text)
             await self.show_error(str(exc) if isinstance(exc, OrchestratorError) else f"Could not send: {exc}")
+        else:
+            if carried.line:
+                await self.add_row(NoticeRow(carried.line))
 
     # --- activity ---
 
@@ -1767,7 +1790,7 @@ class ChatApp(App[int]):
         text = event.text
         if not text.strip():
             return
-        kind = mcp_edit.mcp_kind(text)
+        kind = self._mcp_kind(text)
         if kind is not None:
             # Before anything else: never saved in the history, queued, steered, drawn or sent (it may hold secrets).
             # Another word after /mcp gets the usage and stays in the box too: it may be a message that only starts
@@ -1790,7 +1813,7 @@ class ChatApp(App[int]):
         self.run_worker(self.submit(text), group="submit", exit_on_error=False)
 
     async def submit(self, text: str) -> None:
-        if mcp_edit.mcp_kind(text) is not None:
+        if self._mcp_kind(text) is not None:
             await self._mcp_typed(text)  # whichever way it came: never saved, queued, steered or sent
             return
         if self._before_start and text.strip() != "/exit":
@@ -1839,6 +1862,10 @@ class ChatApp(App[int]):
                 self._sending = None
 
     async def _send_now(self, text: str, front: int | None) -> None:
+        carried = images.for_message(self.image_store, text, self.capabilities.images)  # its marks' images
+        if carried.refused:
+            await self._not_sent(text, carried.line or "")
+            return
         row = UserRow(text)
         await self.add_row(row)
         self.transcript.follow()
@@ -1846,7 +1873,10 @@ class ChatApp(App[int]):
         self.turn_started_at = self.clock()
         self._draw_working()
         try:
-            await self.orchestrator.send(text)
+            if carried.attachments:
+                await self.orchestrator.send(text, carried.attachments)
+            else:
+                await self.orchestrator.send(text)
         except Busy as exc:
             await row.remove()
             if self.turn_id is not None:
@@ -1865,6 +1895,9 @@ class ChatApp(App[int]):
             self.busy = False
             self._draw_working()
             await self.show_error(f"Could not send: {exc}")
+        else:
+            if carried.line:
+                await self.add_row(NoticeRow(carried.line))
 
     async def _not_sent(self, text: str, line: str) -> None:
         """The route refused a message with `Busy` while this screen shows no turn running: the window
@@ -2264,11 +2297,18 @@ class ChatApp(App[int]):
 
     async def _send_quiet(self, text: str) -> None:
         """Send without a user row (a command whose effect is already on screen)."""
+        carried = images.for_message(self.image_store, text, self.capabilities.images)  # its marks' images
+        if carried.refused:
+            await self.show_error(carried.line or "")
+            return
         self.busy = True
         self.turn_started_at = self.clock()
         self._draw_working()
         try:
-            await self.orchestrator.send(text)
+            if carried.attachments:
+                await self.orchestrator.send(text, carried.attachments)
+            else:
+                await self.orchestrator.send(text)
         except OrchestratorError as exc:
             self.busy = False
             self._draw_working()
@@ -2297,7 +2337,7 @@ class ChatApp(App[int]):
         """A text holding an /mcp line that came another way than Enter in the box (the message given on the command
         line): a single other /mcp line shows the usage; that one, and one refused now, goes back to the prompt
         box, unsaved, ahead of anything typed since."""
-        kind = mcp_edit.mcp_kind(text)
+        kind = self._mcp_kind(text)
         refusal = mcp_edit.MCP_IN_MESSAGE if kind == mcp_edit.MIXED else (
             mcp_edit.USAGE if kind == mcp_edit.OTHER else self._mcp_refusal())
         if refusal is not None:
@@ -2313,7 +2353,7 @@ class ChatApp(App[int]):
             await self.show_error("The session has ended.")
             return
         try:
-            change = mcp_edit.parse(text)
+            change = mcp_edit.parse(images.without_marks(text))  # an image's mark changes nothing about the line
         except mcp_edit.McpParseError as exc:
             await self.add_row(NoticeRow(str(exc)))  # why: option names and fixed words only
             await self.add_row(NoticeRow(mcp_edit.USAGE))
@@ -2797,4 +2837,111 @@ class ChatApp(App[int]):
 
     async def on_unmount(self) -> None:
         await self.close_orchestrator()
+        self.image_store.clear()  # held in memory only, and dropped at exit
         gc.unfreeze()  # the transcript's settled objects (see transcript.settle_memory) may be freed now
+
+    # --- images in the prompt box (see images.py and clipboard.py) ---
+    #
+    # An image is a mark in the text and an entry in `image_store`. The send hooks (`_send_now`, `_steer`,
+    # `_send_quiet`) resolve the marks; everywhere else the text carries them. Every image is read here, off the
+    # screen's loop, when it is attached, so a route is only ever given bytes and nothing is read at send time.
+
+    def _waiting_texts(self) -> list[str]:
+        """Every text of the window still to be sent or edited: the prompt box (where a message given back or kept
+        back goes), the draft kept while the history is walked, the queue and the messages going into the turn. An
+        image one of them marks is never dropped to make room for another. (The message from the command line holds
+        none: a paste waits for the session to be ready.)"""
+        return [self.prompt.text, self._history_draft, *self.queue, *(text for _, text in self.steering.values())]
+
+    def _mcp_kind(self, text: str) -> str | None:
+        """`mcp_edit.mcp_kind` of the text, with or without an image's mark in it: a mark before the slash hides no
+        /mcp line, which is never saved, queued, steered or sent."""
+        return mcp_edit.mcp_kind(text) or mcp_edit.mcp_kind(images.without_marks(text))
+
+    def _no_images_line(self) -> str:
+        """Why a paste attaches nothing: the session is not ready yet, or its agent takes no images."""
+        return images.NOT_READY if self.ready is None and not self.ended else images.NO_IMAGES
+
+    def on_prompt_area_paste_image(self, event: PromptArea.PasteImage) -> None:
+        event.stop()
+        if not self.capabilities.images:
+            if not (event.or_text and self.prompt.paste_own_text()):
+                self.run_worker(self.add_row(NoticeRow(self._no_images_line())), group="images", exit_on_error=False)
+            return
+        self.run_worker(self._paste_image(event.asked, event.or_text), group="images", exit_on_error=False)
+
+    async def _paste_image(self, asked: int, or_text: bool = False) -> None:
+        try:
+            image = await asyncio.to_thread(self._read_clipboard)
+        except _ClipboardUnread as exc:
+            # Ctrl+V still pastes the text copied in abc when the clipboard cannot be read (no tool for it, held).
+            if not (or_text and self.prompt.paste_own_text()):
+                await self.show_error(str(exc))
+            return
+        except images.ImageError as exc:  # it holds a picture, one abc does not take
+            await self.show_error(str(exc))
+            return
+        if image is None:
+            if not (or_text and self.prompt.paste_own_text()):
+                await self.add_row(NoticeRow(images.NO_IMAGE))
+            return
+        await self._attach(image, asked)
+
+    def _read_clipboard(self) -> ImageAttachment | None:
+        """The clipboard's image as bytes, a copied image file read now. Runs in a thread; raises `ImageError`."""
+        try:
+            found = self.clipboard_reader()
+        except clipboard.PictureRefused as exc:
+            raise images.ImageError(str(exc)) from exc
+        except clipboard.ClipboardError as exc:
+            raise _ClipboardUnread(str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - a reader that broke is one line too
+            raise _ClipboardUnread(images.CLIPBOARD_FAILED.format(error=exc)) from exc
+        if found is None:
+            return None
+        if found.data is None:
+            path = found.path or ""
+            image = images.read_file(path)
+            if image is None:
+                raise images.ImageError(images.GONE.format(path=path))
+            return image
+        images.check(found.data, images.FROM_CLIPBOARD)
+        return found
+
+    def on_prompt_area_image_path(self, event: PromptArea.ImagePath) -> None:
+        event.stop()
+        if not self.capabilities.images:
+            self.prompt.insert_pasted(event.text)  # the path stays text
+            self.run_worker(self._no_image_for(event.path), group="images", exit_on_error=False)
+            return
+        self.run_worker(self._paste_path(event.path, event.text, event.asked), group="images", exit_on_error=False)
+
+    async def _no_image_for(self, path: str) -> None:
+        if await asyncio.to_thread(os.path.isfile, path):
+            await self.add_row(NoticeRow(self._no_images_line()))
+
+    async def _paste_path(self, path: str, text: str, asked: int) -> None:
+        """A pasted (or dragged in) image file: read now, off the screen's loop; with no file there the paste is
+        text as it came."""
+        try:
+            image = await asyncio.to_thread(images.read_file, path)
+        except images.ImageError as exc:
+            await self.show_error(str(exc))
+            return
+        if image is None:
+            self.prompt.insert_pasted(text)  # the user's text, whatever the box holds by now
+            return
+        await self._attach(image, asked)
+
+    async def _attach(self, image: ImageAttachment, asked: int) -> None:
+        """Holds the image and puts its mark in the box, when the box is still the draft it was pasted into: `asked`
+        is the box's count of the screen's own rewrites at the key that asked (carried by the box's message). A read that ends after the message
+        was sent, or the box refilled, attaches nothing and says so."""
+        if self.prompt.rewrites != asked:
+            await self.add_row(NoticeRow(images.CAME_LATE))
+            return
+        number = self.image_store.add(image, self._waiting_texts())
+        if number is None:
+            await self.add_row(NoticeRow(images.NO_ROOM))
+            return
+        self.prompt.insert_mark(images.mark(number))

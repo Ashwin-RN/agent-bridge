@@ -116,6 +116,10 @@ The name `agent-bridge` is refused: the bridge's own entry is written by `agent-
 
 Two limits remain. agy's own command takes secret values only on its command line, so other programs you run can read them while it runs, and the question says so. Codex and agy keep secret values in plain text in their own files (`config.toml`, `mcp_config.json`), as their own commands do.
 
+## abc and pasted images
+
+An image pasted into abc's prompt (see [Chat app](install.md#chat-app)) is held in the window's memory only, and is dropped when the window closes. abc writes none to disk: the prompt history keeps the text with its marks, not the image. It is sent only to the agent of the window, as part of the message whose text marks it. The Codex route writes each image of a message to a temp file (`abc-image-*` in the temp folder) for Codex to read, removed when abc closes Codex: at exit, not at `/clear` or `/resume`. A window that is killed leaves them there. abc only reads the clipboard, and only when you press the key; it never writes to it.
+
 ## abc -p
 
 `abc -p` (print mode) has no screen to ask on. On Claude Code and agy it therefore starts the session as `--dangerously-skip-permissions` does by default: the agent acts without asking. Any `--mode` given turns that off, and `--mode default` keeps their usual approvals. On Codex and NVIDIA it starts in `workspace`, as abc does: Codex never asks, and its own commands and edits are held to the project folder by its sandbox. `--mode ask` makes Codex ask, and print mode then refuses what it asks; `--dangerously-skip-permissions` gives it full access, with no sandbox. Whatever the agent asks is refused, one line on stderr each, and a request that cannot be refused stops the turn. `--dangerously-skip-permissions` with a `--mode` still skips approvals, as it always does. A mode the agent refuses at the start ends the run, exit 1, so it never runs in a mode it was not given.

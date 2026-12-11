@@ -58,6 +58,7 @@ from typing import Any
 
 from agent_bridge.chat.codex_children import Saved, label_of, spawn_line_shown, spawn_threads, task_label
 from agent_bridge.chat.contract import PastTurn, SessionHistory, UserMessage
+from agent_bridge.chat.images import MARK_RE
 from agent_bridge.stream_events import StreamEvent
 
 # How many of the newest turns a reopened session reads and at most shows, and how many entries those turns may
@@ -89,6 +90,10 @@ _SHOWN = frozenset({"agentMessage", "reasoning", "plan", "commandExecution", "mc
 _OPEN_WHILE_IN_PROGRESS = frozenset({"commandExecution", "mcpToolCall", "webSearch"})
 _STATUS = {"completed": "completed", "interrupted": "interrupted", "failed": "failed",
            "inProgress": "interrupted"}  # a turn still in progress in a saved thread did not end here
+# An image part of a user message, as a live `userMessage` item was recorded with it (Codex 0.172.0), is shown as
+# `IMAGE` in its place.
+_IMAGE_PARTS = frozenset({"localImage"})
+IMAGE = "[Image]"
 
 
 def history_event(result: Any) -> SessionHistory | None:
@@ -287,13 +292,28 @@ def _ending(turn: dict[str, Any]) -> tuple[str, str | None]:
 
 
 def _user_text(content: Any) -> str:
-    """The text of a user message: its text parts, one after the other. A part of another kind (an image) is
-    not shown; none was recorded in a history."""
+    """The text of a user message: its text parts, one after the other, and `IMAGE` in the place of each image
+    part (`localImage`, the shape a live `userMessage` item was recorded with), so that a message of images alone
+    is still shown. A text that holds abc's own marks (`[Image #1]`) shows them, and no `IMAGE` beside them."""
     if isinstance(content, str):
         return content
-    parts = [c.get("text") for c in content if isinstance(c, dict) and c.get("type") == "text"] \
-        if isinstance(content, list) else []
-    return "\n".join(p for p in parts if isinstance(p, str))
+    pieces: list[tuple[bool, str]] = []  # (an image, the piece's text)
+    for part in content if isinstance(content, list) else []:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
+            pieces.append((False, part["text"]))
+        elif part.get("type") in _IMAGE_PARTS:
+            pieces.append((True, IMAGE))
+    texts = "\n".join(piece for image, piece in pieces if not image)
+    if not any(image for image, _ in pieces) or MARK_RE.search(texts):
+        return texts
+    shown = ""
+    for index, (image, piece) in enumerate(pieces):
+        if index:
+            shown += " " if image or pieces[index - 1][0] else "\n"
+        shown += piece
+    return shown
 
 
 def _text(value: Any) -> str | None:

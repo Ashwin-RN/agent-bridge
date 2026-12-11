@@ -9,13 +9,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from textual import events
+from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.content import Content
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Markdown, Static, TextArea
 
-from agent_bridge.chat import theme
+from agent_bridge.chat import images, theme
 from agent_bridge.chat.contract import ApprovalOption, ApprovalRequested, Question
 
 
@@ -41,6 +42,9 @@ class PromptArea(TextArea):
         self._hook_down = on_down
         self._hook_enter = on_enter
         self._hook_tab = on_tab
+        # How many times the screen itself replaced the box's text (`set_text`: a message sent, the history, a
+        # message put back). An image read in a thread is attached only when this has not moved since it was asked.
+        self.rewrites = 0
 
     async def _on_key(self, event: events.Key) -> None:
         if event.key == "enter":
@@ -78,8 +82,113 @@ class PromptArea(TextArea):
         super().action_cursor_down(select)
 
     def set_text(self, text: str) -> None:
+        self.rewrites += 1
         self.load_text(text)
         self.move_cursor(self.document.end)
+
+    # --- images (see images.py): the keys that paste one, a pasted path, and its mark taken out in one key ---
+    #
+    # Each is a small method of its own, so that another way of handling keys can call it too.
+
+    BINDINGS = [Binding("alt+v", "paste_image", show=False)]
+
+    class PasteImage(Message):
+        """Alt+V, or Ctrl+V where the terminal passes it on: the app reads the clipboard's image. `or_text` (Ctrl+V)
+        asks for the text copied in abc itself when there is no image to paste, as the key did before."""
+
+        def __init__(self, area: PromptArea, or_text: bool = False) -> None:
+            super().__init__()
+            self.area = area
+            self.or_text = or_text
+            self.asked = area.rewrites  # at the key, before anything else of the screen runs
+
+    class ImagePath(Message):
+        """A terminal paste whose text names one image file (`images.pasted_path`); `text` is the paste as it came,
+        inserted after all when no such file is there."""
+
+        def __init__(self, area: PromptArea, path: str, text: str) -> None:
+            super().__init__()
+            self.area = area
+            self.path = path
+            self.text = text
+            self.asked = area.rewrites  # at the paste
+
+    def action_paste_image(self) -> None:
+        if not self.read_only:
+            self.post_message(self.PasteImage(self))
+
+    def action_paste(self) -> None:
+        """Ctrl+V pastes the clipboard's image (the terminal's own paste comes as a `Paste` event); with none there,
+        the text copied in abc itself, as before."""
+        if not self.read_only:
+            self.post_message(self.PasteImage(self, or_text=True))
+
+    def paste_own_text(self) -> bool:
+        """Pastes the text copied in abc itself (the app's own clipboard). False when there is none."""
+        if self.read_only or not self.app.clipboard:
+            return False
+        super().action_paste()
+        return True
+
+    async def _on_paste(self, event: events.Paste) -> None:
+        # TextArea's own handler inserts any other paste as text, after this one.
+        if self.paste_image_path(event.text):
+            event.prevent_default()
+
+    def paste_image_path(self, text: str) -> bool:
+        """Whether `text` names one image file by its name: the app is then told, and nothing is inserted here."""
+        path = images.pasted_path(text)
+        if path is None or self.read_only:
+            return False
+        self.post_message(self.ImagePath(self, path, text))
+        return True
+
+    def insert_pasted(self, text: str) -> None:
+        """Inserts a paste's text as the terminal's paste would have."""
+        result = self.replace(text, *self.selection, maintain_selection_offset=False)
+        self.move_cursor(result.end_location)
+
+    def insert_mark(self, mark: str) -> None:
+        """Puts an image's mark at the cursor, with a space after it unless a space or the line's end is next."""
+        row, column = self.selection.end
+        after = self.document[row][column:column + 1]
+        text = mark if after in ("", " ") else f"{mark} "
+        result = self.replace(text, *self.selection, maintain_selection_offset=False)
+        self.move_cursor(result.end_location)
+
+    def delete_mark_left(self) -> bool:
+        """Backspace right after a mark takes the whole mark out. False when the cursor is not right after one."""
+        if not self.selection.is_empty:
+            return False
+        row, column = self.cursor_location
+        found = images.MARK_BEFORE.search(self.document[row][:column])
+        if found is None:
+            return False
+        self.delete((row, found.start()), (row, column), maintain_selection_offset=False)
+        self.move_cursor((row, found.start()))
+        return True
+
+    def delete_mark_right(self) -> bool:
+        """Delete right before a mark takes the whole mark out. False when the cursor is not right before one."""
+        if not self.selection.is_empty:
+            return False
+        row, column = self.cursor_location
+        found = images.MARK_AFTER.search(self.document[row][column:])
+        if found is None:
+            return False
+        self.delete((row, column), (row, column + found.end()), maintain_selection_offset=False)
+        self.move_cursor((row, column))
+        return True
+
+    def action_delete_left(self) -> None:
+        if not self.read_only and self.delete_mark_left():
+            return
+        super().action_delete_left()
+
+    def action_delete_right(self) -> None:
+        if not self.read_only and self.delete_mark_right():
+            return
+        super().action_delete_right()
 
 
 @dataclass(frozen=True)

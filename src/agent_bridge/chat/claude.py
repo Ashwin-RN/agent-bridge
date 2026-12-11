@@ -109,6 +109,7 @@ from agent_bridge.chat.contract import (
     Choice,
     CommandsChanged,
     ImageAttachment,
+    MAX_IMAGE_BYTES,
     McpChange,
     McpChanged,
     McpChangeReady,
@@ -200,6 +201,10 @@ LIMITS_UNREADABLE = "Claude Code reported the limits in a form abc cannot read, 
 # The faster tier (contract rule 17): Claude Code's fast mode is not offered here.
 NO_FAST = ("abc does not offer Claude Code's fast mode: it runs on usage credits bought apart, and Claude Code gives "
            "abc no way to read or set it.")
+# An image held in memory that is empty or larger than `MAX_IMAGE_BYTES` is refused before a turn opens, in the
+# words the agy route uses.
+IMAGE_NO_BYTES = "The image {name} is empty."
+IMAGE_TOO_LARGE = "The image {name} is larger than abc sends ({size} bytes; the limit is {limit})."
 # The agent's own MCP servers (see MCP servers): where Claude Code keeps them, and every line the two calls send.
 MCP_STATUS = "mcp_status"
 MCP_SCOPES: tuple[Choice, ...] = (
@@ -1689,6 +1694,10 @@ def _edited(approval: _Approval, edited: dict[str, Any] | str | None) -> dict[st
 def _image_block(attachment: ImageAttachment) -> dict[str, Any]:
     if attachment.data is not None:
         data = attachment.data
+        if not data:
+            raise OrchestratorError(IMAGE_NO_BYTES.format(name="given"))
+        if len(data) > MAX_IMAGE_BYTES:
+            raise OrchestratorError(IMAGE_TOO_LARGE.format(name="given", size=len(data), limit=MAX_IMAGE_BYTES))
     elif attachment.path:
         try:
             data = Path(attachment.path).read_bytes()
