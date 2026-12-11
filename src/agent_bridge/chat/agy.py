@@ -18,8 +18,9 @@ its list is answered (see Sessions):
    and `terminal` all false (so agy runs its own tools and asks abc for no file or terminal), and `clientInfo`
    naming abc. The reply carries `protocolVersion` 1, `agentCapabilities` and `agentInfo.version`, which is
    `SessionReady.version`. `loadSession` true is `Capabilities.resume`, and `sessionCapabilities` with both `load`
-   and `list` is `Capabilities.sessions` (every recording has both; `promptCapabilities.image` is kept for a later
-   part). A reply with another protocol version ends the start with one line;
+   and `list` is `Capabilities.sessions` (every recording has both), and `promptCapabilities.image` true is
+   `Capabilities.images` (every recording offers it; agy 1.5.27 offered `audio` and `embeddedContext` too, which abc
+   does not send). A reply with another protocol version ends the start with one line;
 2. on its reply, request `session/new` with `cwd` and `mcpServers` empty (`--resume` and `--continue` reopen a
    session here instead: see Sessions): agy's own config starts its MCP servers,
    the bridge's included. The first one took about 4 s (agy warming up); every other call at start was instant.
@@ -80,11 +81,17 @@ current facts instead. An error reply (`-32602 Unknown model ID: ...`, `Thinking
 model "Orchestrator (Carbon)"`) is one `CallFailed` with agy's message, and nothing changes.
 
 A turn. `send()` opens it (its `TurnStarted` queued before it returns) and writes `session/prompt {"sessionId",
-"prompt": [{"type": "text", "text"}]}`. The prompt's reply ends it: `{"stopReason", "usage"}` with `stopReason`
-`end_turn` (completed), `cancelled` (interrupted) or another (completed, with one notice naming it), or an error
-(failed, with agy's message: `-32002 Session not found` was recorded). `TurnEnded.usage` is the integer counts of
-`usage` (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`),
-summed over every prompt reply of the turn (see Steering).
+"prompt": [{"type": "text", "text"}]}`. Each image of the message is one more block after the text, in the order
+given: `{"type": "image", "mimeType": <its media_type>, "data": <the base64 of its bytes, or of the file at its
+path>}`; a message of images alone has no text block, and one with neither is the text block as it is. agy 1.5.27
+answered about the image either way (`images`), and nothing echoed the message. The file is read at the call, as the
+Claude route reads one, with no limit on its size: one that cannot be read, or an attachment with neither path nor
+data, raises `OrchestratorError` with one line naming it, before the turn is opened and before anything is written,
+and an image on an agy that does not offer them raises `Unsupported` (`NO_IMAGES`). The prompt's reply ends it:
+`{"stopReason", "usage"}` with `stopReason` `end_turn` (completed), `cancelled` (interrupted) or another
+(completed, with one notice naming it), or an error (failed, with agy's message: `-32002 Session not found` was
+recorded). `TurnEnded.usage` is the integer counts of `usage` (`inputTokens`, `outputTokens`, `cachedReadTokens`,
+`cachedWriteTokens`, `thoughtTokens`, `totalTokens`), summed over every prompt reply of the turn (see Steering).
 
 Updates are `session/update {"sessionId", "update": {"sessionUpdate": <kind>, ...}}`:
 
@@ -155,8 +162,14 @@ failed, then the session, `exited` for code 0 and `crashed` otherwise, with the 
 
 Steering. agy takes a second `session/prompt` written while a turn runs as a steer: the running prompt replies
 `end_turn` at once, the agent goes on from where it was with the new message in hand (the text it was streaming
-goes on, a command it was running keeps running), and the new prompt's reply ends the work. So one abc turn is a
-chain of prompts, and it ends once every prompt written in it has replied. What is built on that:
+goes on, a command it was running keeps running), and the new prompt's reply ends the work. A steer with an image
+went the same way on agy 1.5.27 (`images`: the running prompt replied `end_turn` with no usage, and the steer's reply
+answered about the image). So one abc turn is a chain of prompts, and it ends once every prompt written in it has
+replied. A steer's images are read when `steer()` takes it into a running turn (one that cannot be read raises, and
+nothing is kept; one that comes back at once, with no turn open or during a Stop, is not read) and are kept with it: a
+steer written now, held and written later, or written again after a refusal carries its blocks after its text, once in
+each write, as the message that opens the turn does. The note with No is text only. What is
+built on that:
 
 - `steer()` with no turn open is `SteerReturned(no_turn)` at once, and during a Stop `SteerReturned(stopped)`.
   Otherwise the message is written now, or held (below).
@@ -295,7 +308,10 @@ What is built on that:
 Reopening a session: its history. The replay holds each user message as one `user_message_chunk`, the agent's text
 as pieces, and each tool call once in its final state; no thoughts, usage, stop reasons or turn marks were seen. A
 message sent in plan mode replays as `/plan` and then ` <the message>`, and a stopped steer as a user message of its
-own with no answer. So each user message opens a past turn (a one-word `/...` message is joined with the next when
+own with no answer. No image is replayed (`images_load`, agy 1.5.27): a message of text and images comes back as its
+text alone, and a message of images alone does not come back at all, its answer joined to the answer before it as
+one text. abc shows what agy replays and guesses nothing, so a reopened session cannot show that a past message had
+an image. So each user message opens a past turn (a one-word `/...` message is joined with the next when
 that starts with a space, and is a message of its own when another user message, or any text or tool call of the
 agent, comes first), the pieces that follow one another are one message (or thinking), and each call is its start
 and result events at the place it first came in its own turn, as a live turn shows them. A turn is `interrupted`
@@ -330,14 +346,16 @@ started (`storage._recover_job_row_cur`). Such a job was not stopped, so its lin
 before and after the bridge recovers it. Nothing is ever
 written to `bridge.db`, so a bridge job started between abc's last read and its load can still take the session.
 
-Not built yet: images, agy's own slash commands, bridge jobs as task rows, sub-agents and usage limits. `send()` and
-`steer()` with images raise `Unsupported`, and so do `refresh_usage` (the screen takes that quietly), `stop_task` and
-`run_command`.
+Not built yet: agy's own slash commands, bridge jobs as task rows, sub-agents and usage limits. `refresh_usage` (the
+screen takes that quietly), `stop_task` and `run_command` raise `Unsupported`. Not done at all: audio and embedded
+context, which agy offers and abc has no attachment for, and images in a reopened session's history, which agy does
+not replay.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import difflib
 import inspect
 import json
@@ -431,7 +449,9 @@ OTHER_PROTOCOL = "agy speaks version {version} of the Agent Client Protocol; abc
 SKIPPING = "agy runs every tool without asking (--dangerously-skip-permissions)."
 STARTING = "The agy session is still starting."
 NOT_RUNNING = "The agy session is not running."
-NO_IMAGES = "abc cannot send images to agy yet."
+NO_IMAGES = "This agy does not take images, so this message cannot carry one. Send it without the image."
+IMAGE_UNREADABLE = "Could not read the image {path}: {error}"  # before anything is written or a turn is opened
+IMAGE_EMPTY = "An image attachment needs a path or data."
 NOT_YET = "abc cannot do that on agy yet."
 NO_MODEL = "agy offers no model {model}."
 NO_LEVEL = "{label} offers no thinking level {effort}."
@@ -539,6 +559,7 @@ class _Prompt:
     reason: str | None = None  # the `stopReason` of its reply
     error: str | None = None  # the error its reply carried, once it was delivered
     refusals: int = 0  # times agy refused it while a permission request waited
+    images: tuple[dict[str, Any], ...] = ()  # its image blocks, written after its text each time it is written
 
 
 @dataclass
@@ -795,18 +816,19 @@ class AgyOrchestrator:
                 return
 
     async def send(self, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
-        if attachments:
-            raise Unsupported(NO_IMAGES)
+        """Opens a turn and writes its prompt: the text, then one image block per attachment (see A turn). An image
+        that cannot be read raises before the turn is opened, and nothing is written."""
         self._require_settled()
         if self._turn_id is not None:
             raise Busy("A turn is still running.")
+        images = self._image_blocks(attachments)
         self._turn_count += 1
         turn = f"t{self._turn_count}"
         self._turn_id = turn
         self._stopping = False
         self._tokens = None
         self._emit(TurnStarted(turn, "user"))
-        prompt = _Prompt(text, kind="send", delivered=True, settled=True)
+        prompt = _Prompt(text, kind="send", delivered=True, settled=True, images=images)
         if self._mode_hold is not None:  # agy refused the start's mode: the message waits for a mode agy confirms
             self._add_prompt(prompt)
             self._notice(HELD_FOR_MODE.format(mode=self._mode_hold), "adapter")
@@ -822,17 +844,18 @@ class AgyOrchestrator:
 
     async def steer(self, message_id: str, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
         """Sends a message into the running turn and returns at once (see Steering): written now, or held while
-        a call of the turn waits for the user's approval."""
-        if attachments:
-            raise Unsupported(NO_IMAGES)
+        a call of the turn waits for the user's approval. Its images go with it wherever it goes; an image that
+        cannot be read raises, and nothing is kept."""
         self._require_ready()
+        if attachments and not self._capabilities().images:
+            raise Unsupported(NO_IMAGES)
         if self._turn_id is None:
             self._emit(SteerReturned(message_id, "no_turn"))
             return
         if self._stopping:
             self._emit(SteerReturned(message_id, "stopped"))
             return
-        self._add_prompt(_Prompt(text, message_id=message_id))
+        self._add_prompt(_Prompt(text, message_id=message_id, images=self._image_blocks(attachments)))
 
     async def interrupt(self) -> None:
         if self._turn_id is None or self._stopping or self._ended or self._closing:
@@ -1409,10 +1432,13 @@ class AgyOrchestrator:
         offered = self._agent_capabilities
         sessions = offered.get("sessionCapabilities")
         sessions = sessions if isinstance(sessions, dict) else {}
+        prompts = offered.get("promptCapabilities")
+        prompts = prompts if isinstance(prompts, dict) else {}
         return Capabilities(
             models=self._models, modes=self._modes,
             plan_mode_id=PLAN if any(m.id == PLAN for m in self._modes) else None,
-            switch_model=True, switch_effort=True, switch_mode=True, images=False, interrupt=True,
+            switch_model=True, switch_effort=True, switch_mode=True, images=prompts.get("image") is True,
+            interrupt=True,
             resume=offered.get("loadSession") is True, context_meter=True, slash_passthrough=False,
             background_tasks=False, stop_task=False, steer=True, run_command=False,
             sessions=sessions.get("load") is not None and sessions.get("list") is not None,
@@ -1993,12 +2019,26 @@ class AgyOrchestrator:
 
     # --- prompts and steering -----------------------------------------------------------------
 
+    def _image_blocks(self, attachments: Sequence[ImageAttachment]) -> tuple[dict[str, Any], ...]:
+        """The image blocks of a message, in the order given. Raises `Unsupported` when agy did not offer images, and
+        `OrchestratorError` for an attachment that cannot be read, before anything is written."""
+        if not attachments:
+            return ()
+        if not self._capabilities().images:
+            raise Unsupported(NO_IMAGES)
+        return tuple(_image_block(attachment) for attachment in attachments)
+
     def _write_prompt(self, prompt: _Prompt) -> None:
+        """Writes the prompt: its text, then its images. A message of images alone has no text block. Each write is
+        built afresh from the prompt, so a prompt written again carries its images once."""
         if self._peer is None:
             raise RpcClosed("agy is not running.")
         turn = self._turn_id
         prompt.answered = False
-        self._peer.request(PROMPT, {"sessionId": self._session_id, "prompt": [{"type": "text", "text": prompt.text}]},
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt.text}] if prompt.text or not prompt.images \
+            else []
+        blocks += prompt.images
+        self._peer.request(PROMPT, {"sessionId": self._session_id, "prompt": blocks},
                            on_reply=lambda reply: self._on_prompt_reply(turn, prompt, reply))
         # written again after every other prompt of the turn replied (a refused steer): no other prompt is open
         prompt.likely = False
@@ -2578,6 +2618,21 @@ def _counts(raw: Any) -> dict[str, int] | None:
         return None
     out = {str(k): v for k, v in raw.items() if isinstance(v, int) and not isinstance(v, bool)}
     return out or None
+
+
+def _image_block(attachment: ImageAttachment) -> dict[str, Any]:
+    """ACP's image block for one attachment: the base64 of its bytes held in memory, else of the file at its path,
+    read now (as the Claude route reads one), with its media type."""
+    if attachment.data is not None:
+        data = attachment.data
+    elif attachment.path:
+        try:
+            data = Path(attachment.path).read_bytes()
+        except OSError as exc:
+            raise OrchestratorError(IMAGE_UNREADABLE.format(path=attachment.path, error=exc.strerror or exc)) from exc
+    else:
+        raise OrchestratorError(IMAGE_EMPTY)
+    return {"type": "image", "mimeType": attachment.media_type, "data": base64.b64encode(data).decode("ascii")}
 
 
 def _apply_to(switch: _Switch, reply: Reply) -> None:

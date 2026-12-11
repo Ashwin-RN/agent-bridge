@@ -238,7 +238,8 @@ async def test_the_models_take_their_levels_from_the_flat_ids_and_the_modes_are_
     assert caps.switch_model and caps.switch_effort and caps.switch_mode and caps.steer and caps.context_meter
     assert caps.interrupt
     assert caps.resume and caps.sessions
-    assert not (caps.images or caps.slash_passthrough or caps.run_command or caps.background_tasks or caps.stop_task)
+    assert caps.images
+    assert not (caps.slash_passthrough or caps.run_command or caps.background_tasks or caps.stop_task)
     await s.close()
 
 
@@ -853,14 +854,9 @@ async def test_send_while_a_turn_runs_is_busy_and_before_the_session_is_ready_an
     await s.close()
 
 
-async def test_images_and_the_later_parts_raise_unsupported(tmp_path: Path) -> None:
+async def test_the_later_parts_raise_unsupported(tmp_path: Path) -> None:
     s = AgySession(tmp_path, "tools")
     await s.ready()
-    image = ImageAttachment(data=b"png", media_type="image/png")
-    with pytest.raises(Unsupported):
-        await s.orch.send("look", [image])
-    with pytest.raises(Unsupported):
-        await s.orch.steer("m1", "look", [image])
     for call in (s.orch.refresh_usage(), s.orch.stop_task("x"), s.orch.run_command("goal")):
         with pytest.raises(Unsupported):
             await call

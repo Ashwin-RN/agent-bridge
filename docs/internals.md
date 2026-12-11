@@ -322,6 +322,16 @@ When abc exits, `cli.py` prints one line after the screen is gone with the comma
 
 `tests/test_chat_nvidia.py`, `tests/test_chat_nvidia_sessions.py`, `tests/test_chat_nvidia_children.py` and `tests/test_chat_nvidia_plan.py` play sanitised captures from `tests/fixtures/chat/nvidia/` through `tests/rpc_standin.py`.
 
+### The agy route
+
+`chat/agy.py` is `AgyOrchestrator`, for `abc --orchestrator agy`: one `agy acp` process over the Agent Client Protocol. Its module docstring is its specification, written from sanitised recordings in `tests/fixtures/chat/agy/`. Only images are told here.
+
+- Images. `Capabilities.images` is what agy offers in its `initialize` reply: `agentCapabilities.promptCapabilities.image` true (agy 1.5.27 offered it, with `audio` and `embeddedContext`, which abc does not send). Each image of a message is one more block of `session/prompt` after the text, in the order given: `{"type": "image", "mimeType", "data"}`, `data` being the base64 of the attachment's bytes, or of the file at its path. A message of images alone has no text block. The file is read when `send` is called, or when `steer` takes the message into a running turn (a steer that comes back at once, with no turn open or during a Stop, is not read), as the Claude route reads one, with no size limit; one that cannot be read, or an attachment with neither path nor data, raises `OrchestratorError` with one line naming it, before the turn opens and before anything is written. An agy that does not offer images raises `Unsupported` (`NO_IMAGES`).
+- A steer keeps its image blocks wherever it goes: written at once, held while an approval waits and written later, or written again after agy refused it. Each write is built afresh from the steer, so its images go once in each. The note with No is text only.
+- A reopened session. agy replays no image (`images_load`): a message of text and images comes back as its text alone, and a message of images alone does not come back at all, its answer joined to the answer before it. The history shows what agy replays.
+
+`tests/test_chat_agy_images.py` plays the `images` and `images_load` recordings through `tests/rpc_standin.py`, and the held and refused steers through the older `steer_held` and `steer_race`.
+
 ### Sub-agents on the screen
 
 For a bridge job the screen needs nothing from the route but a `TaskUpdated` with a `job_id`. Everything else it reads from the job's stream log, so the Codex route gets the same view by reporting job ids (see its bridge jobs above), and the agy route will. A task whose route sends its work as events (`TaskUpdated.activity`, contract rule 14; Codex's own sub-agents) has no log: the screen keeps its `TaskActivity` events while its row lives, and its transcript draws them.

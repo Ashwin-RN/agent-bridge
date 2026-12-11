@@ -464,6 +464,8 @@ Codex also starts sub-agents of its own, without the bridge. Each one gets a row
 - What is not there. No images: a message with one is refused before it is sent. No usage limits show, only the context: NVIDIA reports no plan or quota for an API key. Its free tier does refuse requests that come too close together, which ends a turn with "429 Too Many Requests"; a lighter model passed where the default model was refused, see [Known limits](known-limits.md). The context size is Codex's fallback for a model it has no data for (258,400 tokens), since NVIDIA's models are unknown to it. Codex's warning that it has no data for the model is shown once per session. `/status` names the route `nvidia` with Codex's own version.
 - In a session started later in the same window, until the model first calls a bridge tool, `/mcp` shows the bridge as "not reported yet", since Codex has not started it yet for this one.
 
+With `--orchestrator agy`, a message can carry images when the agy you run offers them, as agy 1.5.27 does; one without that offer refuses a message with an image before it is sent. The screen has no way to attach an image yet. A reopened agy session shows its earlier messages as text only: agy does not give back their images, and a message that was only images is not shown (see [Known limits](known-limits.md)).
+
 The tests of the app need the extra too: run `uv sync --extra chat` before `uv run pytest`.
 
 ### Chat with NVIDIA only
