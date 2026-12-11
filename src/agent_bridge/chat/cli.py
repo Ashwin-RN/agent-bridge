@@ -287,7 +287,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                                       mode=args.mode)
         asks = start_asks(args)
         picked = bool(options.resume) and bool(asks.pop("pick_session", None))  # picked on the first screen: reopened
-        retry = RETRY_NOTICE.format(values=saved_words(used))
+        # What the first screen still had of the saved values: it drops the model and effort when a session is picked.
+        retry = RETRY_NOTICE.format(values=saved_words(getattr(app, "saved_start", None) or used))
         error = getattr(app, "start_error", None)
         if error:
             retry += " " + RETRY_ERROR.format(error=error)

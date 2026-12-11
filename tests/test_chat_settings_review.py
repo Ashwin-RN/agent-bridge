@@ -564,3 +564,50 @@ async def test_the_effort_row_of_a_saved_model_with_no_efforts_says_so(tmp_path:
         await wait_until(pilot, lambda: app.choice.purpose == CONFIG_ROW + "effort")
         assert [item.label for item in app.choice.items] == ["No saved default"]
         assert app.choice.note == "This model has no effort levels."
+
+
+# --- after the reviews ------------------------------------------------------------------------------------------
+
+
+async def test_the_modes_real_agy_lists_are_all_offered_for_saving(tmp_path: Path) -> None:
+    from test_chat_agy import AgySession
+
+    session = AgySession(tmp_path, "tools")  # a recording of agy 1.5: default, accept-edits, auto and plan
+    caps = (await session.ready()).capabilities
+    assert [mode.id for mode in caps.modes] == ["default", "accept-edits", "auto", "plan"]
+    assert caps.unattended_modes == ()
+    await session.close()
+
+
+def test_a_folder_that_refuses_the_lock_does_not_hold_the_save_back(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _file(tmp_path, {})
+    real, tries = os.open, []
+
+    def refuse_the_lock(target: Any, *args: Any, **kw: Any) -> int:
+        if str(target).endswith(".lock"):
+            tries.append(target)
+            raise PermissionError("the folder cannot be written")
+        return real(target, *args, **kw)
+
+    monkeypatch.setattr(settings_mod.os, "open", refuse_the_lock)
+    began = time.monotonic()
+    assert load_settings(path).save(("theme",), "light") is None  # the save itself went through
+    assert len(tries) == settings_mod.LOCK_REFUSALS and time.monotonic() - began < settings_mod.LOCK_WAIT / 2
+
+
+def test_the_second_starts_line_names_only_the_saved_values_the_first_screen_still_had(
+        screens: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _file(screens.parent.parent, {"agents": {"claude": {"model": "m1", "mode": "plan"}}})
+    _Screen.picked = "the-picked-session"
+
+    class _Picked(_Screen):
+        def run(self) -> None:
+            if len(_Screen.made) == 1:
+                self.saved_start = {"mode": "plan"}  # as the screen does when a session is picked
+            super().run()
+
+    monkeypatch.setattr(app_module, "ChatApp", _Picked)
+    assert cli.main(["-r"]) == 0
+    second = _Screen.made[1]
+    assert second.start_notices[-1].startswith("The session did not start with the saved mode plan, so abc started")

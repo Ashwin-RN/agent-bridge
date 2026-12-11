@@ -44,6 +44,7 @@ BAD_SUFFIX = ".bad"
 LOCK_SUFFIX = ".lock"  # held for the length of one save, so two windows' saves follow each other
 LOCK_WAIT = 2.0  # seconds a save waits for another window's; then it goes on without the lock
 LOCK_STALE = 10.0  # seconds after which a lock is taken for one a dead window left
+LOCK_REFUSALS = 5  # times a refusal to make the lock is tried again before the save goes on without it
 REPLACE_TRIES = 10  # times the new file is put in place before the save is given up
 READ_TRIES = 5  # times the file is opened before it is taken as one that cannot be opened now
 NOT_OPENED = "not opened"  # why `_read_raw` has no object: the file is there and could not be opened
@@ -276,6 +277,7 @@ def _locked(path: Path) -> Iterator[None]:
     lock = path.with_name(path.name + LOCK_SUFFIX)
     held = False
     end = time.monotonic() + LOCK_WAIT
+    refused = 0
     while True:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -288,7 +290,11 @@ def _locked(path: Path) -> Iterator[None]:
                     lock.unlink()
                     continue
         except PermissionError:
-            pass  # Windows, while another window removes its lock: tried again
+            # Windows, while another window removes its lock: tried again, a few times. A folder that cannot be
+            # written refuses every time, and the save says so itself without the wait.
+            refused += 1
+            if refused >= LOCK_REFUSALS:
+                break
         except OSError:
             break
         if time.monotonic() >= end:
