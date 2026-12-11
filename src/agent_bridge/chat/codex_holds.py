@@ -31,6 +31,9 @@ what holds the user here, one entry per cause and key:
 - `start`: the call that starts a Codex turn (`turn/start`, `review/start`, `thread/compact/start`), until its reply
   or the main thread's `turn/started` says Codex took it (keyed by the call's number). Past the bound the abc turn
   ends `failed`, as one whose write was lost does.
+- `stray`: a start given up on at that bound, until Codex settles it (its reply refusing it, or the turn it started
+  stopped and ended; keyed by the call's number). No turn starts meanwhile. Past the bound turns start again, with
+  one line; a turn of it that comes later is still stopped and never taken for another.
 
 A sub-agent's run also holds a switch back (`Children.running`), but it is work, not a wait for Codex: it is not
 counted here and has no bound; the user stops it or waits for it. Every entry here is a wait for Codex, and each has
@@ -59,6 +62,7 @@ SWITCH = "switch"
 STARTING = "starting"
 DEFERRED = "deferred"
 START = "start"
+STRAY = "stray"
 SECONDS = 30.0  # the bound, unless the owner gives another (`codex.HOLD_SECONDS`)
 
 

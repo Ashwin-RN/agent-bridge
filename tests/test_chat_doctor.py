@@ -673,3 +673,64 @@ def test_codex_a_subfolder_s_own_config_is_trusted_through_its_project_root(home
     _codex_user(home, own, [repo])
     project = _codex_project(repo / "pkg", _codex_entry(_python_at(tmp_path, "other")))
     assert _codex_rows(home, repo / "pkg")["Codex: registered"].detail == str(project)
+
+
+# --- a config file that cannot be read or parsed -----------------------------------------------------------------
+
+
+def _only_config_row(rows: dict[str, dict[str, str]], label: str) -> dict[str, str]:
+    assert not any(name.startswith(f"{label}: ") and name not in (f"{label}: config", f"{label}: signed in")
+                   for name in rows), sorted(rows)
+    return rows[f"{label}: config"]
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_codex_a_project_config_that_is_a_folder_is_one_failing_row_trusted_or_not(home: Path, tmp_path: Path,
+                                                                                  trusted: bool) -> None:
+    _codex_user(home, _python_at(tmp_path, "user"), [home / "project"] if trusted else [])
+    bad = home / "project" / ".codex" / "config.toml"
+    bad.mkdir(parents=True)
+    code, lines = _doctor(home)
+    row = _only_config_row(_rows(lines), "Codex")
+    assert code == 1 and row["status"] == "fail" and row["detail"].startswith(f"{bad} cannot be read (")
+    assert row["detail"].endswith("; Codex refuses to start with it")
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_codex_a_project_config_that_does_not_parse_fails_only_where_codex_reads_it(home: Path, tmp_path: Path,
+                                                                                   trusted: bool) -> None:
+    user = _codex_user(home, _python_at(tmp_path, "user"), [home / "project"] if trusted else [])
+    bad = _codex_project(home / "project", "[mcp_servers.agent-bridge\ncommand = 'x'\n")
+    code, lines = _doctor(home)
+    rows = _rows(lines)
+    if trusted:
+        row = _only_config_row(rows, "Codex")
+        assert code == 1 and row["status"] == "fail" and row["detail"].startswith(f"{bad} is not valid TOML (")
+    else:
+        assert code == 0 and rows["Codex: registered"]["detail"] == str(user) and "Codex: config" not in rows
+
+
+def test_codex_a_user_config_that_does_not_parse_is_one_failing_row(home: Path) -> None:
+    (home / ".codex").mkdir()
+    (home / ".codex" / "config.toml").write_text("model = \n", encoding="utf-8")
+    code, lines = _doctor(home)
+    row = _only_config_row(_rows(lines), "Codex")
+    assert code == 1 and row["detail"].startswith(f"{home / '.codex' / 'config.toml'} is not valid TOML (")
+
+
+def test_claude_code_a_project_file_that_is_a_folder_is_one_row_and_no_crash(home: Path, tmp_path: Path,
+                                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    _claude_json(home, _own_python(monkeypatch, tmp_path))
+    bad = home / "project" / ".mcp.json"
+    bad.mkdir(parents=True)
+    code, lines = _doctor(home)
+    row = _only_config_row(_rows(lines), "Claude Code")
+    assert code == 0 and row["status"] == "warn" and row["detail"].startswith(f"{bad} cannot be read (")
+
+
+def test_a_host_settings_file_that_is_a_folder_is_one_row_and_no_crash(home: Path) -> None:
+    bad = home / ".gemini" / "antigravity-cli" / "settings.json"
+    bad.mkdir(parents=True)
+    code, lines = _doctor(home)
+    row = _only_config_row(_rows(lines), "Antigravity")
+    assert code == 0 and row["status"] == "warn" and row["detail"].startswith(f"{bad} cannot be read (")

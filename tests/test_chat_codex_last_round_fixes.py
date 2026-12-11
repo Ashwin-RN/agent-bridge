@@ -9,6 +9,7 @@ the real CLI. Lines marked "made up" were never recorded: the orders they play w
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from typing import Any
 
@@ -27,15 +28,15 @@ from agent_bridge.chat.codex import (
     RENAME,
     RENAME_ENDED,
     RENAME_LEFT,
-    RENAME_UNANSWERED,
+    RENAME_UNCONFIRMED,
     START_UNANSWERED,
     STRAY_WAIT,
 )
 from agent_bridge.chat.codex_review import REVIEW_SESSION_CHANGED
 from agent_bridge.chat.contract import (
-    Busy,
     CallFailed,
     Notice,
+    NotNow,
     SessionList,
     SessionReady,
     TurnEnded,
@@ -84,7 +85,7 @@ async def test_a_start_codex_takes_after_its_bound_is_stopped_and_never_taken_fo
     await s.orch.send("first")
     first = (await s.until(lambda e: isinstance(e, TurnEnded), timeout=5))[-1]
     assert (first.status, first.error, first.taken) == ("failed", START_UNANSWERED, False)
-    with pytest.raises(Busy, match=STRAY_WAIT):
+    with pytest.raises(NotNow, match=re.escape(STRAY_WAIT)):
         await s.orch.send("second")
     await until(lambda: any(d == "in" and m.get("method") == "turn/completed" for d, m in s.wire), timeout=10)
     assert [m["params"] for m in _wrote(s, "turn/interrupt")] == [{"threadId": A, "turnId": "ta"}]
@@ -179,7 +180,7 @@ async def test_a_rename_codex_never_answers_is_refused_at_the_bound(tmp_path: Pa
     await s.ready()
     await s.orch.run_command("rename", "river")
     got = await s.until(lambda e: isinstance(e, CallFailed), timeout=5)
-    assert got[-1] == CallFailed("run_command", RENAME_UNANSWERED)
+    assert got[-1] == CallFailed("run_command", RENAME_UNCONFIRMED.format(name="river"))
     await s.close()
 
 

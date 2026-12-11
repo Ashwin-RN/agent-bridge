@@ -365,7 +365,16 @@ def check_bridges(env: Mapping[str, str], roots: Any, path_lookup: Callable[[str
         # One registration for every row: the one the agent itself uses (`effective_registration`). The install
         # module's host check reads the user's file first, and a project's file in the current folder, so it is
         # handed the host with only that scope's file, and the folder whose file was found.
-        found = effective_registration(host, roots)
+        try:
+            found = effective_registration(host, roots)
+        except ConfigUnreadable as exc:
+            # The agent cannot use a file it cannot read: Codex refuses to start with it. No other row is read
+            # from another file in its place.
+            status = "fail" if host.name == "codex" else "warn"
+            refuses = f"; {host.label} refuses to start with it" if host.name == "codex" else ""
+            rows.append(Check(f"{host.label}: config", status, f"{exc.path} {exc.reason}{refuses}",
+                              "fix the file, or move it away"))
+            continue
         scope, entry = (found.scope, found.entry) if found else ("user", None)
         seen_as = dataclasses.replace(host, **{"user_config" if scope == "project" else "project_config": None})
         seen_roots = dataclasses.replace(roots, project=found.folder) if found and found.folder else roots
@@ -379,7 +388,13 @@ def check_bridges(env: Mapping[str, str], roots: Any, path_lookup: Callable[[str
         if host.approval is not None and host.approval.kind == "entry":
             from_entry.append(": approval")
         # A registration that does not work breaks only sub-agent jobs through that agent, never abc's chat.
-        for c in install_cmd.check_host(seen_as, seen_roots, path_lookup, skills):
+        try:
+            host_rows = install_cmd.check_host(seen_as, seen_roots, path_lookup, skills)
+        except OSError as exc:
+            rows.append(Check(f"{host.label}: config", "warn", f"{exc.filename or 'a file'} {_unreadable(exc)}",
+                              "fix the file, or move it away"))
+            continue
+        for c in host_rows:
             fix, detail = c.fix, c.detail
             if c.name.endswith(tuple(from_entry)) and fix.startswith(plain):
                 fix = install + fix[len(plain):]
@@ -400,6 +415,18 @@ def check_bridges(env: Mapping[str, str], roots: Any, path_lookup: Callable[[str
                               f"leave it if you mean it; else {install}, run from this install"))
     rows.append(Check("NVIDIA: bridge", "ok", "abc hands its own bridge (the same code) to Codex"))
     return rows
+
+
+class ConfigUnreadable(Exception):
+    """A config file the agent reads that cannot be read or parsed."""
+
+    def __init__(self, path: Path, reason: str) -> None:
+        super().__init__(f"{path} {reason}")
+        self.path, self.reason = path, reason
+
+
+def _unreadable(exc: OSError) -> str:
+    return f"cannot be read ({type(exc).__name__}: {exc.strerror or exc})"
 
 
 class Registration(NamedTuple):
@@ -430,7 +457,9 @@ def effective_registration(host: Any, roots: Any) -> Registration | None:
         try:
             entry = install_cmd.registered_entry(host, path)
         except install_cmd.Unsafe:
-            continue
+            continue  # the host check's own row says the file does not read
+        except OSError as exc:
+            raise ConfigUnreadable(path, _unreadable(exc)) from None
         if entry is not None:
             found[scope] = Registration(scope, path, entry, Path(roots.project) if scope == "project" else None)
     return found.get("project") or found.get("user")
@@ -449,7 +478,11 @@ def _codex_registration(host: Any, roots: Any) -> Registration | None:
     repository root's (for a linked worktree, its main checkout) that `[projects]` in the user's config.toml names
     with a trust level: never by any other folder above it. Keys are the path as given and resolved, compared
     without ASCII case on Windows. The entry is the layers' entries merged, tables into tables, as Codex merges
-    them. Only the user's config.toml is read for markers and trust (not a system or managed config)."""
+    them. Only the user's config.toml is read for markers and trust (not a system or managed config).
+
+    Where Codex refuses to start, this raises ConfigUnreadable: the user's config.toml or any project's
+    `.codex/config.toml` on the way that exists and cannot be read, or one that does not parse, a project's only
+    when its folder is trusted (an untrusted one is left out, as Codex leaves it)."""
     from agent_bridge import install_cmd
 
     server = install_cmd.entry_path(host)
@@ -479,9 +512,15 @@ def _codex_registration(host: Any, roots: Any) -> Registration | None:
         dot = folder / ".codex"
         if not install_cmd._is_dir(dot) or _canonical(dot) == own_home:
             continue
-        if _trust_level(trust, [*_trust_keys(folder), *shared]) != "trusted":
+        trusted = _trust_level(trust, [*_trust_keys(folder), *shared]) == "trusted"
+        try:
+            data = _toml_at(dot / "config.toml")
+        except ConfigUnreadable as exc:
+            if exc.reason.startswith("is not valid TOML") and not trusted:
+                continue
+            raise
+        if not trusted:
             continue
-        data = _toml_at(dot / "config.toml")
         entry = install_cmd.get_path(data, server) if data is not None else None
         if isinstance(entry, dict):
             layers.append(("project", dot / "config.toml", folder, entry))
@@ -500,15 +539,21 @@ def _codex_registration(host: Any, roots: Any) -> Registration | None:
 
 
 def _toml_at(path: Path) -> dict[str, Any] | None:
+    """The file's TOML, or None when there is no file. Raises ConfigUnreadable when it cannot be read or parsed."""
     import tomllib
 
     from agent_bridge import install_cmd
 
-    raw = install_cmd._read_bytes(path)
     try:
-        return tomllib.loads(raw.decode("utf-8-sig")) if raw is not None else None
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        raw = install_cmd._read_bytes(path)
+    except OSError as exc:
+        raise ConfigUnreadable(path, _unreadable(exc)) from None
+    if raw is None:
         return None
+    try:
+        return tomllib.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigUnreadable(path, f"is not valid TOML ({exc})") from None
 
 
 def _merged(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
@@ -580,7 +625,10 @@ def _repo_root_for_trust(cwd: Path) -> Path | None:
         return found
     if not dot.is_file() or dot.is_symlink():
         return None
-    raw = install_cmd._read_bytes(dot) or b""
+    try:
+        raw = install_cmd._read_bytes(dot) or b""
+    except OSError:
+        return None  # Codex finds no repository root for trust either
     text = raw[:64 * 1024].decode("utf-8", "replace").strip()
     if not text.startswith("gitdir:"):
         return None

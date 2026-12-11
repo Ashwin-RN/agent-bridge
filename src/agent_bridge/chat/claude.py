@@ -51,8 +51,9 @@ thread), from the config folder the child would use, with the sessions of the br
 marked; and once one is picked, for `refusal_to_reopen(id)`, read again then: a line when a bridge job is running
 in it, its stopped job's turn may still be running, or the bridge's jobs cannot be read, else None. `start()` with
 `resume` checks the same before Claude Code starts: an id, or a session file's path, as a picked session; a name
-(Claude Code also resumes by name, with matching abc cannot reproduce) is refused (`NAME_HELD`) when it matches, in
-any case, all or part of the title of a session of this folder a bridge job holds, and is otherwise passed on.
+(Claude Code resumes a session whose name or generated title matches it exactly, across the repository and
+its worktrees) is refused (`NAME_HELD`) when it equals, ignoring case, the title of a session of this folder a bridge
+job holds, and is otherwise passed on.
 
 `--continue` is Claude Code's own: it reopens the folder's newest session. Before passing it, `start()` reads
 whether the folder holds any saved session at all (`claude_sessions.any_saved_session`). Only when the folder was
@@ -153,10 +154,10 @@ ENDED_UNCONFIRMED = "The session ended before Claude Code confirmed the {what}."
 _ENDED_WHAT = {"set_model": "model", "set_permission_mode": "mode", "apply_flag_settings": "thinking level"}
 JOBS_UNKNOWN = ("abc could not check whether a bridge job is running in Claude Code session {id}, so it did not "
                 "reopen it.")
-# `-r NAME`: Claude Code finds a session by its name in ways abc cannot match exactly, so a name that matches the
-# title of a session a bridge job holds is refused (see Saved sessions)
-NAME_HELD = ("A bridge job is using the Claude Code session {id}, whose name matches {name}, so abc did not reopen "
-             "it. Give the id of the session you want with -r.")
+# `-r NAME`: Claude Code resumes the session whose name or title matches NAME exactly, so a name equal to the title of
+# a session a bridge job holds (running, stopped or left by an ended bridge) is refused (see Saved sessions)
+NAME_HELD = ("A bridge job holds Claude Code session {id}, named {name}, so abc did not reopen it. Give the id of the "
+             "session you want with -r.")
 
 # The Orchestrator method behind each control request, for `CallFailed.call`.
 _CALL_OF_REQUEST = {
@@ -250,7 +251,6 @@ class _Task:
 class _Pending:
     subtype: str
     value: Any = None
-    told: bool = False  # a line of Claude Code's own already reported the value this switch asked for
 
 
 @dataclass
@@ -327,6 +327,9 @@ class ClaudeOrchestrator:
 
         self._request_count = 0
         self._pending: dict[str, _Pending] = {}
+        # what a line of Claude Code's own reported while a switch to that value waited for its reply: the reply is the
+        # switch's outcome, and the value goes out on its own only once no switch to it waits any more (`_release`)
+        self._held_state: dict[str, str] = {}
         self._approvals: dict[str, _Approval] = {}
         self._tool_parent: dict[str, str | None] = {}
         self._bridge_runs: dict[str, dict[str, str | None]] = {}
@@ -357,7 +360,7 @@ class ClaudeOrchestrator:
     async def _refusal_to_resume(self, wanted: str, options: SessionOptions) -> str | None:
         """Why `--resume wanted` is not to be started now, or None. Claude Code takes a session id, a session file's
         path or a session's name. An id, or a path named by its id, is checked as a picked session is. A name is
-        refused when it matches, ignoring case, all or part of the title of a session of this folder that a bridge
+        refused when it equals, ignoring case, the title of a session of this folder that a bridge
         job is running in or has not settled, read from the session's own file; jobs that cannot be read refuse it
         as they refuse an id."""
         session_id = _session_id(wanted)
@@ -376,7 +379,7 @@ class ClaudeOrchestrator:
         name = wanted.casefold()
         for sid in held:
             title = titles.get(sid)
-            if title and name in title.casefold():
+            if title and name == title.strip().casefold():
                 return NAME_HELD.format(id=sid, name=wanted)
         return None
 
@@ -790,16 +793,19 @@ class ClaudeOrchestrator:
             if pending.subtype == "initialize":
                 self._send_ready()
             self._report(pending.subtype, f"Claude Code refused {pending.subtype}: {resp.get('error') or 'no reason given'}")
+            self._release()
             return
         sub = pending.subtype
         if sub == "initialize":
             self._on_initialize(body)
-        elif sub == "set_model":  # each switch's one outcome, also for a value already in force (contract rule 8)
-            self._change(model=self._alias(_str(body.get("model")) or pending.value), always=not pending.told)
+        elif sub == "set_model":  # each switch's one outcome, by its own reply, also for a value already in force
+            self._change(model=self._alias(_str(body.get("model")) or pending.value), always=True)
+            self._release()
         elif sub == "set_permission_mode":
-            self._change(mode=_str(body.get("mode")) or pending.value, always=not pending.told)
+            self._change(mode=_str(body.get("mode")) or pending.value, always=True)
+            self._release()
         elif sub == "apply_flag_settings":
-            self._change(effort=pending.value, always=not pending.told)
+            self._change(effort=pending.value, always=True)
         elif sub == "get_context_usage":
             self._emit(UsageUpdated(context_used=_int(body.get("totalTokens")), context_size=_int(body.get("maxTokens"))))
 
@@ -1105,6 +1111,11 @@ class ClaudeOrchestrator:
         when they are already in force."""
         facts = self._facts
         if not always:
+            # a value a switch on its way asked for waits for that switch's reply (contract rule 8): held, not sent
+            if model and self._waited_for("set_model", model):
+                self._held_state["set_model"], model = model, None
+            if mode and self._waited_for("set_permission_mode", mode):
+                self._held_state["set_permission_mode"], mode = mode, None
             model = model if model and model != facts.model else None
             effort = effort if effort and effort != facts.effort else None
             mode = mode if mode and mode != facts.mode else None
@@ -1112,12 +1123,16 @@ class ClaudeOrchestrator:
             return
         facts.model, facts.effort, facts.mode = model or facts.model, effort or facts.effort, mode or facts.mode
         self._emit(StateChanged(model=model, effort=effort, mode=mode))
-        if not always:  # the first switch on its way to a value now reported has had its outcome; only that one
-            for subtype, value in (("set_model", model), ("set_permission_mode", mode)):
-                request = next((r for r in self._pending.values()
-                                if (r.subtype, r.value) == (subtype, value) and not r.told), None) if value else None
-                if request is not None:
-                    request.told = True
+
+    def _waited_for(self, subtype: str, value: str) -> bool:
+        return any((r.subtype, r.value) == (subtype, value) for r in self._pending.values())
+
+    def _release(self) -> None:
+        """A value held for a switch's reply goes out (if it is not in force already) once no switch to it waits."""
+        for subtype, value in list(self._held_state.items()):
+            if not self._waited_for(subtype, value):
+                del self._held_state[subtype]
+                self._change(**{"model" if subtype == "set_model" else "mode": value})
 
     def _alias(self, model: str | None) -> str | None:
         """The id in `Capabilities.models` for a model as Claude Code reports it (`claude-haiku-5-5` -> `haiku`)."""
@@ -1223,8 +1238,14 @@ class ClaudeOrchestrator:
             self._close_turn("interrupted" if reason == "closed" else "failed", error=error)
         self._close_approvals("cancelled")
         pending, self._pending = self._pending, {}
-        for request in pending.values():  # each switch still on its way: its one CallFailed (contract rule 8)
-            if request.subtype in _ENDED_WHAT and not request.told:
+        held, self._held_state = self._held_state, {}
+        for request in pending.values():  # each switch still on its way: its one outcome (contract rule 8)
+            if request.subtype not in _ENDED_WHAT:
+                continue
+            if held.get(request.subtype) == request.value:  # no reply comes now: Claude Code's own line stands in
+                del held[request.subtype]
+                self._emit(StateChanged(**{"model" if request.subtype == "set_model" else "mode": request.value}))
+            else:
                 self._report(request.subtype, ENDED_UNCONFIRMED.format(what=_ENDED_WHAT[request.subtype]))
         self._queue.put_nowait(SessionEnded(reason, code, error))
         self._ended = True

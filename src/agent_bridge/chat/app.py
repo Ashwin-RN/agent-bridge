@@ -42,6 +42,7 @@ from agent_bridge.chat.contract import (
     Capabilities,
     CommandsChanged,
     Notice,
+    NotNow,
     OrchestratorError,
     RateLimit,
     SessionEnded,
@@ -231,6 +232,7 @@ class ChatApp(App[int]):
         self.history_shown = False
         # the same for the session the window is in now: it changes with a switch (contract rule 13)
         self._reopenable = bool(options.resume)
+        self._reopenable_before_turn = self._reopenable
         # a switch the screen asked for and the route has not settled: "new_session" or "open_session"
         self._switching: str | None = None
         # A refused switch let the queue go while its line is drawn: what is typed meanwhile queues behind it.
@@ -571,6 +573,7 @@ class ChatApp(App[int]):
 
     async def _ev_turn_started(self, event: TurnStarted) -> None:
         self.turns_started += 1
+        self._reopenable_before_turn = self._reopenable
         self._reopenable = True
         self.busy = True
         self.turn_id = event.turn_id
@@ -587,6 +590,8 @@ class ChatApp(App[int]):
             await self.add_row(NoticeRow("Interrupted · tell the agent what to do instead"))
         self.busy = False
         self.turn_id = None
+        if not event.taken:
+            self._reopenable = self._reopenable_before_turn  # the agent never took it: no conversation came of it
         self._steer_errors.clear()
         self._draw_working()
         if self.capabilities.context_meter and self._usage_refresh_ok:
@@ -637,6 +642,10 @@ class ChatApp(App[int]):
             await self._clear_rows()
             self.context_left = self.context_used = self.context_size = None
             self._reopenable = call == "open_session"  # a fresh session cannot be reopened until it has had a turn
+            # No turn runs in a session just switched to (a switch is refused while one runs): the window takes messages.
+            self.busy = False
+            self.turn_id = None
+            self._draw_working()
         finally:
             # Only now: a message typed while the old rows go still goes back to the prompt box, never to the new
             # session while the screen shows the old one.
@@ -1515,12 +1524,16 @@ class ChatApp(App[int]):
         self._draw_working()
         try:
             await self.orchestrator.send(text)
-        except Busy:
+        except (Busy, NotNow) as exc:
             await row.remove()
-            self.queue.insert(0, text)
-            if front is not None:
-                self._front.insert(0, front)
-            self._draw_queue()
+            if isinstance(exc, Busy) and self.turn_id is not None:
+                # A turn the route started that this screen has not drawn yet: the message waits behind it.
+                self.queue.insert(0, text)
+                if front is not None:
+                    self._front.insert(0, front)
+                self._draw_queue()
+                return
+            await self._not_sent(text, str(exc))
         except OrchestratorError as exc:
             self.busy = False
             self._draw_working()
@@ -1529,6 +1542,17 @@ class ChatApp(App[int]):
             self.busy = False
             self._draw_working()
             await self.show_error(f"Could not send: {exc}")
+
+    async def _not_sent(self, text: str, line: str) -> None:
+        """The route refused a message for now with no turn running (`NotNow`, or `Busy` with none drawn): the window
+        takes messages again, the message goes back to the prompt box ahead of anything typed since, and one line
+        says why (as for a refused steer)."""
+        self.busy = False
+        self._draw_working()
+        draft = self.prompt.text
+        self._history_pos = None
+        self.prompt.set_text(f"{text}\n{draft}" if draft else text)
+        await self.show_error(line)
 
     async def _send_queued(self) -> None:
         if not self.queue or self.busy or self.ended or self._switching is not None:

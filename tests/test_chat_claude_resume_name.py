@@ -1,6 +1,6 @@
 """Claude Code route: `abc -r` with a session's name, or its file's path, is checked for bridge jobs before Claude
-Code starts, as an id is. Claude Code resumes by name too, with matching abc cannot reproduce, so a name that
-matches all or part of the title of a session of this folder that a bridge job holds is refused; other names go to
+Code starts, as an id is. Claude Code resumes the session whose name or title matches a name exactly, so a name
+equal, ignoring case, to the title of a session of this folder that a bridge job holds is refused; other names go to
 Claude Code. The session files are composed in the test's own config folder and the bridge's database is made with
 the bridge's own store; Claude Code is never started (`command` names a file that does not exist).
 """
@@ -45,7 +45,7 @@ async def _start(s: Session, cwd: str, resume: str) -> Any:
     return got[-1]
 
 
-@pytest.mark.parametrize("name", ["Parser fix", "parser FIX", "parser"])
+@pytest.mark.parametrize("name", ["Parser fix", "parser FIX"])
 async def test_a_name_that_matches_a_session_a_bridge_job_holds_is_refused_before_anything_starts(
         tmp_path: Path, name: str) -> None:
     s, cwd = _held(tmp_path)
