@@ -203,8 +203,10 @@ def pasted_path(text: str) -> str | None:
         return None  # a URL of another kind is no file
     if not value or Path(value).suffix.lower() not in MEDIA_TYPES:
         return None
-    if value.startswith(("\\\\", "//")):
-        return None  # another machine's share, a device or a pipe: looking at it could wait on the network
+    if value[:1] in "\\/" and value[1:2] in ("\\", "/"):
+        # Another machine's share, a device or a pipe, with either slash in either place (Windows reads `\/host`
+        # and `/\host` as `\\host`): looking at it would sign in to that machine, and could wait on the network.
+        return None
     return value
 
 

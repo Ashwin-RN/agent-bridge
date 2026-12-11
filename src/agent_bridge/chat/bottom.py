@@ -184,8 +184,11 @@ class PromptArea(TextArea):
             key = event.key  # ctrl+…, shift+tab, alt+…: never vim's
         if key in ("backspace", "delete") and self.vim_typing and self._at_mark(key):
             # The box takes an image's whole mark out for this one key. The engine is not shown the key: it would
-            # note it as that many characters erased, and `.` would erase as many somewhere else. It finds the
-            # change at the next key, as one no key of its own made.
+            # note it as that many characters erased, and `.` would erase as many somewhere else. It notes what the
+            # key before did now, so the mark is not put down to that one, and finds the change at the next key, as
+            # one no key of its own made.
+            if self.vim_state is not None:
+                self.vim_state = vim.settle(self.vim_buffer(), self.vim_state)
             return False
         if self._vim_press(key):
             event.stop()

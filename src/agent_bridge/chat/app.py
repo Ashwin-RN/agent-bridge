@@ -24,6 +24,7 @@ from textual.containers import Horizontal, Vertical
 from textual.content import Content
 from textual.widget import Widget
 from textual.widgets import Static
+from textual.widgets.markdown import MarkdownFence
 
 from agent_bridge.chat import clipboard, images, mcp_edit, theme
 from agent_bridge.chat.activity import ActivityPainter
@@ -238,11 +239,18 @@ UNKNOWN_THEME = "The saved theme {name} is not one abc has, so this window uses 
 # Putting a theme on restyles every widget in the window, shown or not, which blocks it for a time that grows with
 # their number (a Markdown answer is many widgets): measured, about 0.5 s with 400 widgets, 0.8 s with 750 and 2 s with
 # 1,850. Over this many, a theme picked in /config is saved and not put on, so a switch stays under half a second.
+# A code block is one widget however long, and a restyle works it out again line by line: measured, 0.35 to 0.8 ms a
+# line, about what a widget takes (twelve answers of 400 lines each, a hundred widgets, took a second; one block of
+# 700 lines 0.6 s), so its lines count, this many as one widget. Other tall widgets (a long message, a long notice)
+# were measured and cost no more than short ones; a list or a table is a widget per item or cell, counted as such.
 THEME_SWITCH_MOST_WIDGETS = 400
+THEME_SWITCH_CODE_LINES = 1
 SAVED_THEME_LATER = ("Saved: the {value} theme. The conversation on screen is long, so this window keeps its colours "
                      "and the theme is used from the next start.")
 REMOVED_THEME_LATER = ("Removed the saved theme, so it is the {value} one from the next start. The conversation on "
                        "screen is long, so this window keeps its colours.")
+THEME_NOT_SAVED_LATER = ("abc could not save the {value} theme in {path}. The conversation on screen is long, so this "
+                         "window keeps its colours too: nothing changed.")
 
 # /usage: one panel, filled in place as the answers come (contract rule 15). It shows what the route reported: the
 # context, each limit window with a bar, the last turn's token counts and the cost. The newest panel, and one still
@@ -663,6 +671,16 @@ class ChatApp(App[int]):
     def _widget_count(self) -> int:
         """The widgets in the window, shown or not: a restyle goes over each."""
         return sum(1 for _ in self.walk_children(Widget))
+
+    def _restyle_cost(self) -> int:
+        """What a restyle of the window takes, in widgets: each widget, and the lines of each code block
+        (`THEME_SWITCH_CODE_LINES` of them as one widget)."""
+        widgets = lines = 0
+        for widget in self.walk_children(Widget):
+            widgets += 1
+            if isinstance(widget, MarkdownFence):
+                lines += widget.code.count("\n") + 1
+        return widgets + lines // THEME_SWITCH_CODE_LINES
 
     def _redraw_colours(self, tasks: tuple[str, ...]) -> None:
         """Draws again everything on screen whose text carries a colour, after a switch of theme: what takes its colours
@@ -2770,8 +2788,9 @@ class ChatApp(App[int]):
         """Saves the choice (or removes the saved value), back to the list with the new value, and one line that
         says so. The running session is not touched. Vim mode is also turned on or off in this window at once, and the
         theme put on (the default one for a removal), even when the file could not be written (the setting then holds
-        for this window only). A theme is not put on in a window that holds more than `THEME_SWITCH_MOST_WIDGETS`
-        widgets: it is saved for the next start, and its line says so."""
+        for this window only). A theme is not put on in a window whose restyle would take too long (`_restyle_cost`
+        over `THEME_SWITCH_MOST_WIDGETS`): it is saved for the next start, and its line says so; when it cannot be
+        saved either, nothing changes and the line says that."""
         row = next((r for r in self._config_rows() if r.id == row_id), None)
         if row is None or self.settings is None:
             return
@@ -2781,6 +2800,7 @@ class ChatApp(App[int]):
         stored: str | bool | None = value
         if row.id == VIM_ROW and value is not None:
             stored = value == VIM_ON
+        theme_before = self.settings.theme
         try:
             problem = self.settings.save(row.key, stored)
             if not problem and row.id == "model" and value is not None:
@@ -2796,9 +2816,13 @@ class ChatApp(App[int]):
         later = False  # the theme is for the next start only: the window holds too many widgets to restyle at once
         if row.id == THEME_ROW:
             name = value or theme.DEFAULT_THEME
-            later = name != theme.current() and self._widget_count() > THEME_SWITCH_MOST_WIDGETS
+            later = name != theme.current() and self._restyle_cost() > THEME_SWITCH_MOST_WIDGETS
             if not later:
                 self.apply_theme(name)  # before the list is drawn again, so it has the new colours
+            elif problem:
+                # Neither saved nor put on: the row goes back to what holds, and the line says nothing changed.
+                self.settings.theme = theme_before
+                problem = THEME_NOT_SAVED_LATER.format(path=self.settings.path, value=name)
         self.open_config(row=row.id)
         if problem:
             await self.show_error(problem)

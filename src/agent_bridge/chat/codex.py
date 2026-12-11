@@ -3232,12 +3232,14 @@ class CodexOrchestrator:
         """One line, once per tier, when the thread is on a tier that is not the one `/fast` switches here, or on
         one no model offers while the model in force offers none: it is not shown as fast, and the user would not
         otherwise know it is on."""
+        if not (self._ready and self._offers_fast):
+            return  # nothing can be said yet: `SessionReady` says it, and a tier reported before it is not told
         choice = self._fast_choice()
         if choice is not None:
             other = self._tier if self._tier != choice.id else None
         else:
             other = self._tier if self._tier is not None and self._tier not in self._fast_tiers() else None
-        if other is not None and other != self._tier_told and self._ready and self._offers_fast:
+        if other is not None and other != self._tier_told:
             self._emit(Notice(FAST_OTHER_TIER.format(tier=other, label=choice.label) if choice is not None
                               else FAST_OTHER_NONE.format(tier=other, model=self._model or "in use")))
         self._tier_told = other

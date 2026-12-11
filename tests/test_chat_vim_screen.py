@@ -1009,3 +1009,38 @@ async def test_a_key_on_a_long_box_is_quick(tmp_path: Path) -> None:
                             (("j",), 0.015), (("k",), 0.015)):
             times = [await timed(*keys) for _ in range(7)]
             assert statistics.median(times) < bound, (keys, times)
+
+
+async def test_a_repeat_after_backspaces_that_ended_at_a_mark_erases_nothing(tmp_path: Path) -> None:
+    """The mark's own key was kept from the engine, and the Backspace before it was then noted as having erased the
+    mark too: `.` took eleven characters of the user's text."""
+    app, _ = _app(tmp_path, caps=dataclasses.replace(CAPS, images=True))
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        app.clipboard_reader = lambda: ImageAttachment(data=b"picture", media_type="image/png")
+        await pilot.press(*"alpha", "space", *"beta", "space", *"gamma", "space", "alt+v")
+        await wait_until(pilot, lambda: app.prompt.text == "alpha beta gamma [Image #1]")
+        await pilot.press("space", *"now", *["backspace"] * 5)
+        assert app.prompt.text == "alpha beta gamma "
+        await pilot.press("escape", ".")
+        assert app.prompt.text == "alpha beta gamma "
+        await pilot.press("u")  # the repeat typed " now" and took it back: a step of its own that changed nothing
+        assert app.prompt.text == "alpha beta gamma "
+        await pilot.press("u")  # the insertion since the paste is one step: the mark is back, its image held
+        assert app.prompt.text == "alpha beta gamma [Image #1]" and len(app.image_store) == 1
+
+
+async def test_a_repeat_after_deletes_that_ended_at_a_mark_takes_only_what_the_keys_before_it_took(
+        tmp_path: Path) -> None:
+    app, _ = _app(tmp_path, caps=dataclasses.replace(CAPS, images=True))
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        app.clipboard_reader = lambda: ImageAttachment(data=b"picture", media_type="image/png")
+        await pilot.press(*"xy", "alt+v")
+        await wait_until(pilot, lambda: app.prompt.text == "xy[Image #1]")
+        await pilot.press("space", *"one", "space", *"two", "space", *"three", "home", "delete", "delete", "delete")
+        assert app.prompt.text == " one two three"
+        await pilot.press("escape", "w", "w", ".")  # on "two": the two Deletes before the mark's, and no more
+        assert app.prompt.text == " one o three"
+        await pilot.press("i", "backspace", "backspace")  # as vim, the repeat left the cursor one to the left
+        assert app.prompt.text == " o o three"

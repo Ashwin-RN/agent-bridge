@@ -269,6 +269,17 @@ def reset(state: State, insert: bool, buffer: Buffer | None = None) -> State:
     return replace(fresh, insert=_Insert(start_buffer, undo, _Change(("i",), None)))
 
 
+def settle(buffer: Buffer, state: State) -> State:
+    """The state before the box changes its text with no key of the engine's (an image's mark taken out whole by
+    one Backspace): what the last key did is noted now, so the change to come is not taken for that key's and `.`
+    does not repeat it. The change is then found at the next key, as one no key made."""
+    clamped = _clamp(buffer)
+    state = _sane(state, clamped)
+    if state.mode != INSERT:
+        return state
+    return replace(state, insert=replace(_follow(state.insert, clamped), key=None))
+
+
 def press(buffer: Buffer, state: State, key: str) -> Result:
     """One key in the prompt box. See the module's docstring for what comes back."""
     name = _key(key)

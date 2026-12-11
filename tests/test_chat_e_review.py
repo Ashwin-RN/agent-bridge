@@ -508,3 +508,62 @@ async def test_another_tier_of_codexs_under_a_model_with_no_tier_is_named_once(t
     assert FAST_OTHER_NONE.format(tier="flex", model=SOL) == (
         "Codex is on its flex service tier. The model gpt-6.2-sol offers no faster tier, so /fast leaves it as it is.")
     await s.close()
+
+
+# --- what the last readers of the phase found -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("text", [
+    "\\/server/share/x.png", "/\\server\\share\\x.png", '"\\/server/share/x.png"', "\\/.\\C:\\shots\\x.png",
+    "/\\?\\C:\\shots\\x.png", "file://localhost/\\/server/share/x.png", "file:///\\/server/share/x.png",
+])
+def test_a_pasted_path_on_another_machine_written_with_both_slashes_names_no_path(text: str) -> None:
+    """Windows reads `\\/server/share` and `/\\server\\share` as `\\\\server\\share`: only the two spellings with one
+    kind of slash were refused, and the others were opened, so Windows signed in to the server named."""
+    assert images.pasted_path(text) is None
+    assert images.pasted_path("\\shots\\x.png") == "\\shots\\x.png"  # one slash: this machine's own drive
+    assert images.pasted_path("/home/me/x.png") == "/home/me/x.png"
+
+
+async def test_a_pasted_path_with_both_slashes_stays_text_and_no_file_is_looked_for(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    looked: list[str] = []
+    monkeypatch.setattr(images, "read_file", lambda path: looked.append(path))
+    app, _ = make([TURN], caps=IMAGES)
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        app.post_message(events.Paste("\\/server/share/x.png"))
+        await wait_until(pilot, lambda: bool(app.prompt.text))
+        await pilot.pause(0.1)
+        assert app.prompt.text == "\\/server/share/x.png" and looked == []
+
+
+async def test_another_tier_codex_reports_before_the_session_is_ready_is_still_named_once_it_is(
+        tmp_path: Path) -> None:
+    """Composed: `resume_steer` reopened in plan mode on `flex`, with Codex's `thread/settings/updated` (flex) after
+    abc's own settings update and before the history's reply. The tier was noted as said while nothing could be
+    said yet, so the line never came."""
+    from test_chat_codex import THREAD, Session, _of, _steps
+    from test_chat_codex_fast import _notified
+    from test_chat_codex_resume import TURNS_LIST, _at, _call, _here, _method, _reply
+
+    from agent_bridge.chat.codex import FAST_OTHER_TIER
+    from agent_bridge.chat.contract import Notice, SessionHistory, SessionReady
+
+    steps = _here(_steps("resume_steer"), tmp_path)
+    result = _reply(steps, "thread/resume")["msg"]["result"]
+    result["collaborationMode"]["mode"] = "plan"
+    result["serviceTier"] = "flex"
+    update = _call(_steps("settings_switch"), "thread/settings/update")
+    for step in update:
+        step["msg"]["id"] = 7002
+    at = _at(steps, _method(TURNS_LIST))
+    s = Session(tmp_path, steps[:at] + update + [_notified("flex")] + steps[at:])
+    await s.start(resume=THREAD)
+    got = await s.until(lambda e: isinstance(e, Notice) and "flex" in e.text)
+    assert s.records("mismatch") == []
+    kinds = [type(e) for e in got]
+    assert kinds[:2] == [SessionReady, SessionHistory]  # the history still right behind it
+    label = got[0].capabilities.fast.label
+    assert [e for e in _of(got, Notice) if "flex" in e.text] == [Notice(FAST_OTHER_TIER.format(tier="flex", label=label))]
+    await s.close()

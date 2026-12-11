@@ -808,3 +808,56 @@ async def test_in_light_a_matching_bracket_in_the_approvals_text_box_reads(tmp_p
         [bracket] = [s for s in segments(app.approval.editor) if s.text == ")"]
         assert bracket.style.bgcolor.triplet.hex.upper() == LIGHT["USER_BG"]
         assert contrast(bracket.style.color.triplet.hex, LIGHT["USER_BG"]) >= 4.5
+
+
+# --- the limit: long code blocks, and a save that fails --------------------------------------------------------------
+
+
+async def test_a_long_code_block_counts_toward_the_limit_though_it_is_one_widget(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A code block is worked out again line by line when restyled: twelve answers of 400 lines each were a hundred
+    widgets and blocked the window for a second."""
+    settings = _settings(tmp_path, None)
+    app, _ = _make(settings=settings)
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        code = "```python\n" + "".join(f"print({n})\n" for n in range(40)) + "```\n"
+        await app.transcript.add_rows([AssistantRow(None, text="Here.\n\n" + code)])
+        await wait_until(pilot, lambda: bool(app.query("MarkdownFence")))
+        await pilot.press(*"/config", "enter")
+        await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == CONFIG)
+        widgets = app._widget_count()
+        monkeypatch.setattr(chat_app, "THEME_SWITCH_MOST_WIDGETS", widgets)  # by its widgets alone the theme goes on
+        assert app._restyle_cost() == widgets + 40 // chat_app.THEME_SWITCH_CODE_LINES > widgets
+        await pilot.press("escape")
+        await wait_until(pilot, lambda: not app.choice.is_open)
+        await _pick_theme(pilot, app, "3")
+        await wait_until(pilot, lambda: bool(_notices(app)))
+        assert _notices(app) == [SAVED_THEME_LATER.format(value="light")]
+        assert theme.current() == "dark" and app.theme == "textual-dark"
+        assert json.loads(settings.path.read_text(encoding="utf-8")) == {"theme": "light"}
+
+
+async def test_over_the_limit_a_theme_that_cannot_be_saved_changes_nothing_and_its_line_says_so(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The line said the theme held for this window and the row showed it, with the window in its old colours."""
+    settings = _settings(tmp_path, None)
+    settings.path.mkdir(parents=True)  # the settings file is a folder: the save fails
+    app, _ = _make(settings=settings)
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        monkeypatch.setattr(chat_app, "THEME_SWITCH_MOST_WIDGETS", app._widget_count() - 1)
+        before = drawn(app.welcome)
+        await _pick_theme(pilot, app, "3")
+        await wait_until(pilot, lambda: bool(rows(app, ErrorRow)))
+        assert [row.text for row in rows(app, ErrorRow)] == [
+            chat_app.THEME_NOT_SAVED_LATER.format(path=settings.path, value="light")]
+        assert chat_app.THEME_NOT_SAVED_LATER.format(path="P", value="light") == (
+            "abc could not save the light theme in P. The conversation on screen is long, so this window keeps its "
+            "colours too: nothing changed.")
+        assert _notices(app) == [] and settings.theme is None
+        labels = [item.label for item in app.choice.items]
+        assert "Theme: Light" not in labels and "Theme: not saved" in labels
+        assert theme.current() == "dark" and app.theme == "textual-dark"
+        await pilot.pause()
+        assert drawn(app.welcome) == before
