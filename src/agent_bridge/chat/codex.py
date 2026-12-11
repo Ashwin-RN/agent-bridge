@@ -2575,7 +2575,9 @@ class CodexOrchestrator:
         return Capabilities(models=self._models, modes=self._modes(), plan_mode_id=PLAN, switch_model=True,
                             switch_effort=True, switch_mode=True, images=True, interrupt=True,
                             resume=True, context_meter=True, background_tasks=True, stop_task=True,
-                            steer=True, run_command=True, sessions=True)
+                            steer=True, run_command=True, sessions=True,
+                            # `workspace` and `plan` ask nothing too, but the sandbox or the plan's approval holds them
+                            unattended_modes=(FULL_ACCESS,))
 
     def _mcp_servers(self) -> tuple[McpServer, ...]:
         return tuple(McpServer(name, status) for name, status in self._mcp.items())

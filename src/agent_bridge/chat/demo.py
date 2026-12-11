@@ -40,6 +40,7 @@ CAPABILITIES = Capabilities(
     slash_passthrough=True,
     background_tasks=True,
     stop_task=True,
+    unattended_modes=("bypass",),
 )
 
 COMMANDS = (

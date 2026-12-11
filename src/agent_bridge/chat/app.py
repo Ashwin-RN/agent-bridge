@@ -11,7 +11,7 @@ import bisect
 import dataclasses
 import gc
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +64,7 @@ from agent_bridge.chat.contract import (
     UserMessage,
 )
 from agent_bridge.chat.history import History, default_history_path
+from agent_bridge.chat.settings import AGENT_KEYS, Settings
 from agent_bridge.chat.subagent import FeedItem, JobLog, JobNote, JobPrompt, RunEnded, TaskFeed, collapse
 from agent_bridge.chat.transcript import (
     AssistantRow,
@@ -94,6 +95,7 @@ APP_COMMANDS: tuple[MenuItem, ...] = (
     MenuItem("tasks", "Sub-agents and background tasks: open one or stop it"),
     MenuItem("status", "The session: its id, name, folder, model, context and limits"),
     MenuItem("mcp", "The session's MCP servers and their states"),
+    MenuItem("config", "abc's settings: the default agent, and the model, effort and mode it starts with"),
 )
 
 HELP_TEXT = """Shortcuts
@@ -108,7 +110,7 @@ HELP_TEXT = """Shortcuts
   esc: leave the tasks, or close an open sub-agent
   ctrl+c: copy the selection, or twice to exit
 Commands
-  /model /effort /mode /status /mcp /tasks /help /clear /exit, and the session's own commands"""
+  /model /effort /mode /status /mcp /tasks /config /help /clear /exit, and the session's own commands"""
 
 NO_MCP = "This session has no MCP servers."
 
@@ -149,6 +151,42 @@ STEERING_MARK = " · going into this turn"  # after a message sent into the runn
 OLDER_TURNS = "Older turns of this session are not shown."
 PAST_INTERRUPTED = "Interrupted"
 HISTORY_END = "─── the earlier conversation is above; this session goes on from here ───"
+
+# /config: abc's own settings (see `settings.py`), a list of rows, each opening its choices in the same box. A save
+# changes the next start only, never the running session.
+CONFIG = "config"  # the purpose of the list of rows
+CONFIG_ROW = "config/"  # the purpose of one row's choices: this, then the row's id
+CONFIG_TITLE = "Settings"
+CONFIG_NOTE = "Each is saved for the next start. Nothing changes in this session."
+NO_SAVED = "\x00none"  # the id of the choice "No saved default": no value has it
+NO_SAVED_LABEL = "No saved default"
+NOT_SAVED = "not saved"
+NONE_LISTED = "This session lists none yet."
+NO_SETTINGS = "This window has no settings file."
+CONFIG_APPROVAL = "Answer the open request first, then use /config."
+OTHER_AGENTS = "Open abc with that agent to change them."
+SAVED_AGENT = "Saved: abc starts with {value} from the next start. --orchestrator picks another for one start."
+REMOVED_AGENT = "Removed the saved default agent. abc starts with its own default from the next start."
+SAVED_MODEL = "Saved: {agent} starts with model {value} from the next start. /model changes this session."
+REMOVED_MODEL = "Removed the saved model. {agent} starts with its own default model from the next start."
+SAVED_EFFORT = "Saved: {agent} starts with effort {value} from the next start. /effort changes this session."
+REMOVED_EFFORT = "Removed the saved effort. {agent} starts with its own default effort from the next start."
+SAVED_MODE = "Saved: {agent} starts in the mode {value} from the next start. /mode changes this session."
+REMOVED_MODE = "Removed the saved mode. {agent} starts in its own default mode from the next start."
+SAVED_MODE_REFUSED = "The mode {mode} came from the settings file. /config changes it."
+
+
+@dataclasses.dataclass(frozen=True)
+class ConfigRow:
+    """One row of /config: its label, where its value is saved, what can be picked, and the line a save shows (with
+    `{agent}` and `{value}`) and the one a removal shows. A later setting is one more row."""
+
+    id: str
+    label: str
+    key: tuple[str, ...]
+    choices: tuple[ChoiceItem, ...]
+    saved_line: str
+    removed_line: str
 
 
 def session_label(info: SessionInfo) -> str:
@@ -204,8 +242,25 @@ class ChatApp(App[int]):
         state_dir: Path | None = None,
         first_message: str | None = None,
         pick_session: bool = False,
+        settings: Settings | None = None,
+        agent_names: Sequence[str] = (),
+        start_notices: Sequence[str] = (),
+        saved_start: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(ansi_color=ansi_color)
+        # abc's settings (see /config), handed in by the command line: the settings read at start (None: this window
+        # has none), the names of the agents abc has, the lines to show once the session is ready, and the values
+        # of the start that came from the settings file (model, effort, mode). A start that used saved values and
+        # ends before its session is ready leaves the screen at once with `start_failed` set: the command line then
+        # starts once more without them.
+        self.settings = settings
+        self.agent_names = tuple(agent_names)
+        self.start_notices = tuple(start_notices)
+        self.saved_start = dict(saved_start or {})
+        self.start_failed = False
+        self.start_error: str | None = None
+        self._mode_asked = False  # the user asked for a mode in this window
+        self._saved_mode_said = False
         warm_markdown()  # before any text row is on screen (see transcript.warm_markdown)
         self.orchestrator = orchestrator
         self.options = options
@@ -449,7 +504,15 @@ class ChatApp(App[int]):
             return
         await self._show_event(event)
         if isinstance(event, SessionReady):
+            await self._show_start_notices()
             await self._session_opened(event)
+
+    async def _show_start_notices(self) -> None:
+        """The lines the command line handed over (a settings file that did not read, a start without the saved
+        values), once: at the first `SessionReady`, or at the session's end when it never was ready."""
+        notices, self.start_notices = self.start_notices, ()
+        for text in notices:
+            await self.add_row(NoticeRow(text))
 
     async def _show_event(self, event: Any) -> None:
         if isinstance(event, SessionReady):
@@ -619,6 +682,11 @@ class ChatApp(App[int]):
         elif event.call == "list_sessions":
             self._listing = False
         await self.show_error(event.message)
+        if event.call == "set_mode" and "mode" in self.saved_start and not self._mode_asked \
+                and not self._saved_mode_said:
+            # The mode the start asked for was refused, and it came from the settings file: said once.
+            self._saved_mode_said = True
+            await self.add_row(NoticeRow(SAVED_MODE_REFUSED.format(mode=self.saved_start["mode"])))
         if refused:
             await self._send_queued()  # a message queued while the switch was on its way goes to this session now
 
@@ -756,6 +824,13 @@ class ChatApp(App[int]):
 
     async def _ev_session_ended(self, event: SessionEnded) -> None:
         self.ended = True
+        if event.reason == "failed_to_start" and self.ready is None and self.saved_start:
+            # Its start used saved values, and the session never was ready: the screen goes at once, and the command
+            # line starts one fresh screen without them (a value the agent refuses must not keep abc from starting).
+            self.start_failed, self.start_error = True, event.error
+            self.run_worker(self.action_quit(), group="calls", exit_on_error=False)
+            return
+        await self._show_start_notices()
         self._keep_first_message()
         self.busy = False
         self._draw_working()
@@ -1654,6 +1729,14 @@ class ChatApp(App[int]):
         if name == "exit":
             await self.action_quit()
             return True
+        if name == "config":
+            if self.approval.is_open:
+                await self.add_row(NoticeRow(CONFIG_APPROVAL))
+            elif self.settings is None:
+                await self.add_row(NoticeRow(NO_SETTINGS))
+            else:
+                self.open_config()
+            return True
         if name == "clear" and caps.sessions:
             await self._start_switch("new_session")  # the rows go once the fresh session is confirmed
             return True
@@ -1750,6 +1833,8 @@ class ChatApp(App[int]):
             rows.append(("Limits", "none reported yet"))
         servers = len(ready.mcp_servers) if ready else 0
         rows.append(("MCP servers", f"{servers} (/mcp lists them)" if servers else "none"))
+        path = self.settings.path if self.settings is not None else None
+        rows.append(("Settings", str(path) if path is not None else "none"))
         width = max(len(key) for key, _ in rows) + 2
         return "Status\n" + "\n".join(f"  {key.ljust(width)}{value}" for key, value in rows)
 
@@ -1829,6 +1914,12 @@ class ChatApp(App[int]):
         self.choice.open(purpose, title, items, current, enabled=enabled, note=note)
 
     async def on_choice_box_picked(self, event: ChoiceBox.Picked) -> None:
+        if event.purpose == CONFIG:
+            self._open_config_row(event.item.id)  # the box stays: it shows the row's choices
+            return
+        if event.purpose.startswith(CONFIG_ROW):
+            await self._config_pick(event.purpose[len(CONFIG_ROW):], event.item.id)
+            return
         if event.purpose == START_PICK:
             if self._start_settled:
                 return  # a second key of one burst: the first pick (or Esc) decided
@@ -1847,6 +1938,104 @@ class ChatApp(App[int]):
             # A worker, so keys (Ctrl+C) are read while the bridge's jobs are checked.
             self.run_worker(self._start_picked(event.item.id), group="session", exit_on_error=False)
 
+    # --- /config: abc's own settings ---
+    #
+    # One row per setting, each with its saved value. `Default agent` always; for the agent of this window (its name
+    # one of `agent_names`) also `Model`, `Effort` and `Permission mode`, whose choices are what the session lists:
+    # the modes without `Capabilities.unattended_modes`, which abc never saves. Each row's first choice removes the
+    # saved value. The other agents' saved values are read-only lines under the rows.
+
+    def _config_agent(self) -> str | None:
+        """The agent of this window, when it is one of the agents abc has (not the demo)."""
+        name = (self.ready.orchestrator if self.ready else "") or getattr(self.orchestrator, "name", "")
+        return name if name in self.agent_names else None
+
+    def _config_rows(self) -> list[ConfigRow]:
+        def choices(items: Sequence[tuple[str, str, str]]) -> tuple[ChoiceItem, ...]:
+            return (ChoiceItem(NO_SAVED, NO_SAVED_LABEL), *(ChoiceItem(*item) for item in items))
+
+        rows = [ConfigRow("default_agent", "Default agent", ("default_agent",),
+                          choices([(name, name, "") for name in self.agent_names]), SAVED_AGENT, REMOVED_AGENT)]
+        agent = self._config_agent()
+        if agent is None or self.settings is None:
+            return rows
+        caps = self.capabilities
+        saved_model = self.settings.agent(agent).get("model")
+        efforts = next((m.efforts for m in caps.models if m.id == saved_model and m.efforts), None) or self._efforts()
+        unattended = set(caps.unattended_modes)
+        rows += [
+            ConfigRow("model", "Model", ("agents", agent, "model"),
+                      choices([(m.id, m.label, m.description) for m in caps.models]), SAVED_MODEL, REMOVED_MODEL),
+            ConfigRow("effort", "Effort", ("agents", agent, "effort"),
+                      choices([(e, e, "") for e in efforts]), SAVED_EFFORT, REMOVED_EFFORT),
+            ConfigRow("mode", "Permission mode", ("agents", agent, "mode"),
+                      choices([(m.id, m.label, m.description) for m in caps.modes if m.id not in unattended]),
+                      SAVED_MODE, REMOVED_MODE),
+        ]
+        return rows
+
+    def _config_saved(self, row: ConfigRow) -> str | None:
+        settings = self.settings
+        if settings is None:
+            return None
+        if row.key[0] == "agents":
+            return settings.agent(row.key[1]).get(row.key[2])
+        value = getattr(settings, row.key[0], None)
+        return value if isinstance(value, str) else None
+
+    def _config_value_text(self, row: ConfigRow, value: str | None) -> str:
+        if value is None:
+            return NOT_SAVED
+        return next((item.label for item in row.choices if item.id == value), value)
+
+    def _config_foot(self) -> str:
+        """The saved values of the other agents, one line each, and how to change them."""
+        mine = self._config_agent()
+        lines = []
+        for name, values in sorted((self.settings.agents if self.settings is not None else {}).items()):
+            if name != mine:
+                lines.append(f"{name}: " + ", ".join(f"{key} {values[key]}" for key in AGENT_KEYS if key in values))
+        return "\n".join([*lines, OTHER_AGENTS]) if lines else ""
+
+    def open_config(self, *, row: str | None = None) -> None:
+        """The list of rows, with `row` selected when given (back from its choices, or after a save)."""
+        if self.approval.is_open or self.settings is None:
+            return
+        rows = self._config_rows()
+        items = [ChoiceItem(r.id, f"{r.label}: {self._config_value_text(r, self._config_saved(r))}") for r in rows]
+        select = next((index for index, r in enumerate(rows) if r.id == row), None)
+        self.menu.close()
+        self._set_prompt_visible(False)
+        self.choice.open(CONFIG, CONFIG_TITLE, items, None, enabled=True, note=CONFIG_NOTE, select=select,
+                         foot=self._config_foot())
+
+    def _open_config_row(self, row_id: str) -> None:
+        row = next((r for r in self._config_rows() if r.id == row_id), None)
+        if row is None or self.approval.is_open:
+            return
+        current = self._config_saved(row) or NO_SAVED
+        note = NONE_LISTED if len(row.choices) == 1 else ""
+        self.choice.open(CONFIG_ROW + row.id, row.label, row.choices, current, enabled=True, note=note)
+
+    async def _config_pick(self, row_id: str, choice_id: str) -> None:
+        """Saves the choice (or removes the saved value), back to the list with the new value, and one line that
+        says so. The running session is not touched."""
+        row = next((r for r in self._config_rows() if r.id == row_id), None)
+        if row is None or self.settings is None:
+            return
+        value = None if choice_id == NO_SAVED else choice_id
+        try:
+            problem = self.settings.save(row.key, value)
+        except ValueError as exc:
+            problem = str(exc)
+        self.open_config(row=row.id)
+        if problem:
+            await self.show_error(problem)
+            return
+        agent = row.key[1] if row.key[0] == "agents" else ""
+        line = row.removed_line if value is None else row.saved_line
+        await self.add_row(NoticeRow(line.format(agent=agent, value=self._config_value_text(row, value))))
+
     async def _set_model(self, model: str) -> None:
         if not self.capabilities.switch_model:
             await self.show_error("This session cannot switch models.")
@@ -1863,6 +2052,7 @@ class ChatApp(App[int]):
         if not self.capabilities.switch_mode:
             await self.show_error("This session cannot switch mode.")
             return
+        self._mode_asked = True
         self._call(self.orchestrator.set_mode, mode)
 
     def _set_prompt_visible(self, visible: bool) -> None:
@@ -1935,6 +2125,9 @@ class ChatApp(App[int]):
             if self.choice.picked:
                 return  # a pick made just before (one burst of keys) decides; Esc does not overtake it
             purpose = self.choice.purpose
+            if purpose.startswith(CONFIG_ROW):
+                self.open_config(row=purpose[len(CONFIG_ROW):])  # back one level: the list of rows
+                return
             self.choice.close()
             self._restore_prompt()
             if purpose == START_PICK and not self._start_settled:
@@ -1978,6 +2171,7 @@ class ChatApp(App[int]):
             return
         ids = [m.id for m in modes]
         index = ids.index(self.mode) if self.mode in ids else -1
+        self._mode_asked = True
         self._call(self.orchestrator.set_mode, ids[(index + 1) % len(ids)])
 
     def action_toggle_expand(self) -> None:

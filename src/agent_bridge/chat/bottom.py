@@ -150,10 +150,11 @@ class ChoiceItem:
 
 
 class ChoiceBox(Widget, can_focus=True):
-    """A picker in the prompt's place: the model, the effort, the mode, a session to open.
+    """A picker in the prompt's place: the model, the effort, the mode, a session to open, a setting.
 
     With a `window`, only that many rows are drawn, the selected one among them, as the slash menu does: a long
-    list (a page of sessions) stays inside the screen. Without one every row is drawn."""
+    list (a page of sessions) stays inside the screen. Without one every row is drawn. `foot` is dim text under the
+    rows, to read only."""
 
     class Picked(Message):
         def __init__(self, box: ChoiceBox, purpose: str, item: ChoiceItem) -> None:
@@ -172,6 +173,7 @@ class ChoiceBox(Widget, can_focus=True):
         self.note = ""
         self.selected = 0
         self.window: int | None = None
+        self.foot = ""
         self.picked = False
         self.body = Static()
 
@@ -183,11 +185,12 @@ class ChoiceBox(Widget, can_focus=True):
         return self.has_class("on")
 
     def open(self, purpose: str, title: str, items: Sequence[ChoiceItem], current: str | None,
-             *, enabled: bool, note: str = "", window: int | None = None, select: int | None = None) -> None:
+             *, enabled: bool, note: str = "", window: int | None = None, select: int | None = None,
+             foot: str = "") -> None:
         self.purpose, self.title, self.items = purpose, title, list(items)
         self.picked = False  # a pick is on its way to the app: Esc no longer cancels this box
         self.current, self.enabled, self.note = current, enabled, note
-        self.window = window
+        self.window, self.foot = window, foot
         ids = [item.id for item in self.items]
         if select is not None and 0 <= select < len(self.items):
             self.selected = select
@@ -227,6 +230,8 @@ class ChoiceBox(Widget, can_focus=True):
                 parts.append(line)
             if item.description:
                 parts.append((f"  {item.description}", theme.DIM))
+        if self.foot:
+            parts += ["\n\n", (self.foot, theme.DIM)]
         hint = "Esc to cancel" if not self.enabled else "Enter to select · Esc to cancel"
         parts += ["\n\n", (hint, theme.DIM)]
         self.body.update(Content.assemble(*parts))

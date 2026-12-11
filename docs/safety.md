@@ -100,6 +100,10 @@ The chat app (`abc --orchestrator codex`) sets Codex's approval policy and sandb
 - **Switching the mode** changes the approval policy and the sandbox from the next turn. The bridge's tools are approved in every mode, so a switch changes nothing about them. `full-access` can be switched to only in a session started with `--dangerously-skip-permissions`.
 - On Windows, Codex's `unelevated` sandbox let a direct connection out in testing (see [What a subagent can touch](#what-a-subagent-can-touch)), so "network off" is what Codex reports, not a promise.
 
+## abc's saved settings
+
+`/config` saves the agent, model, effort and permission mode abc starts with (see [Settings and /config](install.md#settings-and-config)). A mode in which the agent asks nothing and is not held to the project folder is never saved: `bypassPermissions` on Claude Code, `full-access` on Codex and NVIDIA. Each route lists such modes in `Capabilities.unattended_modes`, `/config` does not offer them, and abc leaves one out with one line if the file holds it anyway. So plain `abc` never starts unasked in a mode that asks nothing: that takes `--dangerously-skip-permissions` each time. `abc -p` never takes a saved mode at all.
+
 ## abc -p
 
 `abc -p` (print mode) has no screen to ask on. On Claude Code and agy it therefore starts the session as `--dangerously-skip-permissions` does by default: the agent acts without asking. Any `--mode` given turns that off, and `--mode default` keeps their usual approvals. On Codex and NVIDIA it starts in `workspace`, as abc does: Codex never asks, and its own commands and edits are held to the project folder by its sandbox. `--mode ask` makes Codex ask, and print mode then refuses what it asks; `--dangerously-skip-permissions` gives it full access, with no sandbox. Whatever the agent asks is refused, one line on stderr each, and a request that cannot be refused stops the turn. `--dangerously-skip-permissions` with a `--mode` still skips approvals, as it always does. A mode the agent refuses at the start ends the run, exit 1, so it never runs in a mode it was not given.

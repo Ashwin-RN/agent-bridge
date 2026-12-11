@@ -29,7 +29,7 @@ import os
 import signal
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TextIO
 
 from agent_bridge.chat.contract import (
@@ -77,6 +77,7 @@ SCREEN_COMMANDS: dict[str, str | None] = {
     "mcp": None,
     "exit": None,
     "clear": None,
+    "config": None,
 }
 
 STOPPED = "stopped (Ctrl+C): the turn is interrupted and the session closed."
@@ -93,10 +94,12 @@ _RUNNING = ("started", "progress")
 @dataclass(frozen=True)
 class PrintResult:
     """How the run ended: the exit code, and the session to offer reopening (the reopen line), when it has a
-    conversation (`_session_to_reopen`)."""
+    conversation (`_session_to_reopen`). `start_refused`: the session did not start, or refused a setting the start
+    asked for (the command line then names the saved values the start used)."""
 
     code: int
     session_id: str | None = None
+    start_refused: bool = field(default=False, compare=False)
 
 
 def whose(name: str | None, label: str) -> str:
@@ -282,7 +285,8 @@ class _PrintRun:
         self._print_output(code, time.monotonic() - began)
         self.decided = True
         await self._close_to_the_end(interrupt=interrupted)
-        return PrintResult(code, self._session_to_reopen())
+        not_started = self.ended is not None and self.ended.reason == "failed_to_start"
+        return PrintResult(code, self._session_to_reopen(), start_refused=not_started or self.refused_setting)
 
     def _session_to_reopen(self) -> str | None:
         """The session for the reopen line, as the screen offers it: one with a conversation, a turn the agent took

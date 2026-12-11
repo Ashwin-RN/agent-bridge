@@ -28,7 +28,17 @@ ORCHESTRATORS = {
 }
 
 
+DEFAULT_AGENT = "claude"  # the agent with no --orchestrator and no default agent saved
+
 DOCTOR_FLAGS = {"--json", "-h", "--help"}  # `abc doctor` takes only these
+
+# Settings (see `settings.py`). The start takes each of agent, model, effort and mode from its flag, else from the
+# settings file, else abc's own default; the screen takes a saved mode, print mode never does.
+UNKNOWN_DEFAULT = "abc has no agent called {name!r}, the default agent saved in {path}. It starts {agent}."
+RETRY_NOTICE = "The session did not start with the saved {values}, so abc started it without them. /config changes them."
+RETRY_ERROR = "The first start ended with: {error}"
+PRINT_SAVED = ("abc: this start used the saved {values} from {path}. Give --model or --effort to start with others, "
+               "or change the saved ones with /config on the screen.")
 
 
 # `-r` with no id: open the session picker. Never a session id.
@@ -44,7 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
                                             "home, as any codex command does).")
     parser.add_argument("message", nargs="?", help="a message to send as soon as the session is open")
     parser.add_argument("-v", "--version", action="version", version=f"abc {__version__}")
-    parser.add_argument("--orchestrator", default="claude", choices=sorted(ORCHESTRATORS), help="the agent to talk to")
+    parser.add_argument("--orchestrator", default=None, choices=sorted(ORCHESTRATORS),
+                        help=f"the agent to talk to (else the default agent saved with /config, else {DEFAULT_AGENT})")
     parser.add_argument("--model", help="model to start with")
     parser.add_argument("--effort", help="reasoning effort to start with")
     parser.add_argument("--mode", "--permission-mode", dest="mode", help="permission mode to start in")
@@ -123,13 +134,14 @@ def session_options(args: argparse.Namespace, cwd: str | None = None) -> Any:
 REOPEN = "To reopen this session: {command}"
 
 
-def reopen_line(orchestrator: str, session_id: str | None) -> str | None:
+def reopen_line(orchestrator: str, session_id: str | None, *, default_saved: bool = False) -> str | None:
     """The line printed after the screen is gone: the command that reopens the session, as it is to be typed, with
-    `--orchestrator` only when the session's is not the default. None when there is no session to reopen."""
+    `--orchestrator` when the session's is not the built-in default, and always when a default agent is saved (the
+    saved one may change before the line is used). None when there is no session to reopen."""
     if not session_id:
         return None
     parts = ["abc"]
-    if orchestrator != build_parser().get_default("orchestrator"):
+    if default_saved or orchestrator != DEFAULT_AGENT:
         parts += ["--orchestrator", orchestrator]
     parts += ["--resume", session_id if session_id.replace("-", "").isalnum() else shlex.quote(session_id)]
     return REOPEN.format(command=" ".join(parts))
@@ -144,6 +156,54 @@ def start_asks(args: argparse.Namespace) -> dict[str, Any]:
     if args.resume is PICK:
         asks["pick_session"] = True
     return asks
+
+
+def load_saved() -> Any:
+    """abc's settings file (`settings.py`), read once at start. Never raises."""
+    from agent_bridge.chat import settings
+
+    return settings.load_settings(settings.default_settings_path())
+
+
+def pick_agent(args: argparse.Namespace, saved: Any) -> tuple[str, str | None]:
+    """The agent to start: `--orchestrator`, else the saved default agent when it names one abc has, else the built-in
+    default. With a line when a saved default names no agent abc has."""
+    if args.orchestrator is not None:
+        return args.orchestrator, None
+    name = saved.default_agent
+    if name is None:
+        return DEFAULT_AGENT, None
+    if name in ORCHESTRATORS:
+        return name, None
+    return DEFAULT_AGENT, UNKNOWN_DEFAULT.format(name=name, path=saved.path, agent=DEFAULT_AGENT)
+
+
+def saved_start(args: argparse.Namespace, saved: Any, agent: str, *, mode: bool) -> dict[str, str]:
+    """The saved values the start uses: the agent's saved model and effort, and with `mode` its saved mode, each only
+    where no flag gives one. A flag always wins."""
+    entry = saved.agent(agent)
+    keys = ("model", "effort", "mode") if mode else ("model", "effort")
+    return {key: entry[key] for key in keys if key in entry and getattr(args, key) is None}
+
+
+def saved_words(used: dict[str, str]) -> str:
+    """The saved values a start used, in words: "model big, effort high and mode plan"."""
+    parts = [f"{key} {value}" for key, value in used.items()]
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def _screen(orchestrator: Any, options: Any, asks: dict[str, Any], saved: Any, notices: list[str],
+            used: dict[str, str]) -> Any:
+    """The screen, with the settings handed to it. They go on as attributes after it is made, not as arguments:
+    the screen takes them either way, and a stand-in for it in a test takes only the start-up asks."""
+    from agent_bridge.chat.app import ChatApp
+
+    app = ChatApp(orchestrator, options, **asks)
+    app.settings = saved
+    app.agent_names = tuple(sorted(ORCHESTRATORS))
+    app.start_notices = tuple(notices)
+    app.saved_start = dict(used)
+    return app
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -176,23 +236,47 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(INSTALL_HINT, file=sys.stderr)
         return 1
 
-    options = session_options(args)
+    saved = load_saved()
+    notices = [saved.problem] if saved.problem else []  # shown on stderr now, and on the screen once it is ready
+    agent, unknown = pick_agent(args, saved)
+    if unknown:
+        notices.append(unknown)
+    for line in notices:
+        print(line, file=sys.stderr)
+    used = {} if args.demo else saved_start(args, saved, agent, mode=True)  # passed as the flags would be
+    options = dataclasses.replace(session_options(args), **used)
     if args.demo:
         from agent_bridge.chat.demo import demo_orchestrator
 
         orchestrator: Any = demo_orchestrator(options.cwd)
     else:
-        orchestrator, problem = load_orchestrator(args.orchestrator)
+        orchestrator, problem = load_orchestrator(agent)
         if orchestrator is None:
             print(problem, file=sys.stderr)
             return 1
 
-    from agent_bridge.chat.app import ChatApp
-
-    app = ChatApp(orchestrator, options, **start_asks(args))
+    app = _screen(orchestrator, options, start_asks(args), saved, notices, used)
     app.run()
+    if used and getattr(app, "start_failed", False):
+        # The session ended before it was ready, and its start used saved values: one fresh start without them, on a
+        # fresh screen. Flags stay as they were given, and a message given goes to that screen.
+        orchestrator, problem = load_orchestrator(agent)
+        if orchestrator is None:
+            print(problem, file=sys.stderr)
+            return 1
+        options = dataclasses.replace(getattr(app, "options", options), model=args.model, effort=args.effort,
+                                      mode=args.mode)
+        asks = start_asks(args)
+        if options.resume:
+            asks.pop("pick_session", None)  # a session was picked on the first screen: it is reopened
+        retry = RETRY_NOTICE.format(values=saved_words(used))
+        error = getattr(app, "start_error", None)
+        if error:
+            retry += " " + RETRY_ERROR.format(error=error)
+        app = _screen(orchestrator, options, asks, saved, [*notices, retry], {})
+        app.run()
     if not args.demo:  # the demo plays a script: there is nothing to reopen
-        line = reopen_line(args.orchestrator, app.session_to_reopen())
+        line = reopen_line(agent, app.session_to_reopen(), default_saved=saved.default_agent is not None)
         if line:
             print(line)
     return app.return_code or 0
@@ -246,18 +330,27 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
     if message is None or not message.strip():
         print(PRINT_USAGE, file=sys.stderr)
         return 2
+    saved = load_saved()
+    agent, unknown = pick_agent(args, saved)
+    for problem_line in (saved.problem, unknown):
+        if problem_line:
+            printmode.write_line(sys.stderr, problem_line)
     # On Claude Code and agy print mode lets the agent act without asking, unless a permission mode is given (owner's
-    # decision); Codex and NVIDIA start in their own default.
-    skip = args.skip_permissions or (args.mode is None and args.orchestrator in SKIP_BY_DEFAULT)
-    options = dataclasses.replace(session_options(args), skip_permissions=skip)
-    orchestrator, problem = load_orchestrator(args.orchestrator)
+    # decision); Codex and NVIDIA start in their own default. It keys on the flag only: print mode never takes a saved
+    # mode, and takes the saved model and effort where no flag gives them.
+    skip = args.skip_permissions or (args.mode is None and agent in SKIP_BY_DEFAULT)
+    used = saved_start(args, saved, agent, mode=False)
+    options = dataclasses.replace(session_options(args), skip_permissions=skip, **used)
+    orchestrator, problem = load_orchestrator(agent)
     if orchestrator is None:
         print(problem, file=sys.stderr)
         return 1
     result = asyncio.run(printmode.run_print(orchestrator, options, message,
                                              output_format=args.output_format or "text", verbose=args.verbose,
                                              out=sys.stdout, err=sys.stderr, ctrl_c=ctrl_c))
-    line = reopen_line(args.orchestrator, result.session_id)
+    if used and result.start_refused:  # print mode never starts again: it says which saved values the start used
+        printmode.write_line(sys.stderr, PRINT_SAVED.format(values=saved_words(used), path=saved.path))
+    line = reopen_line(agent, result.session_id, default_saved=saved.default_agent is not None)
     if line:
         printmode.write_line(sys.stderr, line)
     return result.code

@@ -9,11 +9,12 @@ shown: it can hold an email or an organisation. The NVIDIA key is named by its v
 Rows, in order: abc itself (version, the code it runs from, Python, Textual, every `abc` on PATH), the terminal,
 each route (the CLI the route would start, found by the route's own lookup, its version against the floor and the
 version abc was checked on, sign-in), the bridge each route's agent starts (the host registrations the bridge's own
-`agent-bridge doctor` checks, and whether each runs the same code as abc), the bridge's state folder, and the
-nesting marker.
+`agent-bridge doctor` checks, and whether each runs the same code as abc), the bridge's state folder, abc's own
+settings file, and the nesting marker.
 
-A route that is not set up, a bridge registration that does not work, a bridge setting that does not load and a
-state folder that does not read are warnings, never failures, so an install with one agent passes. It fails when
+A route that is not set up, a bridge registration that does not work, a bridge setting that does not load, a
+state folder that does not read and a settings file with something abc could not read are warnings, never
+failures, so an install with one agent passes. It fails when
 abc cannot start (Textual missing, Python too old), when no agent CLI is found that runs, or when a CLI is older
 than the oldest version abc works with. Exit 1 on a failure.
 """
@@ -694,6 +695,21 @@ def check_state(state_dir: Path) -> list[Check]:
     return checks
 
 
+def check_settings(state_dir: Path) -> Check:
+    """abc's own settings file (`settings.py`), read as abc reads it at start and only read. A problem in it is a
+    warning: abc starts with its own defaults for what it could not read."""
+    from agent_bridge import install_cmd
+    from agent_bridge.chat import settings
+
+    path = state_dir.expanduser().resolve() / "chat" / settings.FILE_NAME
+    if not install_cmd._exists(path):
+        return Check("settings", "ok", f"{path} (not there yet: /config in abc makes it)")
+    loaded = settings.load_settings(path)
+    if loaded.problem:
+        return Check("settings", "warn", loaded.problem, "change the setting with /config in abc, or fix the file")
+    return Check("settings", "ok", f"{path} reads")
+
+
 # --- the command ------------------------------------------------------------------------------------------------
 
 
@@ -797,6 +813,11 @@ def run(
         state_dir = Path(raw_state).expanduser() if raw_state else roots().home / ".agent-bridge"
         checks.extend(check_state(state_dir))
 
+    def settings_file() -> None:
+        raw_state = (ctx["env"].get("AGENT_BRIDGE_STATE_DIR") or "").strip()
+        state_dir = Path(raw_state).expanduser() if raw_state else roots().home / ".agent-bridge"
+        checks.append(check_settings(state_dir))
+
     def nesting() -> None:
         from agent_bridge import install_cmd
 
@@ -821,6 +842,7 @@ def run(
     step("NVIDIA check", nvidia)
     step("bridges check", lambda: checks.extend(check_bridges(ctx["env"], roots(), path_lookup, found)))
     step("state folder check", state)
+    step("settings check", settings_file)
     step("nesting check", nesting)
 
     failed = any(c.status == "fail" for c in checks)

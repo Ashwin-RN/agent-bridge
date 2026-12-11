@@ -1413,6 +1413,8 @@ class AgyOrchestrator:
             resume=offered.get("loadSession") is True, context_meter=True, slash_passthrough=False,
             background_tasks=False, stop_task=False, steer=True, run_command=False,
             sessions=sessions.get("load") is not None and sessions.get("list") is not None,
+            # Each mode agy lists asks or plans; its skip is a start flag, reported as mode `default`.
+            unattended_modes=(),
         )
 
     # --- sessions in one window ---------------------------------------------------------------

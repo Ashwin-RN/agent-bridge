@@ -4,7 +4,8 @@ An *orchestrator* is one persistent agent session: Claude Code over its stream-j
 over `app-server`, agy over ACP, later a model behind an API key or a local server. The screen
 knows nothing about any of them. It calls the methods of `Orchestrator` and draws the `ChatEvent`s
 that come back. Everything a route can do differently (which models, which permission modes, which
-answers an approval offers) is data in these events, never a branch in the screen.
+answers an approval offers) is data in these events, never a branch in the screen. So is which of its
+modes ask for nothing (`Capabilities.unattended_modes`): abc never saves one of those as a default.
 
 Rules every orchestrator keeps:
 
@@ -194,6 +195,9 @@ class Capabilities:
     steer: bool = False  # steer() sends a message into the running turn (rule 10)
     run_command: bool = False  # run_command() runs the commands listed in slash_commands (rule 12)
     sessions: bool = False  # new_session(), list_sessions() and open_session() work (rule 13)
+    # ids in `modes` in which the agent acts without asking for anything and is not held to the project folder. abc
+    # never saves one as a default (see the user guide); a route lists every such mode it offers.
+    unattended_modes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

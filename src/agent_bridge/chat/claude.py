@@ -134,6 +134,7 @@ MODE_CYCLE: tuple[Choice, ...] = (
     Choice("auto", "Auto", "A classifier decides what needs asking"),
     Choice("bypassPermissions", "Bypass permissions", "Ask nothing"),
 )
+UNATTENDED_MODE = "bypassPermissions"  # asks nothing and is not held to the folder: never saved as a default
 _OTHER_MODES = {"dontAsk": Choice("dontAsk", "Don't ask", "Refuse anything that would ask")}
 # `--permission-mode` has no `default`; its `manual` starts in the mode the session reports as `default`.
 _MODE_FLAG = {"default": "manual"}
@@ -1205,6 +1206,7 @@ class ClaudeOrchestrator:
             slash_passthrough=True,
             background_tasks=True,
             stop_task=True,
+            unattended_modes=(UNATTENDED_MODE,),  # listed also when this session does not offer it
         )
 
     def _commands(self) -> tuple[SlashCommand, ...]:
