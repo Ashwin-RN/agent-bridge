@@ -264,3 +264,22 @@ async def test_fast_typed_before_the_session_is_ready_says_it_is_starting_and_ca
             await pilot.press("enter")
         await wait_until(pilot, lambda: _notices(app).count(FAST_STARTING) == 2)
         assert NO_FAST not in _notices(app) and orch.called("set_fast") == []
+
+
+async def test_a_switch_the_route_refuses_outright_shows_the_routes_line_once_and_changes_nothing() -> None:
+    """Off while Codex is on another tier of its own raises `Unsupported` (rule 17): the line is the route's own."""
+    app, orch = _app()
+    line = "Fast is off. Codex is on its flex service tier, which /fast leaves as it is."
+
+    async def refuse(on: bool) -> None:
+        raise Unsupported(line)
+
+    orch.set_fast = refuse  # type: ignore[method-assign]
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        await app.submit("/fast off")
+        await wait_until(pilot, lambda: bool(_errors(app)))
+        await pilot.pause(0.1)
+        assert _errors(app) == [line]
+        assert app.fast is False and plain(app.footer_right) == "Large · high"
+        assert not any(text.startswith("Fast is") for text in _notices(app))

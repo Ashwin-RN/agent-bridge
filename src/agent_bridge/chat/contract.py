@@ -183,7 +183,9 @@ Rules every orchestrator keeps:
    `SessionReady`. `SessionReady.fast` and `StateChanged.fast` say whether the tier is on; None says nothing (a route
    with no tier never sets them). `set_fast(on)` turns it on or off for the session and returns at once (rule 8); a
    route with no tier offered now raises `Unsupported` with a line fit to show, except for off while a tier is still
-   on from a model that offered one, which it carries out; a route may raise `Busy` for a call it cannot place yet.
+   on from a model that offered one, which it carries out; a route may raise `Unsupported` for off, too, while the
+   session is on another tier of the agent's own (the end of this rule), which it leaves as it is; a route may raise
+   `Busy` for a call it cannot place yet.
    Every call that did not raise ends in exactly one `StateChanged` carrying `fast` (also when it was so already) or
    one `CallFailed(call="set_fast")`. A
    route gives up on an answer that does not come within a bound it picks, with a `CallFailed` saying the tier is not
