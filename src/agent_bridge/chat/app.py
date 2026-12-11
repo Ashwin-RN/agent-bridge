@@ -2920,10 +2920,11 @@ class ChatApp(App[int]):
 
     def _waiting_texts(self) -> list[str]:
         """Every text of the window still to be sent or edited: the prompt box (where a message given back or kept
-        back goes), the draft kept while the history is walked, the queue and the messages going into the turn. An
-        image one of them marks is never dropped to make room for another. (The message from the command line holds
-        none: a paste waits for the session to be ready.)"""
-        return [self.prompt.text, self._history_draft, *self.queue, *(text for _, text in self.steering.values())]
+        back goes), the draft kept while the history is walked, the queue, the messages going into the turn and the
+        message from the command line while it waits for a reopened session's history. An image one of them marks is
+        never dropped to make room for another, and no image is given a number that stands in one of them."""
+        return [self.prompt.text, self._history_draft, *self.queue, *(text for _, text in self.steering.values()),
+                self._first_message or ""]
 
     def _mcp_kind(self, text: str) -> str | None:
         """`mcp_edit.mcp_kind` of the text, with or without an image's mark in it: a mark before the slash hides no

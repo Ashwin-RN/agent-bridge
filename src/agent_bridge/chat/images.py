@@ -194,11 +194,11 @@ def pasted_path(text: str) -> str | None:
     if value.lower().startswith("file://"):
         try:
             parsed = urlparse(value)
-        except ValueError:  # `file://[` and the like: no URL, so no path
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                return None
+            value = url2pathname(parsed.path)  # unquotes it too
+        except (ValueError, OSError):  # `file://[`, `file:///1:/a.png` and the like: no URL of a file, so no path
             return None
-        if parsed.netloc and parsed.netloc.lower() != "localhost":
-            return None
-        value = url2pathname(parsed.path)  # unquotes it too
     elif re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", value):
         return None  # a URL of another kind is no file
     if not value or Path(value).suffix.lower() not in MEDIA_TYPES:

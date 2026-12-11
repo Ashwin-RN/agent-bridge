@@ -53,7 +53,11 @@ _UNSEEN = ("Cf", "Cc", "Zs", "Zl", "Zp")
 # of them may stand after the slash and between the word's letters, and one right after the word ends it.
 _UNSEEN_MARK = "\x00"
 _HELD = re.compile(r"/[\s\x00]*m\x00*c\x00*p(?:(?=\x00)|(?![A-Za-z0-9_-]))", re.IGNORECASE)
-_ASCII_PASSED = re.compile(r"[\x00-\x08\x0e-\x1b\x7f]")  # the ASCII characters `_passed` is true of
+_ASCII_PASSED = re.compile(r"[\x00-\x08\x0e-\x1b\x1f\x7f]")  # the ASCII characters `_passed` is true of
+# The information separators U+001C to U+001F: Python calls all four whitespace and breaks a line at the first three,
+# and a terminal draws none of them. They are read as U+001F, which is looked past like any character that shows
+# nothing, so one inside the word hides no line.
+_SEPARATORS = {0x1C: 0x1F, 0x1D: 0x1F, 0x1E: 0x1F}
 EDIT, OTHER, MIXED = "edit", "other", "mixed"  # what `mcp_kind` finds
 CAP = 300  # an agent's text is cut to this many characters in a line, after masking
 LONG = 8  # an environment or header value this long is masked in the command, its arguments and the URL too
@@ -109,9 +113,10 @@ def _lead(line: str) -> str:
 
 def _passed(ch: str) -> bool:
     """A character looked past wherever it stands in a line: a format character, or a control character that is
-    not whitespace. Neither shows anything."""
+    not whitespace, or the information separator U+001F (whitespace to Python, nothing on screen). None shows
+    anything."""
     kind = unicodedata.category(ch)
-    return kind == "Cf" or (kind == "Cc" and not ch.isspace())
+    return kind == "Cf" or (kind == "Cc" and (not ch.isspace() or ch == "\x1f"))
 
 
 def _marked(lines: list[str]) -> list[str]:
@@ -172,7 +177,7 @@ def mcp_kind(text: str) -> str | None:
     lines = text.splitlines()
     # Characters that show nothing are read both as nothing and as a space, each by itself, so none before the
     # slash, inside the word or right after it hides anything.
-    if not _holds(_marked(lines)):
+    if not _holds(_marked(text.translate(_SEPARATORS).splitlines())):
         return None
     shown = [_lead(line) for line in lines if _lead(line)]
     if len(shown) > 1:

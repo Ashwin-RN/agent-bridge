@@ -860,6 +860,8 @@ FAST_UNANSWERED = ("Codex did not answer the switch of the faster tier within {s
 FAST_ENDED = "Codex did not turn the faster tier {state}: the session ended first."
 FAST_OTHER_TIER = ("Codex is on its {tier} service tier, which is not the tier /fast switches here ({label}). "
                    "/fast on replaces it.")
+FAST_OTHER_NONE = ("Codex is on its {tier} service tier. The model {model} offers no faster tier, so /fast leaves "
+                   "it as it is.")
 FAST_OTHER_OFF = "Fast is off. Codex is on its {tier} service tier, which /fast leaves as it is."
 FAST_LEFT = "Codex did not turn the faster tier {state}: the window moved to another session first."
 # A switch of a setting still unanswered when the window moved to another session that was not opened with it.
@@ -3159,8 +3161,6 @@ class CodexOrchestrator:
         self._fast = bool(self._fast_now())
         self._fast_seen = None  # the reply is the newer word
         self._fast_outcome(key, StateChanged(fast=self._fast))
-        if not self._fast_calls:
-            self._tell_other_tier()
 
     def _fast_outcome(self, key: object, event: ChatEvent) -> None:
         """The one outcome of the call `key`; nothing when it has had one. A call that failed or was given up on
@@ -3179,7 +3179,7 @@ class CodexOrchestrator:
             if self._fast_now() != self._fast:
                 self._fast = self._fast_now()
                 self._emit(StateChanged(fast=self._fast))
-            self._tell_other_tier()
+        self._tell_other_tier()  # after the last call's outcome, however it ended: once per tier
 
     def _fast_choice(self) -> Choice | None:
         """The first tier the model list gives the model in force, in Codex's words; None when it lists none, the list
@@ -3229,12 +3229,17 @@ class CodexOrchestrator:
         return found
 
     def _tell_other_tier(self) -> None:
-        """One line, once per tier, when the thread is on a tier that is not the one `/fast` switches here: it is
-        not shown as fast, and the user would not otherwise know it is on."""
+        """One line, once per tier, when the thread is on a tier that is not the one `/fast` switches here, or on
+        one no model offers while the model in force offers none: it is not shown as fast, and the user would not
+        otherwise know it is on."""
         choice = self._fast_choice()
-        other = self._tier if choice is not None and self._tier != choice.id else None
+        if choice is not None:
+            other = self._tier if self._tier != choice.id else None
+        else:
+            other = self._tier if self._tier is not None and self._tier not in self._fast_tiers() else None
         if other is not None and other != self._tier_told and self._ready and self._offers_fast:
-            self._emit(Notice(FAST_OTHER_TIER.format(tier=other, label=choice.label)))
+            self._emit(Notice(FAST_OTHER_TIER.format(tier=other, label=choice.label) if choice is not None
+                              else FAST_OTHER_NONE.format(tier=other, model=self._model or "in use")))
         self._tier_told = other
 
     def _fast_follows_model(self) -> None:

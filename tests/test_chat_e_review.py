@@ -418,3 +418,93 @@ async def test_the_faster_tier_of_another_model_left_on_under_a_model_with_no_ti
     assert _fast(got) == [StateChanged(fast=False)]
     assert s.params(SETTINGS) == [{"threadId": THREAD, "serviceTier": "default"}]
     await s.close()
+
+
+# --- a second pass over the fixes above -------------------------------------------------------------------------------
+
+SEPARATORS = [chr(code) for code in (0x1C, 0x1D, 0x1E, 0x1F)]  # control characters Python calls whitespace
+
+
+@pytest.mark.parametrize("ch", SEPARATORS)
+def test_an_information_separator_inside_the_command_hides_no_mcp_line(ch: str) -> None:
+    """A terminal draws these four as nothing, and Python reads them as whitespace (three of them as line breaks):
+    `/m?cp add` with one in the word was another word to the guard, and went to the agent."""
+    tail = f"add --env T={SECRET} p npx"
+    for text in (f"/m{ch}cp {tail}", f"/mc{ch}p {tail}", f"/{ch}m{ch}c{ch}p{ch}{tail}", f"/m{ch}cp\n{tail}",
+                 f"see this\n/m{ch}c\u200bp {tail}"):
+        assert mcp_edit.mcp_kind(text) is not None, repr(text)
+    for text in (f"/mcpx{ch} y", f"/mc{ch}px y", f"/mcp{ch}", f"a{ch}b / c", f"/m{ch}cpadd x"):
+        assert mcp_edit.mcp_kind(text) is None, repr(text)
+
+
+@pytest.mark.parametrize("url", ["file:///1:/a.png", "file:///1|/a.png"])
+def test_a_file_url_windows_cannot_turn_into_a_path_names_no_path(url: str) -> None:
+    assert images.pasted_path(url) is None
+
+
+async def test_a_pasted_file_url_windows_cannot_turn_into_a_path_stays_text() -> None:
+    app, _ = make([TURN], caps=IMAGES)
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        app.post_message(events.Paste("file:///1:/a.png"))
+        await wait_until(pilot, lambda: bool(app.prompt.text))
+        assert app.prompt.text == "file:///1:/a.png" and app.event_errors == 0
+
+
+async def test_an_image_pasted_while_the_message_from_the_command_line_waits_gets_no_number_that_stands_in_it(
+) -> None:
+    """The message waits for a reopened session's history to be drawn, and goes by itself: with `[Image #1]` written
+    in it, a picture pasted meanwhile was numbered 1 and went with it."""
+    app, orch = make([TURN], caps=IMAGES)
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        app._first_message = "look at [Image #1] and [Image #2]"  # still waiting for the history
+        app.clipboard_reader = lambda: picture(1)
+        await pilot.press("alt+v")
+        await wait_until(pilot, lambda: len(_marks(app)) == 1)
+        assert app.prompt.text == "[Image #3]"
+        assert not app.image_store.resolve(app._first_message)
+
+
+async def test_the_other_tier_is_named_after_the_last_of_two_fast_calls_when_that_one_fails(tmp_path: Path) -> None:
+    """Composed: on and off written for gpt-6.2-sol, then a switch to gpt-6.1-terra made to list `turbo`, answered
+    first; on is confirmed (the thread is on `priority`, not the tier the model in force offers) and off refused.
+    The line waited for the last call, and a call that failed never said it."""
+    from test_chat_codex import MARK, Session, _marked, _of, _reply_to
+    from test_chat_codex_fast import TERRA, _call, _fast, _notified, _ok, _refused, _start
+
+    from agent_bridge.chat.codex import FAST_OTHER_TIER
+    from agent_bridge.chat.contract import CallFailed, Notice, StateChanged
+
+    steps = _start()
+    models = steps[_reply_to(steps, "model/list")]["msg"]["result"]["data"]
+    next(m for m in models if m["id"] == TERRA)["serviceTiers"] = [{"id": "turbo", "name": "Turbo", "description": "3x"}]
+    s = Session(tmp_path, steps + [_call(801), _call(802), _call(803), _ok(803), _notified(None, model=TERRA),
+                                   _ok(801), _refused(802, "not now"), MARK])
+    await s.ready()
+    await s.orch.set_fast(True)
+    await s.orch.set_fast(False)
+    await s.orch.set_model(TERRA)
+    got = await s.until(_marked)
+    assert _fast(got) == [StateChanged(fast=False)] and len(_of(got, CallFailed)) == 1
+    assert _of(got, Notice) == [Notice(FAST_OTHER_TIER.format(tier="priority", label="Turbo"))]
+    await s.close()
+
+
+async def test_another_tier_of_codexs_under_a_model_with_no_tier_is_named_once(tmp_path: Path) -> None:
+    """Composed: gpt-6.2-sol lists no tier and the thread starts on `flex`. It is not fast, and nothing said so."""
+    from test_chat_codex import MARK, Session, _marked, _of, _reply_to
+    from test_chat_codex_fast import SOL, _notified, _start
+
+    from agent_bridge.chat.codex import FAST_OTHER_NONE
+    from agent_bridge.chat.contract import Notice
+
+    steps = _start([])
+    steps[_reply_to(steps, "thread/start")]["msg"]["result"]["serviceTier"] = "flex"
+    s = Session(tmp_path, steps + [_notified("flex"), MARK])
+    assert (await s.ready()).fast is False
+    got = await s.until(_marked)
+    assert _of(got, Notice) == [Notice(FAST_OTHER_NONE.format(tier="flex", model=SOL))]
+    assert FAST_OTHER_NONE.format(tier="flex", model=SOL) == (
+        "Codex is on its flex service tier. The model gpt-6.2-sol offers no faster tier, so /fast leaves it as it is.")
+    await s.close()
