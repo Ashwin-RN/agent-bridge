@@ -106,65 +106,6 @@ def _cancelled_answer(wire_id: str) -> dict[str, Any]:
 # --- 1. a mode the session switched to does not take holds the messages --------------------------------------------
 
 
-def _switched_in_plan(why: str) -> list[dict[str, Any]]:
-    """`new_session` with A switched to plan after its turn (asked and answered), then `/clear`: B's reply to its
-    `session/new` (step 20) is at auto and refuses plan when abc asks for it, or does not list plan at all (then
-    nothing is written for the mode); then the close of A as recorded, a `/mode` the user picks in B (plan when B
-    refused it, default when B does not list plan) answered `{}`, and B's turn as recorded."""
-    steps = _steps("new_session")
-    reply = copy.deepcopy(steps[20])
-    modes = reply["msg"]["result"]["modes"]
-    if why == "refused":
-        modes["currentModeId"] = "auto"
-        for option in reply["msg"]["result"]["configOptions"]:
-            if option["id"] == "mode":
-                option["currentValue"] = "auto"
-        mode_write = [_ask(51, "session/set_mode", {"sessionId": S2, "modeId": "plan"}),
-                      _error(51, -32603, "plan mode is off today")]
-        picked = "plan"
-    else:
-        modes["availableModes"] = [m for m in modes["availableModes"] if m["id"] != "plan"]
-        mode_write = []
-        picked = "default"
-    plan_in_a = [_ask(50, "session/set_mode", {"sessionId": S1, "modeId": "plan"}), _answer(50, {})]
-    pick = [_ask(52, "session/set_mode", {"sessionId": S2, "modeId": picked}), _answer(52, {})]
-    return steps[:19] + plan_in_a + [steps[19], reply] + steps[21:26] + mode_write + steps[26:29] + pick + steps[29:]
-
-
-@pytest.mark.parametrize("why", ["refused", "not listed"])
-async def test_a_mode_the_session_switched_to_does_not_take_holds_messages_until_a_mode_is_picked(
-        tmp_path: Path, why: str) -> None:
-    steps = _switched_in_plan(why)
-    prompts = _prompt_steps(steps)
-    s = AgySession(tmp_path, steps)
-    await s.ready()
-    await s.turn(_prompt_text(steps, prompts[0]))
-    await s.orch.set_mode("plan")
-    await s.until(lambda e: isinstance(e, StateChanged) and e.mode == "plan")
-    await s.orch.new_session()
-    got = await s.until(lambda e: isinstance(e, CallFailed))
-    ready = _of(got, SessionReady)[-1]
-    assert (ready.session_id, ready.mode) == (S2, "auto" if why == "refused" else "default")
-    said = "agy refused the mode: plan mode is off today" if why == "refused" else "agy has no mode plan."
-    assert got[-1] == CallFailed("set_mode", said)
-    await s.orch.send(_prompt_text(steps, prompts[1]))
-    held = await s.until(lambda e: bool(_activity([e], "notice")))
-    assert _notices(held) == [HELD_FOR_MODE.format(mode="plan")]
-    await _settle(s, 0.3)
-    assert len(s.params("session/prompt")) == 1  # A's only: nothing runs in B's own mode
-    await s.orch.set_mode("plan" if why == "refused" else "default")
-    events = await s.until(lambda e: isinstance(e, TurnEnded))
-    assert events[-1].status == "completed" and s.params("session/prompt")[-1]["sessionId"] == S2
-    if why == "refused":
-        assert StateChanged(mode="plan") in events
-    picked = [m["id"] for way, m in s.wire if way == "out" and m.get("method") == "session/set_mode"][-1]
-    answered = next(i for i, (way, m) in enumerate(s.wire) if way == "in" and m.get("id") == picked)
-    prompt = [i for i, (way, m) in enumerate(s.wire) if way == "out" and m.get("method") == "session/prompt"][-1]
-    assert answered < prompt  # the message went once agy confirmed the mode picked
-    await s.close()
-    assert s.records("mismatch") == []
-
-
 def _held_then_cleared(b_takes_plan: bool) -> list[dict[str, Any]]:
     """`plan` with A at auto (its `session/new` reply, step 3) refusing the start's plan (step 10), then `/clear`: a
     second `session/new` (a copy of step 2) answered as B at Hydrogen low and auto (a copy of A's reply, changed), so

@@ -36,8 +36,9 @@ its list is answered (see Sessions):
    written again. A mode agy refuses, or one it does not list, holds every message (its turn opens and waits, with
    one line saying so; steers wait behind it, and Stop ends it with nothing written) until agy confirms a mode the
    user picks with `/mode`, whichever it is, so that nothing runs in agy's own mode (perhaps auto) unasked. A
-   session switch keeps the hold, asking the new session for the mode held for, and a switch whose new session
-   refuses or does not list the window's mode holds the same way. A refused model or level holds nothing;
+   session switch keeps the hold, asking the new session for the mode held for. A switch whose new session refuses
+   or does not list the mode asked of it, with no hold, is refused instead (see Sessions). A refused model or level
+   holds nothing;
 4. `SessionReady`. `available_commands_update` and `usage_update` notifications may come before it, and before or
    after the later replies: they are applied to abc's state, and the last context reading goes out as one
    `UsageUpdated` right after `SessionReady`. With `--dangerously-skip-permissions` agy asks nothing and still
@@ -283,10 +284,13 @@ What is built on that:
   up, written to the session being left with its reply not come or not written yet, is the switch's: the last one
   is asked of the new session, and a reply of the session left then changes nothing, whether it comes during the
   switch, after it or never. Each ends in one outcome once the switch is confirmed: a `StateChanged` after the new
-  `SessionReady` (and its problems) when the new session is in its mode, also one it was in already; for the last
-  one the new session does not take, the set-up's `CallFailed`, with messages held as for any mode it does not
-  take; for one before it, one `CallFailed` (`MODE_REPLACED`). A switch that is refused keeps the window's session,
-  and the reply, then the `/mode`s behind it, decide them there after all.
+  `SessionReady` (and its problems) when the new session is in its mode, also one it was in already; for one before
+  the last, one `CallFailed` (`MODE_REPLACED`). A switch that is refused keeps the window's session, and the reply,
+  then the `/mode`s behind it, decide them there after all. The window keeps its mode (contract rule 13): a new
+  session that refuses or does not list the mode asked of it, the window's or the last `/mode` in line, is closed
+  and the switch refused (one `CallFailed`, `SWITCH_MODE_REFUSED` or `SWITCH_NO_MODE`), before anything of the
+  window changes. Only a window whose messages are held for a mode (see Start-up) switches all the same, and holds
+  them in the new session.
 
 Reopening a session: its history. The replay holds each user message as one `user_message_chunk`, the agent's text
 as pieces, and each tool call once in its final state; no thoughts, usage, stop reasons or turn marks were seen. A
@@ -454,6 +458,9 @@ CANNOT_REOPEN = "This agy cannot reopen sessions."
 CANNOT_SWITCH = "This agy cannot switch sessions."
 JOB_HOLDS = "A bridge job is still running in agy session {id}. Wait for it to end, then try again."
 NO_SUCH_SESSION = "agy has no session {id}."
+# a session switched to that would not be in the window's mode: the switch is refused (contract rule 13)
+SWITCH_MODE_REFUSED = "abc did not switch to {where}: agy refused {mode} mode there: {message}"
+SWITCH_NO_MODE = "abc did not switch to {where}: it has no {mode} mode."
 LOAD_REFUSED = "agy did not reopen session {id}: {message}"
 NEW_REFUSED = "agy did not start a new session: {message}"
 LIST_REFUSED = "agy did not list the sessions: {message}"
@@ -1294,18 +1301,29 @@ class AgyOrchestrator:
                    fail=self._fail_of(switch))
 
     def _set_up_mode(self, switch: _Switch, mode: str | None, done: Callable[[], None]) -> None:
-        """The mode, last. One the session does not list, or that agy refuses, leaves the session in agy's own mode
-        (perhaps auto): messages then wait until agy confirms a mode the user picks (see Start-up)."""
+        """The mode, last. At start, one the session does not list, or that agy refuses, leaves the session in agy's
+        own mode (perhaps auto): messages then wait until agy confirms a mode the user picks (see Start-up), and so
+        does a switch made while they wait. Any other switch is refused then: the window keeps its session and its
+        mode (contract rule 13), and the session it opened is closed."""
         if not mode or mode == switch.mode:
             done()
             return
+        keep = switch.call != "start" and self._mode_hold is None
+        where = "the new session" if switch.call == "new_session" else f"session {switch.target}"
         if not any(choice.id == mode for choice in switch.modes):
+            if keep:
+                self._switch_refused(switch, SWITCH_NO_MODE.format(where=where, mode=mode))
+                return
             switch.problems.append(CallFailed("set_mode", NO_MODE.format(mode=mode)))
             switch.refused_mode = mode
             done()
             return
 
         def refused(error: RpcError) -> None:
+            if keep:
+                self._switch_refused(switch, SWITCH_MODE_REFUSED.format(where=where, mode=mode,
+                                                                        message=error.message or "no reason given"))
+                return
             switch.problems.append(CallFailed("set_mode", SWITCH_REFUSED.format(what="mode", message=error.message)))
             switch.refused_mode = mode
             done()

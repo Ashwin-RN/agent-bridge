@@ -8,7 +8,6 @@ No test starts the real agy: `command` names the stand-in and `agy_bin` a file t
 
 from __future__ import annotations
 
-import copy
 from pathlib import Path
 from typing import Any
 
@@ -26,10 +25,9 @@ from test_chat_agy_sessions import (
     _settle,
     _switch_state,
 )
-from test_chat_codex import _activity, until
+from test_chat_codex import until
 
 from agent_bridge.chat import agy as agy_module
-from agent_bridge.chat.agy import HELD_FOR_MODE
 from agent_bridge.chat.contract import CallFailed, SessionHistory, SessionReady, StateChanged
 
 PLAN_IN_A = {"sessionId": S1, "modeId": "plan"}
@@ -69,45 +67,6 @@ async def test_a_late_mode_reply_of_the_session_left_during_the_switch_changes_n
     assert s.params("session/set_mode") == [PLAN_IN_A, {"sessionId": S2, "modeId": "plan"}]
     events = await s.turn(_prompt_text(steps, _prompt_steps(steps)[1]))
     assert _switch_state(events) == [] and events[-1].status == "completed"
-    await s.close()
-    assert s.records("mismatch") == []
-
-
-@pytest.mark.parametrize("why", ["refused", "not listed"])
-async def test_a_carried_mode_the_new_session_does_not_take_is_one_call_failed_and_holds_messages(
-        tmp_path: Path, why: str) -> None:
-    """`new_session` with `set_mode("plan")` written to A right before `/clear`, A's reply (`{}`) held back until the
-    close of A is answered. B refuses plan when abc asks for it, or its reply (step 20) does not list plan (then
-    nothing is written for the mode)."""
-    steps = _steps("new_session")
-    new = _second_new(steps)
-    close = _at(steps, _method("session/close"))
-    close_reply = _reply_to(steps, close)
-    b = copy.deepcopy(steps[20])
-    if why == "refused":
-        mode_in_b = [_ask(51, "session/set_mode", {"sessionId": S2, "modeId": "plan"}),
-                     _error(51, -32603, "plan mode is off today")]
-    else:
-        modes = b["msg"]["result"]["modes"]
-        modes["availableModes"] = [m for m in modes["availableModes"] if m["id"] != "plan"]
-        mode_in_b = []
-    steps = (steps[:new] + [_ask(50, "session/set_mode", PLAN_IN_A), steps[new], b] + steps[new + 2:close]
-             + mode_in_b + steps[close:close_reply + 1] + [_answer(50, {})])
-    s = AgySession(tmp_path, steps)
-    await s.ready()
-    await s.turn(_prompt_text(steps, _prompt_steps(steps)[0]))
-    await s.orch.set_mode("plan")
-    await s.orch.new_session()
-    got = await s.until(lambda e: isinstance(e, SessionReady) and e.session_id == S2)
-    assert got[-1].mode == "default"
-    await _late_reply_in(s)
-    said = "agy refused the mode: plan mode is off today" if why == "refused" else "agy has no mode plan."
-    assert _switch_state(got + await _settle(s)) == [CallFailed("set_mode", said)]  # the call's one outcome
-    await s.orch.send("hello")
-    held = await s.until(lambda e: bool(_activity([e], "notice")))
-    assert [e.text for e in _activity(held, "notice")] == [HELD_FOR_MODE.format(mode="plan")]
-    await _settle(s, 0.3)
-    assert len(s.params("session/prompt")) == 1  # A's only: nothing runs in B's own mode
     await s.close()
     assert s.records("mismatch") == []
 
