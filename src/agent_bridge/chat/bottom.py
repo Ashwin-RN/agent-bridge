@@ -8,16 +8,73 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from rich.style import Style
+from rich.text import Text
 from textual import events
+from textual.actions import parse as parse_action
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.content import Content
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Markdown, Static, TextArea
+from textual.widgets.text_area import Selection
 
-from agent_bridge.chat import images, theme
+from agent_bridge.chat import images, theme, vim
 from agent_bridge.chat.contract import ApprovalOption, ApprovalRequested, Question
+
+
+def offset_location(text: str, offset: int) -> tuple[int, int]:
+    """The (row, column) of an offset into text whose lines are joined by "\\n". A column counts characters, as the
+    text box's locations do, so a tab or a wide character is one column whatever its width on screen."""
+    offset = min(max(offset, 0), len(text))
+    before = text[:offset]
+    row = before.count("\n")
+    return row, offset - (before.rfind("\n") + 1)
+
+
+def location_offset(lines: Sequence[str], location: tuple[int, int]) -> int:
+    """The offset of a (row, column) into the lines joined by "\\n": `offset_location` the other way."""
+    row, col = location
+    row = min(max(row, 0), len(lines) - 1) if lines else 0
+    return sum(len(line) + 1 for line in lines[:row]) + min(max(col, 0), len(lines[row]) if lines else 0)
+
+
+def same_start(old: str, new: str) -> int:
+    """How many characters at the start of old and new are the same. Slices are compared, halving the range each
+    time, so the work runs in C and not in a loop over the characters."""
+    low, high = 0, min(len(old), len(new))
+    while low < high:
+        middle = (low + high + 1) // 2
+        if old[low:middle] == new[low:middle]:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def same_end(old: str, new: str, limit: int) -> int:
+    """How many characters at the end of old and new are the same, at most `limit`: `same_start` from the end."""
+    low, high = 0, limit
+    old_len, new_len = len(old), len(new)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if old[old_len - middle:old_len - low] == new[new_len - middle:new_len - low]:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def _only_moves(action: str) -> bool:
+    """A binding of the box that edits nothing and selects nothing: a cursor move without its select argument, a
+    scroll, copy, or the image key, which only asks the screen for the clipboard's image (the mark comes later, as
+    a paste does). Any other (a deletion, cut, paste, undo, a selecting move, one Textual adds later) edits or
+    selects."""
+    _, name, params = parse_action(action)
+    if name in ("copy", "paste_image"):
+        return True
+    return name.startswith(("cursor_", "page_", "scroll_")) and True not in params
 
 
 class PromptArea(TextArea):
@@ -26,7 +83,20 @@ class PromptArea(TextArea):
 
     Up and Down walk the history when the cursor is on the first or last line, and move through the
     slash menu while it is open.
+
+    Vim mode (`set_vim`): each key goes to the key engine in `vim.py` first. A key the engine takes is shown
+    (the text, the cursor, a visual selection) and goes no further. Any other key does what it does without vim
+    mode, with two exceptions, each refused with the bell: out of insert mode a key of the box's own that edits or
+    selects (found from its bindings and its key handler; Enter, which sends, and the keys that only move or scroll
+    go on), and in every mode the box's own undo and redo, since vim has `u` and the engine's edits are kept out of
+    the box's own history. The box starts in insert mode. Esc is the app's (a priority binding): it offers the key
+    here with `vim_escape` first. Whatever the screen puts in the box itself goes through `set_text`, which starts
+    the engine afresh on the new text and cursor. So does a paste, which leaves the box in insert mode, and, out of
+    insert mode, a click, a drag or a move of the box's own, which leave it in normal mode.
     """
+
+    NEWLINE_KEYS = ("shift+enter", "ctrl+j")  # the box's own keys for a new line (`_on_key`)
+    UNDO_ACTIONS = ("undo", "redo")  # the box's own undo and redo, found by their action in its bindings
 
     class Submitted(Message):
         def __init__(self, area: PromptArea, text: str) -> None:
@@ -36,7 +106,7 @@ class PromptArea(TextArea):
 
     def __init__(self, *, on_up: Callable[[], bool] | None = None, on_down: Callable[[], bool] | None = None,
                  on_enter: Callable[[], bool] | None = None, on_tab: Callable[[], bool] | None = None,
-                 **kwargs: Any) -> None:
+                 on_vim: Callable[[], None] | None = None, **kwargs: Any) -> None:
         super().__init__(soft_wrap=True, show_line_numbers=False, compact=True, **kwargs)
         self._hook_up = on_up
         self._hook_down = on_down
@@ -45,20 +115,244 @@ class PromptArea(TextArea):
         # How many times the screen itself replaced the box's text (`set_text`: a message sent, the history, a
         # message put back). An image read in a thread is attached only when this has not moved since it was asked.
         self.rewrites = 0
+        self._hook_vim = on_vim  # the vim mode's line changed: the app redraws the footer and the hints
+        self.vim_state: vim.State | None = None  # None: vim mode is off
+        self._vim_span: tuple[tuple[int, int], tuple[int, int]] | None = None  # a visual selection, as locations
+        self._vim_label: str | None = None
+
+    # --- vim mode ---
+
+    @property
+    def vim_on(self) -> bool:
+        return self.vim_state is not None
+
+    @property
+    def vim_label(self) -> str | None:
+        """The vim mode's line for the footer ("-- NORMAL -- 2d"), or None with vim mode off."""
+        return self.vim_state.label if self.vim_state is not None else None
+
+    @property
+    def vim_typing(self) -> bool:
+        """Keys type here as they do without vim mode: vim mode is off, or in insert mode."""
+        return self.vim_state is None or self.vim_state.mode == vim.INSERT
+
+    @property
+    def vim_takes_escape(self) -> bool:
+        """The engine takes the next Esc: insert mode, a visual mode, or a half-typed command or count."""
+        state = self.vim_state
+        return state is not None and (state.mode == vim.INSERT or state.pending)
+
+    @property
+    def vim_selected_text(self) -> str | None:
+        """The text of a visual selection, or None when there is none."""
+        state = self.vim_state
+        if state is None or state.selection is None or state.mode not in (vim.VISUAL, vim.VISUAL_LINE):
+            return None
+        start, end = state.selection
+        return "\n".join(self.document.lines)[start:end] or None
+
+    def set_vim(self, on: bool) -> None:
+        """Turns vim mode on (in insert mode, on the box as it is) or off. Either way the box's own undo history
+        goes, so Ctrl+Z never brings back a step from the other side of the switch."""
+        if on == self.vim_on:
+            return
+        self.vim_state = vim.start(True, self.vim_buffer()) if on else None
+        self.history.clear()
+        self._vim_drawn()
+
+    def vim_buffer(self) -> vim.Buffer:
+        """The box as the engine sees it: its lines joined by "\\n" and the cursor as an offset."""
+        lines = self.document.lines
+        return vim.Buffer("\n".join(lines), location_offset(lines, self.cursor_location))
+
+    def vim_escape(self) -> bool:
+        """Esc, offered by the app before it does anything else with it. True when the engine took it: an
+        insertion ended, or a pending command, count or selection was cancelled."""
+        if self.vim_state is None:
+            return False
+        return self._vim_press("escape")
+
+    async def _vim_key(self, event: events.Key) -> bool:
+        """A key in vim mode. True when it goes no further: the engine took it and it is shown, or the box must not
+        act on it (the bell), or it is a move of the box's own out of insert mode, done here."""
+        if event.key in vim.KEY_NAMES:
+            key = event.key
+        elif event.is_printable and event.character:
+            key = event.character
+        else:
+            key = event.key  # ctrl+…, shift+tab, alt+…: never vim's
+        if key in ("backspace", "delete") and self.vim_typing and self._at_mark(key):
+            # The box takes an image's whole mark out for this one key. The engine is not shown the key: it would
+            # note it as that many characters erased, and `.` would erase as many somewhere else. It finds the
+            # change at the next key, as one no key of its own made.
+            return False
+        if self._vim_press(key):
+            event.stop()
+            event.prevent_default()
+            self._restart_blink()  # as the box's own key handling does: the cursor shows at once where it went
+            return True
+        actions = [binding.action for binding in self._bindings.key_to_bindings.get(event.key, ())]
+        if self._vim_refuses(event, actions):
+            event.stop()
+            event.prevent_default()
+            self.app.bell()
+            return True
+        if actions and not self.vim_typing:
+            # A key of the box's own that only moves or scrolls: done here rather than as a binding further up, so
+            # the engine can start afresh where the cursor went.
+            event.stop()
+            event.prevent_default()
+            before = self.selection
+            for action in actions:
+                if await self.run_action(action):
+                    break
+            self._vim_moved(before)
+            return True
+        return False
+
+    def _vim_refuses(self, event: events.Key, actions: Sequence[str]) -> bool:
+        """A key the engine did not take that the box must not act on: its own undo or redo in any mode, and out of
+        insert mode any key of the box's own that edits or selects. Those are its bindings that do more than move
+        or scroll, and what its key handler types: a printable key, a new line, and Tab when Tab indents. Enter
+        sends, and a key that is not the box's goes on to the app."""
+        if any(parse_action(action)[1] in self.UNDO_ACTIONS for action in actions):
+            return True
+        if self.vim_typing or event.key == "enter":
+            return False
+        if event.is_printable or event.key in self.NEWLINE_KEYS:
+            return True
+        if event.key == "tab" and self.tab_behavior == "indent":
+            return True
+        return not all(_only_moves(action) for action in actions)
+
+    def _vim_press(self, key: str) -> bool:
+        state = self.vim_state
+        if state is None:
+            return False
+        buffer = self.vim_buffer()
+        result = vim.press(buffer, state, key)
+        self.vim_state = result.state  # kept even when the key is not vim's: insert mode notes the box there
+        if result.handled:
+            self._vim_show(buffer.text, result.buffer)
+        self._vim_drawn(result.buffer.text)
+        for effect in result.effects:
+            if effect == vim.BELL:
+                self.app.bell()
+            elif effect in (vim.HISTORY_PREV, vim.HISTORY_NEXT):
+                hook = self._hook_up if effect == vim.HISTORY_PREV else self._hook_down
+                if hook is not None:
+                    hook()  # the screen fills the box with `set_text`: the mode kept, the engine afresh
+        return result.handled
+
+    def _vim_show(self, old: str, buffer: vim.Buffer) -> None:
+        """Puts the engine's text in the box, changing only the part that differs, and its cursor. A key that
+        changed nothing does no work on the whole text. The edit is kept out of the box's own undo history: vim's
+        undo is the engine's."""
+        new = buffer.text
+        if new is not old and new != old:
+            start = same_start(old, new)
+            end = same_end(old, new, min(len(old), len(new)) - start)
+            self.replace(new[start:len(new) - end], offset_location(old, start), offset_location(old, len(old) - end),
+                         maintain_selection_offset=False)
+            self.history.clear()
+        self.move_cursor(offset_location(new, buffer.cursor))
+
+    def _vim_on_character(self) -> None:
+        """Out of insert mode the cursor sits on a character: off the end of a line that has one, back onto it."""
+        row, col = self.cursor_location
+        if col > 0 and col >= len(self.document[row]):
+            self.move_cursor((row, len(self.document[row]) - 1))
+
+    def _vim_moved(self, before: Selection) -> None:
+        """Out of insert mode, after a click, a drag or a move of the box's own that moved the cursor or selected
+        text: the box's own selection goes back to a bare cursor, and the engine starts afresh there in normal mode
+        (a visual selection ends and its paint goes)."""
+        if self.vim_typing or self.vim_state is None or self.selection == before:
+            return
+        self.selection = Selection.cursor(self.selection.end)
+        self._vim_on_character()
+        self.vim_state = vim.reset(self.vim_state, False, self.vim_buffer())
+        self._vim_drawn()
+
+    def _vim_drawn(self, text: str | None = None) -> None:
+        """After the vim state changed: the visual selection painted, and the app told when the line changed.
+        `text` is the box's text when the caller has it."""
+        state = self.vim_state
+        span = None
+        if state is not None and state.selection is not None and state.mode in (vim.VISUAL, vim.VISUAL_LINE):
+            text = "\n".join(self.document.lines) if text is None else text
+            span = (offset_location(text, state.selection[0]), offset_location(text, state.selection[1]))
+        if span != self._vim_span:
+            self._vim_span = span
+            self.notify_style_update()  # drops the drawn lines: their cache does not know the painted selection
+            self.refresh()
+        label = self.vim_label
+        if label != self._vim_label:
+            self._vim_label = label
+            if self._hook_vim is not None:
+                self._hook_vim()
+
+    def get_line(self, line_index: int) -> Text:
+        """A line of the box, with a vim visual selection painted on it. It is painted here, not given to the box
+        as its selection, because the box draws its cursor at one end of its selection, and in vim the cursor can
+        sit inside the selected lines (visual line mode). An empty line inside the selection shows one mark, as the
+        box shows its own selections, except on the cursor's line."""
+        line = super().get_line(line_index)
+        span = self._vim_span
+        if span is None:
+            return line
+        (top_row, top_col), (bottom_row, bottom_col) = span
+        if not top_row <= line_index <= bottom_row:
+            return line
+        style = self.get_component_rich_style("text-area--selection")  # what the box draws its own selection with
+        start = top_col if line_index == top_row else 0
+        end = bottom_col if line_index == bottom_row else len(line) + 1  # past the end: its "\n" is selected
+        if not len(line):
+            if end > start and line_index != self.cursor_location[0]:
+                line.plain = "▌"
+                line.stylize(Style(color=style.bgcolor))
+            return line
+        line.stylize(style, start, min(end, len(line)))
+        return line
+
+    def _vim_pasted(self) -> None:
+        """After a paste, or an image's mark, went in at the cursor: with vim mode on the box is in insert mode,
+        whatever mode it was in, and the engine starts afresh there."""
+        if self.vim_state is not None:
+            self.vim_state = vim.reset(self.vim_state, True, self.vim_buffer())
+            self._vim_drawn()
+
+    # --- the mouse: out of insert mode, the engine starts afresh where it put the cursor ---
+
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
+        if not self.vim_typing:
+            self.call_next(self._vim_moved, self.selection)  # after the box's own handler, the next class down
+
+    async def _on_mouse_move(self, event: events.MouseMove) -> None:
+        if not self.vim_typing:
+            self.call_next(self._vim_moved, self.selection)
+
+    async def _on_mouse_up(self, event: events.MouseUp) -> None:
+        if not self.vim_typing:
+            self.call_next(self._vim_moved, self.selection)
+
+    # --- keys ---
 
     async def _on_key(self, event: events.Key) -> None:
+        if self.vim_state is not None and await self._vim_key(event):
+            return
         if event.key == "enter":
             event.stop()
             event.prevent_default()
             if self._hook_enter is not None and self._hook_enter():
                 return
             row, col = self.cursor_location
-            if col > 0 and self.document[row][col - 1] == "\\":
+            if self.vim_typing and col > 0 and self.document[row][col - 1] == "\\":
                 self.replace("\n", (row, col - 1), (row, col))
                 return
             self.post_message(self.Submitted(self, self.text))
             return
-        if event.key in ("shift+enter", "ctrl+j"):
+        if event.key in self.NEWLINE_KEYS:
             event.stop()
             event.prevent_default()
             self.insert("\n")
@@ -69,6 +363,36 @@ class PromptArea(TextArea):
                 event.prevent_default()
                 return
         await super()._on_key(event)
+
+    # --- the box's own undo and redo ---
+
+    def action_undo(self) -> None:
+        """The box's own undo (Ctrl+Z). Textual can raise in it when the undo also makes the box stop scrolling (it
+        looks for the cursor before putting it back): the text is undone, and here the cursor is put where it can
+        be and the bell rings, rather than the app ending."""
+        try:
+            super().action_undo()
+        except ValueError:
+            self._undo_failed()
+
+    def action_redo(self) -> None:
+        """The box's own redo (Ctrl+Y), kept from ending the app as `action_undo` is."""
+        try:
+            super().action_redo()
+        except ValueError:
+            self._undo_failed()
+
+    def _undo_failed(self) -> None:
+        """What Textual left undone when its undo or redo raised: the cursor in the text, the box's size, and the
+        change told to the app."""
+        row, col = self.cursor_location
+        if row >= self.document.line_count:
+            self.selection = Selection.cursor(self.document.end)  # the lines it was on are gone: at the end
+        else:
+            self.selection = Selection.cursor((row, min(col, len(self.document[row]))))
+        self.refresh(layout=True)
+        self.post_message(self.Changed(self))
+        self.app.bell()
 
     def action_cursor_up(self, select: bool = False) -> None:
         if not select and self.cursor_location[0] == 0 and self._hook_up is not None and self._hook_up():
@@ -81,10 +405,22 @@ class PromptArea(TextArea):
             return
         super().action_cursor_down(select)
 
-    def set_text(self, text: str) -> None:
+    def set_text(self, text: str, *, insert: bool | None = None, cursor: tuple[int, int] | None = None) -> None:
+        """The screen puts text in the box itself, the cursor at `cursor` or else at the end. Every write and cursor
+        move of the screen's goes through here, so that with vim mode on the engine starts afresh after the last of
+        them: in insert mode with `insert` True (after a send), in normal mode with `insert` False, else in the mode
+        it had (normal after a visual one), the cursor on a character out of insert mode."""
         self.rewrites += 1
         self.load_text(text)
-        self.move_cursor(self.document.end)
+        self.move_cursor(self.document.end if cursor is None else cursor)
+        state = self.vim_state
+        if state is None:
+            return
+        keep_insert = state.mode == vim.INSERT if insert is None else insert
+        if not keep_insert:
+            self._vim_on_character()
+        self.vim_state = vim.reset(state, keep_insert, self.vim_buffer())
+        self._vim_drawn()
 
     # --- images (see images.py): the keys that paste one, a pasted path, and its mark taken out in one key ---
     #
@@ -128,12 +464,21 @@ class PromptArea(TextArea):
         if self.read_only or not self.app.clipboard:
             return False
         super().action_paste()
+        self._vim_pasted()  # a paste as any other: insert mode after it, and the vim keys afresh
         return True
 
     async def _on_paste(self, event: events.Paste) -> None:
-        # TextArea's own handler inserts any other paste as text, after this one.
+        """A paste that names one image file is the app's to attach. Any other goes in at the cursor as text: by
+        TextArea's own handler after this one, or with vim mode on here, so that the box is in insert mode after it,
+        whatever mode it was in."""
         if self.paste_image_path(event.text):
             event.prevent_default()
+            return
+        if self.vim_state is None or self.read_only:
+            return
+        await super()._on_paste(event)
+        event.prevent_default()  # else the box's own paste runs once more after this one
+        self._vim_pasted()
 
     def paste_image_path(self, text: str) -> bool:
         """Whether `text` names one image file by its name: the app is then told, and nothing is inserted here."""
@@ -147,6 +492,7 @@ class PromptArea(TextArea):
         """Inserts a paste's text as the terminal's paste would have."""
         result = self.replace(text, *self.selection, maintain_selection_offset=False)
         self.move_cursor(result.end_location)
+        self._vim_pasted()
 
     def insert_mark(self, mark: str) -> None:
         """Puts an image's mark at the cursor, with a space after it unless a space or the line's end is next."""
@@ -155,6 +501,16 @@ class PromptArea(TextArea):
         text = mark if after in ("", " ") else f"{mark} "
         result = self.replace(text, *self.selection, maintain_selection_offset=False)
         self.move_cursor(result.end_location)
+        self._vim_pasted()
+
+    def _at_mark(self, key: str) -> bool:
+        """Whether Backspace (or Delete) here takes a whole mark out: the cursor right after (right before) one."""
+        if not self.selection.is_empty:
+            return False
+        row, column = self.cursor_location
+        if key == "backspace":
+            return images.MARK_BEFORE.search(self.document[row][:column]) is not None
+        return images.MARK_AFTER.search(self.document[row][column:]) is not None
 
     def delete_mark_left(self) -> bool:
         """Backspace right after a mark takes the whole mark out. False when the cursor is not right after one."""

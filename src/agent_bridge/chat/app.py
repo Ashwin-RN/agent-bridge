@@ -120,6 +120,7 @@ HELP_TEXT = """Shortcuts
   ctrl+t or /tasks: sub-agents and background tasks · up/down move · enter opens one · x stops it
   esc: leave the tasks, or close an open sub-agent
   ctrl+c: copy the selection, or twice to exit
+  vim keys: /config turns vim mode on · esc: normal mode · i: type again
 Commands
   /model /effort /mode /status /usage /mcp /tasks /config /help /clear /exit, and the session's own commands
   /mcp add [--env KEY=VALUE]... [--header "Key: Value"]... [--scope WORD] NAME COMMAND [ARGS...], or NAME URL
@@ -175,7 +176,13 @@ TASK_KEEP_SECONDS = 30.0  # an ended task's row stays this long, then shows only
 SUB_POLL_SECONDS = 0.25  # how often an open sub-agent's log is read
 SUB_BATCH = 20  # more new items than this in one read are drawn together, not one by one
 SUB_TAIL = 500  # opening a log that already holds more than this draws only its newest part
-TASK_HINT = "↑/↓ move · enter open · x stop · esc back"
+# The hints that name Esc say what the next Esc does: "esc esc" while vim mode in the prompt box takes the next
+# one (`ChatApp.esc_keys`).
+ESC_ONCE, ESC_TWICE = "esc", "esc esc"
+TASK_HINT_KEYS = "↑/↓ move · enter open · x stop · {esc} back"
+TASK_HINT = TASK_HINT_KEYS.format(esc=ESC_ONCE)
+SUB_HEAD_BACK = "   {esc} to go back"
+WORKING_HINT = "({elapsed}s · {esc} to interrupt)"
 # A task whose route sends its work as events (contract rule 14): the lines its transcript puts between runs, and
 # the one at its top when the oldest of what it kept were let go.
 RUN_AGAIN = "It was given more work and runs again."
@@ -189,11 +196,11 @@ PAST_INTERRUPTED = "Interrupted"
 HISTORY_END = "─── the earlier conversation is above; this session goes on from here ───"
 
 # /config: abc's own settings (see `settings.py`), a list of rows, each opening its choices in the same box. A save
-# changes the next start only, never the running session.
+# changes the next start only, never the running session; vim mode alone also changes in this window at once.
 CONFIG = "config"  # the purpose of the list of rows
 CONFIG_ROW = "config/"  # the purpose of one row's choices: this, then the row's id
 CONFIG_TITLE = "Settings"
-CONFIG_NOTE = "Each is saved for the next start. Nothing changes in this session."
+CONFIG_NOTE = "Each is saved for the next start. Only vim mode also changes in this session."
 NO_SAVED = "\x00none"  # the id of the choice "No saved default": no value has it
 NO_SAVED_LABEL = "No saved default"
 NOT_SAVED = "not saved"
@@ -215,6 +222,11 @@ SAVED_MODE_REFUSED = "The mode {mode} came from the settings file. /config chang
 SAVED_VALUE_REFUSED = "The {what} {value} came from the settings file. /config changes it."
 SAVED_TURN_FAILED = ("This session started with the saved {values}. /model and /effort change them for this session, "
                      "/config the saved ones.")
+# The vim mode row: saved as true or false, and applied in this window at once. Nothing saved is off.
+VIM_ROW = "vim"
+VIM_ON, VIM_OFF = "on", "off"
+SAVED_VIM = "Saved: vim mode is {value}. It is {value} now."
+REMOVED_VIM = "Removed the saved vim mode, so it is off. It is off now."
 
 # /usage: one panel, filled in place as the answers come (contract rule 15). It shows what the route reported: the
 # context, each limit window with a bar, the last turn's token counts and the cost. The newest panel, and one still
@@ -538,6 +550,7 @@ class ChatApp(App[int]):
             on_down=self._prompt_down,
             on_enter=self._prompt_enter,
             on_tab=self._prompt_tab,
+            on_vim=self._vim_changed,
         )
         self.choice = ChoiceBox(id="choice")
         self.approval = ApprovalBox(id="approval")
@@ -567,6 +580,7 @@ class ChatApp(App[int]):
         self.welcome.show(self._welcome_facts())
         self.transcript.anchor()
         self.prompt.focus()
+        self.prompt.set_vim(bool(self.settings is not None and self.settings.vim))
         self._draw_footer()
         self.set_interval(self.tick, self._ev_tick)
         if self._picker_at_start and callable(getattr(self.orchestrator, "saved_sessions", None)):
@@ -1350,6 +1364,8 @@ class ChatApp(App[int]):
             if action == "blur":
                 self.call_after_refresh(self._after_task_blur)
             self._draw_footer()
+            if self.prompt.vim_on:
+                self._draw_sub_head()  # its Esc hint counts vim's Esc only while the prompt has the keyboard
             return
         if action in ("up", "down"):
             rows = [r for r in self._task_rows() if not r.has_class("gone")]
@@ -1367,6 +1383,8 @@ class ChatApp(App[int]):
         for row in self._task_rows():
             row.draw()  # an ended row is not redrawn by the clock: take its pointer away now
         self._draw_footer()
+        if self.prompt.vim_on:
+            self._draw_sub_head()
 
     # --- a task whose work comes as events (contract rule 14) ---
 
@@ -1559,7 +1577,7 @@ class ChatApp(App[int]):
             parts = [row.name_given or row.label, label, row.kind_word, row.model, state]
             text = " · ".join(part for part in parts if part)
             self.sub_head.update(Content.assemble((f"{theme.POINTER} ", row.colour), (text, theme.TEXT),
-                                                  ("   esc to go back", theme.DIM)))
+                                                  (SUB_HEAD_BACK.format(esc=self.esc_keys()), theme.DIM)))
             return
         if row is None or log is None:
             return
@@ -1569,7 +1587,7 @@ class ChatApp(App[int]):
                  f"job {facts.job_id}", state]
         text = " · ".join(part for part in parts if part)
         self.sub_head.update(Content.assemble((f"{theme.POINTER} ", row.colour), (text, theme.TEXT),
-                                              ("   esc to go back", theme.DIM)))
+                                              (SUB_HEAD_BACK.format(esc=self.esc_keys()), theme.DIM)))
 
     async def _follow_job(self, task_id: str, log: JobLog) -> None:
         view, painter = self.sub_view, self.sub_painter
@@ -1715,23 +1733,41 @@ class ChatApp(App[int]):
         return style, self.mode
 
     def mode_hint(self) -> Content:
+        """The footer's left side: the permission mode's hint. With vim mode on, the vim mode's line stands where
+        "? for shortcuts" is, and after the permission mode, so a narrow window cuts it first."""
         style, label = self.mode_style()
         colour = theme.MODE_COLOURS[style]
+        vim_label = self.prompt.vim_label
         if style == theme.MODE_DEFAULT:
-            text = "? for shortcuts"
-            if label and label.lower() != "default":
-                text += f" · {label}"
-            return Content.styled(text, theme.DIM)
+            named = bool(label) and label.lower() != "default"
+            if vim_label is None:
+                return Content.styled(f"? for shortcuts · {label}" if named else "? for shortcuts", theme.DIM)
+            return Content.styled(f"{label} · {vim_label}" if named else vim_label, theme.DIM)
         if style == theme.MODE_PLAN:
-            return Content.styled(f"{theme.PLAN_ICON} plan mode on (shift+tab to cycle)", colour)
-        return Content.styled(f"{theme.FAST_ICON} {label.lower()} on (shift+tab to cycle)", colour)
+            hint = Content.styled(f"{theme.PLAN_ICON} plan mode on (shift+tab to cycle)", colour)
+        else:
+            hint = Content.styled(f"{theme.FAST_ICON} {label.lower()} on (shift+tab to cycle)", colour)
+        return Content.assemble(hint, (f" · {vim_label}", theme.DIM)) if vim_label else hint
+
+    def esc_keys(self) -> str:
+        """What a hint that names Esc says to press: "esc esc" while vim mode in the prompt box takes the next Esc
+        (insert mode, a visual mode, a half-typed command; `action_escape` offers it the key before what the hint
+        names), else "esc"."""
+        prompt = self.prompt
+        return ESC_TWICE if prompt.vim_takes_escape and prompt.display and self.focused is prompt else ESC_ONCE
+
+    def _vim_changed(self) -> None:
+        """The vim mode's line changed: the footer shows it, and the hints that name Esc may now name it once."""
+        self._draw_footer()
+        self._draw_working()
+        self._draw_sub_head()
 
     def _draw_footer(self) -> None:
         if self._flash_text and self.clock() < self._flash_until:
             self.footer_left.update(Content.styled(self._flash_text, theme.DIM))
         elif self._task_focused() is not None:
             self._flash_text = ""
-            self.footer_left.update(Content.styled(TASK_HINT, theme.DIM))
+            self.footer_left.update(Content.styled(TASK_HINT_KEYS.format(esc=self.esc_keys()), theme.DIM))
         else:
             self._flash_text = ""
             self.footer_left.update(self.mode_hint())
@@ -1756,7 +1792,7 @@ class ChatApp(App[int]):
         elapsed = max(0, int(self.clock() - self.turn_started_at))
         glyph = theme.WORKING_FRAMES[self._frame % len(theme.WORKING_FRAMES)]
         self.working.update(Content.assemble((f"{glyph} ", theme.BRAND), "Working… ",
-                                             (f"({elapsed}s · esc to interrupt)", theme.DIM)))
+                                             (WORKING_HINT.format(elapsed=elapsed, esc=self.esc_keys()), theme.DIM)))
 
     def _draw_queue(self) -> None:
         """Above the prompt: the messages going into the running turn, marked so, then the queued ones."""
@@ -1790,6 +1826,7 @@ class ChatApp(App[int]):
         text = event.text
         if not text.strip():
             return
+        insert = self.prompt.vim_typing  # with vim mode on, the mode a message that cannot be sent comes back in
         kind = self._mcp_kind(text)
         if kind is not None:
             # Before anything else: never saved in the history, queued, steered, drawn or sent (it may hold secrets).
@@ -1801,18 +1838,20 @@ class ChatApp(App[int]):
                 self.menu.close()
                 self.run_worker(self.add_row(NoticeRow(refusal)), group="submit", exit_on_error=False)
                 return  # left in the box as typed
-            self.prompt.set_text("")
+            self.prompt.set_text("", insert=True)
             self.menu.close()
             self._history_pos = None
             self.run_worker(self._mcp_command(text), group="submit", exit_on_error=False)
             return
-        self.prompt.set_text("")
+        self.prompt.set_text("", insert=True)
         self.menu.close()
         self._history_pos = None
         self.history.add(text)
-        self.run_worker(self.submit(text), group="submit", exit_on_error=False)
+        self.run_worker(self.submit(text, insert=insert), group="submit", exit_on_error=False)
 
-    async def submit(self, text: str) -> None:
+    async def submit(self, text: str, *, insert: bool | None = None) -> None:
+        """A message or command from the prompt. One that cannot be sent goes back to the prompt box, with vim mode
+        on in the mode it was sent from (`insert`; None keeps the box's mode)."""
         if self._mcp_kind(text) is not None:
             await self._mcp_typed(text)  # whichever way it came: never saved, queued, steered or sent
             return
@@ -1820,7 +1859,7 @@ class ChatApp(App[int]):
             # No session yet: the picker before start is loading, checking the one picked, or it is starting.
             draft = self.prompt.text
             self._history_pos = None
-            self.prompt.set_text(f"{text}\n{draft}" if draft else text)
+            self.prompt.set_text(f"{text}\n{draft}" if draft else text, insert=insert)
             self.flash(STARTING if self._starting else PICK_FIRST)
             return
         if text.startswith("/") and await self.run_slash(text):
@@ -1833,7 +1872,7 @@ class ChatApp(App[int]):
             # ahead of anything typed since.
             draft = self.prompt.text
             self._history_pos = None
-            self.prompt.set_text(f"{text}\n{draft}" if draft else text)
+            self.prompt.set_text(f"{text}\n{draft}" if draft else text, insert=insert)
             self.flash(SWITCHING_LINE)
             return
         if self._queue_held:
@@ -1850,21 +1889,21 @@ class ChatApp(App[int]):
         # A message sent now is answered in the conversation: show it. One that was queued and goes
         # out later leaves an open sub-agent alone.
         self.close_task_view()
-        await self._send(text)
+        await self._send(text, insert=insert)
 
-    async def _send(self, text: str, *, front: int | None = None) -> None:
+    async def _send(self, text: str, *, front: int | None = None, insert: bool | None = None) -> None:
         sending = self._sending = asyncio.Event()
         try:
-            await self._send_now(text, front)
+            await self._send_now(text, front, insert)
         finally:
             sending.set()
             if self._sending is sending:
                 self._sending = None
 
-    async def _send_now(self, text: str, front: int | None) -> None:
+    async def _send_now(self, text: str, front: int | None, insert: bool | None = None) -> None:
         carried = images.for_message(self.image_store, text, self.capabilities.images)  # its marks' images
         if carried.refused:
-            await self._not_sent(text, carried.line or "")
+            await self._not_sent(text, carried.line or "", insert)
             return
         row = UserRow(text)
         await self.add_row(row)
@@ -1886,7 +1925,7 @@ class ChatApp(App[int]):
                     self._front.insert(0, front)
                 self._draw_queue()
                 return
-            await self._not_sent(text, str(exc))
+            await self._not_sent(text, str(exc), insert)
         except OrchestratorError as exc:
             self.busy = False
             self._draw_working()
@@ -1899,15 +1938,15 @@ class ChatApp(App[int]):
             if carried.line:
                 await self.add_row(NoticeRow(carried.line))
 
-    async def _not_sent(self, text: str, line: str) -> None:
+    async def _not_sent(self, text: str, line: str, insert: bool | None = None) -> None:
         """The route refused a message with `Busy` while this screen shows no turn running: the window
-        takes messages again, the message goes back to the prompt box ahead of anything typed since, and one line
-        says why (as for a refused steer)."""
+        takes messages again, the message goes back to the prompt box ahead of anything typed since (with vim mode
+        on, in the mode it was sent from), and one line says why (as for a refused steer)."""
         self.busy = False
         self._draw_working()
         draft = self.prompt.text
         self._history_pos = None
-        self.prompt.set_text(f"{text}\n{draft}" if draft else text)
+        self.prompt.set_text(f"{text}\n{draft}" if draft else text, insert=insert)
         await self.show_error(line)
 
     async def _send_queued(self) -> None:
@@ -1967,8 +2006,10 @@ class ChatApp(App[int]):
             self._refresh_menu()
 
     def _refresh_menu(self) -> None:
+        """The slash menu follows what is typed. A change made in vim's normal or visual mode opens nothing."""
         text = self.prompt.text
-        if text.startswith("/") and not any(ch.isspace() for ch in text) and self.prompt.display:
+        if (text.startswith("/") and not any(ch.isspace() for ch in text) and self.prompt.display
+                and self.prompt.vim_typing):
             self.menu.show_items(self.menu_items(text[1:]))
         else:
             self.menu.close()
@@ -2552,9 +2593,11 @@ class ChatApp(App[int]):
 
         rows = [ConfigRow("default_agent", "Default agent", ("default_agent",),
                           choices([(name, name, "") for name in self.agent_names]), SAVED_AGENT, REMOVED_AGENT)]
+        vim_row = ConfigRow(VIM_ROW, "Vim mode", ("vim",), choices([(VIM_ON, "On", ""), (VIM_OFF, "Off", "")]),
+                            SAVED_VIM, REMOVED_VIM)
         agent = self._config_agent()
         if agent is None or self.settings is None:
-            return rows
+            return [*rows, vim_row]
         caps = self.capabilities
         saved_model = self.settings.agent(agent).get("model")
         efforts = self._efforts_of(saved_model)  # of the saved model, when the session lists it
@@ -2569,6 +2612,7 @@ class ChatApp(App[int]):
             ConfigRow("mode", "Permission mode", ("agents", agent, "mode"),
                       choices([(m.id, m.label, m.description) for m in caps.modes if m.id not in unattended]),
                       SAVED_MODE, REMOVED_MODE),
+            vim_row,
         ]
         return rows
 
@@ -2579,12 +2623,23 @@ class ChatApp(App[int]):
         if row.key[0] == "agents":
             return settings.agent(row.key[1]).get(row.key[2])
         value = getattr(settings, row.key[0], None)
+        if row.id == VIM_ROW:
+            return None if value is None else (VIM_ON if value else VIM_OFF)
         return value if isinstance(value, str) else None
 
     def _config_value_text(self, row: ConfigRow, value: str | None) -> str:
+        if row.id == VIM_ROW:
+            return VIM_ON if value == VIM_ON else VIM_OFF  # nothing saved is off
         if value is None:
             return NOT_SAVED
         return next((item.label for item in row.choices if item.id == value), value)
+
+    def _config_shown(self, row: ConfigRow) -> str:
+        """A row's value in the list: the saved one, except vim mode, which shows what the prompt box does now (a
+        save that could not be written still turns it on or off in this window)."""
+        if row.id == VIM_ROW:
+            return VIM_ON if self.prompt.vim_on else VIM_OFF
+        return self._config_value_text(row, self._config_saved(row))
 
     def _config_foot(self) -> str:
         """The saved values of the other agents, one line each, and how to change them."""
@@ -2600,7 +2655,7 @@ class ChatApp(App[int]):
         if self.approval.is_open or self.settings is None:
             return
         rows = self._config_rows()
-        items = [ChoiceItem(r.id, f"{r.label}: {self._config_value_text(r, self._config_saved(r))}") for r in rows]
+        items = [ChoiceItem(r.id, f"{r.label}: {self._config_shown(r)}") for r in rows]
         select = next((index for index, r in enumerate(rows) if r.id == row), None)
         self.menu.close()
         self._set_prompt_visible(False)
@@ -2618,15 +2673,19 @@ class ChatApp(App[int]):
 
     async def _config_pick(self, row_id: str, choice_id: str) -> None:
         """Saves the choice (or removes the saved value), back to the list with the new value, and one line that
-        says so. The running session is not touched."""
+        says so. The running session is not touched. Vim mode is also turned on or off in this window at once, even
+        when the file could not be written (the setting then holds for this window only)."""
         row = next((r for r in self._config_rows() if r.id == row_id), None)
         if row is None or self.settings is None:
             return
         value = None if choice_id == NO_SAVED else choice_id
         agent = row.key[1] if row.key[0] == "agents" else ""
         stale: str | None = None
+        stored: str | bool | None = value
+        if row.id == VIM_ROW and value is not None:
+            stored = value == VIM_ON
         try:
-            problem = self.settings.save(row.key, value)
+            problem = self.settings.save(row.key, stored)
             if not problem and row.id == "model" and value is not None:
                 # The saved effort goes with a model that does not have it, so the next start is not refused for it.
                 effort, offered = self.settings.agent(agent).get("effort"), self._efforts_of(value)
@@ -2635,6 +2694,8 @@ class ChatApp(App[int]):
                     stale = effort
         except ValueError as exc:
             problem = str(exc)
+        if row.id == VIM_ROW:
+            self.prompt.set_vim(value == VIM_ON)
         self.open_config(row=row.id)
         if problem:
             await self.show_error(problem)
@@ -2690,8 +2751,8 @@ class ChatApp(App[int]):
         if self._history_pos == 0:
             return True
         self._history_pos -= 1
-        self.prompt.set_text(entries[self._history_pos])
-        self.prompt.move_cursor((0, len(self.prompt.document[0])))
+        entry = entries[self._history_pos]
+        self.prompt.set_text(entry, cursor=(0, len(entry.split("\n", 1)[0])))  # at the end of its first line
         return True
 
     def _prompt_down(self) -> bool:
@@ -2714,7 +2775,7 @@ class ChatApp(App[int]):
             return False
         item = self.menu.current
         self.menu.close()
-        self.prompt.set_text("")
+        self.prompt.set_text("", insert=True)
         self.history.add(f"/{item.name}")
         self.run_worker(self.submit(f"/{item.name}"), group="submit", exit_on_error=False)
         return True
@@ -2757,6 +2818,10 @@ class ChatApp(App[int]):
                 self._ev_approval_closed(request.request_id)
                 self._call(self.orchestrator.answer, request.request_id, deny.id, edited_input=None, message=None)
                 return
+        # Vim mode: Esc in the prompt box is vim's first (insert to normal mode, or a pending command cancelled);
+        # only in normal mode with nothing pending does it go on to what it does without vim mode.
+        if self.prompt.vim_on and self.prompt.display and self.focused is self.prompt and self.prompt.vim_escape():
+            return
         if self._task_focused() is not None:
             self._leave_tasks()
             return
@@ -2809,6 +2874,11 @@ class ChatApp(App[int]):
         if selected:
             self.copy_to_clipboard(selected)
             self.screen.clear_selection()
+            self.flash("Copied to clipboard")
+            return
+        selected = self.prompt.vim_selected_text if self.prompt.display else None
+        if selected:  # a vim visual selection in the prompt box: copied, and it stays
+            self.copy_to_clipboard(selected)
             self.flash("Copied to clipboard")
             return
         now = self.clock()
