@@ -781,3 +781,66 @@ def test_antigravity_settings_in_utf16_is_one_warning_row_not_a_crash(home: Path
     row = rows["Antigravity: bridge checks"]
     assert code == 0 and row["status"] == "warn" and "Unsafe: cannot decode as UTF-8" in row["detail"]
     assert "Codex: registered" in rows
+
+
+def _run_doctor(home: Path, **overrides: Any) -> tuple[int, dict[str, dict[str, str]]]:
+    lines: list[str] = []
+    kwargs: dict[str, Any] = dict(
+        env={"AGENT_BRIDGE_STATE_DIR": str(home / "state"), "NVIDIA_API_KEY": KEY}, home=home, runner=Runner(),
+        resolvers=_resolvers(), path_lookup=lambda name: None, lookup_all=lambda name: ["C:/tools/abc.exe"],
+        textual_version=lambda: "8.2.8", settings_from_env=lambda: _settings(home),
+        terminal=(True, os.terminal_size((120, 40)), "utf-8"), out=lines.append)
+    kwargs.update(overrides)
+    code = doctor.run(["--json"], **kwargs)
+    return code, _rows(lines)
+
+
+class _BadEnv(dict):  # type: ignore[type-arg]
+    def keys(self) -> Any:
+        raise _Boom("boom marker")
+
+    def __iter__(self) -> Any:
+        raise _Boom("boom marker")
+
+
+@pytest.mark.parametrize("part", ["environment", "agent lookups", "folders", "terminal size", "agents check"])
+def test_a_failure_in_setup_or_between_checks_is_one_row_and_the_run_goes_on(
+        home: Path, monkeypatch: pytest.MonkeyPatch, part: str) -> None:
+    from agent_bridge import hosts as hosts_mod
+
+    overrides: dict[str, Any] = {}
+    if part == "environment":
+        overrides["env"] = _BadEnv()
+    elif part == "agent lookups":
+        overrides["resolvers"] = None
+        monkeypatch.setattr(doctor, "_default_resolvers", _raise_boom)
+    elif part == "folders":
+        monkeypatch.setattr(hosts_mod.Roots, "for_home", classmethod(_raise_boom))
+    elif part == "terminal size":
+        overrides["terminal"] = None
+        monkeypatch.setattr(sys.stdout, "isatty", _raise_boom)
+    else:
+        monkeypatch.setattr(doctor, "_default_route_missing", _raise_boom)
+    _code, rows = _run_doctor(home, **overrides)
+    assert rows[part]["status"] == "warn" and "_Boom: boom marker" in rows[part]["detail"]
+    assert "nesting" in rows and "state folder" in rows  # the steps after it still ran
+    if part == "folders":  # what needs the folders says so
+        assert "the folders it reads could not be worked out" in rows["bridges check"]["detail"]
+    else:
+        assert "NVIDIA: bridge" in rows
+
+
+def test_a_state_folder_whose_user_is_not_known_is_one_row_not_a_crash(home: Path,
+                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    real = Path.expanduser
+
+    def expanduser(self: Path) -> Path:
+        if str(self).startswith("~nosuchuser"):
+            raise RuntimeError("Could not determine home directory.")  # as on POSIX for a user that does not exist
+        return real(self)
+
+    monkeypatch.setattr(Path, "expanduser", expanduser)
+    code, rows = _run_doctor(home, env={"AGENT_BRIDGE_STATE_DIR": "~nosuchuser/state", "NVIDIA_API_KEY": KEY})
+    row = rows["state folder check"]
+    assert row["status"] == "warn" and "RuntimeError: Could not determine home directory." in row["detail"]
+    assert code == 0 and "nesting" in rows

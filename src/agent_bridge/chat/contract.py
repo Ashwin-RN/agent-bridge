@@ -42,9 +42,7 @@ Rules every orchestrator keeps:
    request with `questions` asks the user something: it is answered with `answers` and an allowing
    option, or refused like any other.
 7. `send()` while a turn is running raises `Busy`: the screen keeps its own queue, or, on a route
-   with `Capabilities.steer`, sends the message into the running turn with `steer()` (rule 10). With no turn
-   running, a route that cannot start one yet raises `NotNow` with a line saying why and what to do: the
-   screen shows it and keeps the text.
+   with `Capabilities.steer`, sends the message into the running turn with `steer()` (rule 10).
 8. No method blocks on the agent's reply. Results come back as events. A call the route can tell is
    impossible raises at once (`Unsupported`, `Busy`, `OrchestratorError`); a call the agent turns
    down afterwards (a model it will not switch to, a mode it will not enter) comes back as
@@ -493,9 +491,8 @@ class TurnEnded:
     error: str | None = None
     usage: dict[str, int] | None = None
     duration_s: float | None = None
-    # False when the route knows the turn ended before the agent took it (its write lost, refused, never written,
-    # or not started within the route's bound, which the agent may still start later): as far as the route can
-    # tell the session got no turn from it. A route that cannot tell leaves it True (agy and Claude Code do). Not
+    # False when the route knows the turn ended before the agent took it (its write lost, refused or never
+    # written): as far as the route can tell the session got no turn from it. A route that cannot tell leaves it True (agy and Claude Code do). Not
     # compared.
     taken: bool = field(default=True, compare=False)
 
@@ -543,11 +540,6 @@ class Busy(OrchestratorError):
 
 class Unsupported(OrchestratorError):
     """This route cannot do that (see `Capabilities`)."""
-
-
-class NotNow(OrchestratorError):
-    """The call is refused for a while with no turn running (not `Busy`, rule 7): nothing was done, and the same
-    call can be made again later. The message says why and what to do."""
 
 
 # --- The orchestrator -----------------------------------------------------------------------------

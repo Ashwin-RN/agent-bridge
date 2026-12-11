@@ -9,7 +9,7 @@ from typing import Any
 
 from test_chat_app import CAPS, SIZE, make, plain, rows, started, wait_until
 
-from agent_bridge.chat.contract import Busy, NotNow, OrchestratorError, TurnEnded, TurnStarted
+from agent_bridge.chat.contract import Busy, OrchestratorError, TurnEnded, TurnStarted
 from agent_bridge.chat.transcript import ErrorRow, UserRow
 
 SETTLING = "Codex has not settled the turn it did not start in time."
@@ -42,10 +42,6 @@ async def _refused_then_sent(error: OrchestratorError) -> None:
         await app.submit("hello")  # the window takes messages again
         await wait_until(pilot, lambda: bool(orch.called("send")) and not app.busy and app.turns_started == 1)
         assert [row.text for row in rows(app, UserRow)] == ["hello"]
-
-
-async def test_a_message_refused_with_no_turn_running_goes_back_to_the_prompt_with_one_line() -> None:
-    await _refused_then_sent(NotNow(SETTLING))
 
 
 async def test_a_busy_with_no_turn_running_is_not_queued_for_good() -> None:

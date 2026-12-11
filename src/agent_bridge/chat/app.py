@@ -42,7 +42,6 @@ from agent_bridge.chat.contract import (
     Capabilities,
     CommandsChanged,
     Notice,
-    NotNow,
     OrchestratorError,
     RateLimit,
     SessionEnded,
@@ -1524,9 +1523,9 @@ class ChatApp(App[int]):
         self._draw_working()
         try:
             await self.orchestrator.send(text)
-        except (Busy, NotNow) as exc:
+        except Busy as exc:
             await row.remove()
-            if isinstance(exc, Busy) and self.turn_id is not None:
+            if self.turn_id is not None:
                 # A turn the route started that this screen has not drawn yet: the message waits behind it.
                 self.queue.insert(0, text)
                 if front is not None:
@@ -1544,7 +1543,7 @@ class ChatApp(App[int]):
             await self.show_error(f"Could not send: {exc}")
 
     async def _not_sent(self, text: str, line: str) -> None:
-        """The route refused a message for now with no turn running (`NotNow`, or `Busy` with none drawn): the window
+        """The route refused a message with `Busy` while this screen shows no turn running: the window
         takes messages again, the message goes back to the prompt box ahead of anything typed since, and one line
         says why (as for a refused steer)."""
         self.busy = False

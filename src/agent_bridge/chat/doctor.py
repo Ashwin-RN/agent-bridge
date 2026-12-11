@@ -440,15 +440,6 @@ def _could_not_run(name: str, exc: BaseException) -> Check:
                  "same, report it with this line")
 
 
-def _guarded(name: str, check: Callable[[], Any], fallback: Callable[[Check], Any]) -> Any:
-    """Run one check. Any exception it raises becomes one warning row naming the check and the error, built into
-    what the check returns by `fallback`, so doctor itself never raises."""
-    try:
-        return check()
-    except Exception as exc:  # noqa: BLE001 - doctor reports what it cannot check, and never raises
-        return fallback(_could_not_run(name, exc))
-
-
 class ConfigUnreadable(Exception):
     """A config file the agent reads that cannot be read or parsed."""
 
@@ -734,56 +725,103 @@ def run(
     terminal: tuple[bool, os.terminal_size | None, str] | None = None,
     out: Callable[[str], None] = _print,
 ) -> int:
-    """`abc doctor`: read-only checks, one row each. Exit 1 if any fails."""
-    from agent_bridge import install_cmd
-    from agent_bridge.config import Settings
-    from agent_bridge.hosts import Roots
+    """`abc doctor`: read-only checks, one row each. Exit 1 if any fails.
 
+    Everything before the output runs as one step after another under `step`: the setup (the environment, the
+    agents' lookups, the folders, the terminal), each check, and what goes between them. A step that raises is one
+    warning row naming it and the error, and the next step runs, so doctor itself never raises."""
     parser = argparse.ArgumentParser(prog="abc doctor", description="Check what abc needs. Changes nothing.")
     parser.add_argument("--json", action="store_true", help="print the checks as JSON")
     args = parser.parse_args(list(argv))
-    env = dict(os.environ) if env is None else dict(env)
-    runner = runner or _default_runner
-    resolvers = dict(resolvers or _default_resolvers())
-    roots = Roots.for_home(home) if home is not None else Roots.from_env(env)
-    if terminal is None:
+
+    checks: list[Check] = []
+
+    def step(name: str, action: Callable[[], Any]) -> None:
+        try:
+            action()
+        except Exception as exc:  # noqa: BLE001 - doctor reports what it cannot check, and never raises
+            checks.append(_could_not_run(name, exc))
+
+    ctx: dict[str, Any] = {"env": {}, "resolvers": {}, "roots": None, "terminal": (False, None, "")}
+    found = dict.fromkeys(("claude", "codex", "agy"), False)
+    route_rows: dict[str, list[Check]] = {}
+
+    def set_env() -> None:
+        ctx["env"] = dict(os.environ) if env is None else dict(env)
+
+    def set_resolvers() -> None:
+        ctx["resolvers"] = dict(resolvers or _default_resolvers())
+
+    def set_roots() -> None:
+        from agent_bridge.hosts import Roots
+
+        ctx["roots"] = Roots.for_home(home) if home is not None else Roots.from_env(ctx["env"])
+
+    def set_terminal() -> None:
+        if terminal is not None:
+            ctx["terminal"] = terminal
+            return
         is_tty = sys.stdout.isatty()
         try:
             size: os.terminal_size | None = os.get_terminal_size() if is_tty else None
         except OSError:
             size = None
-        terminal = (is_tty, size, getattr(sys.stdout, "encoding", None) or "")
+        ctx["terminal"] = (is_tty, size, getattr(sys.stdout, "encoding", None) or "")
 
-    # Each check runs under `_guarded`: one that raises is one warning row, and the others still run.
-    rows = _guarded("abc check", lambda: check_abc(env, lookup_all or (lambda name: path_lookup_all(name, env)),
-                                             textual_version), lambda row: [row])
-    checks: list[Check] = list(rows)
-    checks += _guarded("terminal check", lambda: check_terminal(env, *terminal), lambda row: [row])
-    claude_rows, claude_found = _guarded("Claude Code check", lambda: check_claude(env, runner, resolvers["claude"]),
-                                         lambda row: ([row], False))
-    codex_rows, codex_found = _guarded("Codex check", lambda: check_codex(env, runner, resolvers["codex"]),
-                                       lambda row: ([row], False))
-    agy_rows, agy_found = _guarded("agy check", lambda: check_agy(env, runner, resolvers["agy"]), lambda row: ([row], False))
-    works = {route: found and not any(c.status == "fail" for c in rows)
-             for route, found, rows in (("codex", codex_found, codex_rows), ("agy", agy_found, agy_rows))}
-    claude_rows = _default_route_missing(claude_rows, {"claude": claude_found}, works)
-    checks += claude_rows + codex_rows + agy_rows
-    checks += _guarded("NVIDIA check", lambda: check_nvidia(env, settings_from_env or Settings.from_env, codex_found),
-                       lambda row: [row])
-    if not (claude_found or codex_found or agy_found):
-        checks.append(Check("agents", "fail", "none of claude, codex, agy was found: abc has no agent to talk to",
-                            "install at least one of them"))
-    found = {"claude": claude_found, "codex": codex_found, "agy": agy_found}
-    checks += _guarded("bridges check", lambda: check_bridges(env, roots, path_lookup, found), lambda row: [row])
-    raw_state = (env.get("AGENT_BRIDGE_STATE_DIR") or "").strip()
-    state_dir = Path(raw_state).expanduser() if raw_state else roots.home / ".agent-bridge"
-    checks += _guarded("state folder check", lambda: check_state(state_dir), lambda row: [row])
-    if (env.get(install_cmd.ENV_PARENT_JOB) or "").strip():
-        checks.append(Check("nesting", "warn", f"{install_cmd.ENV_PARENT_JOB} is set: abc runs inside a bridge job, "
-                                               "and its own bridge refuses to start jobs",
-                            "run abc from a terminal of your own"))
-    else:
-        checks.append(Check("nesting", "ok", f"{install_cmd.ENV_PARENT_JOB} not set"))
+    def roots() -> Any:
+        if ctx["roots"] is None:
+            raise RuntimeError("the folders it reads could not be worked out (see the folders row)")
+        return ctx["roots"]
+
+    def route(name: str, check: Callable[..., tuple[list[Check], bool]]) -> Callable[[], None]:
+        def action() -> None:
+            route_rows[name], found[name] = check(ctx["env"], runner or _default_runner, ctx["resolvers"][name])
+        return action
+
+    def routes() -> None:
+        works = {name: found[name] and not any(c.status == "fail" for c in route_rows.get(name, []))
+                 for name in ("codex", "agy")}
+        claude = _default_route_missing(route_rows.get("claude", []), {"claude": found["claude"]}, works)
+        checks.extend(claude + route_rows.get("codex", []) + route_rows.get("agy", []))
+        if not any(found.values()):
+            checks.append(Check("agents", "fail", "none of claude, codex, agy was found: abc has no agent to talk to",
+                                "install at least one of them"))
+
+    def nvidia() -> None:
+        from agent_bridge.config import Settings
+
+        checks.extend(check_nvidia(ctx["env"], settings_from_env or Settings.from_env, found["codex"]))
+
+    def state() -> None:
+        raw_state = (ctx["env"].get("AGENT_BRIDGE_STATE_DIR") or "").strip()
+        state_dir = Path(raw_state).expanduser() if raw_state else roots().home / ".agent-bridge"
+        checks.extend(check_state(state_dir))
+
+    def nesting() -> None:
+        from agent_bridge import install_cmd
+
+        if (ctx["env"].get(install_cmd.ENV_PARENT_JOB) or "").strip():
+            checks.append(Check("nesting", "warn", f"{install_cmd.ENV_PARENT_JOB} is set: abc runs inside a bridge "
+                                                   "job, and its own bridge refuses to start jobs",
+                                "run abc from a terminal of your own"))
+        else:
+            checks.append(Check("nesting", "ok", f"{install_cmd.ENV_PARENT_JOB} not set"))
+
+    step("environment", set_env)
+    step("agent lookups", set_resolvers)
+    step("folders", set_roots)
+    step("terminal size", set_terminal)
+    step("abc check", lambda: checks.extend(check_abc(
+        ctx["env"], lookup_all or (lambda name: path_lookup_all(name, ctx["env"])), textual_version)))
+    step("terminal check", lambda: checks.extend(check_terminal(ctx["env"], *ctx["terminal"])))
+    step("Claude Code check", route("claude", check_claude))
+    step("Codex check", route("codex", check_codex))
+    step("agy check", route("agy", check_agy))
+    step("agents check", routes)
+    step("NVIDIA check", nvidia)
+    step("bridges check", lambda: checks.extend(check_bridges(ctx["env"], roots(), path_lookup, found)))
+    step("state folder check", state)
+    step("nesting check", nesting)
 
     failed = any(c.status == "fail" for c in checks)
     if args.json:

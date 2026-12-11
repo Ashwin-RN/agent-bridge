@@ -1,5 +1,5 @@
-"""Fixes of the reviews of 6f14494 on the Codex route: a start given up on is settled before any turn starts again,
-picker pages and `/rename` each end in one outcome whatever comes first, and a command's own line names it.
+"""Fixes of the reviews of 6f14494 on the Codex route: picker pages and `/rename` each end in one outcome whatever
+comes first, and a command's own line names it.
 
 The adapter tests play variants of sanitised captures of Codex 0.172.0 through `tests/rpc_standin.py`; none starts
 the real CLI. Lines marked "made up" were never recorded: the orders they play were not captured. A test that sets
@@ -9,7 +9,6 @@ the real CLI. Lines marked "made up" were never recorded: the orders they play w
 from __future__ import annotations
 
 import asyncio
-import re
 from pathlib import Path
 from typing import Any
 
@@ -29,17 +28,13 @@ from agent_bridge.chat.codex import (
     RENAME_ENDED,
     RENAME_LEFT,
     RENAME_UNCONFIRMED,
-    START_UNANSWERED,
-    STRAY_WAIT,
 )
 from agent_bridge.chat.codex_review import REVIEW_SESSION_CHANGED
 from agent_bridge.chat.contract import (
     CallFailed,
     Notice,
-    NotNow,
     SessionList,
     SessionReady,
-    TurnEnded,
     TurnStarted,
 )
 from agent_bridge.chat.rpc import Reply
@@ -58,64 +53,11 @@ def _in(msg: dict[str, Any]) -> dict[str, Any]:
     return {"dir": "in", "msg": msg}
 
 
-def _turn_line(method: str, turn: str, status: str) -> dict[str, Any]:
-    return _in({"method": method, "params": {"threadId": A, "turn": {"id": turn, "status": status}}})
-
-
 def _wrote(s: Session, method: str) -> list[dict[str, Any]]:
     return [m for d, m in s.wire if d == "out" and m.get("method") == method]
 
 
 # --- 1. a start given up on is never taken for a later turn ---------------------------------------------------------
-
-
-async def test_a_start_codex_takes_after_its_bound_is_stopped_and_never_taken_for_the_next_turn(
-        tmp_path: Path, short_holds: None) -> None:
-    """Composed: `switch`'s start-up on A; turn A's `turn/start`, answered only after its bound with its
-    `turn/started` and reply (made up); its `turn/interrupt` and `turn/completed` (interrupted); then turn B's
-    `turn/start`, reply and lines (made up)."""
-    s = Session(tmp_path, _startup(Switch().start) + [
-        _out(950, "turn/start"), {"dir": "sleep", "s": 2.5},
-        _turn_line("turn/started", "ta", "inProgress"), _in({"id": 950, "result": {"turn": {"id": "ta"}}}),
-        _out(951, "turn/interrupt"), _in({"id": 951, "result": {}}), _turn_line("turn/completed", "ta", "interrupted"),
-        _out(952, "turn/start"), _in({"id": 952, "result": {"turn": {"id": "tb"}}}),
-        _turn_line("turn/started", "tb", "inProgress"), _turn_line("turn/completed", "tb", "completed"),
-        {"dir": "hang"}])
-    await s.ready()
-    await s.orch.send("first")
-    first = (await s.until(lambda e: isinstance(e, TurnEnded), timeout=5))[-1]
-    assert (first.status, first.error, first.taken) == ("failed", START_UNANSWERED, False)
-    with pytest.raises(NotNow, match=re.escape(STRAY_WAIT)):
-        await s.orch.send("second")
-    await until(lambda: any(d == "in" and m.get("method") == "turn/completed" for d, m in s.wire), timeout=10)
-    assert [m["params"] for m in _wrote(s, "turn/interrupt")] == [{"threadId": A, "turnId": "ta"}]
-    await s.orch.send("second")
-    second = (await s.until(lambda e: isinstance(e, TurnEnded), timeout=10))[-1]
-    assert (second.turn_id, second.status, second.taken) == ("t2", "completed", True)
-    await s.close()
-
-
-@pytest.mark.parametrize("settles", ["reply", "turn_started"])
-async def test_a_start_given_up_on_is_settled_by_its_reply_or_its_turn_started_alone(
-        tmp_path: Path, short_holds: None, settles: str) -> None:
-    """As above, with only one of the two late lines that name turn A (made up): its reply, or its `turn/started`
-    (its reply then never comes). Either alone is enough to stop turn A and start turns again."""
-    named = ([_in({"id": 950, "result": {"turn": {"id": "ta"}}})] if settles == "reply"
-             else [_turn_line("turn/started", "ta", "inProgress")])
-    s = Session(tmp_path, _startup(Switch().start) + [_out(950, "turn/start"), {"dir": "sleep", "s": 2.0}] + named + [
-        _out(951, "turn/interrupt"), _in({"id": 951, "result": {}}), _turn_line("turn/completed", "ta", "interrupted"),
-        _out(952, "turn/start"), _in({"id": 952, "result": {"turn": {"id": "tb"}}}),
-        _turn_line("turn/started", "tb", "inProgress"), _turn_line("turn/completed", "tb", "completed"),
-        {"dir": "hang"}])
-    await s.ready()
-    await s.orch.send("first")
-    await s.until(lambda e: isinstance(e, TurnEnded), timeout=5)
-    await until(lambda: any(d == "in" and m.get("method") == "turn/completed" for d, m in s.wire), timeout=10)
-    assert [m["params"] for m in _wrote(s, "turn/interrupt")] == [{"threadId": A, "turnId": "ta"}]
-    await s.orch.send("second")
-    second = (await s.until(lambda e: isinstance(e, TurnEnded), timeout=10))[-1]
-    assert (second.turn_id, second.status) == ("t2", "completed")
-    await s.close()
 
 
 # --- 2 and 5. a picker page: whatever comes first, one outcome ------------------------------------------------------

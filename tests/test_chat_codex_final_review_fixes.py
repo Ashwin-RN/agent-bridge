@@ -1,5 +1,5 @@
-"""Fixes of D's final review on the Codex route: a turn's start is taken only on its own reply or `turn/started`,
-and is bounded; the start-up list of `--continue` and the picker's pages are bounded; a command's own `Notice`
+"""Fixes of D's final review on the Codex route: a turn's start is taken only on its own reply or `turn/started`;
+the start-up list of `--continue` and the picker's pages are bounded; a command's own `Notice`
 names it, and a review the git check turns down is a refusal.
 
 The adapter tests play variants of sanitised captures of Codex 0.172.0 through `tests/rpc_standin.py`; none starts
@@ -25,7 +25,6 @@ from agent_bridge.chat.codex import (
     LIST_UNANSWERED,
     NO_NAME,
     NOT_SENT_WRITE,
-    START_UNANSWERED,
 )
 from agent_bridge.chat.contract import CallFailed, Notice, SessionEnded, SessionReady, TurnEnded
 from agent_bridge.chat.rpc import RpcClosed
@@ -52,7 +51,7 @@ def _ended(s: Session) -> list[tuple[str, str | None]]:
     return [(e.status, e.error) for e in _of(s.events, TurnEnded)]
 
 
-# --- 1. a turn's start: taken only on its own reply or turn/started, and bounded -----------------------------------
+# --- 1. a turn's start: taken only on its own reply or turn/started ------------------------------------------------
 
 
 async def test_a_lost_turn_start_still_ends_the_turn_when_an_unrelated_line_came_after_it(
@@ -74,16 +73,6 @@ async def test_a_lost_turn_start_still_ends_the_turn_when_an_unrelated_line_came
     await s.orch.send("hi")
     await s.until(lambda e: isinstance(e, TurnEnded), timeout=10)
     assert _ended(s) == [("failed", NOT_SENT_WRITE)]
-    await s.close()
-
-
-async def test_a_turn_start_codex_never_answers_ends_the_turn_at_the_bound(tmp_path: Path, short_holds: None) -> None:
-    """Composed: `switch`'s start-up; the `turn/start` read, an MCP server's state line (made up), then nothing."""
-    s = Session(tmp_path, _startup(Switch().start) + [TURN_START, SERVER_LINE, {"dir": "hang"}])
-    await s.ready()
-    await s.orch.send("hi")
-    await s.until(lambda e: isinstance(e, TurnEnded), timeout=5)
-    assert _ended(s) == [("failed", START_UNANSWERED)]
     await s.close()
 
 

@@ -544,7 +544,7 @@ from agent_bridge.chat.codex_children import (
     task_label,
 )
 from agent_bridge.chat.codex_history import HISTORY_TURNS, history_event, saved_sub_agents
-from agent_bridge.chat.codex_holds import MODE, PREPARE, SECONDS, SETTLE, SETUP, START, SWITCH, TURN, Holds
+from agent_bridge.chat.codex_holds import MODE, PREPARE, SECONDS, SETTLE, SETUP, SWITCH, TURN, Holds
 from agent_bridge.chat.codex_review import (
     CHECK_SECONDS,
     REVIEW,
@@ -570,7 +570,6 @@ from agent_bridge.chat.contract import (
     McpServer,
     ModelChoice,
     Notice,
-    NotNow,
     OrchestratorError,
     Question,
     QuestionOption,
@@ -770,15 +769,8 @@ NOT_SENT_WAITING = "Not sent: Codex has not answered the mode switch yet. Try ag
 # A write to Codex that failed while its process still runs (its input closed): the call never reached it.
 WRITE_LOST = "Codex stopped reading its input. Quit abc and reopen the session with --resume."
 NOT_SENT_WRITE = f"Not sent: {WRITE_LOST}"
-# The call that starts a turn had neither its reply nor the turn's `turn/started` within the bound (`START`).
-START_UNANSWERED = ("Codex did not start the turn in time, so it ended here. This session takes no new turn until "
-                    "Codex settles it (should Codex start it, abc stops it). /clear for a fresh session, or quit abc "
-                    "and reopen the session with --resume.")
 RENAME_UNCONFIRMED = ("Codex has not confirmed the new name “{name}” in time, so it is not shown. Should Codex confirm "
                       "it later, the session shows it.")
-# A message, review or compaction asked for while a start given up on (`START_UNANSWERED`) is not yet settled.
-STRAY_WAIT = ("Codex has not settled the turn it did not start in time, so this session takes no new turn. /clear for "
-              "a fresh session, or quit abc and reopen the session with --resume.")
 RENAME_LEFT = "Codex did not rename the session: the window moved to another session first."
 RENAME_ENDED = "Codex did not rename the session: the session ended first."
 # `--continue` asked Codex for the folder's sessions and had no answer within the bound: as when it finds none.
@@ -1218,12 +1210,6 @@ class CodexOrchestrator:
         self._lists: dict[object, bool] = {}
         # `/rename` calls written and not yet answered, each owed one outcome (`_rename`).
         self._renames: dict[object, bool] = {}
-        # Each start given up on at its bound (its number), with the ids Codex gave its turn once known (the turn's
-        # own and its root, which a review's `turn/completed` names): its turn is stopped and never taken for an abc
-        # turn's, and its lines are dropped, until it ends. While there is one, the thread takes no new turn: no abc
-        # turn is open when its lines come, so none can take them. Leaving the thread (`/clear`, `/resume`) or
-        # closing forgets it: the thread left is no longer read.
-        self._strays: dict[int, set[str]] = {}
         # `/rename` calls given up on at their bound: a late success still shows the name (`_rename`).
         self._late_renames: dict[object, int] = {}
         # Codex took a call of the open abc turn (`TurnEnded.taken`).
@@ -1311,7 +1297,6 @@ class CodexOrchestrator:
             raise Busy(SWITCHING)  # a turn would go to the thread the window is leaving
         if self._turn_id is not None:
             raise Busy("A turn is still running.")  # the plan approval's dialog too: its turn is still open
-        self._require_no_stray()
         items = self._input(text, attachments)
         asked = self._mode_asked()
         turn = self._open_turn()
@@ -1319,16 +1304,6 @@ class CodexOrchestrator:
             self._gate(turn, asked, lambda: self._start_codex_turn(peer, turn, items))
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
-
-    def _clear_strays(self) -> None:
-        for attempt in list(self._strays):
-            self._stray_settled(attempt)
-
-    def _require_no_stray(self) -> None:
-        """No turn starts while a start given up on is not settled: the turn Codex starts for it would be taken for
-        the new one's (see `_start_call`)."""
-        if self._strays:
-            raise NotNow(STRAY_WAIT)  # no turn runs: not `Busy` (contract rule 7)
 
     def _mode_asked(self) -> str:
         """The mode a turn asked for now is to run in: the one the user's latest `set_mode` asked for while it is
@@ -1436,15 +1411,12 @@ class CodexOrchestrator:
         write that fails late ends `turn` only while this is the latest such call and Codex has not taken it: neither
         its own reply nor the main thread's `turn/started` has come since it was written (any other line proves
         nothing of this call: an MCP server's state, a setting confirmed). Codex that took it started the turn: it is
-        left to end as Codex ends it. Either way the wait is bounded: with neither within `START`'s bound, the turn
-        ends `failed` with one line (`START_UNANSWERED`). Raises `RpcClosed` as `request` does."""
+        left to end as Codex ends it. A start Codex neither answers nor fails to take has no bound: the turn waits,
+        as any turn waits for Codex. Raises `RpcClosed` as `request` does."""
         self._start_attempt += 1
         attempt, self._start_heard = self._start_attempt, False
 
         def replied(reply: Reply) -> Any:
-            if attempt in self._strays:
-                self._stray_replied(attempt, method, reply)  # given up on: never this abc turn's, nor a later one's
-                return None
             if attempt == self._start_attempt:
                 self._took_start(reply.error is None)  # this call's own reply: an older call's says nothing of this
             return on_reply(reply)
@@ -1453,81 +1425,16 @@ class CodexOrchestrator:
 
         def lost(why: str) -> None:
             if attempt == self._start_attempt and not self._start_heard:
-                self._holds.release(START, attempt)
                 self._write_failed(turn, why)
 
-        def unanswered() -> None:
-            if attempt == self._start_attempt and not self._start_heard:
-                if self._write_failed(turn, START_UNANSWERED, START_UNANSWERED):
-                    # Codex may still take it (it can wait for an auth refresh first): until it says, nothing else
-                    # starts a turn, so the turn it starts is never taken for a later one's.
-                    self._strays[attempt] = set()
-
-        self._holds.hold(START, attempt, unanswered)
         return self._watch_write(future, lost)
 
     def _took_start(self, started: bool = True) -> None:
         """Codex answered the latest call that starts a turn: its reply (`started` when not an error), or the main
         thread's `turn/started`."""
         self._start_heard = True
-        self._holds.release(START, self._start_attempt)
         if started and self._turn_id is not None:
             self._turn_taken = True
-
-    def _stray_settled(self, attempt: int) -> None:
-        self._strays.pop(attempt, None)
-
-    def _stray_replied(self, attempt: int, method: str, reply: Reply) -> None:
-        """The reply to a start given up on. Refused: nothing started, and it is settled. A `turn/start` reply
-        names its turn, which is stopped; `review/start`'s names one `turn/interrupt` refuses and compaction's none,
-        so for those the main thread's `turn/started` names it (`_stray_started`)."""
-        if reply.error is not None:
-            self._stray_settled(attempt)
-            return
-        result = reply.result if isinstance(reply.result, dict) else {}
-        codex_turn = result.get("turn") if isinstance(result.get("turn"), dict) else {}
-        if method == "turn/start" and _str(codex_turn.get("id")):
-            self._stray_started(attempt, _str(codex_turn.get("id")), _str(codex_turn.get("rootTurnId")))
-
-    def _stray_started(self, attempt: int, codex_turn: str, root: str | None) -> None:
-        """The turn a start given up on started: it is stopped (`turn/interrupt` with the id its `turn/started` or
-        reply gave) and is no abc turn's. It is settled when it ends: its `turn/completed` names that id or its root
-        (a review's does)."""
-        ids = self._strays.get(attempt)
-        if ids is None or self._peer is None or self._thread_id is None:
-            return
-        first = not ids
-        ids.update(i for i in (codex_turn, root) if i)
-        if not first:
-            return
-        try:
-            self._peer.request("turn/interrupt", {"threadId": self._thread_id, "turnId": codex_turn},
-                               on_reply=lambda reply: None)
-        except RpcClosed:
-            pass  # the process is gone; `on_exit` ends the session
-
-    def _stray_line(self, method: str, params: dict[str, Any]) -> bool:
-        """True when a line of the main thread is a stray turn's (see `_strays`), handled here and not read on. No
-        abc turn starts while there is a stray, so a `turn/started` of no stray named yet is the oldest unnamed
-        one's."""
-        if not self._strays:
-            return False
-        codex_turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
-        turn_id = _str(codex_turn.get("id")) or _str(params.get("turnId"))
-        owner = next((attempt for attempt, ids in self._strays.items() if turn_id and turn_id in ids), None)
-        if method == "turn/started" and owner is None and turn_id:
-            unnamed = [attempt for attempt, ids in self._strays.items() if not ids]
-            if unnamed:
-                self._stray_started(min(unnamed), turn_id, _str(codex_turn.get("rootTurnId")))
-                return True
-            return False
-        if owner is None:
-            return False
-        if method == "turn/started":
-            self._stray_started(owner, turn_id, _str(codex_turn.get("rootTurnId")))
-        elif method == "turn/completed":
-            self._stray_settled(owner)  # it ended: turns start again
-        return True
 
     def _gate_timed_out(self, gate: _Gate) -> None:
         """The held turn's bound passed while a mode switch was unanswered or queued. A switch written before the turn
@@ -1874,14 +1781,12 @@ class CodexOrchestrator:
         command's outcome names it (`command`, contract rule 12)."""
         if self._turn_id is not None:
             raise Busy(REVIEW_WAIT)
-        self._require_no_stray()
         assert self._options is not None
         asked, generation = self._mode_asked(), self._generation
         problem = await review_check(self._options.cwd, argument, git=self._git_command, seconds=self._git_seconds)
         self._require_switchable()  # the session may have ended while git ran
         if self._turn_id is not None:
             raise Busy(REVIEW_WAIT)
-        self._require_no_stray()
         if generation != self._generation:
             self._emit(Notice(REVIEW_SESSION_CHANGED, command=command))
             return
@@ -1917,7 +1822,6 @@ class CodexOrchestrator:
         to), so the call is never written into one. The compaction Codex then runs is an abc turn from here."""
         if self._turn_id is not None:
             raise Busy(COMPACT_WAIT)
-        self._require_no_stray()
         peer = self._peer
         assert peer is not None
         asked = self._mode_asked()
@@ -2213,7 +2117,6 @@ class CodexOrchestrator:
         for key in renames:
             self._holds.release(SETUP, key)
             self._emit(CallFailed("run_command", RENAME_LEFT))  # its reply would name the session left
-        self._clear_strays()  # a turn of the thread left is never this one's
         self._late_renames.clear()
         self._thread_id = facts.thread_id
         self._left.discard(facts.thread_id)  # a session left earlier and opened again is read again (fact 3)
@@ -2907,8 +2810,6 @@ class CodexOrchestrator:
             self._track_file_change(method, params.get("item"))
         thread = params.get("threadId")
         if thread is None or self._thread_id is None or thread == self._thread_id:
-            if thread is not None and self._stray_line(method, params):
-                return  # a turn of a start given up on: stopped, and never read as an abc turn's
             if method == "turn/started" and thread is not None:
                 self._took_start()  # the turn a start written before this asked for
             self._dispatch(method, params)
@@ -3744,7 +3645,6 @@ class CodexOrchestrator:
         renames, self._renames = self._renames, {}
         for _ in renames:
             self._emit(CallFailed("run_command", RENAME_ENDED))
-        self._clear_strays()
         self._late_renames.clear()
         owed, self._owed_switches = self._owed_switches, {}
         for number in sorted(owed):
