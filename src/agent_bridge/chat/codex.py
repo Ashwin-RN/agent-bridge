@@ -1203,7 +1203,7 @@ class CodexOrchestrator:
         self._settle_overdue: Callable[[], None] | None = None
         # The latest call that starts a Codex turn (`turn/start`, `review/start`, compact): its number, and whether
         # Codex took it (its reply, or the main thread's `turn/started`). A write of it that fails late ends its abc
-        # turn only while it is the latest and not taken; one not taken within the bound ends it too (`_start_call`).
+        # turn only while it is the latest and not taken (`_start_call`); one Codex never answers has no bound (a known limit).
         self._start_attempt = 0
         self._start_heard = False
         # The pages of the session list asked for and not yet given (`list_sessions`), each owed one outcome.

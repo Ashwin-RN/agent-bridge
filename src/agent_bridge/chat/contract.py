@@ -16,8 +16,10 @@ Rules every orchestrator keeps:
 2. A turn is everything between `TurnStarted` and the `TurnEnded` with the same `turn_id`. Turns do
    not overlap. `origin="agent"` marks a turn the user did not start (a background task finished and
    the agent picked it up). The `TurnStarted` of a turn the user started is queued before `send()`
-   (or `run_command()`, rule 12) returns, so an `interrupt()` straight after it always ends in a
-   `TurnEnded`. A `turn_id` is the orchestrator's own name for the turn; a route's id for it may come
+   (or `run_command()`, rule 12) returns, so an `interrupt()` straight after it ends in a `TurnEnded`
+   once the route can reach the agent's turn: a route whose stop needs the agent's own id for the turn
+   ends it when that id comes, so a turn the agent never starts stays open (a known limit on Codex and
+   NVIDIA). A `turn_id` is the orchestrator's own name for the turn; a route's id for it may come
    later or not at all.
 3. `Activity` and `ApprovalRequested` arrive only inside a turn. A repeated `SessionReady`,
    `ApprovalClosed`, `TaskUpdated`, `TaskActivity`, `TaskAnswer`, `UsageUpdated`, `StateChanged`,
