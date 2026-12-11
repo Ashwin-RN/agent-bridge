@@ -162,6 +162,8 @@ NO_SAVED = "\x00none"  # the id of the choice "No saved default": no value has i
 NO_SAVED_LABEL = "No saved default"
 NOT_SAVED = "not saved"
 NONE_LISTED = "This session lists none yet."
+NO_EFFORTS = "This model has no effort levels."
+STALE_EFFORT = "Removed the saved effort {effort}: {model} does not have it."
 NO_SETTINGS = "This window has no settings file."
 CONFIG_APPROVAL = "Answer the open request first, then use /config."
 OTHER_AGENTS = "Open abc with that agent to change them."
@@ -174,6 +176,9 @@ REMOVED_EFFORT = "Removed the saved effort. {agent} starts with its own default 
 SAVED_MODE = "Saved: {agent} starts in the mode {value} from the next start. /mode changes this session."
 REMOVED_MODE = "Removed the saved mode. {agent} starts in its own default mode from the next start."
 SAVED_MODE_REFUSED = "The mode {mode} came from the settings file. /config changes it."
+SAVED_VALUE_REFUSED = "The {what} {value} came from the settings file. /config changes it."
+SAVED_TURN_FAILED = ("This session started with the saved {values}. /model and /effort change them for this session, "
+                     "/config the saved ones.")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -259,8 +264,14 @@ class ChatApp(App[int]):
         self.saved_start = dict(saved_start or {})
         self.start_failed = False
         self.start_error: str | None = None
-        self._mode_asked = False  # the user asked for a mode in this window
-        self._saved_mode_said = False
+        # More from the command line, set as attributes: the message it was given stays in the prompt box, unsent
+        # (a second start after a session was picked: the user has not seen that session yet); and the line for a
+        # session that does not start when its agent came from the settings file.
+        self.hold_first_message = False
+        self.failed_start_note: str | None = None
+        self._asked: set[str] = set()  # of model, effort and mode: those the user asked for in this window
+        self._saved_said: set[str] = set()  # those whose line about the settings file has been shown
+        self._turns_ended = 0
         warm_markdown()  # before any text row is on screen (see transcript.warm_markdown)
         self.orchestrator = orchestrator
         self.options = options
@@ -464,7 +475,9 @@ class ChatApp(App[int]):
             return
         self._starting = True
         if resume is not None:
-            self.options = dataclasses.replace(self.options, resume=resume, continue_last=False)
+            # A picked session goes on with the model and effort it had: the saved ones are for a new session.
+            own = {key: None for key in ("model", "effort") if self.saved_start.pop(key, None) is not None}
+            self.options = dataclasses.replace(self.options, resume=resume, continue_last=False, **own)
             self._reopenable = True
         self.run_worker(self._run_session(), group="session", exit_on_error=False)
 
@@ -584,7 +597,9 @@ class ChatApp(App[int]):
             return
         if self._first_message is None:
             return
-        if ready.fresh_instead:
+        if self.hold_first_message:
+            self._keep_first_message()  # a second start after a pick: the user has not seen this session yet
+        elif ready.fresh_instead:
             self._keep_first_message()  # it was meant for the session that was not found (the notice says why)
         elif ready.history_follows:
             self._send_after_next = True
@@ -648,8 +663,16 @@ class ChatApp(App[int]):
         await self.painter.close_open("Interrupted" if event.status == "interrupted" else "No result")
         if event.status == "failed":
             await self.add_row(ErrorRow(event.error or "The turn failed."))
+            saved = [f"{key} {self.saved_start[key]}" for key in ("model", "effort")
+                     if key in self.saved_start and key not in self._asked and key not in self._saved_said]
+            if saved and not self._turns_ended:
+                # The window's first turn failed in a session started with a saved model or effort (an agent may
+                # take one it does not have and refuse only the turn): one line says where they came from.
+                self._saved_said.update(("model", "effort"))
+                await self.add_row(NoticeRow(SAVED_TURN_FAILED.format(values=" and ".join(saved))))
         elif event.status == "interrupted":
             await self.add_row(NoticeRow("Interrupted · tell the agent what to do instead"))
+        self._turns_ended += 1
         self.busy = False
         self.turn_id = None
         if not event.taken:
@@ -682,11 +705,13 @@ class ChatApp(App[int]):
         elif event.call == "list_sessions":
             self._listing = False
         await self.show_error(event.message)
-        if event.call == "set_mode" and "mode" in self.saved_start and not self._mode_asked \
-                and not self._saved_mode_said:
-            # The mode the start asked for was refused, and it came from the settings file: said once.
-            self._saved_mode_said = True
-            await self.add_row(NoticeRow(SAVED_MODE_REFUSED.format(mode=self.saved_start["mode"])))
+        key = event.call[len("set_"):] if event.call in ("set_model", "set_effort", "set_mode") else ""
+        if key in self.saved_start and key not in self._asked and key not in self._saved_said:
+            # What the start asked for was refused, and it came from the settings file: said once for each.
+            self._saved_said.add(key)
+            value = self.saved_start[key]
+            await self.add_row(NoticeRow(SAVED_MODE_REFUSED.format(mode=value) if key == "mode"
+                                         else SAVED_VALUE_REFUSED.format(what=key, value=value)))
         if refused:
             await self._send_queued()  # a message queued while the switch was on its way goes to this session now
 
@@ -787,6 +812,8 @@ class ChatApp(App[int]):
         if not self._listing:
             return  # nothing asked for it any more
         self._listing = False
+        if self.choice.is_open and self.choice.purpose not in ("sessions", START_PICK):
+            return  # another picker (the settings, the models) was opened meanwhile: the list is not put over it
         first_new = len(self._sessions)
         self._sessions.extend(event.sessions)
         self._sessions_next = event.next_cursor
@@ -831,6 +858,8 @@ class ChatApp(App[int]):
             self.run_worker(self.action_quit(), group="calls", exit_on_error=False)
             return
         await self._show_start_notices()
+        if event.reason == "failed_to_start" and self.ready is None and self.failed_start_note:
+            await self.add_row(NoticeRow(self.failed_start_note))
         self._keep_first_message()
         self.busy = False
         self._draw_working()
@@ -1872,6 +1901,14 @@ class ChatApp(App[int]):
 
     # --- pickers ---
 
+    def _efforts_of(self, model: str | None) -> tuple[str, ...] | None:
+        """The efforts of a model the session lists: its own, else the ones the session gives for models that list
+        none. None for a model the session does not list."""
+        for choice in self.capabilities.models:
+            if choice.id == model:
+                return choice.efforts or self.capabilities.efforts
+        return None
+
     def _efforts(self) -> tuple[str, ...]:
         for choice in self.capabilities.models:
             if choice.id == self.model and choice.efforts:
@@ -1961,7 +1998,9 @@ class ChatApp(App[int]):
             return rows
         caps = self.capabilities
         saved_model = self.settings.agent(agent).get("model")
-        efforts = next((m.efforts for m in caps.models if m.id == saved_model and m.efforts), None) or self._efforts()
+        efforts = self._efforts_of(saved_model)  # of the saved model, when the session lists it
+        if efforts is None:
+            efforts = self._efforts()
         unattended = set(caps.unattended_modes)
         rows += [
             ConfigRow("model", "Model", ("agents", agent, "model"),
@@ -2014,7 +2053,8 @@ class ChatApp(App[int]):
         if row is None or self.approval.is_open:
             return
         current = self._config_saved(row) or NO_SAVED
-        note = NONE_LISTED if len(row.choices) == 1 else ""
+        note = "" if len(row.choices) > 1 else NO_EFFORTS if row.id == "effort" and self.capabilities.models \
+            else NONE_LISTED
         self.choice.open(CONFIG_ROW + row.id, row.label, row.choices, current, enabled=True, note=note)
 
     async def _config_pick(self, row_id: str, choice_id: str) -> None:
@@ -2024,35 +2064,46 @@ class ChatApp(App[int]):
         if row is None or self.settings is None:
             return
         value = None if choice_id == NO_SAVED else choice_id
+        agent = row.key[1] if row.key[0] == "agents" else ""
+        stale: str | None = None
         try:
             problem = self.settings.save(row.key, value)
+            if not problem and row.id == "model" and value is not None:
+                # The saved effort goes with a model that does not have it, so the next start is not refused for it.
+                effort, offered = self.settings.agent(agent).get("effort"), self._efforts_of(value)
+                if effort and offered is not None and effort not in offered:
+                    problem = self.settings.save(("agents", agent, "effort"), None)
+                    stale = effort
         except ValueError as exc:
             problem = str(exc)
         self.open_config(row=row.id)
         if problem:
             await self.show_error(problem)
             return
-        agent = row.key[1] if row.key[0] == "agents" else ""
         line = row.removed_line if value is None else row.saved_line
         await self.add_row(NoticeRow(line.format(agent=agent, value=self._config_value_text(row, value))))
+        if stale:
+            await self.add_row(NoticeRow(STALE_EFFORT.format(effort=stale, model=self._config_value_text(row, value))))
 
     async def _set_model(self, model: str) -> None:
         if not self.capabilities.switch_model:
             await self.show_error("This session cannot switch models.")
             return
+        self._asked.add("model")
         self._call(self.orchestrator.set_model, model, None)
 
     async def _set_effort(self, effort: str) -> None:
         if not self.capabilities.switch_effort:
             await self.show_error("This session cannot switch effort.")
             return
+        self._asked.add("effort")
         self._call(self.orchestrator.set_effort, effort)
 
     async def _set_mode(self, mode: str) -> None:
         if not self.capabilities.switch_mode:
             await self.show_error("This session cannot switch mode.")
             return
-        self._mode_asked = True
+        self._asked.add("mode")
         self._call(self.orchestrator.set_mode, mode)
 
     def _set_prompt_visible(self, visible: bool) -> None:
@@ -2171,7 +2222,7 @@ class ChatApp(App[int]):
             return
         ids = [m.id for m in modes]
         index = ids.index(self.mode) if self.mode in ids else -1
-        self._mode_asked = True
+        self._asked.add("mode")
         self._call(self.orchestrator.set_mode, ids[(index + 1) % len(ids)])
 
     def action_toggle_expand(self) -> None:

@@ -406,6 +406,9 @@ AGY_BIN_ENV = "AGENT_BRIDGE_AGY_BIN"  # the bridge's setting for the agy program
 PROTOCOL_VERSION = 1
 CLIENT_NAME = "abc"
 PLAN = "plan"
+# The modes agy 1.5 lists, each of which asks or plans. A mode it lists beyond these is one abc does not know:
+# it is shown and can be switched to, and is not offered as a saved default (`Capabilities.unattended_modes`).
+ASKING_MODES = frozenset({"default", "accept-edits", "auto", PLAN})
 
 INITIALIZE = "initialize"
 NEW_SESSION = "session/new"
@@ -1413,8 +1416,9 @@ class AgyOrchestrator:
             resume=offered.get("loadSession") is True, context_meter=True, slash_passthrough=False,
             background_tasks=False, stop_task=False, steer=True, run_command=False,
             sessions=sessions.get("load") is not None and sessions.get("list") is not None,
-            # Each mode agy lists asks or plans; its skip is a start flag, reported as mode `default`.
-            unattended_modes=(),
+            # Each mode agy is known to list asks or plans (its skip is a start flag, reported as mode `default`).
+            # One it lists that abc does not know is not offered for saving: abc cannot tell what it asks.
+            unattended_modes=tuple(m.id for m in self._modes if m.id not in ASKING_MODES),
         )
 
     # --- sessions in one window ---------------------------------------------------------------

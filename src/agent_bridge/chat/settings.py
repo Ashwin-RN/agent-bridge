@@ -11,23 +11,28 @@ out. Reading never touches the file.
 
 The file is written only when the user changes a setting (`Settings.save`), and then only that one key changes: the
 file is read again just before, so a key another window saved meanwhile stays, and so does every key this abc does
-not know, at any level (a later version's keys survive an older abc). The write is atomic (a temp file in the same
-folder, then `os.replace`), so a write that fails leaves the old file as it was. A file that could not be read as a
-whole is kept as `config.json.bad` first.
+not know, at any level (a later version's keys survive an older abc). A save makes `config.json.lock` for the time
+from its read to its write and removes it after, so two windows saving at the same moment both keep their setting.
+The write is atomic (a temp file in the same folder, then `os.replace`), so a write that fails leaves the old file as
+it was. A file that could not be read as a whole is kept as `config.json.bad` first.
 
 A permission mode that asks nothing is never saved (`NEVER_SAVED_MODES`): `save` refuses one, and one found in the
-file is left out when it is read. `theme` and `vim` are kept here for the parts of abc that use them.
+file is left out when it is read, in any case and punctuation; a saved mode with anything but plain id characters
+in it is a value of the wrong type. `theme` and `vim` are kept here for the parts of abc that use them.
 
 Nothing here imports Textual: the command line, `abc doctor` and `abc -p` read the settings without the screen.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
 import shutil
 import tempfile
-from collections.abc import Mapping
+import time
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,6 +41,12 @@ from agent_bridge.config import state_dir_from_env
 
 FILE_NAME = "config.json"
 BAD_SUFFIX = ".bad"
+LOCK_SUFFIX = ".lock"  # held for the length of one save, so two windows' saves follow each other
+LOCK_WAIT = 2.0  # seconds a save waits for another window's; then it goes on without the lock
+LOCK_STALE = 10.0  # seconds after which a lock is taken for one a dead window left
+REPLACE_TRIES = 10  # times the new file is put in place before the save is given up
+READ_TRIES = 5  # times the file is opened before it is taken as one that cannot be opened now
+NOT_OPENED = "not opened"  # why `_read_raw` has no object: the file is there and could not be opened
 AGENT_KEYS = ("model", "effort", "mode")  # what is saved for each agent
 
 # The modes in which an agent acts without asking and is not held to the project folder: Claude Code's
@@ -43,6 +54,22 @@ AGENT_KEYS = ("model", "effort", "mode")  # what is saved for each agent
 # unasked. Kept here as words, so the command line need not load a route to read the settings; a test pins that this
 # holds every route's `Capabilities.unattended_modes`.
 NEVER_SAVED_MODES = frozenset({"bypassPermissions", "full-access"})
+# A saved mode is an id of plain characters, so nothing unseen (a space, a zero-width mark) rides along to the agent;
+# and it is compared without case and punctuation, so `BYPASSPERMISSIONS` and `full_access` are never saved either.
+_MODE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*\Z")
+
+
+def _plain(mode: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", mode.casefold())
+
+
+_NEVER_SAVED_PLAIN = frozenset(_plain(mode) for mode in NEVER_SAVED_MODES)
+
+
+def never_saved(mode: str) -> bool:
+    """Whether `mode` is one abc never saves, whatever its case and punctuation."""
+    return _plain(mode) in _NEVER_SAVED_PLAIN
+
 
 UNREADABLE = "abc could not read its settings file {path}. It starts with its own defaults."
 BAD_VALUES = "abc left out what it could not read in its settings file {path}: {keys}. It uses its own defaults there."
@@ -80,14 +107,19 @@ class Settings:
         if self.path is None:  # no file: the setting lives in this object only
             self._set_memory(key, value)
             return None
-        raw, whole = _read_raw(self.path)
         try:
-            if whole is not None and self.path.exists():
-                shutil.copyfile(self.path, self.path.with_name(self.path.name + BAD_SUFFIX))
-                raw = {}
-            _patch(raw, key, value)
-            _write_atomic(self.path, raw)
-        except OSError:
+            with _locked(self.path):  # read and written under one lock: another window's save is not lost
+                raw, whole = _read_raw(self.path)
+                if whole == NOT_OPENED:
+                    # Not a broken file: one that could not be opened just now (another program has it). Writing
+                    # would put this one key in place of everything in it, so nothing is written.
+                    raise OSError(whole)
+                if whole is not None and self.path.exists():
+                    shutil.copyfile(self.path, self.path.with_name(self.path.name + BAD_SUFFIX))
+                    raw = {}
+                _patch(raw, key, value)
+                _write_atomic(self.path, raw)
+        except (OSError, ValueError, RecursionError):  # also a value in the file that cannot be written back
             self._set_memory(key, value)
             return NOT_WRITTEN.format(path=self.path)
         values, _ = _clean(raw, self.path)
@@ -123,15 +155,22 @@ def load_settings(path: Path | None) -> Settings:
 def _read_raw(path: Path) -> tuple[dict[str, Any], str | None]:
     """The file's object as it is, and None; or an empty object and why it could not be read as a whole. A missing
     file is an empty object."""
-    try:
-        text = path.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
-        return {}, None
-    except (OSError, UnicodeDecodeError) as exc:
-        return {}, type(exc).__name__
+    text = ""
+    for attempt in range(READ_TRIES):
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            break
+        except FileNotFoundError:
+            return {}, None
+        except UnicodeDecodeError as exc:
+            return {}, type(exc).__name__
+        except OSError:  # Windows refuses for a moment while another window puts its new file in place
+            if attempt == READ_TRIES - 1:
+                return {}, NOT_OPENED
+            time.sleep(0.02)
     try:
         raw = json.loads(text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:  # not JSON, or nested deeper than Python reads
         return {}, type(exc).__name__
     if not isinstance(raw, dict):
         return {}, "not an object"
@@ -175,9 +214,9 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
                 if key not in entry:
                     continue
                 value = entry[key]
-                if not _text(value):
+                if not _text(value) or (key == "mode" and not _MODE_ID.match(value)):
                     bad.append(f"agents.{name}.{key}")
-                elif key == "mode" and value in NEVER_SAVED_MODES:
+                elif key == "mode" and never_saved(value):
                     dropped.append(MODE_NOT_SAVED.format(mode=value, agent=name, path=path))
                 else:
                     kept[key] = value
@@ -194,8 +233,10 @@ def _check(key: tuple[str, ...], value: str | bool | None) -> None:
         ok = value is None or isinstance(value, bool)
     elif len(key) == 3 and key[0] == "agents" and _text(key[1]) and key[2] in AGENT_KEYS:
         ok = value is None or _text(value)
-        if ok and key[2] == "mode" and value in NEVER_SAVED_MODES:
-            raise ValueError(f"the mode {value} asks nothing, and abc never saves it")
+        if ok and value is not None and key[2] == "mode":
+            ok = bool(_MODE_ID.match(value))  # type: ignore[arg-type]
+            if ok and never_saved(value):  # type: ignore[arg-type]
+                raise ValueError(f"the mode {value} asks nothing, and abc never saves it")
     else:
         raise ValueError(f"no setting {'.'.join(key)}")
     if not ok:
@@ -227,6 +268,40 @@ def _patch(raw: dict[str, Any], key: tuple[str, ...], value: str | bool | None) 
         entry[key[2]] = value
 
 
+@contextlib.contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    """Holds the settings file's lock for the length of one save: the file `config.json.lock`, made only if it is
+    not there and removed after the save. A lock left by a window that died (older than `LOCK_STALE`) is removed.
+    A lock that cannot be made, or is not had within `LOCK_WAIT`, does not stop the save: it goes on without it."""
+    lock = path.with_name(path.name + LOCK_SUFFIX)
+    held = False
+    end = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            held = True
+            break
+        except FileExistsError:
+            with contextlib.suppress(OSError):
+                if time.time() - lock.stat().st_mtime > LOCK_STALE:
+                    lock.unlink()
+                    continue
+        except PermissionError:
+            pass  # Windows, while another window removes its lock: tried again
+        except OSError:
+            break
+        if time.monotonic() >= end:
+            break
+        time.sleep(0.02)
+    try:
+        yield
+    finally:
+        if held:
+            with contextlib.suppress(OSError):
+                lock.unlink()
+
+
 def _write_atomic(path: Path, raw: Mapping[str, Any]) -> None:
     """Writes the object to a temp file in the same folder, then puts it in the file's place in one step."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -234,7 +309,14 @@ def _write_atomic(path: Path, raw: Mapping[str, Any]) -> None:
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(raw, indent=2, ensure_ascii=False) + "\n")
-        os.replace(temp, path)
+        for attempt in range(REPLACE_TRIES):
+            try:
+                os.replace(temp, path)
+                break
+            except PermissionError:  # Windows refuses while another window has the file open to read it
+                if attempt == REPLACE_TRIES - 1:
+                    raise
+                time.sleep(0.02)
     except BaseException:
         try:
             os.unlink(temp)

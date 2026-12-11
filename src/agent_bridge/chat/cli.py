@@ -37,6 +37,8 @@ DOCTOR_FLAGS = {"--json", "-h", "--help"}  # `abc doctor` takes only these
 UNKNOWN_DEFAULT = "abc has no agent called {name!r}, the default agent saved in {path}. It starts {agent}."
 RETRY_NOTICE = "The session did not start with the saved {values}, so abc started it without them. /config changes them."
 RETRY_ERROR = "The first start ended with: {error}"
+SAVED_AGENT = ("abc started {agent} because it is the default agent saved in {path}. --orchestrator NAME starts "
+               "another agent for one start; /config changes the default.")
 PRINT_SAVED = ("abc: this start used the saved {values} from {path}. Give --model or --effort to start with others, "
                "or change the saved ones with /config on the screen.")
 
@@ -179,10 +181,14 @@ def pick_agent(args: argparse.Namespace, saved: Any) -> tuple[str, str | None]:
 
 
 def saved_start(args: argparse.Namespace, saved: Any, agent: str, *, mode: bool) -> dict[str, str]:
-    """The saved values the start uses: the agent's saved model and effort, and with `mode` its saved mode, each only
-    where no flag gives one. A flag always wins."""
+    """The saved values the start uses: the agent's saved model and effort (for a new session), and with `mode` its
+    saved mode, each only where no flag gives one. A flag always wins."""
     entry = saved.agent(agent)
-    keys = ("model", "effort", "mode") if mode else ("model", "effort")
+    # A session that is reopened (--resume ID, --continue) goes on with the model and effort it had, as one opened
+    # with /resume does: the saved ones are for a new session. The mode is the window's, so the saved one still
+    # counts. With the picker (-r alone) no session is chosen yet: the screen drops them when one is picked.
+    reopening = (args.resume is not None and args.resume is not PICK) or args.continue_last
+    keys = (() if reopening else ("model", "effort")) + (("mode",) if mode else ())
     return {key: entry[key] for key in keys if key in entry and getattr(args, key) is None}
 
 
@@ -192,8 +198,16 @@ def saved_words(used: dict[str, str]) -> str:
     return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
 
 
+def saved_agent_line(args: argparse.Namespace, saved: Any, agent: str) -> str | None:
+    """The line for a start that fails when the agent came from the settings file. abc does not start another
+    agent in its place: the user chose this one, and another may run on another account."""
+    if args.orchestrator is None and saved.default_agent == agent:
+        return SAVED_AGENT.format(agent=agent, path=saved.path)
+    return None
+
+
 def _screen(orchestrator: Any, options: Any, asks: dict[str, Any], saved: Any, notices: list[str],
-            used: dict[str, str]) -> Any:
+            used: dict[str, str], *, failed_note: str | None = None, hold_message: bool = False) -> Any:
     """The screen, with the settings handed to it. They go on as attributes after it is made, not as arguments:
     the screen takes them either way, and a stand-in for it in a test takes only the start-up asks."""
     from agent_bridge.chat.app import ChatApp
@@ -203,6 +217,8 @@ def _screen(orchestrator: Any, options: Any, asks: dict[str, Any], saved: Any, n
     app.agent_names = tuple(sorted(ORCHESTRATORS))
     app.start_notices = tuple(notices)
     app.saved_start = dict(used)
+    app.failed_start_note = failed_note
+    app.hold_first_message = hold_message
     return app
 
 
@@ -244,6 +260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for line in notices:
         print(line, file=sys.stderr)
     used = {} if args.demo else saved_start(args, saved, agent, mode=True)  # passed as the flags would be
+    failed_note = None if args.demo else saved_agent_line(args, saved, agent)
     options = dataclasses.replace(session_options(args), **used)
     if args.demo:
         from agent_bridge.chat.demo import demo_orchestrator
@@ -253,9 +270,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         orchestrator, problem = load_orchestrator(agent)
         if orchestrator is None:
             print(problem, file=sys.stderr)
+            if failed_note:
+                print(failed_note, file=sys.stderr)
             return 1
 
-    app = _screen(orchestrator, options, start_asks(args), saved, notices, used)
+    app = _screen(orchestrator, options, start_asks(args), saved, notices, used, failed_note=failed_note)
     app.run()
     if used and getattr(app, "start_failed", False):
         # The session ended before it was ready, and its start used saved values: one fresh start without them, on a
@@ -267,13 +286,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         options = dataclasses.replace(getattr(app, "options", options), model=args.model, effort=args.effort,
                                       mode=args.mode)
         asks = start_asks(args)
-        if options.resume:
-            asks.pop("pick_session", None)  # a session was picked on the first screen: it is reopened
+        picked = bool(options.resume) and bool(asks.pop("pick_session", None))  # picked on the first screen: reopened
         retry = RETRY_NOTICE.format(values=saved_words(used))
         error = getattr(app, "start_error", None)
         if error:
             retry += " " + RETRY_ERROR.format(error=error)
-        app = _screen(orchestrator, options, asks, saved, [*notices, retry], {})
+        # A message given with `-r` is never sent into a session the user has only picked: it stays in the box.
+        app = _screen(orchestrator, options, asks, saved, [*notices, retry], {}, failed_note=failed_note,
+                      hold_message=picked)
         app.run()
     if not args.demo:  # the demo plays a script: there is nothing to reopen
         line = reopen_line(agent, app.session_to_reopen(), default_saved=saved.default_agent is not None)
@@ -350,6 +370,9 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
                                              out=sys.stdout, err=sys.stderr, ctrl_c=ctrl_c))
     if used and result.start_refused:  # print mode never starts again: it says which saved values the start used
         printmode.write_line(sys.stderr, PRINT_SAVED.format(values=saved_words(used), path=saved.path))
+    note = saved_agent_line(args, saved, agent)
+    if note and result.start_refused:
+        printmode.write_line(sys.stderr, note)
     line = reopen_line(agent, result.session_id, default_saved=saved.default_agent is not None)
     if line:
         printmode.write_line(sys.stderr, line)
