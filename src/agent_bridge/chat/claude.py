@@ -197,6 +197,9 @@ LIMITS_BUSY = "abc is reading the limits from Claude Code already: the answer co
 LIMITS_UNANSWERED = "Claude Code did not report the limits within {seconds:g} seconds, so they were not read."
 LIMITS_ENDED = "The session ended before Claude Code reported the limits."
 LIMITS_UNREADABLE = "Claude Code reported the limits in a form abc cannot read, so they were not read."
+# The faster tier (contract rule 17): Claude Code's fast mode is not offered here.
+NO_FAST = ("abc does not offer Claude Code's fast mode: it runs on usage credits bought apart, and Claude Code gives "
+           "abc no way to read or set it.")
 # The agent's own MCP servers (see MCP servers): where Claude Code keeps them, and every line the two calls send.
 MCP_STATUS = "mcp_status"
 MCP_SCOPES: tuple[Choice, ...] = (
@@ -683,6 +686,11 @@ class ClaudeOrchestrator:
 
     async def open_session(self, session_id: str) -> None:
         raise Unsupported("This session cannot open another one in the same window.")
+
+    async def set_fast(self, on: bool) -> None:
+        """Not on this route (`Capabilities.fast` is None, contract rule 17): Claude Code's fast mode runs on usage
+        credits bought apart, and Claude Code gives abc no way to read or set it."""
+        raise Unsupported(NO_FAST)
 
     # --- the agent's own MCP servers (see MCP servers) ------------------------------------------
 

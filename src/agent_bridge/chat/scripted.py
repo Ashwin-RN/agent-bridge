@@ -55,6 +55,10 @@ with `McpChanged(id, mcp_done)`, or `CallFailed` with `mcp_apply_fails`. With `m
 pushes the outcome, and `mcp_settled()` lets the next call go; while a held apply waits, `new_session` and
 `open_session` raise `Busy`. Nothing is written anywhere. A prepared change is dropped at the next prepare, at a switch
 and at close.
+The agent's faster tier (contract rule 17) is offered only where `ready.capabilities.fast` is set; `set_fast()` raises
+`Unsupported` otherwise, except for off while `ready.fast` says a tier is still on. It answers at once with
+`StateChanged(fast=on)`, or `CallFailed("set_fast", fast_fails)` when that is set. With `fast_hold` it answers nothing: a test pushes the outcome, and `close()` gives each call still held
+its `CallFailed` before `SessionEnded`.
 """
 
 from __future__ import annotations
@@ -104,6 +108,8 @@ MCP_LINES = ("The agent's own command would add or remove the server.", "It load
 MCP_DONE = ("The agent changed its MCP servers.",)
 MCP_SCOPE = "This session keeps MCP servers in: {scopes}."
 MCP_ONE_PLACE = "This session keeps its MCP servers in one place: it takes no --scope."
+NO_FAST = "This session has no faster tier."
+FAST_ENDED = "The session ended before the faster tier was switched."
 
 
 class ScriptedOrchestrator:
@@ -128,6 +134,8 @@ class ScriptedOrchestrator:
         mcp_prepare_fails: str | None = None,
         mcp_apply_fails: str | None = None,
         mcp_hold: bool = False,
+        fast_fails: str | None = None,
+        fast_hold: bool = False,
     ) -> None:
         self.ready = ready
         self.turns = [list(turn) for turn in turns]
@@ -156,6 +164,9 @@ class ScriptedOrchestrator:
         self._mcp_prepared: str | None = None  # the change id prepared and not yet applied
         self._mcp_waiting = False  # a held call (`mcp_hold`) has not been settled
         self._mcp_applying = False  # the held call is an apply
+        self.fast_fails, self.fast_hold = fast_fails, fast_hold
+        self._fast_held = 0  # `set_fast()` calls held (`fast_hold`) whose outcome is not known to have been pushed
+        self._fast_on = bool(ready.fast)  # the tier is on, as the session started and as `set_fast()` answered since
 
     # --- the Orchestrator methods ---
 
@@ -407,6 +418,18 @@ class ScriptedOrchestrator:
         else:
             self._queue.put_nowait(McpChanged(change_id, self.mcp_done))
 
+    async def set_fast(self, on: bool) -> None:
+        self.calls.append(Call("set_fast", (on,)))
+        if self.ready.capabilities.fast is None and (on or not self._fast_on):
+            raise Unsupported(NO_FAST)  # off is still taken while a tier is on that the session no longer offers
+        if self.fast_hold:
+            self._fast_held += 1
+        elif self.fast_fails is not None:
+            self._queue.put_nowait(CallFailed("set_fast", self.fast_fails))
+        else:
+            self._fast_on = on
+            self._queue.put_nowait(StateChanged(fast=on))
+
     def mcp_settled(self) -> None:
         """A held call's outcome was pushed: the next call may go."""
         self._mcp_waiting = self._mcp_applying = False
@@ -424,6 +447,9 @@ class ScriptedOrchestrator:
         if self._mcp_waiting:  # contract rule 16: an unanswered call ends before SessionEnded
             self._mcp_waiting = False
             self._queue.put_nowait(CallFailed(mcp_edit.APPLY, "The session ended first; the change is not confirmed."))
+        held, self._fast_held = self._fast_held, 0
+        for _ in range(held):  # contract rule 17: an unanswered call ends before SessionEnded
+            self._queue.put_nowait(CallFailed("set_fast", FAST_ENDED))
         self._queue.put_nowait(SessionEnded("closed", 0))
 
     # --- for tests ---
@@ -435,6 +461,9 @@ class ScriptedOrchestrator:
                 self._steering.remove(event.message_id)
             self._note_task(event)
             self._note_limits(event)
+            if (isinstance(event, StateChanged) and event.fast is not None) or (
+                    isinstance(event, CallFailed) and event.call == "set_fast"):
+                self._fast_held = max(0, self._fast_held - 1)  # a held call's outcome
             self._queue.put_nowait(event)
 
     def called(self, name: str) -> list[Call]:

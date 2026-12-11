@@ -80,6 +80,7 @@ SCREEN_COMMANDS: dict[str, str | None] = {
     "clear": None,
     "config": None,
     "usage": None,
+    "fast": None,
 }
 
 # `/mcp add` and `/mcp remove` change the agent's own config only once the user has confirmed on the screen (contract

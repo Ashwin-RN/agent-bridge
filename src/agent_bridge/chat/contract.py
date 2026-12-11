@@ -177,7 +177,24 @@ Rules every orchestrator keeps:
    (`1`, `true`) is not, so what will run stays readable; in an agent's own text a short one is masked where it
    stands alone. A URL with an `@` after its host part is refused by every route (`mcp_edit.check`): a password
    holding a `/`, `?` or `#` cannot be told from the host there.
+17. The agent's faster tier. `Capabilities.fast` is the faster service tier the session's model offers now, in the
+   agent's own words (its id, its name, its description of what it costs), or None when it offers none; a route never
+   emulates one. It follows the model: a switch to a model that offers another tier, or none, is told by a repeated
+   `SessionReady`. `SessionReady.fast` and `StateChanged.fast` say whether the tier is on; None says nothing (a route
+   with no tier never sets them). `set_fast(on)` turns it on or off for the session and returns at once (rule 8); a
+   route with no tier offered now raises `Unsupported` with a line fit to show, except for off while a tier is still
+   on from a model that offered one, which it carries out; a route may raise `Busy` for a call it cannot place yet.
+   Every call that did not raise ends in exactly one `StateChanged` carrying `fast` (also when it was so already) or
+   one `CallFailed(call="set_fast")`. A
+   route gives up on an answer that does not come within a bound it picks, with a `CallFailed` saying the tier is not
+   confirmed, and a call still unanswered when the session ends gets its `CallFailed` before `SessionEnded` (rule 9).
+   It is allowed while a turn runs, and counts from the next model step or turn, as the agent applies it. A change of
+   the tier the agent reports by itself is one `StateChanged` with `fast`. A session opened by a switch (rule 13)
+   starts with the tier the agent reports for it; nothing is carried over. The screen never saves the tier. On is the
+   offered tier in force: a session the agent runs on another tier of its own is not on, and the route says so in a
+   `Notice` rather than show it under the offered tier's name.
 """
+
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -233,6 +250,7 @@ class Capabilities:
     unattended_modes: tuple[str, ...] = ()
     mcp_edit: bool = False  # prepare_mcp_change() and apply_mcp_change() change the agent's own MCP servers (rule 16)
     mcp_scopes: tuple[Choice, ...] = ()  # where the agent keeps them, its default first; empty: one place only
+    fast: Choice | None = None  # the faster tier the session's model offers now, in the agent's words (rule 17)
 
 
 @dataclass(frozen=True)
@@ -299,6 +317,7 @@ class SessionReady:
     name: str | None = None  # the session's own name, when it has one
     history_follows: bool = False  # one event, its history or the Notice in its place, comes right after (rule 11)
     fresh_instead: bool = False  # a new session in place of the one asked for at start (rule 11)
+    fast: bool | None = None  # the faster tier is on; None: nothing to say (rule 17)
 
 
 @dataclass(frozen=True)
@@ -441,6 +460,7 @@ class StateChanged:
     model: str | None = None
     effort: str | None = None
     mode: str | None = None
+    fast: bool | None = None  # the faster tier is on or off now (rule 17)
 
 
 @dataclass(frozen=True)
@@ -716,6 +736,11 @@ class Orchestrator(Protocol):
     async def apply_mcp_change(self, change_id: str) -> None:
         """Carry out the change a `McpChangeReady` described and return at once (rule 16); a `McpChanged` follows.
         Raises `Unsupported` on a route without `Capabilities.mcp_edit`."""
+
+    async def set_fast(self, on: bool) -> None:
+        """Turn the agent's faster tier on or off for the session and return at once (rule 17): one `StateChanged`
+        with `fast` follows, or one `CallFailed("set_fast")`. Raises `Unsupported` where `Capabilities.fast` is None,
+        unless it turns off a tier that is still on."""
 
 
 @dataclass

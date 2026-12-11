@@ -103,6 +103,7 @@ APP_COMMANDS: tuple[MenuItem, ...] = (
     MenuItem("mcp", "The session's MCP servers and their states"),
     MenuItem("config", "abc's settings: the default agent, and the model, effort and mode it starts with"),
     MenuItem("usage", "Context, limits and the last turn's tokens, with the limits read now"),
+    MenuItem("fast", "The agent's faster tier, where it offers one: on or off for this session"),
 )
 
 HELP_TEXT = """Shortcuts
@@ -228,6 +229,17 @@ USE_NOT_REPORTED = "use not reported"
 BAR_CELLS = 20
 BAR_FULL, BAR_EMPTY = "█", "░"
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+# /fast: the agent's own faster tier, where the session offers one (contract rule 17), in the agent's own words. It is
+# never saved: it uses more of the agent's quota, so it is asked for in each session.
+HELP_FAST = "\n  /fast: the agent's faster tier on or off, where it offers one · /fast on · /fast off"
+NO_FAST = "This session has no faster tier."
+FAST_STARTING = "The session is starting. Switch the faster tier once it is ready."
+FAST_LABEL = "fast"  # by the model while a tier is on that the route gave no name for
+FAST_ON = "Fast is on: {description}."
+FAST_ON_BARE = "Fast is on."
+FAST_OFF = "Fast is off."
+FAST_TAKES = "/fast takes on or off, or nothing to switch it."
 
 
 @dataclasses.dataclass(frozen=True)
@@ -482,6 +494,8 @@ class ChatApp(App[int]):
         self._mcp_change: McpChange | None = None
         self._mcp_stage: str | None = None
         self._mcp_id: str | None = None
+        self.fast: bool | None = None  # the agent's faster tier is on, as the route last said (contract rule 17)
+        self._fast_label = FAST_LABEL  # the tier's name as the route last gave it
 
     @property
     def items(self) -> dict[str, Widget]:
@@ -680,6 +694,8 @@ class ChatApp(App[int]):
             self._ev_usage(event)
         elif isinstance(event, StateChanged):
             self._ev_state(event)
+            if event.fast is not None:
+                await self._ev_fast(event.fast)
         elif isinstance(event, CommandsChanged):
             self.agent_commands = tuple(event.slash_commands)
             self._refresh_menu()
@@ -777,6 +793,7 @@ class ChatApp(App[int]):
         self.ready = ready
         self.capabilities = ready.capabilities
         self.model, self.effort, self.mode = ready.model, ready.effort, ready.mode
+        self.fast = ready.fast  # a switch of session starts with the new session's
         self.agent_commands = tuple(ready.slash_commands)
         self.welcome.show(self._welcome_facts())
         self._draw_footer()
@@ -1698,7 +1715,7 @@ class ChatApp(App[int]):
         parts = [part for part in (self._model_label(), self.effort) if part]
         if self.context_left is not None:
             parts.append(f"{self.context_left}% context left")
-        self.footer_right.update(Content(" · ".join(parts)))
+        self.footer_right.update(self._with_fast(parts))
         box = self.query_one("#prompt-box")
         style, _ = self.mode_style()
         for key in (theme.MODE_PLAN, theme.MODE_ACCEPT, theme.MODE_BYPASS):
@@ -1958,6 +1975,12 @@ class ChatApp(App[int]):
         if name == "usage":
             await self._show_usage()
             return True
+        if name == "fast" and (self.capabilities.fast is not None or self.fast
+                               or not any(c.name.lower() == "fast" for c in self.agent_commands)):
+            # Where the session offers no tier of abc's kind and lists a command of that name, the command is the
+            # session's own and runs below as its other commands do.
+            await self._fast_command(arg)
+            return True
         if name == "mcp":
             await self.add_row(NoticeRow(self.mcp_text()))
             return True
@@ -2024,7 +2047,7 @@ class ChatApp(App[int]):
         """The shortcuts and the screen's commands, then, on a route that runs commands itself (rule 12), those
         commands as it lists them."""
         mine = {item.name for item in self._app_commands()}
-        base = HELP_TEXT + (HELP_SESSIONS if self.capabilities.sessions else "")
+        base = HELP_TEXT + HELP_FAST + (HELP_SESSIONS if self.capabilities.sessions else "")
         own = [c for c in self.agent_commands if c.name.lower() not in mine]
         if not own or not self.capabilities.run_command:
             return base
@@ -2051,6 +2074,8 @@ class ChatApp(App[int]):
             rows.append(("Mode", f"{mode_label} ({self.mode})"))
         else:
             rows.append(("Mode", self.mode or "not reported"))
+        if self.capabilities.fast is not None or self.fast:
+            rows.append(("Fast", self._fast_status()))
         if self.context_used is not None and self.context_size:
             left = f" · {self.context_left}% left" if self.context_left is not None else ""
             rows.append(("Context", f"{self.context_used:,} of {self.context_size:,} tokens used{left}"))
@@ -2072,6 +2097,57 @@ class ChatApp(App[int]):
         rows.append(("Settings", str(path) if path is not None else "none"))
         width = max(len(key) for key, _ in rows) + 2
         return "Status\n" + "\n".join(f"  {key.ljust(width)}{value}" for key, value in rows)
+
+    # --- /fast (contract rule 17) ---
+
+    async def _fast_command(self, arg: str) -> None:
+        """`/fast` switches the agent's faster tier, `/fast on` and `/fast off` set it. Where the session offers none,
+        one line says so and nothing is called. The outcome comes as `StateChanged` or `CallFailed`."""
+        word = arg.lower()
+        if self.ready is None and not self.ended:
+            await self.add_row(NoticeRow(FAST_STARTING))  # what the session offers is not known yet
+            return
+        if self.capabilities.fast is None and not (self.fast and word in ("", "off")):
+            # No tier to turn on. One still on from a model that had it can be turned off: it costs quota.
+            await self.add_row(NoticeRow(NO_FAST))
+            return
+        if word not in ("", "on", "off"):
+            await self.show_error(FAST_TAKES)
+            return
+        on = not self.fast if not word else word == "on"
+        self._call(self.orchestrator.set_fast, on)
+
+    async def _ev_fast(self, on: bool) -> None:
+        """The tier is on or off now, by the user's call or the agent's own change: one line in the agent's words."""
+        self.fast = on
+        tier = self.capabilities.fast
+        if tier is not None:
+            self._fast_label = tier.label  # kept for a model that lists no tier while this one is still on
+        self._draw_footer()
+        if not on:
+            line = FAST_OFF
+        elif tier is not None and tier.description:
+            line = FAST_ON.format(description=tier.description.rstrip("."))
+        else:
+            line = FAST_ON_BARE
+        await self.add_row(NoticeRow(line))
+
+    def _fast_status(self) -> str:
+        """`/status`'s row: on, with the agent's description of the tier, or off."""
+        tier = self.capabilities.fast
+        if not self.fast:
+            return "off"
+        return f"on ({tier.description})" if tier is not None and tier.description else "on"
+
+    def _with_fast(self, parts: list[str]) -> Content:
+        """The footer's right side. While the faster tier is on, its name in the agent's words, dim, by the model."""
+        tier = self.capabilities.fast
+        model = self._model_label()
+        if not (self.fast and parts and model and parts[0] == model):
+            return Content(" · ".join(parts))
+        label = tier.label if tier is not None else self._fast_label  # still on under a model that lists none
+        rest = "".join(f" · {part}" for part in parts[1:])
+        return Content.assemble(model, " ", (label, theme.DIM), rest)
 
     # --- /usage (contract rule 15) ---
 

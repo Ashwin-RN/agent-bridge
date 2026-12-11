@@ -584,6 +584,7 @@ LIMITS_UNREADABLE = "agy usage printed something abc cannot read, so the limits 
 LIMITS_DEFAULT_ACCOUNT = ("These are the limits of the account agy is signed in to by default: agy usage cannot read "
                           "the agy folder this session uses.")
 LIMITS_NO_WINDOW = "agy usage reported no limit window."
+NO_FAST = "agy offers no faster tier."  # the faster tier (contract rule 17)
 LIMITS_UNANSWERED = "agy did not answer within {seconds:g} seconds, so the limits were not read."
 LIMITS_ENDED = "The session ended before agy reported the limits."
 STOPPED_OUTPUT = "Command was terminated by signal or canceled."  # how a stopped command's output starts
@@ -1028,6 +1029,10 @@ class AgyOrchestrator:
 
     async def refresh_usage(self) -> None:
         raise Unsupported(NO_USAGE_READ)
+
+    async def set_fast(self, on: bool) -> None:
+        """agy offers no faster tier (`Capabilities.fast` is None, contract rule 17)."""
+        raise Unsupported(NO_FAST)
 
     async def read_limits(self) -> None:
         """Starts `agy usage --json` and returns at once (see Limits): one `UsageUpdated` or `CallFailed` follows."""

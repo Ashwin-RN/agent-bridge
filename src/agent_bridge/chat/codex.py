@@ -537,6 +537,40 @@ copies in which a `config/read` reply's `result`, a `config/value/write`'s `para
 a fixed placeholder (`_hiding_config`). Each reply is bounded as the route's other held replies are (`hold_seconds`).
 NVIDIA runs the same calls against its own app-server, whose home is the NVIDIA one. The name `agent-bridge` is refused
 (`mcp_edit.check`).
+
+The faster tier (contract rule 17, `/fast`). What Codex 0.172.0 was seen to do: `model/list` gives each model
+`serviceTiers` (none, one or more, each `{"id", "name", "description"}`, such as `priority`, "Fast", "2x speed,
+increased usage", the description differing by model) and `defaultServiceTier` null; the `thread/start` reply has
+`serviceTier` null; `thread/settings/update {"threadId", "serviceTier"}` is answered `{}` at once, between turns or in
+one, then `thread/settings/updated` says the tier in force (`"default"` once it is off); a call that changes nothing
+sends no notification; every other settings update's notification carries the tier in force too; and a tier the model
+does not list is accepted with `{}`. What is built:
+- `Capabilities.fast` is the first tier the model in force lists, in Codex's words, read from the kept model list; none
+  listed is None. A model switch whose reply changes what is offered sends `SessionReady` again, after its
+  `StateChanged`: capabilities travel only there.
+- `set_fast(on)` writes one `thread/settings/update` with `serviceTier` alone: the listed id to turn it on, `"default"`
+  to turn it off, never an id the model does not list, and nothing else, so it neither undoes nor is undone by a mode,
+  model or effort switch written beside it. It is not one of those switches: it is not queued behind a mode switch and
+  holds no turn back. Its reply is its one outcome, `StateChanged(fast=on)` or one `CallFailed("set_fast")` with
+  Codex's message; with no reply within the hold bound it is given up on (`FAST_UNANSWERED`), and a reply that comes
+  later is dropped. Two calls in a row are both written, each with its own outcome, in the order Codex answers. On
+  while a model switch is unanswered is refused (`Busy`): the tier would be the one of the model being left. Off is
+  written also when the model in force lists no tier and one is still on.
+- `thread/settings/updated` of the session's own thread is read for its `serviceTier` alone (the rest of it is still
+  not read, see Switching): null and `"default"` are no tier. The faster tier is on when the thread's tier is the
+  one the model in force offers, or any tier when the model offers none (one left on from a model that did). A
+  thread on another tier (`flex`, the slower one Codex's config can set; not seen on a wire, composed in the tests)
+  is not shown as fast: one `Notice` names it, once per tier, `/fast on` replaces it and `/fast off` is refused
+  (`Unsupported`) and leaves it, as it is not abc's to drop. One that differs from what abc last
+  reported is one `StateChanged(fast=...)` (a tier Codex changed by itself, or one left on after a switch to a model
+  that lists none); while a `set_fast` is unanswered it is only kept, since the reply is the outcome, and a call
+  that then fails or is given up on is followed by one `StateChanged` when the tier kept is not the one shown. Before
+  the session is ready it is only taken in.
+- A session opened in the window (`/clear`, `/resume`) starts with the tier its `thread/start` or `thread/resume` reply
+  gives, in its `SessionReady`; nothing is carried over. A `set_fast` unanswered when the switch is done ends in one
+  `CallFailed` (`FAST_LEFT`) after that `SessionReady`, and one unanswered at the end in one `CallFailed`
+  (`FAST_ENDED`) before `SessionEnded`. A notification before its call's reply was not recorded.
+
 Not built yet: loading turns older than the newest `HISTORY_TURNS`, a `/review` of a commit or with instructions
 of the user's own, and searching the saved sessions.
 """
@@ -813,6 +847,20 @@ LIMITS_UNANSWERED = "Codex did not report the limits within {seconds:g} seconds,
 LIMITS_ENDED = "The session ended before Codex reported the limits."
 LIMITS_UNREADABLE = "its answer was in a form abc cannot read"
 LIMITS_STARTING = "The Codex session is still starting."  # the line the other calls give then
+# The faster tier (contract rule 17, see The faster tier): `serviceTier` alone on a settings update, the listed id or
+# "default", and the notification that says the tier in force.
+SETTINGS_UPDATED = "thread/settings/updated"
+TIER_OFF = "default"
+FAST_NONE = "The model {model} offers no faster tier."
+FAST_REFUSED = "Codex did not turn the faster tier {state}: {message}"
+FAST_MODEL_SWITCHING = "abc is still switching the model. Wait for that to finish, then turn the faster tier on."
+FAST_UNANSWERED = ("Codex did not answer the switch of the faster tier within {seconds:g} seconds, so it is not "
+                   "confirmed.")
+FAST_ENDED = "Codex did not turn the faster tier {state}: the session ended first."
+FAST_OTHER_TIER = ("Codex is on its {tier} service tier, which is not the tier /fast switches here ({label}). "
+                   "/fast on replaces it.")
+FAST_OTHER_OFF = "Fast is off. Codex is on its {tier} service tier, which /fast leaves as it is."
+FAST_LEFT = "Codex did not turn the faster tier {state}: the window moved to another session first."
 # A switch of a setting still unanswered when the window moved to another session that was not opened with it.
 SWITCH_LEFT = "Codex did not switch {asked}: the window moved to another session first."
 PLAN_NOT_STARTED = "The plan was not carried out: the mode was switched again before it started."
@@ -937,6 +985,7 @@ class _ThreadFacts:
     version: str | None
     name: str | None
     plan: bool  # it came back in Codex's plan collaboration mode
+    tier: str | None = None  # the service tier it runs on (`serviceTier`), null when the default (contract rule 17)
 
 
 def _thread_facts(result: Any) -> _ThreadFacts | None:
@@ -954,6 +1003,7 @@ def _thread_facts(result: Any) -> _ThreadFacts | None:
         version=_str(thread.get("cliVersion")),
         name=_str(thread.get("name")) or None,  # null when never set
         plan=collaboration.get("mode") == "plan",
+        tier=_str(result.get("serviceTier")),
     )
 
 
@@ -1137,6 +1187,9 @@ class CodexOrchestrator:
     # `_open_thread`). A route that hands the bridge's server over whole turns this off: without the config its
     # session would have no bridge, silently.
     _retry_without_config = True
+    # The faster tier Codex's model list offers (contract rule 17). A route built on this one whose endpoint has none
+    # turns it off: `Capabilities.fast` and the `fast` of its events then stay None.
+    _offers_fast = True
 
     def __init__(
         self,
@@ -1288,6 +1341,16 @@ class CodexOrchestrator:
         # nothing back, and a switch of session neither cancels it nor drops its reply.
         self._limits_read: object | None = None
         self._limits_timer: asyncio.TimerHandle | None = None
+        # The faster tier (contract rule 17): on or off as last reported (None on a route that offers none), each
+        # `set_fast` written and not yet answered with what it asked for and its bound, and the tier the last
+        # `SessionReady` offered, so a model switch that changes it sends one again.
+        self._fast: bool | None = None
+        self._fast_calls: dict[object, tuple[bool, asyncio.TimerHandle, str | None]] = {}  # asked, bound, tier
+        # The tier Codex notified while a `set_fast` was unanswered, in a tuple (None in it is no tier).
+        self._fast_seen: tuple[str | None] | None = None
+        self._tier: str | None = None  # the tier the thread is on, as Codex last said; None for its default
+        self._tier_told: str | None = None  # the tier other than the offered one the user was last told of
+        self._fast_offered: Choice | None = None
 
     # --- the Orchestrator methods -------------------------------------------------------------
 
@@ -2425,6 +2488,7 @@ class CodexOrchestrator:
         self._mcp = {name: NOT_REPORTED for name in self._mcp}
         for params in statuses:
             self._mcp[str(params["name"])] = _str(params.get("status")) or ""
+        self._fast_switched(switch, facts)  # the new thread's tier; a call of the old one ends after its SessionReady
         self._send_ready(history_follows=history is not None)
         for event in [*([history] if history is not None else []), *switch.after]:
             self._emit(event)
@@ -2720,6 +2784,7 @@ class CodexOrchestrator:
         self._effort = self._effort_asked or facts.effort
         self._version = facts.version
         self._name = facts.name  # a reopened session's own name
+        self._fast = self._take_tier(facts.tier)  # as the reply says (contract rule 17)
         self._wanted = {"model": self._model, "effort": self._effort, "mode": self._mode}
         if self._mode == PLAN or (self._resumed and facts.plan):
             # `thread/start` has no collaboration mode: plan is entered with one update before anything else is
@@ -2803,13 +2868,16 @@ class CodexOrchestrator:
         new session in place of the one `--continue` asked for (contract rule 11)."""
         assert self._options is not None
         self._mcp_sent = self._mcp_servers()
+        capabilities = self._capabilities()
+        self._fast_offered = capabilities.fast
+        self._fast = self._fast_now()  # against the tier the model in force offers now
         self._emit(SessionReady(
             session_id=self._thread_id,
             model=self._model,
             effort=self._effort,
             mode=self._mode,
             cwd=self._options.cwd,
-            capabilities=self._capabilities(),
+            capabilities=capabilities,
             slash_commands=COMMANDS,
             mcp_servers=self._mcp_sent,
             orchestrator=self.name,
@@ -2817,7 +2885,9 @@ class CodexOrchestrator:
             name=self._name,
             history_follows=history_follows,
             fresh_instead=fresh_instead,
+            fast=self._fast,
         ))
+        self._tell_other_tier()
 
     def _capabilities(self) -> Capabilities:
         """What `SessionReady` says the route can do. A route built on this one may take something away."""
@@ -2827,7 +2897,7 @@ class CodexOrchestrator:
                             steer=True, run_command=True, sessions=True,
                             # `workspace` and `plan` ask nothing too, but the sandbox or the plan's approval holds them
                             unattended_modes=(FULL_ACCESS,),
-                            mcp_edit=True)
+                            mcp_edit=True, fast=self._fast_choice())
 
     def _mcp_servers(self) -> tuple[McpServer, ...]:
         return tuple(McpServer(name, status) for name, status in self._mcp.items())
@@ -3021,8 +3091,151 @@ class CodexOrchestrator:
         self._mode = tracked.get("mode", self._mode) or self._mode
         if changed:
             self._emit(StateChanged(**changed))
+        self._fast_follows_model()  # a model that offers another tier, or none: SessionReady again (contract rule 17)
         if then is not None:
             then(None)
+
+    # --- the faster tier (contract rule 17, see The faster tier) -------------------------------
+
+    async def set_fast(self, on: bool) -> None:
+        """Turns the faster tier the model in force lists on, or off, for the session's thread and returns at once:
+        one `thread/settings/update` with `serviceTier` alone. Its reply is its one outcome. Raises `Unsupported` when
+        the model lists no tier, unless the call turns off a tier still on from a model that listed one; and `Busy`
+        for on while a model switch is unanswered, as the tier would be the one of the model being left."""
+        peer = self._require_switchable()
+        if on and self._wanted.get("model") not in (None, self._model):
+            raise Busy(FAST_MODEL_SWITCHING)
+        choice = self._fast_choice()
+        if choice is None and (on or not self._fast):
+            raise Unsupported(FAST_NONE.format(model=self._model or "in use"))
+        if not on and not self._fast and self._tier is not None:
+            raise Unsupported(FAST_OTHER_OFF.format(tier=self._tier))  # another tier of Codex's: not abc's to drop
+        key = object()
+        # Off is always Codex's own word for no tier, so a tier still on under a model that lists none can be left.
+        tier = choice.id if on and choice is not None else None
+        params = {"threadId": self._thread_id, "serviceTier": tier or TIER_OFF}
+        try:
+            future = peer.request(SETTINGS_UPDATE, params, on_reply=lambda reply: self._fast_replied(key, reply))
+        except RpcClosed as exc:
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc
+        timer = asyncio.get_running_loop().call_later(self._hold_seconds, lambda: self._fast_outcome(key, CallFailed(
+            "set_fast", FAST_UNANSWERED.format(seconds=self._hold_seconds))))
+        self._fast_calls[key] = (on, timer, tier)
+        # Written but not taken by Codex, whose input is closed while it runs: no reply will come, so it is refused.
+        self._watch_write(future, lambda why: self._fast_replied(key, Reply(error=RpcError(-32000, WRITE_LOST))))
+
+    def _fast_replied(self, key: object, reply: Reply) -> None:
+        if self._ended or self._closing or key not in self._fast_calls:
+            return  # the end gives it its outcome; or it has had one (its bound, a switch of session)
+        on = self._fast_calls[key][0]
+        if reply.error is not None:
+            message = reply.error.message or "no reason given"
+            self._fast_outcome(key, CallFailed("set_fast", FAST_REFUSED.format(state=_on_off(on), message=message)))
+            return
+        self._tier, self._fast = self._fast_calls[key][2], on
+        self._fast_seen = None  # the reply is the newer word
+        self._fast_outcome(key, StateChanged(fast=on))
+
+    def _fast_outcome(self, key: object, event: ChatEvent) -> None:
+        """The one outcome of the call `key`; nothing when it has had one. A call that failed or was given up on
+        leaves the tier as Codex last reported it: one it notified while the call was unanswered, and that is not
+        what abc shows, is one `StateChanged` after the `CallFailed`."""
+        entry = self._fast_calls.pop(key, None)
+        if entry is None or self._ended:
+            return
+        entry[1].cancel()
+        self._emit(event)
+        if self._fast_calls:
+            return
+        seen, self._fast_seen = self._fast_seen, None
+        if isinstance(event, CallFailed) and seen is not None:
+            self._tier = seen[0]
+            if self._fast_now() != self._fast:
+                self._fast = self._fast_now()
+                self._emit(StateChanged(fast=self._fast))
+            self._tell_other_tier()
+
+    def _fast_choice(self) -> Choice | None:
+        """The first tier the model list gives the model in force, in Codex's words; None when it lists none, the list
+        does not have the model, or the route offers no tier."""
+        if not self._offers_fast or not isinstance(self._model_list, dict):
+            return None
+        data = self._model_list.get("data")
+        entry = next((m for m in data if isinstance(m, dict) and m.get("id") == self._model), None) if isinstance(
+            data, list) else None
+        tiers = entry.get("serviceTiers") if entry is not None else None
+        first = next((t for t in tiers if isinstance(t, dict) and _str(t.get("id"))), None) if isinstance(
+            tiers, list) else None
+        if first is None:
+            return None
+        tier = str(first["id"])
+        return Choice(tier, _str(first.get("name")) or tier, _str(first.get("description")) or "")
+
+    def _take_tier(self, tier: Any) -> bool | None:
+        """Takes in a `serviceTier` Codex reports (null and "default" are no tier) and says whether the faster tier
+        is on with it (`_fast_now`)."""
+        self._tier = tier if isinstance(tier, str) and tier not in ("", TIER_OFF) else None
+        return self._fast_now()
+
+    def _fast_now(self) -> bool | None:
+        """Whether the faster tier is on: the thread is on the tier the model in force offers, or on any tier when
+        the model offers none (one left on from a model that did, which can still be turned off). Another tier of
+        Codex's (a slower one set in its config) is not the faster tier: it is named once (`_tell_other_tier`).
+        None on a route that offers no tier."""
+        if not self._offers_fast:
+            return None
+        choice = self._fast_choice()
+        return self._tier is not None and (choice is None or self._tier == choice.id)
+
+    def _tell_other_tier(self) -> None:
+        """One line, once per tier, when the thread is on a tier that is not the one `/fast` switches here: it is
+        not shown as fast, and the user would not otherwise know it is on."""
+        choice = self._fast_choice()
+        other = self._tier if choice is not None and self._tier != choice.id else None
+        if other is not None and other != self._tier_told and self._ready and self._offers_fast:
+            self._emit(Notice(FAST_OTHER_TIER.format(tier=other, label=choice.label)))
+        self._tier_told = other
+
+    def _fast_follows_model(self) -> None:
+        """A model switch was applied: when the tier the model in force offers is not the one the last `SessionReady`
+        said, `SessionReady` goes again with it, and with whether the thread's tier is that one."""
+        if self._ready and self._offers_fast and self._fast_choice() != self._fast_offered:
+            self._send_ready()
+
+    def _on_settings_updated(self, params: dict[str, Any]) -> None:
+        """`thread/settings/updated` of the session's own thread, read for the tier in force alone: one that differs
+        from what abc last reported is one `StateChanged`. While a `set_fast` is unanswered its reply is the outcome,
+        so it is only kept (`_fast_seen`), for a call that ends with no reply; before `SessionReady` it is only
+        taken in."""
+        settings = params.get("threadSettings")
+        if not self._offers_fast or not isinstance(settings, dict) or "serviceTier" not in settings:
+            return
+        tier = settings.get("serviceTier")
+        if self._fast_calls:
+            self._fast_seen = (tier if isinstance(tier, str) and tier not in ("", TIER_OFF) else None,)
+            return
+        on = self._take_tier(tier)
+        if on != self._fast:
+            self._fast = on
+            if self._ready:
+                self._emit(StateChanged(fast=on))
+        self._tell_other_tier()
+
+    def _fast_switched(self, switch: _SessionSwitch, facts: _ThreadFacts) -> None:
+        """A switch of session is done: the tier is the new thread's, and each call of the old one still unanswered
+        ends in one `CallFailed`, sent right after the new `SessionReady`; its reply is dropped."""
+        self._fast = self._take_tier(facts.tier)
+        self._fast_seen = self._tier_told = None
+        calls, self._fast_calls = self._fast_calls, {}
+        for on, timer, _ in calls.values():
+            timer.cancel()
+            switch.after.append(CallFailed("set_fast", FAST_LEFT.format(state=_on_off(on))))
+
+    def _fast_ended(self) -> None:
+        calls, self._fast_calls = self._fast_calls, {}
+        for on, timer, _ in calls.values():
+            timer.cancel()
+            self._emit(CallFailed("set_fast", FAST_ENDED.format(state=_on_off(on))))
 
     # --- what Codex sends ---------------------------------------------------------------------
 
@@ -3145,6 +3358,8 @@ class CodexOrchestrator:
                 self._emit_usage(UsageUpdated(limits=limits))
         elif method == "mcpServer/startupStatus/updated":
             self._on_mcp_status(params)
+        elif method == SETTINGS_UPDATED:
+            self._on_settings_updated(params)
 
     async def _on_request(self, request_id: RequestId, method: str, params: Any) -> None:
         assert self._peer is not None
@@ -3908,6 +4123,7 @@ class CodexOrchestrator:
             self._emit(CallFailed("run_command", RENAME_ENDED))
         if self._limits_read is not None:
             self._limits_outcome(self._limits_read, CallFailed("read_limits", LIMITS_ENDED))  # contract rule 15
+        self._fast_ended()  # each `set_fast` unanswered: its CallFailed (contract rule 17)
         self._late_renames.clear()
         self._changes.end()  # an MCP call on its way: its CallFailed (contract rule 16)
         owed, self._owed_switches = self._owed_switches, {}
@@ -4119,6 +4335,10 @@ def _questions(raw: Any) -> tuple[Question, ...]:
 async def _maybe(value: Any) -> None:
     if asyncio.iscoroutine(value) or isinstance(value, asyncio.Future):
         await value
+
+
+def _on_off(on: bool) -> str:
+    return "on" if on else "off"
 
 
 def _str(value: Any) -> str | None:

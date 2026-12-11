@@ -226,6 +226,7 @@ NO_KEY = ("The NVIDIA route needs an API key in the environment variable {name},
 BRIDGE_FAILED = "The bridge did not start, so its tools are missing from this session. Codex says: {error}"
 NO_IMAGES = "NVIDIA's server takes no images, so this message cannot carry one. Send it without the image."
 NO_LIMITS = "NVIDIA reports no limits."
+NO_FAST = "NVIDIA offers no faster tier."  # the faster tier (contract rule 17)
 IN_USE = ("Codex session {id} is in use elsewhere: a bridge job may still be running in it, or another window has it "
           "open. Try again when it is done.")
 IN_USE_AT_START = ("Codex session {id} is in use elsewhere: a bridge job may still be running in it, or another "
@@ -339,6 +340,9 @@ class NvidiaOrchestrator(CodexOrchestrator):
 
     name = "nvidia"
     _retry_without_config = False  # without the config the session would have no bridge (see the docstring)
+    # NVIDIA's endpoint has no faster tier, whatever Codex's own model list says: `Capabilities.fast` and the `fast` of
+    # `SessionReady` and `StateChanged` stay None (contract rule 17).
+    _offers_fast = False
 
     def __init__(self, *, settings: Settings | None = None, bridge_command: Sequence[str] | None = None,
                  **codex: Any) -> None:
@@ -406,6 +410,10 @@ class NvidiaOrchestrator(CodexOrchestrator):
     async def read_limits(self) -> None:
         """NVIDIA reports no limits (see Rate limits), so nothing is written (contract rule 15)."""
         raise Unsupported(NO_LIMITS)
+
+    async def set_fast(self, on: bool) -> None:
+        """NVIDIA's endpoint has no faster tier, so nothing is written (contract rule 17)."""
+        raise Unsupported(NO_FAST)
 
     # --- the Codex route's hooks ----------------------------------------------------------------
 
