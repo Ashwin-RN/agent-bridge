@@ -143,6 +143,18 @@ Rules every orchestrator keeps:
    `SessionReady` of a switch (rule 13) none of the old session's arrives. A route that gives no task's
    work this way sends neither event and sets `activity` on no task: a task's transcript is then a bridge
    job's stream log, or there is none.
+15. Limits on request. `read_limits()` asks the route for the account's limits as the agent reports them now, for
+   a command the user typed, and returns at once (rule 8). Every call that did not raise ends in exactly one
+   outcome: a `UsageUpdated` with `answers="read_limits"` whose `limits` are all the windows the agent reports
+   (an empty tuple when it reports none now), or one `CallFailed(call="read_limits")` with a line fit to show.
+   That `UsageUpdated` is the whole list: the screen forgets windows it knew that are not in it. A route may run
+   a short command of the agent's own to read them. A route whose agent reports no limits at all raises
+   `Unsupported` with the line that says so. A call still unanswered when the session ends gets its `CallFailed`
+   before `SessionEnded` (rule 9); a route gives up on an answer that does not come within a bound it picks,
+   with a `CallFailed` saying the limits were not read. Limits belong to the account, not the session: a session
+   switch (rule 13) neither cancels a read nor clears what is known. While one read is unanswered a second
+   `read_limits()` raises `Busy` with a line fit to show. The screen calls it only for a typed command, never by
+   itself after a turn (`refresh_usage` is the automatic one and is unchanged).
 """
 
 from __future__ import annotations
@@ -383,15 +395,20 @@ class RateLimit:
     used_percent: float | None = None
     resets_at: str | None = None  # ISO 8601, UTC
     status: str | None = None
+    label: str | None = None  # the window's name for people, as the route words it
 
 
 @dataclass(frozen=True)
 class UsageUpdated:
     context_used: int | None = None  # tokens in the context window now
     context_size: int | None = None
-    tokens: dict[str, int] | None = None  # the last turn's counts
+    # The last turn's counts, under the agent's own names. Sent inside a turn they are that turn so far, and the
+    # screen keeps them over `TurnEnded.usage`, which a route may fill with less (Codex: its last model request).
+    tokens: dict[str, int] | None = None
     cost_usd: float | None = None
     limits: tuple[RateLimit, ...] = ()
+    # The call this event is the outcome of (`read_limits`, rule 15); None for every other update. Not compared.
+    answers: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -407,8 +424,8 @@ class StateChanged:
 class CallFailed:
     """A call that returned without an error was turned down by the agent afterwards."""
 
-    call: str  # the Orchestrator method: "set_model", "set_effort", "set_mode", "refresh_usage", "stop_task",
-    #            "run_command", ...
+    call: str  # the Orchestrator method: "set_model", "set_effort", "set_mode", "refresh_usage", "read_limits",
+    #            "stop_task", "run_command", ...
     message: str  # fit to show to the user
 
 
@@ -606,6 +623,11 @@ class Orchestrator(Protocol):
 
     async def refresh_usage(self) -> None:
         """Ask the route for current usage. The answer comes as `UsageUpdated`."""
+
+    async def read_limits(self) -> None:
+        """Ask the route for the account's limits now and return at once (rule 15): one `UsageUpdated` with
+        `answers="read_limits"` follows, or one `CallFailed("read_limits")`. Raises `Busy` while a read is
+        unanswered, and `Unsupported` on a route whose agent reports no limits."""
 
     async def stop_task(self, task_id: str) -> None: ...
 

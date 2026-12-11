@@ -73,7 +73,12 @@ same `StreamEvent` shapes `stream_events` gives `codex exec --json`: agent messa
 `message_delta`), reasoning (`thinking_delta`, then the whole `thinking`), commands, MCP tool calls, file
 changes and web searches. `thread/tokenUsage/updated` and `account/rateLimits/updated` become
 `UsageUpdated`; `turn/completed` ends the turn with its status, error, the last token counts and its
-duration. An `error` that Codex will retry is a notice; a final one is left to `TurnEnded.error`.
+duration. An `error` that Codex will retry is a notice; a final one is left to `TurnEnded.error`. `read_limits()`
+(contract rule 15, `/usage`) writes `account/rateLimits/read` too, and its reply alone is the call's outcome: each
+window labelled by the length Codex reports for it (`LIMIT_LABELS`, `_length_label`), and the limits Codex lists
+under another id named with that limit's name. In a turn `UsageUpdated.tokens` is the turn so far: the thread's
+`total` now less what it was before the turn's first request (`last` is one model request, and a turn may make
+several; `TurnEnded.usage` is still `last`, as it was); `refresh_usage()` writes the same call after a turn and is unchanged.
 
 A command's output while it runs. Codex sends `item/commandExecution/outputDelta {"threadId", "turnId",
 "itemId", "delta"}`, `itemId` being the command item's id and `delta` plain text (not base64). Each one of
@@ -526,6 +531,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import tempfile
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -780,6 +786,15 @@ LIST_ENDED = "Codex did not list the sessions: the session ended first."
 # A user's switch of a setting still unanswered, or waiting its turn, when the session ends (contract rule 8).
 SWITCH_ENDED = "Codex did not switch {asked}: the session ended first."
 SESSION_SWITCH_ENDED = "The window did not switch sessions: the session ended first."
+# Limits on request (contract rule 15): `account/rateLimits/read`, with a label for the windows `_limits` names.
+LIMITS_READ = "account/rateLimits/read"
+LIMIT_LABELS = {300: "5-hour window", 10080: "Week"}  # by the minutes Codex reports for the window
+LIMITS_BUSY = "abc is reading the limits from Codex already: the answer comes in a moment."
+LIMITS_REFUSED = "Codex did not report the limits: {message}"
+LIMITS_UNANSWERED = "Codex did not report the limits within {seconds:g} seconds, so they were not read."
+LIMITS_ENDED = "The session ended before Codex reported the limits."
+LIMITS_UNREADABLE = "its answer was in a form abc cannot read"
+LIMITS_STARTING = "The Codex session is still starting."  # the line the other calls give then
 # A switch of a setting still unanswered when the window moved to another session that was not opened with it.
 SWITCH_LEFT = "Codex did not switch {asked}: the window moved to another session first."
 PLAN_NOT_STARTED = "The plan was not carried out: the mode was switched again before it started."
@@ -1155,6 +1170,7 @@ class CodexOrchestrator:
         self._interrupt_wanted = False
         self._interrupt_sent = False
         self._turn_tokens: dict[str, int] | None = None
+        self._turn_base: dict[str, int] | None = None  # the thread's counts before the turn's first request
         self._compacting = False  # the abc turn is a compaction /compact started: it takes no message
         self._review: ReviewText | None = None  # the abc turn is a review /review started: it takes no message
         self._context_used: int | None = None
@@ -1217,6 +1233,10 @@ class CodexOrchestrator:
         # The user's switches of a setting (`set_model`, `set_effort`, `set_mode`) written or queued whose outcome has
         # not been sent, by number: each still owed one when the session ends gets its `CallFailed` then (rule 8).
         self._owed_switches: dict[int, tuple[str, dict[str, str]]] = {}
+        # The `read_limits` call on its way (contract rule 15) and its bound. Kept apart from `_holds`: it holds
+        # nothing back, and a switch of session neither cancels it nor drops its reply.
+        self._limits_read: object | None = None
+        self._limits_timer: asyncio.TimerHandle | None = None
 
     # --- the Orchestrator methods -------------------------------------------------------------
 
@@ -1489,6 +1509,7 @@ class CodexOrchestrator:
         self._codex_turn = None
         self._interrupt_wanted = self._interrupt_sent = False
         self._turn_tokens = None
+        self._turn_base = None
         self._turn_ms = None
         self._plan_stage = None
         self._turn_taken = False
@@ -1691,6 +1712,50 @@ class CodexOrchestrator:
             peer.request("account/rateLimits/read", {}, on_reply=self._on_rate_limits_read)
         except RpcClosed as exc:
             raise OrchestratorError(f"Codex is not running: {exc}") from exc
+
+    async def read_limits(self) -> None:
+        """`account/rateLimits/read` for `/usage`, one at a time, and returns at once (contract rule 15). Its reply
+        is the call's one outcome: the windows (labelled), none for a provider with an API key, or a `CallFailed` for
+        an error reply. A reply not come within the hold bound, or the session's end first, is a `CallFailed` too.
+        The reply is taken whichever session the window is in by then: the limits are the account's."""
+        peer = self._require_running()
+        if not self._ready:
+            raise OrchestratorError(LIMITS_STARTING)
+        if self._limits_read is not None:
+            raise Busy(LIMITS_BUSY)
+        read = object()
+        try:
+            peer.request(LIMITS_READ, {}, on_reply=lambda reply: self._on_limits_read(read, reply))
+        except RpcClosed as exc:
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc
+        self._limits_read = read
+        self._limits_timer = asyncio.get_running_loop().call_later(
+            self._hold_seconds, lambda: self._limits_outcome(read, CallFailed(
+                "read_limits", LIMITS_UNANSWERED.format(seconds=self._hold_seconds))))
+
+    def _on_limits_read(self, read: object, reply: Reply) -> None:
+        if self._ended or self._closing:
+            return  # the end gives it its outcome
+        if reply.error is not None:
+            message = reply.error.message or "no reason given"
+            self._limits_outcome(read, CallFailed("read_limits", LIMITS_REFUSED.format(message=message)))
+            return
+        try:
+            limits = _labelled_limits(reply.result)
+        except Exception:  # noqa: BLE001 - whatever the reply holds, the call has its one outcome
+            self._limits_outcome(read, CallFailed("read_limits", LIMITS_REFUSED.format(message=LIMITS_UNREADABLE)))
+            return
+        self._limits_outcome(read, UsageUpdated(limits=limits, answers="read_limits"))
+
+    def _limits_outcome(self, read: object, event: ChatEvent) -> None:
+        """The one outcome of the read `read`; nothing when it has had one (a reply after the bound, say)."""
+        if self._limits_read is not read:
+            return
+        self._limits_read = None
+        if self._limits_timer is not None:
+            self._limits_timer.cancel()
+            self._limits_timer = None
+        self._emit(event)
 
     async def stop_task(self, task_id: str) -> None:
         """Stops a bridge job Codex started (writes the bridge's `cancel`, see Bridge jobs), or one of Codex's own
@@ -3579,9 +3644,18 @@ class CodexOrchestrator:
             return
         self._context_used = last.get("totalTokens", self._context_used)
         self._context_size = _int(usage.get("modelContextWindow")) or self._context_size
+        tokens = last
         if self._turn_id is not None:
-            self._turn_tokens = last
-        self._emit_usage(UsageUpdated(context_used=self._context_used, context_size=self._context_size, tokens=last))
+            # Codex counts each model request (`last`) and the thread so far (`total`). A turn of several requests
+            # is the thread's count now less what it was before the turn's first request.
+            total = _counts(usage.get("total"))
+            if total is not None:
+                if self._turn_base is None:
+                    self._turn_base = {key: value - last.get(key, 0) for key, value in total.items()}
+                tokens = {key: max(0, value - self._turn_base.get(key, 0)) for key, value in total.items()}
+            self._turn_tokens = last  # `TurnEnded.usage` stays what it was: the counts of the turn's last request
+        self._emit_usage(UsageUpdated(context_used=self._context_used, context_size=self._context_size,
+                                      tokens=tokens))
 
     def _on_rate_limits_read(self, reply: Reply) -> None:
         if self._ended or self._closing:
@@ -3647,6 +3721,8 @@ class CodexOrchestrator:
         renames, self._renames = self._renames, {}
         for _ in renames:
             self._emit(CallFailed("run_command", RENAME_ENDED))
+        if self._limits_read is not None:
+            self._limits_outcome(self._limits_read, CallFailed("read_limits", LIMITS_ENDED))  # contract rule 15
         self._late_renames.clear()
         owed, self._owed_switches = self._owed_switches, {}
         for number in sorted(owed):
@@ -3864,6 +3940,48 @@ def _model_choice(raw: dict[str, Any]) -> ModelChoice:
         efforts=efforts,
         default_effort=_str(raw.get("defaultReasoningEffort")),
     )
+
+
+def _labelled_limits(result: Any) -> tuple[RateLimit, ...]:
+    """The windows of an `account/rateLimits/read` reply for `/usage`, each labelled by the length Codex reports for
+    it (`windowDurationMins`: "5-hour window", "Week", else that length in its own unit), never by the nearest
+    window abc knows. The reply's other limits (`rateLimitsByLimitId`, any id but the main one's) follow, named and
+    labelled with the limit's own name."""
+    if not isinstance(result, dict):
+        return ()
+    main = result.get("rateLimits") if isinstance(result.get("rateLimits"), dict) else {}
+    parts: list[tuple[str | None, dict[str, Any]]] = [(None, main)]
+    others = result.get("rateLimitsByLimitId")
+    for key, bucket in others.items() if isinstance(others, dict) else ():
+        if isinstance(bucket, dict) and bucket != main and (_str(bucket.get("limitId")) or key) != main.get("limitId"):
+            parts.append((_str(bucket.get("limitName")) or _str(bucket.get("limitId")) or str(key), bucket))
+    from agent_bridge.backends.codex import parse_codex_rate_limits
+
+    out: list[RateLimit] = []
+    for owner, bucket in parts:
+        reading = parse_codex_rate_limits({"rateLimits": bucket})
+        for window in reading.get("windows") or () if reading.get("status") == "ok" else ():
+            slot = bucket.get(window.get("slot"))
+            label = _length_label(slot.get("windowDurationMins") if isinstance(slot, dict) else None)
+            name = str(window.get("window"))
+            if owner is not None:
+                name, label = f"{owner}:{name}", f"{owner}: {label}" if label else owner
+            out.append(RateLimit(name=name, used_percent=window.get("used_percent"),
+                                 resets_at=_str(window.get("reset_time")), label=label))
+    return tuple(out)
+
+
+def _length_label(mins: Any) -> str | None:
+    """A window's label from its length in minutes as Codex reports it; None when it reports none."""
+    if isinstance(mins, bool) or not isinstance(mins, (int, float)) or not math.isfinite(mins) or mins <= 0:
+        return None
+    whole = int(mins)
+    if whole in LIMIT_LABELS:
+        return LIMIT_LABELS[whole]
+    for unit, word in ((1440, "day"), (60, "hour")):
+        if whole % unit == 0:
+            return f"{whole // unit}-{word} window"
+    return f"{whole}-minute window"
 
 
 def _limits(result: Any) -> tuple[RateLimit, ...]:

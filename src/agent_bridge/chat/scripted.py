@@ -41,6 +41,12 @@ then raise `Unsupported`. `sessions` holds the saved sessions as pages: `list_se
 name, and any other id one `CallFailed`. A `SessionReady` that opens a script becomes the session's facts.
 The stand-in keeps the rule's refusals itself: each call raises `Busy` while a turn runs, and the two switches
 also while a bridge task it has delivered (in a turn or with `push()`) has not ended.
+
+Limits on request (contract rule 15): `limits` scripts `read_limits()`. None (the default) raises `Unsupported`, as
+a route whose agent reports no limits does; an `OrchestratorError` is raised as it is; a list of events is queued
+at once, an empty list queuing nothing, so a test settles the read later with `push()`. The read counts as
+unanswered until a `UsageUpdated` with `answers="read_limits"` or a `CallFailed("read_limits")` is queued (scripted
+or pushed): a second call meanwhile raises `Busy`, and `close()` gives it its `CallFailed` before `SessionEnded`.
 """
 
 from __future__ import annotations
@@ -79,6 +85,9 @@ from agent_bridge.chat.contract import (
 NEW = "new"  # the key of `switches` that scripts `new_session()`
 SWITCH_TURN = "A turn is running."
 SWITCH_TASKS = "{count} bridge task(s) of this session still running."
+NO_LIMITS = "This session reports no limits."
+READING_LIMITS = "The limits are being read already."
+LIMITS_ENDED = "The session ended before the limits were read."
 
 
 class ScriptedOrchestrator:
@@ -96,6 +105,7 @@ class ScriptedOrchestrator:
         commands: Mapping[str, Sequence[ChatEvent]] | None = None,
         sessions: Sequence[Sequence[SessionInfo]] = (),
         switches: Mapping[str, Sequence[ChatEvent]] | None = None,
+        limits: Sequence[ChatEvent] | OrchestratorError | None = None,
     ) -> None:
         self.ready = ready
         self.turns = [list(turn) for turn in turns]
@@ -106,6 +116,8 @@ class ScriptedOrchestrator:
         self.commands = {name: list(events) for name, events in (commands or {}).items()}
         self.sessions = [tuple(page) for page in sessions]
         self.switches = {key: list(events) for key, events in (switches or {}).items()}
+        self.limits = limits if limits is None or isinstance(limits, OrchestratorError) else list(limits)
+        self._reading = False  # a `read_limits()` whose outcome has not been queued
         self._fresh = 0  # fresh sessions started with no script
         self._running_tasks: set[str] = set()  # bridge tasks delivered that have not ended
         self.calls: list[Call] = []
@@ -226,6 +238,25 @@ class ScriptedOrchestrator:
         if self.usage is not None:
             self._queue.put_nowait(self.usage)
 
+    async def read_limits(self) -> None:
+        self.calls.append(Call("read_limits"))
+        if self.limits is None:
+            raise Unsupported(NO_LIMITS)
+        if isinstance(self.limits, OrchestratorError):
+            raise self.limits
+        if self._reading:
+            raise Busy(READING_LIMITS)
+        self._reading = True
+        for event in self.limits:
+            self._note_limits(event)
+            self._queue.put_nowait(event)
+
+    def _note_limits(self, event: ChatEvent) -> None:
+        """A read's outcome (contract rule 15) settles it."""
+        if (isinstance(event, UsageUpdated) and event.answers == "read_limits") or (
+                isinstance(event, CallFailed) and event.call == "read_limits"):
+            self._reading = False
+
     async def stop_task(self, task_id: str) -> None:
         self.calls.append(Call("stop_task", (task_id,)))
 
@@ -308,6 +339,9 @@ class ScriptedOrchestrator:
             return
         self._closed = True
         await self._stop_turn()  # contract rule 9: a running turn is ended before SessionEnded
+        if self._reading:
+            self._reading = False
+            self._queue.put_nowait(CallFailed("read_limits", LIMITS_ENDED))  # contract rule 15
         self._queue.put_nowait(SessionEnded("closed", 0))
 
     # --- for tests ---
@@ -318,6 +352,7 @@ class ScriptedOrchestrator:
             if isinstance(event, (SteerDelivered, SteerReturned)) and event.message_id in self._steering:
                 self._steering.remove(event.message_id)
             self._note_task(event)
+            self._note_limits(event)
             self._queue.put_nowait(event)
 
     def called(self, name: str) -> list[Call]:

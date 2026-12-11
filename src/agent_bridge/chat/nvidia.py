@@ -165,7 +165,8 @@ What is built on it (`NvidiaOrchestrator`, a `CodexOrchestrator`):
   (`NO_IMAGES`). Everything else in `Capabilities` is the Codex route's.
 - Rate limits: nothing of its own. The all-null `account/rateLimits/updated` shows no limit, and `refresh_usage`,
   refused, gives the context meter only, as on the Codex route. The screen still asks after each turn; nothing
-  waits on that read, so it costs a turn no time.
+  waits on that read, so it costs a turn no time. `read_limits` (`/usage`) raises `Unsupported` (`NO_LIMITS`) and
+  writes nothing.
 - The picker lists the bridge's jobs: `list_sessions` sends `thread/list` with `sourceKinds` (`SOURCE_KINDS`)
   along with what the Codex route sends, and a job's row names the app Codex gives (`codex_exec`). `--continue`
   keeps the Codex route's list with no `sourceKinds`, so the jobs never fill its pages; it reopens only abc's own.
@@ -224,6 +225,7 @@ NO_KEY = ("The NVIDIA route needs an API key in the environment variable {name},
           "terminal that starts abc, then start abc again.")
 BRIDGE_FAILED = "The bridge did not start, so its tools are missing from this session. Codex says: {error}"
 NO_IMAGES = "NVIDIA's server takes no images, so this message cannot carry one. Send it without the image."
+NO_LIMITS = "NVIDIA reports no limits."
 IN_USE = ("Codex session {id} is in use elsewhere: a bridge job may still be running in it, or another window has it "
           "open. Try again when it is done.")
 IN_USE_AT_START = ("Codex session {id} is in use elsewhere: a bridge job may still be running in it, or another "
@@ -400,6 +402,10 @@ class NvidiaOrchestrator(CodexOrchestrator):
         if attachments:
             raise Unsupported(NO_IMAGES)
         await super().steer(message_id, text, attachments)
+
+    async def read_limits(self) -> None:
+        """NVIDIA reports no limits (see Rate limits), so nothing is written (contract rule 15)."""
+        raise Unsupported(NO_LIMITS)
 
     # --- the Codex route's hooks ----------------------------------------------------------------
 

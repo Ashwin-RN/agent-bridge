@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from agent_bridge.chat.contract import (
     Activity,
     ApprovalOption,
@@ -9,6 +11,7 @@ from agent_bridge.chat.contract import (
     Capabilities,
     Choice,
     ModelChoice,
+    RateLimit,
     SessionReady,
     SlashCommand,
     TaskUpdated,
@@ -161,6 +164,19 @@ def demo_tasks() -> list[TaskUpdated]:
     ]
 
 
+def demo_limits(now: datetime | None = None) -> UsageUpdated:
+    """The answer `/usage` gets in the demo: two made-up windows, resetting a while from now."""
+    now = now or datetime.now(timezone.utc)
+
+    def at(delta: timedelta) -> str:
+        return (now + delta).astimezone(timezone.utc).isoformat(timespec="seconds")
+
+    return UsageUpdated(limits=(
+        RateLimit("five_hour", 23.0, at(timedelta(hours=2, minutes=14)), label="5-hour window"),
+        RateLimit("weekly", 61.5, at(timedelta(days=3, hours=4)), status="warning", label="Week"),
+    ), answers="read_limits")
+
+
 def demo_orchestrator(cwd: str, *, delay: float = 0.05) -> ScriptedOrchestrator:
     ready = SessionReady(
         session_id="demo",
@@ -174,6 +190,7 @@ def demo_orchestrator(cwd: str, *, delay: float = 0.05) -> ScriptedOrchestrator:
         version=None,
     )
     orchestrator = ScriptedOrchestrator(ready, demo_turns(), delay=delay,
-                                        usage=UsageUpdated(context_used=30_000, context_size=200_000))
+                                        usage=UsageUpdated(context_used=30_000, context_size=200_000),
+                                        limits=[demo_limits()])
     orchestrator.push(UsageUpdated(context_used=30_000, context_size=200_000), *demo_tasks())
     return orchestrator

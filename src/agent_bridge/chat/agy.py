@@ -353,10 +353,25 @@ started (`storage._recover_job_row_cur`). Such a job was not stopped, so its lin
 before and after the bridge recovers it. Nothing is ever
 written to `bridge.db`, so a bridge job started between abc's last read and its load can still take the session.
 
-Not built yet: agy's own slash commands, bridge jobs as task rows, sub-agents and usage limits. `refresh_usage` (the
-screen takes that quietly), `stop_task` and `run_command` raise `Unsupported`. Not done at all: audio and embedded
-context, which agy offers and abc has no attachment for, and images in a reopened session's history, which agy does
-not replay.
+Limits (contract rule 15). agy reports its quota only through its own command `agy usage --json`, which took about
+8 s and printed one JSON object: the envelope `backends/agy.py` reads (`parse_neon_usage_envelope`), its
+`command.data.groups[].buckets[]` each with `id`, `name`, `window`, `remaining_fraction` and `reset_time`.
+`read_limits()` starts that command as a side process of its own (`USAGE_ARGS` after the program the session was
+started with, in the same environment, with none of the session's arguments; `usage_command` replaces the program in
+a test), reads its output off the event loop while the ACP lines are read as before, and returns at once. One
+`RateLimit` per bucket: `name` its id, `label` its group's name and its own ("Gemini Models: Weekly Limit": agy
+1.5.27 named the bucket "Weekly Limit Remaining" in both groups, so the group tells them apart and "Remaining" is
+dropped beside a figure of what is used), `used_percent` the part used, `resets_at` its reset time in UTC. agy's answer with its groups and no bucket in them is an answer with no window. A non-zero exit, output that is not
+that JSON, or one without the groups is one `CallFailed` with a plain line (of agy's own error output, its first
+line only); no answer in `limits_seconds` ends the process and fails the call
+(`LIMITS_UNANSWERED`). One read at a time: a second raises `Busy`. `close()` ends a read still running, and its
+process, before `SessionEnded`, with its `CallFailed`, and once it has begun no read is started; agy exiting ends
+it too. A session switch leaves it running.
+Nothing else starts that process: `refresh_usage` (asked after each turn) still raises `Unsupported`.
+
+Not built yet: agy's own slash commands, bridge jobs as task rows and sub-agents. `refresh_usage` (the screen takes
+that quietly), `stop_task` and `run_command` raise `Unsupported`. Not done at all: audio and embedded context, which
+agy offers and abc has no attachment for, and images in a reopened session's history, which agy does not replay.
 """
 
 from __future__ import annotations
@@ -406,6 +421,7 @@ from agent_bridge.chat.contract import (
     Notice,
     OrchestratorError,
     PastTurn,
+    RateLimit,
     SessionEnded,
     SessionHistory,
     SessionInfo,
@@ -516,6 +532,18 @@ HELD_FOR_MODE = "agy did not switch to {mode} mode, so your message waits. Pick 
 FOLDER_UNCONFIRMED = "agy did not say which folder this session works in, so your message went without it."
 FOLDER_UNKNOWN = "agy did not say which folder this session works in."  # the same, with no message waiting
 BRIDGE_JOB = "bridge job"  # `SessionInfo.made_by` of a session a bridge job made
+USAGE_ARGS = ("usage", "--json")  # agy's own command that prints its quota (see Limits)
+LIMITS_WAIT = 30.0  # seconds `agy usage --json` is given before it is ended (it took about 8 s)
+NO_USAGE_READ = "agy reports no usage after a turn: /usage reads its limits."
+LIMITS_BUSY = "abc is reading agy's limits already: the answer comes in a moment."
+LIMITS_NOT_RUN = "abc could not run agy usage: {error}"
+LIMITS_EXIT = "agy usage ended with code {code}, so the limits were not read{why}."
+LIMITS_UNREADABLE = "agy usage printed something abc cannot read, so the limits were not read."
+LIMITS_DEFAULT_ACCOUNT = ("These are the limits of the account agy is signed in to by default: agy usage cannot read "
+                          "the agy folder this session uses.")
+LIMITS_NO_WINDOW = "agy usage reported no limit window."
+LIMITS_UNANSWERED = "agy did not answer within {seconds:g} seconds, so the limits were not read."
+LIMITS_ENDED = "The session ended before agy reported the limits."
 STOPPED_OUTPUT = "Command was terminated by signal or canceled."  # how a stopped command's output starts
 JOB_NAME_CHARS = 60
 # The bridge's agy jobs (see Bridge jobs): every agy job is stored with backend `neon`, its model aside. Newest first,
@@ -686,6 +714,8 @@ class AgyOrchestrator:
     whose `bridge.db` is read (only read) for the bridge's own agy jobs (see Bridge jobs); with None no job is
     known. `folder_wait_seconds` is how long prompts wait for the list that tells a reopened session's folder,
     `reply_wait_seconds` how long a session list and the `session/new` of `/clear` are waited for.
+    `usage_command` is the argv `USAGE_ARGS` go after to read the limits (a test passes a stand-in; by default the
+    program the session was started with), and `limits_seconds` how long that read is given (see Limits).
     Nothing is read or started at construction.
     """
 
@@ -703,8 +733,17 @@ class AgyOrchestrator:
         bridge_state_dir: Path | None = None,
         folder_wait_seconds: float = FOLDER_WAIT,
         reply_wait_seconds: float = REPLY_WAIT,
+        usage_command: Sequence[str] | None = None,
+        limits_seconds: float = LIMITS_WAIT,
     ) -> None:
         self._command = list(command) if command else None
+        self._usage_command = list(usage_command) if usage_command else None
+        self._limits_wait = limits_seconds
+        self._program: list[str] = []  # the argv agy was started with, before the route's arguments
+        self._child_env: dict[str, str] = {}  # the environment it was started in
+        self._limits: asyncio.Task[None] | None = None  # the read of the limits running (see Limits)
+        self._shutting = False  # `close()` has begun, before `_closing`: it waits for a Stop and for a read's end
+        self._limits_ending: asyncio.Task[None] | None = None  # one agy's exit cancelled, until its process is gone
         self._agy_bin = agy_bin
         self._base_env = base_env
         self._agy_args = tuple(agy_args)
@@ -798,6 +837,7 @@ class AgyOrchestrator:
             return
         skip = [SKIP_PERMISSIONS] if options.skip_permissions else []
         argv = [*base, *ROUTE_ARGS, *skip, *self._agy_args, *options.extra_args]
+        self._program, self._child_env = list(base), child_env(self._base_env, options.env)
         self._peer = RpcPeer(
             name="agy",
             jsonrpc_field=True,
@@ -809,7 +849,7 @@ class AgyOrchestrator:
             close_grace_seconds=self._close_grace,
         )
         try:
-            await self._peer.start(argv, cwd=options.cwd, env=child_env(self._base_env, options.env))
+            await self._peer.start(argv, cwd=options.cwd, env=self._child_env)
         except RpcStartError as exc:
             self._end("failed_to_start", None, str(exc))
             return
@@ -941,7 +981,72 @@ class AgyOrchestrator:
         self._queue_setting(_Setting("set_mode", mode))
 
     async def refresh_usage(self) -> None:
-        raise Unsupported("agy reports its usage limits to abc in a later part.")
+        raise Unsupported(NO_USAGE_READ)
+
+    async def read_limits(self) -> None:
+        """Starts `agy usage --json` and returns at once (see Limits): one `UsageUpdated` or `CallFailed` follows."""
+        self._require_running()
+        if self._shutting:  # `close()` has begun: it has ended the read that ran, and starts no other
+            raise OrchestratorError(NOT_RUNNING)
+        if self._limits is not None:
+            raise Busy(LIMITS_BUSY)
+        self._limits = asyncio.ensure_future(self._read_limits())
+
+    async def _read_limits(self) -> None:
+        try:
+            outcome = await self._run_usage()
+        except asyncio.CancelledError:
+            raise  # ended by `close()` or agy's exit, which give it its outcome
+        except Exception as exc:  # noqa: BLE001 - the program could not be started
+            plain = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc) or type(exc).__name__
+            outcome = CallFailed("read_limits", LIMITS_NOT_RUN.format(error=plain))
+        if self._limits is asyncio.current_task():
+            self._limits = None
+            if isinstance(outcome, UsageUpdated) and self._own_folder():
+                self._emit(Notice(LIMITS_DEFAULT_ACCOUNT))  # before the figures: they are not this folder's
+            self._emit(outcome)
+
+    def _own_folder(self) -> bool:
+        """Whether the session was started in an agy folder of its own (`--gemini-dir`), which `agy usage` cannot
+        be pointed at."""
+        words = (*self._agy_args, *self._options.extra_args)
+        return any(word == "--gemini-dir" or word.startswith("--gemini-dir=") for word in words)
+
+    async def _run_usage(self) -> ChatEvent:
+        """The side process, read to its end within `limits_seconds`; ended, with its tree, however this ends."""
+        from agent_bridge.process_control import close_transport, communicate_managed, spawn_managed_process
+
+        assert self._options is not None
+        proc, managed = await spawn_managed_process(
+            *(self._usage_command or self._program), *USAGE_ARGS, cwd=self._options.cwd,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env=self._child_env)
+        try:
+            out, err, _ = await communicate_managed(proc, managed, timeout=self._limits_wait)
+        except (TimeoutError, asyncio.TimeoutError):  # communicate_managed ended the process
+            return CallFailed("read_limits", LIMITS_UNANSWERED.format(seconds=self._limits_wait))
+        finally:
+            close_transport(proc)
+        if proc.returncode != 0:
+            first = next((line.strip() for line in err.decode("utf-8", "replace").splitlines() if line.strip()), "")
+            why = f": {first[:200]}" if first else ""
+            return CallFailed("read_limits", LIMITS_EXIT.format(code=proc.returncode, why=why))
+        return agy_limits(out.decode("utf-8", "replace"))
+
+    async def _stop_limits(self) -> None:
+        """A read still running at the end: its process is ended, then its one outcome goes out (contract rule 15)."""
+        task, self._limits = self._limits, None
+        ending, self._limits_ending = self._limits_ending, None  # one agy's exit ended: its process is gone first
+        if task is not None:  # its outcome first: agy may exit while the process is ended, and end the session
+            self._emit(CallFailed("read_limits", LIMITS_ENDED))
+        for running in (task, ending):
+            if running is None:
+                continue
+            running.cancel()
+            try:
+                await running
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001 - ended, which is what was wanted
+                pass
 
     async def stop_task(self, task_id: str) -> None:
         raise Unsupported(NOT_YET)
@@ -2294,6 +2399,8 @@ class AgyOrchestrator:
             self._end("exited" if code == 0 else "crashed", code, error)
 
     async def _shutdown(self, reason: str, error: str | None) -> None:
+        self._shutting = True  # from here no read of the limits is started (see Limits)
+        await self._stop_limits()  # its process ended first, its outcome before `SessionEnded` (see Limits)
         if self._ended:
             if self._peer is not None:
                 await self._peer.close()
@@ -2322,6 +2429,11 @@ class AgyOrchestrator:
         lists, self._lists = self._lists, set()
         for _ in lists:  # a list still on its way: its one outcome before `SessionEnded` (contract rule 8)
             self._emit(CallFailed("list_sessions", LIST_REFUSED.format(message=LIST_ENDED)))
+        limits, self._limits = self._limits, None
+        if limits is not None:  # agy exited with a read running: ended as its task is cancelled (see Limits)
+            limits.cancel()
+            self._limits_ending = limits  # `close()` waits for its process to be gone
+            self._emit(CallFailed("read_limits", LIMITS_ENDED))
         self._fail_unresolved()
         self._queue.put_nowait(SessionEnded(reason, code, error))
         self._ended = True
@@ -2385,6 +2497,68 @@ class AgyOrchestrator:
 
 
 # --- helpers ------------------------------------------------------------------------------------
+
+
+def agy_limits(stdout: str) -> UsageUpdated | CallFailed:
+    """The outcome of a read of the limits from what `agy usage --json` printed (see Limits), read by the bridge's own
+    parser: one `RateLimit` per bucket it keeps, labelled with the bucket's name; a `CallFailed` for output that is
+    not its JSON, or with no bucket."""
+    from agent_bridge.backends.agy import parse_agy_json_output, parse_neon_usage_envelope
+    from agent_bridge.quota import _parse_iso_utc
+
+    envelope = parse_agy_json_output(stdout)
+    if envelope is None:
+        return CallFailed("read_limits", LIMITS_UNREADABLE)
+    reading = parse_neon_usage_envelope(envelope)
+    if reading.get("status") != "ok":
+        # agy's own answer with its groups and no bucket in them is an answer: it reports no window now (contract
+        # rule 15). Anything else that holds no window is not the answer abc knows.
+        command = envelope.get("command") if isinstance(envelope.get("command"), dict) else {}
+        data = command.get("data") if isinstance(command.get("data"), dict) else {}
+        groups = data.get("groups")
+        if command.get("name") == "usage" and isinstance(groups, list) and all(
+                isinstance(group, dict) and group.get("buckets") == [] for group in groups):
+            return UsageUpdated(limits=(), answers="read_limits")
+        return CallFailed("read_limits", LIMITS_NO_WINDOW)
+    names: dict[str, str] = {}  # each bucket's label by its id: the parser keeps the id and the window, not the names
+    data = envelope.get("command", {}).get("data") if isinstance(envelope.get("command"), dict) else None
+    for group in data.get("groups") or () if isinstance(data, dict) else ():
+        for bucket in group.get("buckets") or () if isinstance(group, dict) else ():
+            if isinstance(bucket, dict) and _str(bucket.get("id")) and _str(bucket.get("name")):
+                names[str(bucket["id"])] = _limit_label(_str(group.get("name")), str(bucket["name"]))
+    limits: list[RateLimit] = []
+    taken: set[str] = set()
+    for group in reading.get("groups") or ():
+        for window in group.get("windows") or ():
+            name, label = _str(window.get("id")), None
+            if name is not None:
+                label = names.get(name)
+            elif _str(window.get("window")) is not None:
+                # A bucket with no id is known by its group and its own words: alone they are the same in each
+                # group, and the screen keeps one window per name.
+                label = _limit_label(_str(group.get("name")), str(window["window"]))
+                name = label
+            if name is None or name in taken:
+                continue
+            taken.add(name)
+            resets = _parse_iso_utc(_str(window.get("reset_time")))
+            used = window.get("used_percent")
+            limits.append(RateLimit(name=name, used_percent=round(float(used), 1) if used is not None else None,
+                                    resets_at=resets.isoformat(timespec="seconds") if resets else None,
+                                    label=label))
+    if not limits:
+        return CallFailed("read_limits", LIMITS_NO_WINDOW)
+    return UsageUpdated(limits=tuple(limits), answers="read_limits")
+
+
+def _limit_label(group: str | None, bucket: str) -> str:
+    """A limit window's label in agy's own words: its group's name, then the bucket's. agy 1.5.27 names both buckets
+    of each group alike ("Weekly Limit Remaining" under "Gemini Models" and under "Claude and GPT models"), so the
+    group tells them apart, and its "Remaining" is dropped: the figure shown beside the label is the part used."""
+    words = bucket.split()
+    if len(words) > 1 and words[-1].lower() == "remaining":
+        bucket = " ".join(words[:-1])
+    return f"{group}: {bucket}" if group else bucket
 
 
 def _split_model(model: str, models: Sequence[ModelChoice],

@@ -8,7 +8,7 @@ The route, as tested against Claude Code 2.1.337:
 - A user turn goes in on stdin as `{"type": "user", "message": {"role": "user", "content": [...]}}`.
   A message that starts with `/` is run by Claude Code as a slash command.
 - Control goes both ways as `control_request` / `control_response`. This adapter sends `initialize`,
-  `set_model`, `set_permission_mode`, `apply_flag_settings` (effort), `get_context_usage`,
+  `set_model`, `set_permission_mode`, `apply_flag_settings` (effort), `get_context_usage`, `get_usage`,
   `interrupt` and `stop_task`. Claude Code sends `can_use_tool` and is answered with
   `{"behavior": "allow", "updatedInput": ...}` (plus `updatedPermissions` for "allow always") or
   `{"behavior": "deny", "message": ...}`. Any other request it sends is answered with an error, so it
@@ -43,6 +43,13 @@ The rules of `contract.py` hold here:
    `run_command()` raises `Unsupported` too: Claude Code runs its commands from a "/name" message.
 8. No method waits for Claude's reply; replies come back as events.
 9. `SessionEnded` is the last event, whichever way the session stopped, and `events()` then ends.
+15. `read_limits()` writes `get_usage {"skip_behaviors": true}`, which Claude Code 2.1.345 answered at once with no
+   turn. Its reply's `rate_limits.limits[]` are the windows, one `RateLimit` per row with a percent (`LIMIT_NAMES`);
+   `rate_limits_available` false, or no row with a percent, is an answer with no window. An error reply is the
+   call's `CallFailed`, and so is a reply abc cannot read, one that does not come within `limits_seconds` (counted
+   from before the line is written, so a Claude Code that has stopped reading is bounded too), or the session's
+   end first.
+   The windows Claude Code pushes itself (`rate_limit_event`) carry the same names, with labels for those it names.
 
 Saved sessions. Claude Code lists no sessions over this route, so `Capabilities.sessions` stays off and `/clear`
 and `/resume` keep Claude Code's own behaviour. For `abc -r` with no id the screen asks, before `start()`, for
@@ -68,6 +75,7 @@ import asyncio
 import base64
 import collections
 import json
+import math
 import os
 import re
 import uuid
@@ -160,6 +168,20 @@ JOBS_UNKNOWN = ("abc could not check whether a bridge job is running in Claude C
 NAME_HELD = ("A bridge job holds Claude Code session {id}, named {name}, so abc did not reopen it. Give the id of the "
              "session you want with -r.")
 
+# Limits on request (contract rule 15): `get_usage`'s rows, each kind as the window the pushed `rate_limit_event`
+# names the same way (`backends/claude.py`), with its label; a week scoped to one model is `seven_day_<model>`.
+LIMITS_REQUEST = {"subtype": "get_usage", "skip_behaviors": True}
+LIMITS_WAIT = 30.0  # seconds a `get_usage` reply is waited for (Claude Code 2.1.345 answered at once)
+LIMIT_NAMES = {"session": ("five_hour", "5-hour session"), "weekly_all": ("seven_day", "Week, all models")}
+SCOPED_WEEK = "weekly_scoped"
+SCOPED_LABEL = "Week, {model}"
+PUSHED_LABELS = {"five_hour": "5-hour session", "seven_day": "Week, all models", "seven_day_opus": "Week, Opus",
+                 "seven_day_sonnet": "Week, Sonnet"}
+LIMITS_BUSY = "abc is reading the limits from Claude Code already: the answer comes in a moment."
+LIMITS_UNANSWERED = "Claude Code did not report the limits within {seconds:g} seconds, so they were not read."
+LIMITS_ENDED = "The session ended before Claude Code reported the limits."
+LIMITS_UNREADABLE = "Claude Code reported the limits in a form abc cannot read, so they were not read."
+
 # The Orchestrator method behind each control request, for `CallFailed.call`.
 _CALL_OF_REQUEST = {
     "initialize": "start",
@@ -167,6 +189,7 @@ _CALL_OF_REQUEST = {
     "set_permission_mode": "set_mode",
     "apply_flag_settings": "set_effort",
     "get_context_usage": "refresh_usage",
+    "get_usage": "read_limits",
     "stop_task": "stop_task",
     "interrupt": "interrupt",
 }
@@ -275,7 +298,8 @@ class ClaudeOrchestrator:
     found the way the bridge finds `claude`: from `claude_bin`, else `AGENT_BRIDGE_CLAUDE_BIN` (from `base_env`
     when given, else this process's environment), else PATH. `base_env` replaces this process's
     environment as the base of the child's. `wire_log` is called with `("in"|"out", object)` for every
-    JSON line read or written, for a live check to print.
+    JSON line read or written, for a live check to print. `limits_seconds` bounds the wait for `read_limits`'s
+    reply.
     """
 
     name = "claude"
@@ -291,6 +315,7 @@ class ClaudeOrchestrator:
         interrupt_grace_seconds: float = 20.0,
         new_session_id: Callable[[], str] = lambda: str(uuid.uuid4()),
         bridge_state_dir: Path | None = None,
+        limits_seconds: float = LIMITS_WAIT,
     ) -> None:
         self._command = list(command) if command else None
         self._bridge_state_dir = Path(bridge_state_dir) if bridge_state_dir is not None else None
@@ -299,6 +324,8 @@ class ClaudeOrchestrator:
         self._wire_log = wire_log
         self._close_grace = close_grace_seconds
         self._interrupt_grace = interrupt_grace_seconds
+        self._limits_wait = limits_seconds
+        self._limits_timer: asyncio.TimerHandle | None = None  # the bound of the `get_usage` on its way
         self._stale = False
         self._new_session_id = new_session_id
 
@@ -563,6 +590,35 @@ class ClaudeOrchestrator:
         self._require_running()
         await self._control({"subtype": "get_context_usage"})
 
+    async def read_limits(self) -> None:
+        """`get_usage`, one at a time (contract rule 15): its reply, its bound or the session's end is its outcome."""
+        self._require_running()
+        if any(request.subtype == LIMITS_REQUEST["subtype"] for request in self._pending.values()):
+            raise Busy(LIMITS_BUSY)
+        # As `_control` does, with the bound started before the line is written: a Claude Code that has stopped
+        # reading holds the write, and the call still gets its outcome, and the next `/usage` is not Busy for good.
+        self._request_count += 1
+        request_id = f"chat_{self._request_count}"
+        self._pending[request_id] = _Pending(LIMITS_REQUEST["subtype"], None)
+        self._limits_timer = asyncio.get_running_loop().call_later(
+            self._limits_wait, self._limits_unanswered, request_id)
+        try:
+            await self._write({"type": "control_request", "request_id": request_id, "request": dict(LIMITS_REQUEST)})
+        except BaseException:  # refused, or the caller gave up on the write: nothing is left waiting
+            if self._pending.pop(request_id, None) is not None:
+                self._limits_settled()
+            raise
+
+    def _limits_unanswered(self, request_id: str) -> None:
+        self._limits_timer = None
+        if self._pending.pop(request_id, None) is not None:  # a reply after this finds nothing waiting for it
+            self._emit(CallFailed("read_limits", LIMITS_UNANSWERED.format(seconds=self._limits_wait)))
+
+    def _limits_settled(self) -> None:
+        if self._limits_timer is not None:
+            self._limits_timer.cancel()
+            self._limits_timer = None
+
     async def stop_task(self, task_id: str) -> None:
         self._require_running()
         await self._control({"subtype": "stop_task", "task_id": task_id}, value=task_id)
@@ -790,6 +846,8 @@ class ClaudeOrchestrator:
         if pending is None:
             return
         body = resp.get("response") if isinstance(resp.get("response"), dict) else {}
+        if pending.subtype == LIMITS_REQUEST["subtype"]:
+            self._limits_settled()
         if resp.get("subtype") != "success":
             if pending.subtype == "initialize":
                 self._send_ready()
@@ -809,6 +867,13 @@ class ClaudeOrchestrator:
             self._change(effort=pending.value, always=True)
         elif sub == "get_context_usage":
             self._emit(UsageUpdated(context_used=_int(body.get("totalTokens")), context_size=_int(body.get("maxTokens"))))
+        elif sub == LIMITS_REQUEST["subtype"]:
+            try:
+                limits = claude_limits(body)
+            except Exception:  # noqa: BLE001 - whatever the reply holds, the call has its one outcome
+                self._emit(CallFailed("read_limits", LIMITS_UNREADABLE))
+            else:
+                self._emit(UsageUpdated(limits=limits, answers="read_limits"))
 
     def _on_initialize(self, body: dict[str, Any]) -> None:
         facts = self._facts
@@ -954,6 +1019,7 @@ class ClaudeOrchestrator:
                     used_percent=w.get("used_percent"),
                     resets_at=w.get("reset_time"),
                     status=_str((unified.get(w["id"]) or {}).get("status")) or _str(info.get("status")),
+                    label=PUSHED_LABELS.get(str(w["id"])),
                 )
                 for w in reading["windows"]
             )
@@ -1241,14 +1307,61 @@ class ClaudeOrchestrator:
         self._close_approvals("cancelled")
         pending, self._pending = self._pending, {}
         self._held_state = {}
+        self._limits_settled()
         for request in pending.values():  # each switch with no reply: its one CallFailed (contract rule 8); a line of
             if request.subtype in _ENDED_WHAT:  # Claude Code's own never confirms a call, whenever it came
                 self._report(request.subtype, ENDED_UNCONFIRMED.format(what=_ENDED_WHAT[request.subtype]))
+            elif request.subtype == LIMITS_REQUEST["subtype"]:  # a read of the limits, too (contract rule 15)
+                self._report(request.subtype, LIMITS_ENDED)
         self._queue.put_nowait(SessionEnded(reason, code, error))
         self._ended = True
 
 
 # --- helpers ------------------------------------------------------------------------------------
+
+
+def claude_limits(body: Any) -> tuple[RateLimit, ...]:
+    """The windows of a `get_usage` reply (see rule 15 above): one per row of `rate_limits.limits` with a percent,
+    `percent_precise` before `percent`, the severity as the status when it is not `normal`. No window when Claude Code
+    says the limits are not available."""
+    rate = body.get("rate_limits") if isinstance(body, dict) else None
+    if not isinstance(rate, dict) or body.get("rate_limits_available") is False:
+        return ()
+    from agent_bridge.quota import _parse_iso_utc
+
+    limits: list[RateLimit] = []
+    for row in rate.get("limits") if isinstance(rate.get("limits"), list) else ():
+        if not isinstance(row, dict) or not _str(row.get("kind")):
+            continue
+        used = next((value for value in (row.get("percent_precise"), row.get("percent"))
+                     if isinstance(value, (int, float)) and not isinstance(value, bool)), None)
+        try:
+            used = float(used) if used is not None else None
+        except OverflowError:  # a number no percent can be
+            used = None
+        if used is None or not math.isfinite(used):
+            continue
+        name, label = _limit_name(str(row["kind"]), row.get("scope"))
+        severity = _str(row.get("severity"))
+        try:
+            resets = _parse_iso_utc(_str(row.get("resets_at")))
+        except (OverflowError, ValueError):  # a time at the edge of what a date can hold
+            resets = None
+        limits.append(RateLimit(name=name, used_percent=float(used),
+                                resets_at=resets.isoformat(timespec="seconds") if resets else None,
+                                status=severity if severity and severity != "normal" else None, label=label))
+    return tuple(limits)
+
+
+def _limit_name(kind: str, scope: Any) -> tuple[str, str]:
+    """A `get_usage` row's window name and label (`LIMIT_NAMES`); any kind abc does not know keeps its own word."""
+    if kind in LIMIT_NAMES:
+        return LIMIT_NAMES[kind]
+    model = scope.get("model") if isinstance(scope, dict) else None
+    shown = _str(model.get("display_name")) if isinstance(model, dict) else None
+    if kind == SCOPED_WEEK and shown:
+        return "seven_day_" + re.sub(r"[^a-z0-9]", "_", shown.lower()), SCOPED_LABEL.format(model=shown)
+    return kind, kind.replace("_", " ")
 
 
 def _titles_of(config: Path, cwd: str, session_ids: list[str]) -> dict[str, str]:

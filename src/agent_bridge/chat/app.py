@@ -10,8 +10,10 @@ import asyncio
 import bisect
 import dataclasses
 import gc
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +77,7 @@ from agent_bridge.chat.transcript import (
     StepRow,
     TaskAnswerRow,
     Transcript,
+    UsageRow,
     UserRow,
     WelcomeBox,
     warm_markdown,
@@ -96,6 +99,7 @@ APP_COMMANDS: tuple[MenuItem, ...] = (
     MenuItem("status", "The session: its id, name, folder, model, context and limits"),
     MenuItem("mcp", "The session's MCP servers and their states"),
     MenuItem("config", "abc's settings: the default agent, and the model, effort and mode it starts with"),
+    MenuItem("usage", "Context, limits and the last turn's tokens, with the limits read now"),
 )
 
 HELP_TEXT = """Shortcuts
@@ -110,7 +114,7 @@ HELP_TEXT = """Shortcuts
   esc: leave the tasks, or close an open sub-agent
   ctrl+c: copy the selection, or twice to exit
 Commands
-  /model /effort /mode /status /mcp /tasks /config /help /clear /exit, and the session's own commands"""
+  /model /effort /mode /status /usage /mcp /tasks /config /help /clear /exit, and the session's own commands"""
 
 NO_MCP = "This session has no MCP servers."
 
@@ -180,6 +184,23 @@ SAVED_VALUE_REFUSED = "The {what} {value} came from the settings file. /config c
 SAVED_TURN_FAILED = ("This session started with the saved {values}. /model and /effort change them for this session, "
                      "/config the saved ones.")
 
+# /usage: one panel, filled in place as the answers come (contract rule 15). It shows what the route reported: the
+# context, each limit window with a bar, the last turn's token counts and the cost. The newest panel, and one still
+# waiting for its read, is drawn again whenever what it shows changes.
+USAGE_TITLE = "Usage · {name}"
+USAGE_READING = "reading..."
+USAGE_NONE = "none reported"
+USAGE_NOT_YET = "not reported yet"
+USAGE_NO_TURN = "no turn reported yet"
+USAGE_ENDED = "The session has ended: this is what abc knew, and nothing was asked."
+USAGE_FAILED = "read_limits failed: {error}"
+USAGE_COST = "Session cost"  # the routes report the session's running total, not a turn's
+USAGE_KEY_WIDTH = 18  # a key longer than this has its own line in a /usage panel
+USE_NOT_REPORTED = "use not reported"
+BAR_CELLS = 20
+BAR_FULL, BAR_EMPTY = "█", "░"
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
 
 @dataclasses.dataclass(frozen=True)
 class ConfigRow:
@@ -215,6 +236,65 @@ def ago(then: float | None, now: float) -> str:
 def _whose(name: str | None, label: str) -> str:
     """Whose a sub-agent's answer is: its name with its label, or whichever of the two it has."""
     return f"{name} ({label})" if name and label and name != label else (name or label)
+
+
+def _instant(text: str | None) -> datetime | None:
+    """An ISO 8601 time as the route gave it (`Z`, an offset, fractions of a second), or None when it cannot be read.
+    A time with no offset is taken as UTC (contract: `RateLimit.resets_at`)."""
+    if not text or not text.strip():
+        return None
+    raw = text.strip()
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        when = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+
+
+def _span(seconds: float) -> str:
+    """How long, in words a panel line can hold: "3d 4h", "2h 14m", "14m", "under a minute"."""
+    minutes = int(seconds // 60)
+    days, hours, minutes = minutes // 1440, minutes // 60 % 24, minutes % 60
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m" if minutes else "under a minute"
+
+
+def resets_text(resets_at: str | None, now: float, tz: tzinfo | None = None) -> str | None:
+    """When a limit window resets, for `/usage`: "resets in 2h 14m (14:30)", in the time zone `tz` (the system's own
+    when None), with the date when it is not today. None when the route gave no time, or one that cannot be read."""
+    when = _instant(resets_at)
+    if when is None:
+        return None
+    local = when.astimezone(tz)
+    today = datetime.fromtimestamp(now, tz=timezone.utc).astimezone(tz).date()
+    clock = f"{local:%H:%M}" if local.date() == today else f"{local.day} {MONTHS[local.month - 1]} {local:%H:%M}"
+    left = when.timestamp() - now
+    if left <= 0:
+        return f"reset time passed ({clock})"
+    return f"resets in {_span(left)} ({clock})"
+
+
+def usage_bar(used_percent: float | None) -> str:
+    """A `BAR_CELLS`-cell bar of how much of a window is used; all empty when the use is not reported."""
+    share = 0.0 if used_percent is None else max(0.0, min(100.0, used_percent)) / 100
+    full = round(share * BAR_CELLS)
+    if share > 0:
+        full = max(full, 1)  # something used never draws as nothing
+    if share < 1:
+        full = min(full, BAR_CELLS - 1)  # and the bar is full only when nothing is left
+    return BAR_FULL * full + BAR_EMPTY * (BAR_CELLS - full)
+
+
+def readable_key(key: str) -> str:
+    """A route's own name for a token count made readable: `cachedInputTokens` and `cached_input_tokens` both read
+    "cached input tokens"."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", key).replace("_", " ")
+    return " ".join(spaced.split()).lower()
 
 
 class ChatApp(App[int]):
@@ -292,6 +372,18 @@ class ChatApp(App[int]):
         self.context_used: int | None = None
         self.context_size: int | None = None
         self.limits: dict[str, RateLimit] = {}
+        # the last turn's token counts and the cost as the route last gave them, for /usage; the session's, like
+        # the context's numbers (a switch clears them), while the limits are the account's
+        self.last_tokens: dict[str, int] | None = None
+        self._turn_counted = False  # the turn that is open has had a token count of the route's own
+        self.last_cost: float | None = None
+        # /usage: the panels drawn again as what they show changes (the newest, and one waiting for its read), and
+        # the one whose read of the limits has had no outcome yet (contract rule 15)
+        self._usage_rows: list[UsageRow] = []
+        # The /usage panels whose read of the limits was taken and has had no outcome yet, oldest first: each
+        # outcome is the oldest one's (contract rule 15: one outcome a call, in the order of the calls).
+        self._limits_rows: list[UsageRow] = []
+        self._limits_also: list[UsageRow] = []  # panels told a read was on its way already: its outcome is theirs too
         # whether the session has a conversation to reopen: a turn started, or an earlier one was shown
         self.turns_started = 0
         self.history_shown = False
@@ -677,6 +769,11 @@ class ChatApp(App[int]):
         self.turn_id = None
         if not event.taken:
             self._reopenable = self._reopenable_before_turn  # the agent never took it: no conversation came of it
+        # The route's own count of the turn, when it sent one, stands; a command that ran no model ends with zeros.
+        if event.usage and any(event.usage.values()) and not self._turn_counted:
+            self.last_tokens = dict(event.usage)
+            self._redraw_usage()
+        self._turn_counted = False
         self._steer_errors.clear()
         self._draw_working()
         if self.capabilities.context_meter and self._usage_refresh_ok:
@@ -695,6 +792,15 @@ class ChatApp(App[int]):
             await self.show_error(f"refresh_usage failed: {exc}")
 
     async def _ev_call_failed(self, event: CallFailed) -> None:
+        if event.call == "read_limits":
+            row = self._limits_rows.pop(0) if self._limits_rows else None
+            also, self._limits_also = self._limits_also, []
+            shown = [panel for panel in (row, *also) if panel is not None and panel.is_attached]
+            for panel in shown:
+                panel.limits_line = event.message  # the read's outcome goes in its panel (contract rule 15)
+            if shown:
+                self._redraw_usage()
+                return
         if event.call == "refresh_usage":
             if not self._usage_refresh_ok:
                 return
@@ -733,6 +839,9 @@ class ChatApp(App[int]):
             self._unqueue()  # queued for the session left: back to the prompt box, never sent into the new one
             await self._clear_rows()
             self.context_left = self.context_used = self.context_size = None
+            self.last_tokens = self.last_cost = None
+            self._usage_rows.clear()  # gone with the rows; a read on its way still answers into `limits`, and
+            # its panel keeps its place in `_limits_rows` so that the outcome is not taken for a later read's
             self._reopenable = call == "open_session"  # a fresh session cannot be reopened until it has had a turn
             # No turn runs in a session just switched to (a switch is refused while one runs): the window takes messages.
             self.busy = False
@@ -1455,9 +1564,29 @@ class ChatApp(App[int]):
             used = event.context_used * 100 / event.context_size
             self.context_left = max(0, min(100, round(100 - used)))
             self.context_used, self.context_size = event.context_used, event.context_size
-        for limit in event.limits:  # an update with no windows (the context alone) keeps the ones known
-            self.limits[limit.name] = limit
+        if event.tokens and any(event.tokens.values()):  # a command that ran no model reports all zeros
+            self.last_tokens = dict(event.tokens)
+            self._turn_counted = self.turn_id is not None
+        if event.cost_usd is not None:
+            self.last_cost = event.cost_usd
+        if event.answers == "read_limits":
+            # A read's answer is the whole list (contract rule 15): windows it does not name are forgotten.
+            self.limits = {limit.name: limit for limit in event.limits}
+            row = self._limits_rows.pop(0) if self._limits_rows else None
+            also, self._limits_also = self._limits_also, []
+            for panel in (row, *also):
+                if panel is not None:
+                    panel.limits_line = None
+        else:
+            for limit in event.limits:
+                # An update with no windows (the context alone) keeps the ones known. A window pushed with no label
+                # of its own keeps the one its route gave it before, so a read's label is not lost at the next push.
+                known = self.limits.get(limit.name)
+                if limit.label is None and known is not None and known.label:
+                    limit = dataclasses.replace(limit, label=known.label)
+                self.limits[limit.name] = limit
         self._draw_footer()
+        self._redraw_usage()
 
     def _ev_state(self, event: StateChanged) -> None:
         if event.model is not None:
@@ -1752,6 +1881,9 @@ class ChatApp(App[int]):
         if name == "status":
             await self.add_row(NoticeRow(self.status_text()))
             return True
+        if name == "usage":
+            await self._show_usage()
+            return True
         if name == "mcp":
             await self.add_row(NoticeRow(self.mcp_text()))
             return True
@@ -1857,7 +1989,7 @@ class ChatApp(App[int]):
                     parts.append(f"resets {limit.resets_at}")
                 if limit.status:
                     parts.append(limit.status)
-                rows.append((f"Limit {limit.name}", ", ".join(parts)))
+                rows.append((f"Limit {limit.label or limit.name}", ", ".join(parts)))
         else:
             rows.append(("Limits", "none reported yet"))
         servers = len(ready.mcp_servers) if ready else 0
@@ -1866,6 +1998,99 @@ class ChatApp(App[int]):
         rows.append(("Settings", str(path) if path is not None else "none"))
         width = max(len(key) for key, _ in rows) + 2
         return "Status\n" + "\n".join(f"  {key.ljust(width)}{value}" for key, value in rows)
+
+    # --- /usage (contract rule 15) ---
+
+    async def _show_usage(self) -> None:
+        """One panel at once, filled in place as the answers come: the limits read now, and the context asked for as
+        after a turn. Once the session has ended it shows what is known and asks nothing."""
+        row = UsageRow()
+        if self.ended:
+            row.ended = True
+            await self.add_row(row)
+            row.show(self.usage_text(row))
+            return
+        row.limits_line = USAGE_READING
+        # the panels before it stop following, but one whose read has had no outcome yet
+        self._usage_rows = [old for old in self._usage_rows if old.is_attached and (
+            self._reading(old) or any(panel is old for panel in self._limits_also))]
+        await self.add_row(row)
+        self._usage_rows.append(row)  # once it is on screen: a redraw lets go of a panel that is not
+        row.show(self.usage_text(row))
+        if self.capabilities.context_meter and self._usage_refresh_ok:
+            self.run_worker(self._auto_refresh_usage(), group="calls", exit_on_error=False)
+        self._limits_rows.append(row)  # in line before the call: its answer may come at once
+        try:
+            await self.orchestrator.read_limits()
+        except Busy as exc:  # a read is on its way already: this panel shows its outcome too
+            self._refused_read(row, str(exc))
+            self._limits_also.append(row)
+        except OrchestratorError as exc:  # Unsupported or another refusal: its line in the panel
+            self._refused_read(row, str(exc))
+        except Exception as exc:  # noqa: BLE001
+            self._refused_read(row, USAGE_FAILED.format(error=exc))
+        self._redraw_usage()
+
+    def _reading(self, row: UsageRow) -> bool:
+        return any(waiting is row for waiting in self._limits_rows)
+
+    def _refused_read(self, row: UsageRow, line: str) -> None:
+        """The read was refused at the call: no outcome comes for it, so it leaves the line, and a read on its way
+        before it keeps its place."""
+        self._limits_rows = [waiting for waiting in self._limits_rows if waiting is not row]
+        row.limits_line = line
+
+    def _redraw_usage(self) -> None:
+        """Every /usage panel that follows draws again what it shows; one no longer on screen is let go, and so is
+        one that is not the newest once its read has had its outcome."""
+        rows = [row for row in self._usage_rows if row.is_attached]
+        newest = rows[-1] if rows else None
+        self._usage_rows = [row for row in rows if row is newest or self._reading(row)
+                            or any(panel is row for panel in self._limits_also)]
+        for row in rows:
+            row.show(self.usage_text(row))
+
+    def usage_text(self, row: UsageRow) -> str:
+        """The text of one /usage panel: what the screen holds now, one fact a line. Nothing here asks the route."""
+        ready = self.ready
+        name = (ready.orchestrator if ready else "") or getattr(self.orchestrator, "name", "")
+        rows: list[tuple[str, str]] = []
+        if self.context_used is not None and self.context_size:
+            left = f" · {self.context_left}% left" if self.context_left is not None else ""
+            rows.append(("Context", f"{self.context_used:,} of {self.context_size:,} tokens used{left}"))
+        else:
+            rows.append(("Context", USAGE_NOT_YET))
+        if row.limits_line is not None:
+            rows.append(("Limits", row.limits_line))
+        elif not self.limits:
+            rows.append(("Limits", USAGE_NONE))
+        else:
+            now = self.wall_clock()
+            for limit in self.limits.values():
+                parts = [f"{limit.used_percent:g}% used" if limit.used_percent is not None else USE_NOT_REPORTED]
+                resets = resets_text(limit.resets_at, now)
+                if resets:
+                    parts.append(resets)
+                if limit.status:
+                    parts.append(limit.status)
+                rows.append((limit.label or limit.name, f"{usage_bar(limit.used_percent)} {' · '.join(parts)}"))
+        tokens = self.last_tokens
+        rows.append(("Last turn", " · ".join(f"{readable_key(key)} {value:,}" for key, value in tokens.items())
+                     if tokens else USAGE_NO_TURN))
+        if self.last_cost is not None:
+            cost = f"${self.last_cost:,.2f}" if self.last_cost >= 1 else f"${self.last_cost:.4f}"
+            rows.append((USAGE_COST, cost))
+        # A long name (an agent's own words for a limit) has its line to itself, its figures under it, so that the
+        # short keys keep one narrow column and a row fits a narrow window.
+        width = max((len(key) for key, _ in rows if len(key) <= USAGE_KEY_WIDTH), default=0) + 2
+        lines = []
+        for key, value in rows:
+            if len(key) <= USAGE_KEY_WIDTH:
+                lines.append(f"  {key.ljust(width)}{value}")
+            else:
+                lines += [f"  {key}", f"    {value}"]
+        text = USAGE_TITLE.format(name=name) + "\n" + "\n".join(lines)
+        return text + (f"\n  {USAGE_ENDED}" if row.ended else "")
 
     def mcp_text(self) -> str:
         """`/mcp`: the MCP servers and their states as the session last reported them, or one line for none."""

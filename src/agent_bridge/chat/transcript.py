@@ -325,6 +325,22 @@ class NoticeRow(Static, Row):
         super().__init__(Content(f"  {theme.RESULT}  {text}"), classes="row nested" if nested else "row")
 
 
+class UsageRow(Static, Row):
+    """The panel `/usage` adds: one row, drawn again whole in place as the answers come. `limits_line` is what its
+    limits part says in place of the windows (waiting for the read, or the read's refusal); None shows the windows.
+    `ended` marks a panel asked for once the session had ended."""
+
+    def __init__(self) -> None:
+        super().__init__(classes="row")
+        self.text = ""
+        self.limits_line: str | None = None
+        self.ended = False
+
+    def show(self, text: str) -> None:
+        self.text = text
+        self.update(Content(f"  {theme.RESULT}  {text}"))
+
+
 class DimRow(Static, Row):
     """One quiet line about the session itself: a `Notice`, and the lines around a reopened session's history."""
 

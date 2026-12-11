@@ -78,6 +78,7 @@ SCREEN_COMMANDS: dict[str, str | None] = {
     "exit": None,
     "clear": None,
     "config": None,
+    "usage": None,
 }
 
 STOPPED = "stopped (Ctrl+C): the turn is interrupted and the session closed."
