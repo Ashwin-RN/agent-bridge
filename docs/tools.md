@@ -52,11 +52,11 @@ Returns a receipt when the job is still queued or running (or the full job detai
 
 ```json
 {
-  "line": "codex · requested gpt-6.2-sol · high · queued 0s · queued · review auth · codex",
+  "line": "codex · requested gpt-6.3-astra · high · queued 0s · queued · review auth · codex",
   "job_id": "codex-1a2b3c4d",
   "status": "queued",
   "backend": "codex",
-  "model": "gpt-6.2-sol",
+  "model": "gpt-6.3-astra",
   "timeout_seconds": 300,
   "next": "jobs(job_ids=['codex-1a2b3c4d'], wait_seconds=50)"
 }
@@ -96,11 +96,11 @@ With `job_ids`, returns `jobs`, `all_done`, `any_done`, and `wait_note` (only wh
 {
   "jobs": [
     {
-      "line": "codex · requested gpt-6.2-sol · high · completed 1m12s · review auth · codex",
+      "line": "codex · requested gpt-6.3-astra · high · completed 1m12s · review auth · codex",
       "job_id": "codex-1a2b3c4d",
       "status": "completed",
       "backend": "codex",
-      "model": "gpt-6.2-sol",
+      "model": "gpt-6.3-astra",
       "model_source": "requested",
       "effort": "high",
       "quota_pool": "codex",
@@ -133,11 +133,11 @@ Stops a queued or running job that this window started, terminates its subproces
 
 ```json
 {
-  "line": "codex · requested gpt-6.2-sol · high · cancelled 4s · codex",
+  "line": "codex · requested gpt-6.3-astra · high · cancelled 4s · codex",
   "job_id": "codex-1a2b3c4d",
   "status": "cancelled",
   "backend": "codex",
-  "model": "gpt-6.2-sol",
+  "model": "gpt-6.3-astra",
   "model_source": "requested",
   "effort": "high",
   "quota_pool": "codex",
@@ -248,7 +248,7 @@ Checks each CLI's health and version, reports backend defaults, `agy`'s live mod
   "nesting": {"nested": false},
   "backends": {
     "neon": {"backend": "neon", "cli": "agy", "default_intent": "neon-high", "command_found": true, "healthy": true, "available": true, "version": "1.5.18"},
-    "codex": {"backend": "codex", "cli": "codex", "default_model": "gpt-6.2-sol", "default_effort": "high", "command_found": true, "healthy": true, "available": true, "version": "codex-cli 0.172.0"},
+    "codex": {"backend": "codex", "cli": "codex", "default_model": "gpt-6.3-astra", "default_effort": "high", "command_found": true, "healthy": true, "available": true, "version": "codex-cli 0.172.0"},
     "claude": {"backend": "claude", "cli": "claude", "quota_pool": "claude", "default_model": "sonnet", "default_effort": "high", "command_found": true, "healthy": true, "available": true, "version": "2.1.332 (Claude Code)"},
     "nvidia": {"backend": "nvidia", "cli": "codex", "quota_pool": "nvidia", "default_model": "nvidia/nemotron-3-ultra-550b-a55b", "default_effort": "high", "key_env": "NVIDIA_API_KEY", "key_present": true, "command_found": true, "healthy": true, "available": true, "version": "codex-cli 0.172.0"}
   }
