@@ -91,7 +91,7 @@ TODAYS_DARK = {
     "METER_FILL": "#B1B9F9",
     "METER_EMPTY": "#505370",
     "SCROLLBAR": "#505050",
-    "TASK_COLOURS": ("#6A9BCC", "#16A34A", "#CA8A04", "#827DBD", "#D97757", "#C46686", "#0891B2", "#DC2626"),
+    "TASK_COLOURS": ("#6A9BCC", "#16A34A", "#CA8A04", "#827DBD", "#D97757", "#C46686", "#0891B2", "#EF4444"),
 }
 # The colours Textual drew by itself in the dark look, named in the palette with the value it drew.
 TEXTUALS_DARK = {"CODE": "#D2D2D2", "CODE_INLINE": "#F2BA6D", "FOREGROUND": "#E0E0E0", "LINK": "#DDDDDD",

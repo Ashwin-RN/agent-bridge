@@ -399,14 +399,14 @@ Turn it on with `/config`, row `Vim mode`. It is off until you do. With it on, t
 
 abc does not paint a background of its own: it draws on your terminal's background. So pick the theme that reads on it. There are two:
 
-- **Dark**, the default, for a dark terminal. It is abc's look from before themes.
+- **Dark**, the default, for a dark terminal. It is abc's look from before themes, with four things made easier to read: a table's header row is a lighter blue, a task row you move onto has no grey band (the pointer marks it), text you select with the mouse turns white (a link stays pale grey), and the red of the eighth task is a little lighter.
 - **Light**, for a white or pale terminal: dark text, and colours dark enough to read on white.
 
 Pick one with `/config`, row `Theme`. Enter on a theme saves it and puts it on at once, over everything already on the screen. Moving over the choices with the arrow keys does not try them. `No saved default` removes the saved theme and puts dark back on.
 
 - **A long conversation.** Putting a theme on draws every part of the window again, and while it does the window does not answer. That takes about half a second for 400 parts, and grows with the conversation: a few seconds for a few hundred messages. A line of a code block takes about as long as a part, so each counts as one. So when the window holds more than 400 parts and lines of code (about 50 messages and steps, fewer when the answers have tables or code), Enter on a theme saves it and does not put it on. One line says so: the conversation on screen is long, so this window keeps its colours and the theme is used from the next start. The row shows the saved theme, as the other rows do. `No saved default` works the same way. If the theme cannot be saved either, nothing changes and the line says so.
 - **At start.** abc starts in the saved theme. If the settings file names a theme abc does not have, it starts dark and says so in one line.
-- **What follows the terminal.** In a code block, the colours of keywords, strings, numbers and the like come from your terminal's own palette, in either theme; the rest of the code is in the theme's text colour. The cursor in the prompt box, and the rules and header row of a table, take Textual's own light or dark look, which abc switches with its theme. A table has no background of its own.
+- **What follows the terminal.** In a code block, the colours of keywords, strings, numbers and the like come from your terminal's own palette, in either theme; the rest of the code is in the theme's text colour. The cursor in the prompt box, the rules of a table and, in light, its header row take Textual's own light or dark look, which abc switches with its theme. A table has no background of its own.
 
 ### Print mode
 

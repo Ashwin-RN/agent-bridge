@@ -41,8 +41,9 @@ DARK: Mapping[str, str | tuple[str, ...]] = MappingProxyType({
     "METER_FILL": "#B1B9F9",  # ACCENT
     "METER_EMPTY": "#505370",
     "SCROLLBAR": "#505050",  # SUBTLE
-    # One colour per background task row, in this order.
-    "TASK_COLOURS": ("#6A9BCC", "#16A34A", "#CA8A04", "#827DBD", "#D97757", "#C46686", "#0891B2", "#DC2626"),
+    # One colour per background task row, in this order. The red was #DC2626 (4.35:1 on black, less on a
+    # terminal's near-black): now as light as the weakest of the other seven (5.6:1 on black, 5.2:1 on #0C0C0C).
+    "TASK_COLOURS": ("#6A9BCC", "#16A34A", "#CA8A04", "#827DBD", "#D97757", "#C46686", "#0891B2", "#EF4444"),
     # Text Textual coloured by itself before abc named the colour, kept as it was drawn: a code block's text (its
     # stylesheet's rgb(210,210,210)), inline code (its dark theme's `$text-warning 95%`), its dark theme's
     # `$foreground` (the text typed in a box, a plan's body in an approval), a link in Markdown (`link-color: auto
@@ -329,6 +330,11 @@ MarkdownFence {{
 MarkdownTable {{
     background: ansi_default;
 }}
+/* Textual's dark header colour ($primary, #0178D4) is 4.6:1 on black and under 4.5:1 on a dark grey terminal: dark
+takes its own blue of the same family */
+MarkdownTableContent > .header:dark {{
+    color: {LIST_MARK};
+}}
 MarkdownBlock > .code_inline {{
     color: {CODE_INLINE};
 }}
@@ -554,12 +560,22 @@ TaskRow {{
 TaskRow:focus {{
     background: {USER_BG};
 }}
+/* In dark no band behind a focused row: the task colours, the dim parts and a failed row's red read at 4.5:1 only on a
+background near black, which would not show. The pointer in place of the bullet marks the row */
+TaskRow:focus:dark {{
+    background: ansi_default;
+}}
 TaskRow.gone {{
     display: none;
 }}
 
 Screen > .screen--selection {{
     background: {SELECTION_BG};
+}}
+/* In dark selected text is drawn in TEXT, as terminals do (a link keeps LINK): most of dark's colours do not read on
+the selection */
+Screen:dark > .screen--selection {{
+    color: {TEXT};
 }}
 """
 
