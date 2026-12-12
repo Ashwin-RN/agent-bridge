@@ -281,6 +281,12 @@ class SessionOptions:
     chrome: bool = False
     extra_args: tuple[str, ...] = ()
     env: Mapping[str, str] | None = None  # added to the child's environment
+    # Claude Code only: the parts of its start abc leaves out (`settings.CLAUDE_SWITCHES`; see the small start in
+    # `claude.py`). Empty, as here, starts it as it starts by itself; `cli.py` fills it for abc's own starts.
+    left_out: frozenset[str] = frozenset()
+    # Codex only: big command results are saved outside the conversation and the model is given a short version
+    # (`big_results.py`). Off, as here, starts Codex as it starts by itself; `cli.py` fills it for abc's own starts.
+    short_results: bool = False
 
 
 @dataclass(frozen=True)
@@ -537,6 +543,9 @@ class Notice:
     # The command whose outcome this is (rule 12), as `run_command` was given it; None for every other line. Not
     # compared: a line is the same line whichever call it ends.
     command: str | None = field(default=None, compare=False)
+    # A line about how the session runs that the user would not learn otherwise (abc's hook not trusted by Codex,
+    # `big_results.py`): print mode writes it on stderr without `--verbose` too.
+    always: bool = False
 
 
 @dataclass(frozen=True)

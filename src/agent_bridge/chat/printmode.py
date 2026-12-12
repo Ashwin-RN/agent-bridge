@@ -6,11 +6,15 @@ in an install without the chat extra. What the screen would ask the user is sett
 approval is refused with its first option of kind "deny", and one with no such option stops the turn.
 
 The run is done when the turn the message started has ended, no turn runs and no task runs. A task that ends may
-make the agent start a turn of its own a little later (Claude Code does), so when one ended with no turn running
-the run waits `settle` seconds for such a turn before it is done. (A task that ends during a turn is not waited
-after: Claude Code 2.1.341 gave such a job's result inside the same turn.) The answer is
+make the agent start a turn of its own a little later (Claude Code does), so when one ended the run waits `settle`
+seconds for such a turn before it is done: from the task's end when no turn ran, else from the end of the turn it
+ended in. (Claude Code 2.1.341 gave such a job's result inside the same turn; 2.1.346 gave the result of a task that
+ended during a turn of the agent's own in a further turn: its session file has the result taken up about 15 ms after
+that turn's last message.) The answer is
 the last message the agent wrote in the conversation since the message was sent; the answers of sub-agents follow
-it, each under a line saying whose it is.
+it, each under a line saying whose it is. A plan the agent wrote as a message of its own and print mode refused
+(Codex shows its `<proposed_plan>` so, apart from the rest of the message) stays in the answer, in its place, with
+the message that follows it.
 
 A setting the start asked for (`--mode`, `--model`, `--effort`) that the route refuses ends the run, exit 1: print
 mode never switches a setting itself, so a `CallFailed` of one is the start's own refused, and the run would go on
@@ -53,8 +57,10 @@ from agent_bridge.chat.contract import (
     TurnStarted,
 )
 
-SETTLE_SECONDS = 2.0  # how long a task that ended with no turn running is given to start the agent's own turn
-#                        (Claude Code 2.1.341 started it with no measurable gap: the same moment the task ended)
+SETTLE_SECONDS = 2.0  # how long a task that ended is given to start the agent's own turn, from its end or from the
+#                        end of the turn it ended in (Claude Code 2.1.341 started it with no measurable gap: the same
+#                        moment the task ended; 2.1.346 took the result up about 15 ms after the last message of
+#                        the turn the task ended in, by its own session file)
 DRAIN_SECONDS = 30.0  # how long the session is given to end once it is closed
 # The longest the interrupt of a stopped run is waited for before the session is closed anyway.
 INTERRUPT_SECONDS = 5.0
@@ -232,10 +238,14 @@ class _PrintRun:
         self.texts: list[str] = []  # the agent's messages since the message was sent, in order
         self.open_items: dict[str, int] = {}  # a message still streaming: its item id and its place in `texts`
         self.piece_run: int | None = None  # a run of pieces with no item id: its place in `texts`
+        self.places: dict[str, int] = {}  # every message with an item id: its latest place in `texts`
+        self.plan_place: int | None = None  # a refused plan the agent wrote as a message: its place in `texts`
+        self.plan_end = 0  # how many texts there were when it was refused: what follows it is before this
         self.task_answers: list[TaskAnswer] = []
         self.task_names: dict[str, tuple[str | None, str | None]] = {}  # a task's name and label, latest known
         self.running: dict[str, str] = {}  # running tasks: id and what to call it
         self.settle_until: float | None = None
+        self.settle_after_turn = False  # a task ended during the running turn: settle once that turn ends
         self.waiting_for: frozenset[str] | None = None
         self.refused: list[str] = []
         self.errors: list[str] = []
@@ -532,6 +542,8 @@ class _PrintRun:
             if self.command_pending and event.command is not None and event.command == self.command_name:
                 self.command_pending, self.command_done = False, True
                 self.texts.append(event.text)  # the command's result is its answer
+            elif event.always:
+                self._line(event.text)  # with abc's other lines on stderr, never in the answer
             elif self.verbose:
                 self._raw_line(event.text)
         elif isinstance(event, CallFailed):
@@ -581,6 +593,9 @@ class _PrintRun:
             self.taken.discard(event.turn_id)  # its write lost, or never started: the session got no turn from it
         if self.turn == event.turn_id:
             self.turn = None
+            if self.settle_after_turn:
+                self.settle_after_turn = False
+                self.settle_until = asyncio.get_running_loop().time() + self.settle
         self.open_items.clear()
         if event.turn_id not in self.started:
             return
@@ -612,14 +627,18 @@ class _PrintRun:
             place = self.open_items.pop(step.item_id, None) if step.item_id else None
             if place is None:
                 self.texts.append(step.text or "")
+                place = len(self.texts) - 1
             else:
                 self.texts[place] = step.text or ""  # contract rule 4: the whole replaces its pieces
+            if step.item_id:
+                self.places[step.item_id] = place
         elif step.kind == "message_delta":
             if step.item_id:
                 place = self.open_items.get(step.item_id)
                 if place is None:
                     self.texts.append("")
                     place = self.open_items[step.item_id] = len(self.texts) - 1
+                    self.places[step.item_id] = place
                 self.texts[place] += step.text or ""
             else:
                 if self.piece_run is None:
@@ -642,6 +661,9 @@ class _PrintRun:
             return
         self.refused.append(title)
         self._line(f"refused: {title}")
+        if event.kind == "plan" and event.item_id is not None and self.sent and event.item_id in self.places:
+            self.plan_place = self.places[event.item_id]  # the plan stays in the answer, in its place
+            self.plan_end = len(self.texts)
         try:
             await self.orchestrator.answer(event.request_id, deny.id)
         except OrchestratorError as exc:
@@ -662,6 +684,8 @@ class _PrintRun:
                 self._raw_line(f"task {event.state}: {called}")
             if self.turn is None:
                 self.settle_until = asyncio.get_running_loop().time() + self.settle
+            else:
+                self.settle_after_turn = True  # its result may come in a turn of the agent's own after this one
 
     def _waiting_line(self) -> None:
         """One line while the run waits on tasks after the turn ended, again only when the tasks change."""
@@ -721,7 +745,16 @@ class _PrintRun:
                 pass
 
     def answer(self) -> str:
-        return next((text for text in reversed(self.texts) if text), "")
+        """The last message; when it follows a refused plan the agent wrote as a message of its own, in the turn
+        that asked for the plan, that plan first, then the message, as they were written (the plan without Codex's
+        tags around it)."""
+        last = next((place for place in range(len(self.texts) - 1, -1, -1) if self.texts[place]), None)
+        if last is None:
+            return ""
+        plan = self.plan_place
+        if plan is None or plan >= last or last >= self.plan_end or not self.texts[plan]:
+            return self.texts[last]
+        return self.texts[plan].rstrip("\n") + "\n\n" + self.texts[last].lstrip("\n")
 
     def _task_answers(self) -> list[dict[str, str | None]]:
         rows = []

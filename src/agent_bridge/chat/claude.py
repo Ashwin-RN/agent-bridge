@@ -11,8 +11,9 @@ The route, as tested against Claude Code 2.1.337:
   `set_model`, `set_permission_mode`, `apply_flag_settings` (effort), `get_context_usage`, `get_usage`,
   `interrupt` and `stop_task`. Claude Code sends `can_use_tool` and is answered with
   `{"behavior": "allow", "updatedInput": ...}` (plus `updatedPermissions` for "allow always") or
-  `{"behavior": "deny", "message": ...}`. Any other request it sends is answered with an error, so it
-  never waits on this side.
+  `{"behavior": "deny", "message": ...}`, and `hook_callback` for a callback id abc registered in this
+  session's `initialize`, answered with the hook's output (`hook_answer`). Any other request it sends,
+  a callback abc did not register included, is answered with an error, so it never waits on this side.
 - Claude Code writes `system/init` at the start of every turn, not when it starts. So `SessionReady`
   comes first from the `initialize` reply (models, efforts, slash commands, version, mode), and once
   more when the first `init` line brings the tools and MCP servers. The second one carries the same
@@ -79,6 +80,32 @@ whether the folder holds any saved session at all (`claude_sessions.any_saved_se
 read cleanly and holds none does it start a new session instead, without `--continue`, and say so: its
 `SessionReady` carries `fresh_instead` (contract rule 11), with a `Notice` right after it. Anything not known
 passes `--continue` as asked.
+
+The small start (owner's decision). Measured on Claude Code 2.1.346, a session starts with about 49,000 tokens that
+go again with every call, and two parts of them are large and rarely used. abc leaves each part named in
+`SessionOptions.left_out` out of the session it starts: `connectors` (the claude.ai account's connectors, about 15,500
+tokens) by `ENABLE_CLAUDEAI_MCP_SERVERS=false` in the child, which leaves local servers and a project's `.mcp.json`
+on; `workflow` (8,600), `scheduling` (1,700) and `findings` (900) by naming their tools in `--disallowedTools`, which
+takes a tool out of the model's context. Everything else Claude Code loads stays as it is. A value of that variable
+in the user's own environment wins: abc does not set it then. A `--disallowedTools` (or `--disallowed-tools`) of the
+user's in `extra_args` is taken out of them and its values go into abc's one flag after abc's own, so both lists hold
+whatever Claude Code does with a flag given twice. Which parts are left out is the command line's to decide
+(`cli.py`, from `--claude-with` or the settings file); left empty, Claude Code starts as it starts by itself.
+
+The sub-agent adviser (owner's decision). Claude Code gives sub-agents the adviser (`advisorModel`) as it gives the
+main agent, and has no switch to take it from sub-agents only. With `subagent-adviser` in `left_out`, abc registers
+one `SubagentStart` hook in `initialize`, with no matcher, so for every agent type and for a resumed sub-agent too:
+
+    "hooks": {"SubagentStart": [{"hookCallbackIds": ["abc_subagent_start"]}]}
+
+Claude Code then asks before a sub-agent starts, as `{"subtype": "hook_callback", "callback_id": ..., "input":
+{"hook_event_name": "SubagentStart", "agent_id": ..., "agent_type": ...}}`, and abc answers with `SUBAGENT_NOTE` as
+`additionalContext`, which Claude Code adds to that sub-agent's context only. It is an instruction, not a guarantee.
+A callback id abc did not register in this session's `initialize` (none at all with the part put back) is a request
+this host does not handle, and gets the usual error answer, so Claude Code does not wait; abc's own id for another
+event is answered with `{}`, a hook output that changes nothing. An answer that cannot be written is the process's
+end, which the supervisor reports. Delegation itself is
+unchanged. Without the part, `initialize` carries `"hooks": null`, as before.
 """
 
 from __future__ import annotations
@@ -132,6 +159,7 @@ from agent_bridge.chat.contract import (
     Unsupported,
     UsageUpdated,
 )
+from agent_bridge.chat.settings import CLAUDE_SUBAGENT_ADVISER
 from agent_bridge.nesting import CLAUDE_SESSION_ENV, ENV_PARENT_JOB, ENV_PARENT_OWNER
 from agent_bridge.stream_events import StreamEvent, StreamParser
 
@@ -146,6 +174,24 @@ ROUTE_ARGS: tuple[str, ...] = (
 
 # Set in the child: without them Claude Code reports no background tasks on this route.
 CHILD_ENV: dict[str, str] = {"CLAUDE_AUTO_BACKGROUND_TASKS": "1", "MCP_PROTOCOL_NEGOTIATION": "auto"}
+
+# The small start (see the module's docstring): the variable that leaves the claude.ai connectors out, and the tools
+# each other part removes from the model's context, by the part's name in `settings.CLAUDE_PARTS`.
+CONNECTORS_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"
+CONNECTORS_OFF = "false"
+LEFT_OUT_TOOLS: dict[str, tuple[str, ...]] = {
+    "workflow": ("Workflow",),
+    "scheduling": ("ScheduleWakeup", "CronCreate", "CronDelete", "CronList"),
+    "findings": ("ReportFindings",),
+}
+DISALLOWED_FLAGS = ("--disallowedTools", "--disallowed-tools")  # Claude Code's two names for the one flag
+
+# The sub-agent adviser (see the module's docstring): the part's name in `settings.CLAUDE_SWITCHES`, the id of abc's
+# one hook, and the words every sub-agent is given at its start.
+SUBAGENT_ADVISER = CLAUDE_SUBAGENT_ADVISER
+SUBAGENT_HOOK = "abc_subagent_start"
+SUBAGENT_NOTE = ("Do the task you were given yourself. Do not consult the advisor tool unless that task asks you "
+                 "to.")
 
 # User settings that start with CLAUDE_CODE_ but do not mark a running session; they are kept.
 _KEEP_CLAUDE_CODE_ENV = frozenset({"CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"})
@@ -278,9 +324,63 @@ def host_env(base: Mapping[str, str] | None = None, extra: Mapping[str, str] | N
     return env
 
 
+def small_start_env(env: dict[str, str], left_out: frozenset[str]) -> dict[str, str]:
+    """`env` with the claude.ai connectors left out when `left_out` names them, unless the environment already says
+    whether they load (any case of the name, as Windows reads it): the user's own value wins."""
+    if "connectors" in left_out and not any(key.upper() == CONNECTORS_ENV for key in env):
+        env[CONNECTORS_ENV] = CONNECTORS_OFF
+    return env
+
+
+def _split_disallowed(extra: Sequence[str]) -> tuple[list[str], list[str]]:
+    """`extra` without the user's `--disallowedTools` flags, and the values they gave, each as it was given: the word
+    after `=`, or every word after the flag up to the next one that starts with `-`, as Claude Code reads it."""
+    rest: list[str] = []
+    values: list[str] = []
+    taking = False  # in the words that follow a flag given without `=`
+    for word in extra:
+        name, eq, value = word.partition("=")
+        if name in DISALLOWED_FLAGS:
+            taking = not eq
+            if eq:
+                values.append(value)
+        elif taking and not word.startswith("-"):
+            values.append(word)
+        else:
+            taking = False
+            rest.append(word)
+    return rest, values
+
+
+def initialize_hooks(left_out: frozenset[str]) -> dict[str, Any] | None:
+    """The hooks abc registers in `initialize`: its `SubagentStart` hook, with no matcher, when `left_out` names the
+    sub-agent adviser; otherwise none, as Claude Code starts by itself."""
+    if SUBAGENT_ADVISER not in left_out:
+        return None
+    return {"SubagentStart": [{"hookCallbackIds": [SUBAGENT_HOOK]}]}
+
+
+def hook_answer(req: Mapping[str, Any]) -> dict[str, Any]:
+    """The output of the hook a `hook_callback` request for one of abc's own callback ids runs: `SUBAGENT_NOTE` for
+    abc's `SubagentStart` hook, and for any other event `{}`, which lets Claude Code go on unchanged."""
+    given = req.get("input")
+    event = given.get("hook_event_name") if isinstance(given, dict) else None
+    if req.get("callback_id") == SUBAGENT_HOOK and event in (None, "SubagentStart"):
+        return {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": SUBAGENT_NOTE}}
+    return {}
+
+
 def build_args(options: SessionOptions, *, session_id: str | None = None) -> list[str]:
-    """The `claude` arguments after the executable, for `options`."""
+    """The `claude` arguments after the executable, for `options`. With the small start, abc's `--disallowedTools`
+    comes right after the route's own flags as one word, `--disallowedTools=<abc's tools>,<the user's values>`, a
+    comma list as Claude Code reads it: the user's own values from `extra_args` are kept in it as text, whatever they
+    start with, so none of them can become an argument of its own."""
     args = list(ROUTE_ARGS)
+    extra = list(options.extra_args)
+    tools = [tool for part, names in LEFT_OUT_TOOLS.items() if part in options.left_out for tool in names]
+    if tools:
+        extra, theirs = _split_disallowed(extra)
+        args.append(f"{DISALLOWED_FLAGS[0]}=" + ",".join([*tools, *(value for value in theirs if value)]))
     if options.model:
         args += ["--model", options.model]
     if options.effort:
@@ -297,7 +397,7 @@ def build_args(options: SessionOptions, *, session_id: str | None = None) -> lis
         args += ["--session-id", session_id]
     if options.chrome:
         args.append("--chrome")
-    args += list(options.extra_args)
+    args += extra
     return args
 
 
@@ -412,6 +512,7 @@ class ClaudeOrchestrator:
         # switch's outcome, and the value goes out on its own only once no switch to it waits any more (`_release`)
         self._held_state: dict[str, str] = {}
         self._approvals: dict[str, _Approval] = {}
+        self._hook_ids: frozenset[str] = frozenset()  # the callback ids abc registered in this session's `initialize`
         self._tool_parent: dict[str, str | None] = {}
         self._bridge_runs: dict[str, dict[str, str | None]] = {}
         self._task_info: dict[str, _Task] = {}
@@ -535,7 +636,7 @@ class ClaudeOrchestrator:
 
                 base = resolve_claude_command(self.configured_claude_bin())
             argv = [*base, *build_args(options, session_id=session_id)]
-            env = host_env(self._base_env, options.env)
+            env = small_start_env(host_env(self._base_env, options.env), options.left_out)
             self._proc, self._managed = await spawn_managed_process(
                 *argv,
                 cwd=options.cwd,
@@ -553,7 +654,10 @@ class ClaudeOrchestrator:
         self._reader = asyncio.create_task(self._read_stdout())
         self._tasks += [self._reader, asyncio.create_task(self._read_stderr()), asyncio.create_task(self._supervise())]
         try:
-            await self._control({"subtype": "initialize", "hooks": None})
+            hooks = initialize_hooks(options.left_out)
+            self._hook_ids = frozenset(hook_id for groups in (hooks or {}).values() for group in groups
+                                       for hook_id in group["hookCallbackIds"])
+            await self._control({"subtype": "initialize", "hooks": hooks})
         except OrchestratorError:
             pass  # the supervisor reports the exit
 
@@ -1062,6 +1166,10 @@ class ClaudeOrchestrator:
             approval, event = self._approval(request_id, req)
             self._approvals[request_id] = approval
             self._emit(event)
+            return
+        hook_id = req.get("callback_id")
+        if sub == "hook_callback" and isinstance(hook_id, str) and hook_id in self._hook_ids:
+            await self._respond(request_id, hook_answer(req))
             return
         await self._write({
             "type": "control_response",

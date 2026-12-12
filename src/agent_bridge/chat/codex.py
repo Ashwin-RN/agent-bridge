@@ -10,7 +10,9 @@ Start-up is exactly this, and no other call:
 
 1. request `initialize` with the client's name and version and `capabilities.experimentalApi`;
 2. on its reply, notification `initialized`, then requests `account/read` and `model/list`, both written
-   before either reply comes;
+   before either reply comes. A session started with abc's hook for big command results (`-c hooks.PostToolUse=...`,
+   `SessionOptions.short_results`, `big_results.py`) first writes `hooks/list` for its folder; nothing waits for
+   its reply, and when it says Codex does not trust the hook, one `Notice` says so once the session is ready;
 3. with both replies in: no account while `requiresOpenaiAuth` is true means Codex is not logged in, and
    the session ends as `failed_to_start` with a line saying to run `codex login`. No account with
    `requiresOpenaiAuth` false is a provider with an API key, and goes on;
@@ -582,13 +584,14 @@ import asyncio
 import json
 import math
 import os
+import sys
 import tempfile
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agent_bridge.chat import mcp_edit
+from agent_bridge.chat import big_results, mcp_edit
 from agent_bridge.chat.bridge_tasks import BridgeTasks
 from agent_bridge.chat.codex_children import (
     Child,
@@ -1261,6 +1264,10 @@ class CodexOrchestrator:
         self._after_ready: list[ChatEvent] = []  # the history and the lines sent right after the first SessionReady
         self._fresh_instead = False  # `--continue` found no session to reopen: the first SessionReady says so
         self._name: str | None = None  # the thread's name, from the start-up reply or the last /rename
+        # abc's hook for big command results (`big_results.py`): its command and `-c` value when this session was
+        # started with it, and the line saying Codex does not trust it, until it is sent after the first SessionReady
+        self._results_hook: tuple[str, str] | None = None
+        self._hook_line: Notice | None = None
         # `turn/start` carries the effort last asked for: in a session started with one, and in a fresh session
         # started in the window, whose effort can go nowhere else (see Sessions in one window)
         self._effort_on_turns = False
@@ -1424,6 +1431,13 @@ class CodexOrchestrator:
         `config_overrides` as `-c <value>`, then the session's extra arguments; and `child_env`. A route built on
         this one (`nvidia.py`) gives its own."""
         overrides = [part for value in self._config_overrides for part in ("-c", value)]
+        if options.short_results:
+            command = big_results.hook_command()
+            if command is None:  # no safe form for this path: the hook is left off, and one line says why
+                self._hook_line = Notice(big_results.NO_SAFE_HOOK.format(path=sys.executable), always=True)
+            else:
+                self._results_hook = (command, big_results.hook_override(command))
+                overrides += ["-c", self._results_hook[1]]
         return [*base, *ROUTE_ARGS, *overrides, *options.extra_args], child_env(self._base_env, options.env)
 
     async def events(self) -> AsyncIterator[ChatEvent]:
@@ -2633,8 +2647,32 @@ class CodexOrchestrator:
             await self._peer.notify("initialized")
         except RpcClosed:
             return  # `on_exit` reports it
+        self._ask_hooks()
         self._call("account/read", {}, self._on_account)
         self._ask_models()
+
+    def _ask_hooks(self) -> None:
+        """With abc's hook given at launch, `hooks/list` for the session's folder: when the hook is there and Codex
+        does not trust it, one `Notice` says so once the session is ready, behind what is sent right after the first
+        `SessionReady` (the history, or the line in its place, comes first: contract rule 11). Nothing holds the
+        start for it: an error reply, one that cannot be read or none at all says nothing."""
+        if self._results_hook is None or self._peer is None or self._options is None:
+            return
+        command, override = self._results_hook
+
+        def listed(reply: Reply) -> None:
+            line = big_results.not_trusted_line(reply.result, command, override) if reply.error is None else None
+            if line is None or self._ended or self._closing:
+                return
+            if self._ready:
+                self._emit(Notice(line, always=True))
+            else:
+                self._hook_line = Notice(line, always=True)
+
+        try:
+            self._peer.request("hooks/list", {"cwds": [self._options.cwd]}, on_reply=listed)
+        except RpcClosed:
+            pass  # the process is gone; `on_exit` reports it
 
     def _ask_models(self) -> None:
         """`model/list`, written right after `account/read`; the start goes on once both are answered. A route that
@@ -2873,7 +2911,8 @@ class CodexOrchestrator:
         self._history_behind_ready(history)
         after, self._after_ready = self._after_ready, []
         held, self._held = self._held, []
-        for event in [*after, *held]:
+        line, self._hook_line = self._hook_line, None
+        for event in [*after, *held, *([line] if line else [])]:
             self._emit(event)
 
     def _history_behind_ready(self, history: ChatEvent | None) -> None:

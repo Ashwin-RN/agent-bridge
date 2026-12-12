@@ -46,9 +46,33 @@ PRINT_SAVED = ("abc: this start used the saved {values} from {path}. Give --mode
 # `-r` with no id: open the session picker. Never a session id.
 PICK = object()
 
+# The small start of Claude Code (`claude.py`): the words `--claude-with` takes, each of `settings.CLAUDE_SWITCHES`,
+# `all` for Claude Code as it starts by itself, and `none` for the whole small start whatever the file says.
+CLAUDE_NONE = "none"
+CLAUDE_WITH_HELP = ("Claude Code only, for this start: the parts abc leaves out of its start to put back, as a comma "
+                    "list of {parts}; {all} starts it as it starts by itself, {none} leaves them all out. In place "
+                    "of the claude_start setting")
+
+
+def claude_with(text: str) -> frozenset[str]:
+    """`--claude-with`'s comma list, as a set of its words. An empty list or a word it does not take is refused."""
+    from agent_bridge.chat.settings import CLAUDE_ALL, CLAUDE_SWITCHES
+
+    words = frozenset(word.strip().lower() for word in text.split(","))
+    known = {*CLAUDE_SWITCHES, CLAUDE_ALL, CLAUDE_NONE}
+    if not words <= known:
+        raise argparse.ArgumentTypeError(f"{text!r}: give a comma list of {', '.join(sorted(known))}")
+    return words
+
+
+CODEX_RESULTS_HELP = ("Codex only, for this start: {short} saves a big command result under abc's state folder and "
+                      "gives the model a short version, {whole} gives it whole. In place of the codex_results setting "
+                      "(default {short})")
+
 
 def build_parser() -> argparse.ArgumentParser:
     from agent_bridge import __version__
+    from agent_bridge.chat.settings import CLAUDE_ALL, CLAUDE_SWITCHES, CODEX_RESULTS
 
     parser = argparse.ArgumentParser(prog="abc", description="Chat with an agent through the agent bridge.",
                                      epilog="To check what abc needs: abc doctor. It writes nothing itself (Codex, "
@@ -68,6 +92,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dangerously-skip-permissions", dest="skip_permissions", action="store_true",
                         help="let the agent act without asking")
     parser.add_argument("--chrome", action="store_true", help="let the agent use the browser extension")
+    parser.add_argument("--claude-with", metavar="PARTS", type=claude_with, default=None,
+                        help=CLAUDE_WITH_HELP.format(parts=", ".join(CLAUDE_SWITCHES), all=CLAUDE_ALL,
+                                                     none=CLAUDE_NONE))
+    parser.add_argument("--codex-results", choices=CODEX_RESULTS, default=None,
+                        help=CODEX_RESULTS_HELP.format(short=CODEX_RESULTS[0], whole=CODEX_RESULTS[1]))
     parser.add_argument("--demo", action="store_true", help="play a built-in script instead of a real agent")
     parser.add_argument("-p", "--print", dest="print_mode", action="store_true",
                         help="no screen: send the message (or what is piped in), wait for the run to end, print "
@@ -118,7 +147,33 @@ def _orchestrator_options(name: str) -> dict[str, Any]:
     return {}
 
 
-def session_options(args: argparse.Namespace, cwd: str | None = None) -> Any:
+def claude_left_out(args: argparse.Namespace, saved: Any) -> frozenset[str]:
+    """The parts of Claude Code's start that abc leaves out (the small start, `claude.py`): every part, less those
+    turned back on by `--claude-with`, else by the settings file's `claude_start`. The flag, when given, decides on its
+    own, as every flag does. `all` puts every part back. The sub-agent adviser word counts as a part here: left out,
+    abc asks each sub-agent not to consult the adviser."""
+    from agent_bridge.chat.settings import CLAUDE_ALL, CLAUDE_SWITCHES
+
+    given = getattr(args, "claude_with", None)
+    on = given if given is not None else {key for key, value in saved.claude_start.items() if value}
+    if CLAUDE_ALL in on:
+        return frozenset()
+    return frozenset(part for part in CLAUDE_SWITCHES if part not in on)
+
+
+def short_results(args: argparse.Namespace, saved: Any) -> bool:
+    """Whether abc's Codex sessions shorten big command results (`big_results.py`): `--codex-results` when given,
+    else the settings file's `codex_results`, else abc's default, the first of `settings.CODEX_RESULTS`."""
+    from agent_bridge.chat.settings import CODEX_RESULTS
+
+    chosen = getattr(args, "codex_results", None) or saved.codex_results or CODEX_RESULTS[0]
+    return chosen == CODEX_RESULTS[0]
+
+
+def session_options(args: argparse.Namespace, cwd: str | None = None, saved: Any = None) -> Any:
+    """The session's options from the flags. With `saved` (the settings file), also what only the file and abc's own
+    defaults decide beside the flags: which parts of Claude Code's start are left out, and whether Codex's big
+    command results are shortened."""
     from agent_bridge.chat.contract import SessionOptions
 
     return SessionOptions(
@@ -130,6 +185,8 @@ def session_options(args: argparse.Namespace, cwd: str | None = None) -> Any:
         continue_last=args.continue_last,
         skip_permissions=args.skip_permissions,
         chrome=args.chrome,
+        left_out=claude_left_out(args, saved) if saved is not None else frozenset(),
+        short_results=short_results(args, saved) if saved is not None else False,
     )
 
 
@@ -261,7 +318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(line, file=sys.stderr)
     used = {} if args.demo else saved_start(args, saved, agent, mode=True)  # passed as the flags would be
     failed_note = None if args.demo else saved_agent_line(args, saved, agent)
-    options = dataclasses.replace(session_options(args), **used)
+    options = dataclasses.replace(session_options(args, saved=saved), **used)
     if args.demo:
         from agent_bridge.chat.demo import demo_orchestrator
 
@@ -361,7 +418,7 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
     # mode, and takes the saved model and effort where no flag gives them.
     skip = args.skip_permissions or (args.mode is None and agent in SKIP_BY_DEFAULT)
     used = saved_start(args, saved, agent, mode=False)
-    options = dataclasses.replace(session_options(args), skip_permissions=skip, **used)
+    options = dataclasses.replace(session_options(args, saved=saved), skip_permissions=skip, **used)
     orchestrator, problem = load_orchestrator(agent)
     if orchestrator is None:
         print(problem, file=sys.stderr)

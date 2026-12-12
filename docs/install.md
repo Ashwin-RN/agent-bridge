@@ -339,6 +339,8 @@ That takes the newest version of each package abc uses. The script takes the ver
 | `-r` with no id | Pick a saved session of this folder from a list, as `/resume` does (Codex, NVIDIA and agy). On Claude Code the list comes before the session starts, from Claude Code's own saved sessions of this folder (its newest 50, named by their title or first message): Enter starts Claude Code in the one picked, Esc starts a new session, and a session a bridge job is running in is refused with one line. A message given with it is left in the prompt box, unsent, so it never goes to a session you did not choose; to give one after `-r`, put `--` between them: `abc -r -- "fix the tests"`. Where abc has no list of the agent's sessions, one line says so and the session is a new one. `-r` with no id and `-c` together are refused |
 | `--dangerously-skip-permissions` | Let the agent act without asking |
 | `--chrome` | Let the agent use the browser extension |
+| `--claude-with PARTS` | Claude Code only, for this start: put back parts abc leaves out of Claude Code's start, as a comma list of `connectors`, `workflow`, `scheduling`, `findings`, `subagent-adviser`; `all` starts Claude Code as it starts by itself, `none` leaves them all out. It takes the place of the `claude_start` setting (see [The small start](#the-small-start-claude-code) below) |
+| `--codex-results short\|whole` | Codex only, for this start: `short` saves a big command result outside the conversation and gives the model a short version, `whole` gives it whole. It takes the place of the `codex_results` setting (see [Big results outside the conversation](#big-results-outside-the-conversation-codex) below) |
 | `--demo` | Play the built-in script |
 | `-p`, `--print` | No screen: send the message, wait for the run to end, print the agent's answer and exit (see Print mode below). On Claude Code and agy the agent acts without asking unless `--mode` is given; Codex and NVIDIA start in `workspace`, as abc does |
 | `--output-format text\|json` | With `-p`: the answer as text (the default), or one JSON object |
@@ -349,7 +351,7 @@ That takes the newest version of each package abc uses. The script takes the ver
 
 abc keeps its own settings in `chat/config.json` in the bridge's state folder (`~/.agent-bridge/chat/config.json`, or under `AGENT_BRIDGE_STATE_DIR`). `/config` on the screen changes them; you do not need to edit the file. `/status` names the file.
 
-- **What is saved.** The default agent, for each agent the model, the effort and the permission mode it starts with, vim mode and the theme.
+- **What is saved.** The default agent, for each agent the model, the effort and the permission mode it starts with, vim mode and the theme. The file can also hold `claude_start` and `codex_results`, which `/config` has no row for (see [The small start](#the-small-start-claude-code) and [Big results outside the conversation](#big-results-outside-the-conversation-codex) below).
 - **The order.** Each start value comes from its flag first, then from the settings file, then from the agent's own default. A flag always wins and is never saved. The saved model and effort are for a new session: abc does not apply them to one that is reopened (`--resume ID`, `--continue`, or one picked with `-r`), which opens as the agent reopens it, as with `/resume` (Codex goes on with the model and effort the session had). The saved mode still counts, since the mode belongs to the window.
 - **`/config`.** It opens a list with one row per setting and its saved value: `Default agent`, then `Model`, `Effort` and `Permission mode` for the agent of this window, then `Vim mode` and `Theme`. Enter on a row shows its choices; Enter on a choice saves it and goes back to the list. `No saved default` removes the saved value. Esc goes back one level, then closes the list. The other agents' saved values are shown under the list; open abc with that agent to change them. In the demo only `Default agent`, `Vim mode` and `Theme` are there. While a request of the agent is open, `/config` says to answer it first. It works while the agent works.
 - **Saving changes nothing now, except vim mode and the theme.** A saved value counts from the next start. One line says so. `/model`, `/effort` and `/mode` change the running session. `Vim mode` and `Theme` also change the window at once, and their lines say so: `Saved: vim mode is on. It is on now.`, `Saved: the light theme. It is on now.` With nothing saved, vim mode is off and the theme is dark. On a long conversation the theme is saved and not put on until the next start (see Themes below).
@@ -359,6 +361,44 @@ abc keeps its own settings in `chat/config.json` in the bridge's state folder (`
 - **A file abc cannot read.** abc starts with its own defaults and says once what it left out, on the terminal and on the screen. The file is not changed until you save a setting. If the whole file could not be read, abc keeps it as `config.json.bad` and writes a new one. If the file cannot be written, the setting holds for that window only.
 - **Two windows.** A save changes only the one setting, so a setting another window saved stays, also when both save at the same moment (a save holds `config.json.lock` beside the file for as long as it takes).
 - **The reopen line.** When a default agent is saved, the line printed at exit always names the agent with `--orchestrator`.
+
+### The small start (Claude Code)
+
+A Claude Code session starts with about 49,000 tokens that are sent again with every call (measured on Claude Code 2.1.346). Two parts of them are large and rarely used, so abc starts Claude Code without them:
+
+- **The claude.ai connectors** (`connectors`): the account's connectors, such as Gmail, Drive, Calendar, Firecrawl and Claude Docs. About 15,500 tokens. abc sets `ENABLE_CLAUDEAI_MCP_SERVERS=false` for Claude Code. Your local MCP servers and a project's `.mcp.json` servers stay on. If your own environment already sets `ENABLE_CLAUDEAI_MCP_SERVERS`, your value is used and abc does not set it.
+- **Three groups of built-in tools**, each one part: `workflow` (the `Workflow` tool, about 8,600 tokens), `scheduling` (`ScheduleWakeup`, `CronCreate`, `CronDelete` and `CronList`, about 1,700) and `findings` (`ReportFindings`, the code-review findings, about 900). abc names them in `--disallowedTools`, which takes a tool out of what the model is given.
+
+Everything else Claude Code loads stays as it is: its own system prompt, every other tool, skills, `CLAUDE.md` and hooks. Codex, agy and NVIDIA start as before, and so do the bridge's own Claude jobs.
+
+abc also asks sub-agents not to use the adviser (`subagent-adviser`). When you set an adviser (`advisorModel`), Claude Code gives it to every sub-agent too, and has no switch to take it from sub-agents only. So each sub-agent, of every type and also when it is resumed, is given one line at its start: do the task yourself, and do not consult the advisor tool unless the task asks for it. abc gives it through a `SubagentStart` hook that it registers with Claude Code at the start of the session; nothing is written to a settings file, and the main conversation gets nothing. It is an instruction to the model, not a guarantee: a sub-agent can still consult the adviser. Sub-agents are started as before. Claude Code runs no such hook for its built-in `web-fetch` sub-agent.
+
+To put a part back, for every start, add `claude_start` to the settings file with that part set to `true` (`"subagent-adviser": true` leaves sub-agents the adviser as Claude Code gives it):
+
+```json
+{"claude_start": {"connectors": true, "scheduling": true}}
+```
+
+`"all": true` starts Claude Code as it starts by itself. A part set to `false`, or not there, stays out. A value that is not `true` or `false` is left out with one line, and the part stays out. For one start, `--claude-with connectors,scheduling` (or `subagent-adviser`, `all`, or `none`) does the same, on the screen and with `-p`; when it is given, the setting is not used. A change applies from the next start of a Claude Code session: a session that is running keeps what it started with.
+
+### Big results outside the conversation (Codex)
+
+Each call to the model sends the whole conversation again, so a big command result is paid for on every later call. In the Codex sessions abc starts (on the screen and with `-p`), a shell command's result of more than 4,000 characters is saved to a file, and the model gets a short version in its place: the first and the last part of the output, cut at line ends, about 2,000 characters in all, with one line between them saying how many characters and lines were left out, the full path of the file that holds the whole output, and that the file can be searched or read in part. The short version starts by saying the command ran and its output was shortened, and that if the result is marked as failed (Codex can show a replaced result so), the shortening is why.
+
+abc does this with a Codex hook (`PostToolUse`, shell commands only) that it gives Codex at the start of each session; it runs `<abc's python> -I -m agent_bridge.chat.big_results` (on Windows, a path with a space or other such character as `& "<path>" -I -m ...`, since Codex runs hooks through PowerShell). If the path has a character no form can pass safely (on Windows `"`, `` ` ``, `$` or `%`; anywhere a line end), abc starts Codex without the hook and says so in one line. What is left whole:
+
+- a result of 4,000 characters or fewer;
+- a command that prints a file, anywhere in it: `Get-Content`, `gc`, `type`, `cat`, `head`, `tail`, `nl`, `bat`, `sed`, `awk` given a file, `git show REV:PATH`, `xargs cat`, `Get-Content` given paths by a pipe, also after `;`, `&&`, `|` or a line end, inside `( )`, `$( )` or `{ }`, or inside `bash -lc` or `powershell -Command`; since a model cannot safely edit a file part of which it never saw. When abc cannot tell, it leaves the result whole. A reader given no file (`git log | head -n 400`, `... | sed -n '1,400p'`) only filters another command's output, and that output is shortened. A file read by a program's own code (`python -c "open(...)"`, `[IO.File]::ReadAllText`) is not seen, and is shortened;
+- an MCP tool's result: only shell commands are handled;
+- anything the hook cannot read or write: it never loses a result or stops the work.
+
+Codex does not tell the hook whether the command failed, so a failed command's big output is shortened too; its start and its end, where errors usually are, are kept.
+
+The whole outputs are in the bridge's state folder, under `results/<Codex session id>/` (`~/.agent-bridge/results/`, or under `AGENT_BRIDGE_STATE_DIR`), as UTF-8 text, never outside the state folder: if a folder on the way is a link that leads out of it, nothing is written and the result goes whole. They are kept for now. `results/counts.jsonl` gets one line per result the hook sees: the time, the session id, the tool, how many characters the result had and how many were sent, and whether it was shortened, or why not. It holds no output and no command.
+
+**Trust the hook once.** Codex runs a hook only after you have trusted it in its own `/hooks` screen, and abc never trusts it for you or tells Codex to skip the check. While it is not trusted, each Codex session abc starts says so in one line (with `-p`, on stderr), with the command to run: `codex -c "hooks.PostToolUse=..."` with abc's hook, then `/hooks` in Codex, trust abc's `PostToolUse` hook, and quit. Codex keeps the trust against the hook's exact text; if abc is installed somewhere else, the hook's command changes and the line comes back.
+
+To turn it off for every start, add `"codex_results": "whole"` to the settings file; `"short"` is the default. For one start, `--codex-results whole` (or `short`) does the same, on the screen and with `-p`; when it is given, the setting is not used. NVIDIA's route runs without the hook.
 
 ### MCP servers: /mcp add and /mcp remove
 

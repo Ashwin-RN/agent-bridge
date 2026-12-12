@@ -2,7 +2,10 @@
 
     {"default_agent": "codex",
      "agents": {"codex": {"model": "...", "effort": "...", "mode": "..."}},
-     "theme": "dark", "vim": false}
+     "theme": "dark", "vim": false,
+     "claude_start": {"connectors": true, "workflow": true, "scheduling": true, "findings": true,
+                      "subagent-adviser": true, "all": true},
+     "codex_results": "short"}
 
 Every key is optional. Reading never stops abc: a missing file is no settings, said by nobody; a file that cannot be
 read, or is not a JSON object, is left out as a whole, and a known key whose value has the wrong type is left out on
@@ -19,6 +22,18 @@ it was. A file that could not be read as a whole is kept as `config.json.bad` fi
 A permission mode that asks nothing is never saved (`NEVER_SAVED_MODES`): `save` refuses one, and one found in the
 file is left out when it is read, in any case and punctuation; a saved mode with anything but plain id characters
 in it is a value of the wrong type. `theme` and `vim` are kept here for the parts of abc that use them.
+
+`claude_start` turns back on the parts of Claude Code's start that abc leaves out by default (the small start, see
+`claude.py`): each of `CLAUDE_SWITCHES` set to true is put back, and `all` true starts Claude Code as it starts by
+itself. A part set to false, or not there, stays out. A key in it that this abc does not know is no problem (a later
+version's part), and is kept when the file is saved; a value that is not true or false is left out on its own, as any
+known key of the wrong type is. `/config` has no row for it: it is edited by hand, or given for one start with
+`--claude-with` (`cli.py`).
+
+`codex_results` is how abc's Codex sessions take a big command result: `short` (abc's default, also when the key is
+not there) saves it under the state folder and gives the model a short version, `whole` gives it to the model whole
+(`big_results.py`). Any other value is of the wrong type. `/config` has no row for it either: it is edited by hand,
+or given for one start with `--codex-results`.
 
 Nothing here imports Textual: the command line, `abc doctor` and `abc -p` read the settings without the screen.
 """
@@ -49,6 +64,17 @@ REPLACE_TRIES = 10  # times the new file is put in place before the save is give
 READ_TRIES = 5  # times the file is opened before it is taken as one that cannot be opened now
 NOT_OPENED = "not opened"  # why `_read_raw` has no object: the file is there and could not be opened
 AGENT_KEYS = ("model", "effort", "mode")  # what is saved for each agent
+# The parts of Claude Code's start that abc leaves out unless one is turned back on (`claude.py`, the small start), and
+# the word that turns them all back on, as Claude Code starts by itself. Kept here as words, so the command line need
+# not load the route to read them.
+CLAUDE_PARTS = ("connectors", "workflow", "scheduling", "findings")
+# Not a part Claude Code loads but a word abc adds: by default every sub-agent is asked not to consult the adviser
+# unless its task says to (`claude.py`); turned on, sub-agents keep the adviser as Claude Code gives it.
+CLAUDE_SUBAGENT_ADVISER = "subagent-adviser"
+CLAUDE_SWITCHES = (*CLAUDE_PARTS, CLAUDE_SUBAGENT_ADVISER)  # every word `claude_start` and `--claude-with` take
+CLAUDE_ALL = "all"
+# How abc's Codex sessions take a big command result (`big_results.py`): the first is abc's default.
+CODEX_RESULTS = ("short", "whole")
 
 # The modes in which an agent acts without asking and is not held to the project folder: Claude Code's
 # `bypassPermissions` and Codex's `full-access` (NVIDIA's are Codex's). abc never saves one, so it never starts in one
@@ -99,6 +125,8 @@ class Settings:
     agents: dict[str, dict[str, str]] = field(default_factory=dict)
     theme: str | None = None
     vim: bool | None = None
+    claude_start: dict[str, bool] = field(default_factory=dict)  # the known switches of `claude_start` that are set
+    codex_results: str | None = None  # one of `CODEX_RESULTS`, when the file sets it
     problem: str | None = None
 
     def agent(self, name: str) -> dict[str, str]:
@@ -132,6 +160,7 @@ class Settings:
         values, _ = _clean(raw, self.path)
         self.default_agent, self.agents, self.theme, self.vim = (values.default_agent, values.agents, values.theme,
                                                                  values.vim)
+        self.claude_start, self.codex_results = values.claude_start, values.codex_results
         return None
 
     def _set_memory(self, key: tuple[str, ...], value: str | bool | None) -> None:
@@ -208,6 +237,21 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
             settings.vim = raw["vim"]
         else:
             bad.append("vim")
+    start = raw.get("claude_start")
+    if "claude_start" in raw and not isinstance(start, dict):
+        bad.append("claude_start")
+    elif isinstance(start, dict):
+        for key in (*CLAUDE_SWITCHES, CLAUDE_ALL):
+            if key in start:
+                if isinstance(start[key], bool):
+                    settings.claude_start[key] = start[key]
+                else:
+                    bad.append(f"claude_start.{key}")
+    if "codex_results" in raw:
+        if raw["codex_results"] in CODEX_RESULTS:
+            settings.codex_results = raw["codex_results"]
+        else:
+            bad.append("codex_results")
     agents = raw.get("agents")
     if "agents" in raw and not isinstance(agents, dict):
         bad.append("agents")
