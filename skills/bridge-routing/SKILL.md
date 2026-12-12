@@ -29,7 +29,7 @@ The tools are those of the MCP server named `agent-bridge`. Its own instructions
 | Quick, light check | `neon`, `flash` |
 | Reading and exploring a codebase | `neon`, `hydrogen-medium`; `hydrogen-high` for a wide sweep |
 | Build, design, review | `neon`, `neon-medium`; `neon-high` (its default) when it is hard |
-| Focused code review | `codex` with `review` |
+| Focused code review | `codex` with `review`, `gpt-6.3-astra` (its default) at `high` |
 | Unattended edit | `codex`, or `claude` (see Edits) |
 | More Claude or GPT capacity | `agy-claude`, `agy-opus`, `agy-gpt`: only when `agy_claude_gpt` is `use_before_reset`, or the user's Claude plan is low. They drain that pool fast |
 | The user's own Claude plan | `claude`, with `sonnet`, `opus`, `haiku` or `fable` |

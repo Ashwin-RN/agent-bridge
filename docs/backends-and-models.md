@@ -4,7 +4,7 @@
 
 | `backend` | Runs | Model when you name none | Quota pool |
 |---|---|---|---|
-| `codex` (also `gpt`, `openai`) | `codex` | `gpt-6.2-sol` at `high` effort | `codex` |
+| `codex` (also `gpt`, `openai`) | `codex` | `gpt-6.3-astra` at `high` effort | `codex` |
 | `neon` (also `agy`, `gemini`, `antigravity`) | `agy` | `neon-high` | `agy_gemini` |
 | `agy-claude` (also `agy-sonnet`) | `agy` | `claude-sonnet-high` | `agy_claude_gpt` |
 | `agy-opus` | `agy` | `claude-opus-high` | `agy_claude_gpt` |
@@ -43,7 +43,7 @@ Rules worth knowing:
 
 ## Codex model and effort
 
-- The default is `gpt-6.2-sol` at `high`, whatever `~/.codex/config.toml` says about effort. This keeps a global `xhigh` there from applying to every delegated job.
+- The default is `gpt-6.3-astra` at `high` (it needs Codex CLI 0.177 or newer; an older Codex that does not have it falls back to its own default, and the reply says so in `model_notice`), whatever `~/.codex/config.toml` says about effort. This keeps a global `xhigh` there from applying to every delegated job.
 - If your Codex config names a newer model of the same family, that one is used.
 - `model="latest"`, `"default"` or `"auto"` lets Codex choose its own model.
 - If Codex rejects the model, the job runs once more with Codex's own default, and `model_notice` says so.

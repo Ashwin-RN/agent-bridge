@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_bridge.config import Settings
+from agent_bridge.config import DEFAULT_CODEX_MODEL, Settings
 from agent_bridge.claude_runner import ClaudeRunner
 from agent_bridge.jobs import JobManager
 from agent_bridge.models import RunRequest
@@ -1114,7 +1114,7 @@ async def test_codex_sol_62_high_norm_and_agy_claude_gpt_shortcuts(
     monkeypatch.delenv("AGENT_BRIDGE_CODEX_MODEL", raising=False)
     monkeypatch.delenv("AGENT_BRIDGE_CODEX_EFFORT", raising=False)
     env_cfg = Settings.from_env()
-    assert env_cfg.default_codex_model == "gpt-6.2-sol"
+    assert env_cfg.default_codex_model == DEFAULT_CODEX_MODEL
     assert env_cfg.default_codex_effort == "high"
 
     # Verify opt-out (`auto` / `inherit`) still works.

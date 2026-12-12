@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("agent_bridge.backends.codex")
 
-DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
+DEFAULT_CODEX_MODEL = "gpt-6.3-astra"
 DEFAULT_CODEX_EFFORT: EffortLevel = "high"
 
 
@@ -1110,7 +1110,7 @@ class CodexRunner:
         if not configured:
             return None
         # If local ~/.codex/config.toml has already moved to a strictly newer version in the same family
-        # (e.g. gpt-6.3-sol > gpt-6.2-sol), ride the newer version seamlessly!
+        # (e.g. gpt-6.4-astra > gpt-6.3-astra), ride the newer version seamlessly!
         defaults = local_defaults if local_defaults is not None else read_codex_local_defaults()
         if is_newer_codex_model_in_same_family(defaults.get("model"), configured):
             return None

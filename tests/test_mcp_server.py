@@ -10,6 +10,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from agent_bridge.config import DEFAULT_CODEX_MODEL
 from agent_bridge.quota import claude_quota_from_rate_limit
 from agent_bridge.storage import BridgeStore
 
@@ -93,7 +94,7 @@ async def test_stdio_mcp_handshake_tools_and_default_timeout(
             assert lb_payload["backends"]["codex"]["command_found"] is False
             assert lb_payload["backends"]["codex"]["healthy"] is False
             assert lb_payload["backends"]["codex"]["available"] is False
-            assert lb_payload["backends"]["codex"]["default_model"] == "gpt-6.2-sol"
+            assert lb_payload["backends"]["codex"]["default_model"] == DEFAULT_CODEX_MODEL
             assert lb_payload["backends"]["codex"]["default_effort"] == "high"
             assert lb_payload["backends"]["claude"]["command_found"] is False
             assert lb_payload["backends"]["claude"]["available"] is False

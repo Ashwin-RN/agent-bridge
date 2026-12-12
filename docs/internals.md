@@ -432,7 +432,7 @@ AGENT_BRIDGE_DEFAULT_TIMEOUT = "900"
 | Variable | Default | What it sets |
 |---|---|---|
 | `AGENT_BRIDGE_NEON_MODEL` | `neon-high` | The model for `backend="neon"` when none is named |
-| `AGENT_BRIDGE_CODEX_MODEL` | `gpt-6.2-sol` | The Codex model. `auto`, `latest`, `default`, `inherit` or `cli` leaves the choice to Codex |
+| `AGENT_BRIDGE_CODEX_MODEL` | `gpt-6.3-astra` | The Codex model. `auto`, `latest`, `default`, `inherit` or `cli` leaves the choice to Codex |
 | `AGENT_BRIDGE_CODEX_EFFORT` | `high` | The Codex effort: `low`, `medium`, `high`, `xhigh`. `inherit`, `cli`, `default` or `auto` uses `~/.codex/config.toml`. An unknown value stops the bridge from starting |
 | `AGENT_BRIDGE_CLAUDE_MODEL` | `sonnet` | The model for `backend="claude"` when none is named. `auto`, `latest`, `default`, `inherit` or `cli` leaves the choice to Claude Code |
 | `AGENT_BRIDGE_CLAUDE_EFFORT` | `high` | The Claude effort: `low`, `medium`, `high`, `xhigh`. `inherit`, `cli`, `default` or `auto` leaves it to Claude Code. An unknown value stops the bridge from starting |
