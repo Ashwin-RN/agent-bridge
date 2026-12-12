@@ -524,6 +524,15 @@ ApprovalBox > .edit:light, ApprovalBox > .edit:light .text-area--cursor-line {{
 ApprovalBox > .edit:light .text-area--matching-bracket {{
     background: {USER_BG};
 }}
+/* The cursor's cell in a text box. abc runs Textual with the terminal's own colours, so Textual's rule for that
+(`:ansi`) turns the cell's colours round (reverse) and its light rule gives the colours a block takes unturned: drawn
+turned round, by the bytes abc writes, the block was a pale grey on white (#E7E7E7, 1.24 to 1). In light: not turned
+round, a block of the text colour with the character under it pale. Dark is left as it was */
+PromptArea:light .text-area--cursor, ApprovalBox > .edit:light .text-area--cursor {{
+    color: {USER_BG};
+    background: {TEXT};
+    text-style: none;
+}}
 ApprovalBox > .edit:light, ApprovalBox > .detail-scroll:light, PromptArea:light {{
     scrollbar-color: {SCROLLBAR};
     scrollbar-color-hover: {DIM};
