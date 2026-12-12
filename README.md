@@ -266,7 +266,7 @@ Modes, worktrees, environment filtering and nesting limits are covered in [docs/
 | Page | What's in it |
 |---|---|
 | [Install](docs/install.md) | The installer, registering by hand, other MCP clients, skills, updating and uninstalling |
-| [Chat app](docs/install.md#chat-app) | abc, the terminal chat app: its one-line install, options, commands and `abc doctor` |
+| [Chat app](docs/install.md#chat-app) | abc, the terminal chat app: its one-line install, options, commands, settings, vim mode, themes and `abc doctor` |
 | [Backends and models](docs/backends-and-models.md) | Backend names, model shortcuts, defaults, plan rules and API-key jobs |
 | [Tools](docs/tools.md) | The five MCP tools: arguments, replies, paging, failures and retries |
 | [Safety](docs/safety.md) | What a job can touch, environment filtering, worktree edits and nesting |
