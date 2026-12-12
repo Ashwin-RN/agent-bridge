@@ -196,7 +196,8 @@ yes: the mode the user last asked for then, a switch still unanswered included, 
 the modes settle, when that is plan. Once the prompt has come and no switch is unanswered, the mode Codex
 confirmed decides: a switch asked for after yes means the plan is not carried out (`PLAN_NOT_STARTED`); a user
 who switched out of plan by yes gets no leaving update, and the plan is carried out in that mode once Codex
-confirmed it, or not at all, with one line (`PLAN_NOT_SWITCHED`), when Codex refused it or never answered.
+confirmed it, or not at all, with one line: `PLAN_NOT_SWITCHED` when Codex refused it, `PLAN_NOT_SETTLED` when
+Codex never answered it, whichever of the switch's bound and the plan's passed first.
 A refused `prepareApprovedPlan` or leaving update ends the turn `failed` with the session in plan; a refused
 second `turn/start` ends it `failed` and sends one update back into plan, only while the leaving update is still
 the latest mode switch (a mode chosen since stands). `thread/prepareApprovedPlan` is bounded: with no reply in
@@ -867,9 +868,10 @@ FAST_LEFT = "Codex did not turn the faster tier {state}: the window moved to ano
 # A switch of a setting still unanswered when the window moved to another session that was not opened with it.
 SWITCH_LEFT = "Codex did not switch {asked}: the window moved to another session first."
 PLAN_NOT_STARTED = "The plan was not carried out: the mode was switched again before it started."
-# Yes came while a switch out of plan was unanswered, and Codex refused it or never answered it.
+# Yes came while a switch out of plan was unanswered, and Codex refused it.
 PLAN_NOT_SWITCHED = "The plan was not carried out: the switch to {mode} did not go through."
-# Yes came while mode switches were unanswered or queued, and they had not all ended within the bound.
+# Yes came while mode switches were unanswered or queued, and they had not all ended within the bound, or the one
+# the plan was to be carried out in was given up on unanswered.
 PLAN_NOT_SETTLED = "The plan was not carried out: Codex did not answer the mode switch in time."
 PLAN_UNCONFIRMED = ("The plan was not carried out: Codex did not confirm the {mode} mode. Switch the mode again, or "
                     "/clear for a fresh session.")
@@ -1321,6 +1323,7 @@ class CodexOrchestrator:
         # window shows is not confirmed. Until a mode switch is answered `{}`, each one written carries the whole
         # mode, and a turn confirms it first (`_gate`). Cleared by such a reply, or a switch of session done.
         self._unconfirmed = False
+        self._mode_given_up: int | None = None  # the latest mode switch given up on unanswered: its number
         self._asked: tuple[int, str] | None = None  # the user's latest `set_mode`: its number and mode
         self._gated: _Gate | None = None  # the turn held before it starts (`_gate`)
         # run once no switch carrying a mode is unanswered, each with the abc turn it waits for: its turn's end drops it
@@ -2463,6 +2466,7 @@ class CodexOrchestrator:
                 switch.after.append(CallFailed(call, SWITCH_LEFT.format(asked=asked)))
         self._last_switch.clear()
         self._unconfirmed = False  # the thread was opened with the mode in force
+        self._mode_given_up = None
         self._asked = None
         self._mode_queue.clear()  # empty: a switch is refused while a mode switch is unanswered or queued
         self._effort_on_turns = effort_on_turns
@@ -3057,6 +3061,7 @@ class CodexOrchestrator:
                 if self._last_switch.get(name) == number:
                     self._wanted[name] = held[name]
             self._unconfirmed = True
+            self._mode_given_up = number
             if then is not None:
                 then(NOT_ANSWERED)
             else:
@@ -3840,11 +3845,12 @@ class CodexOrchestrator:
         when they approved replaces it. Once the prompt has come and no mode switch is unanswered or queued
         ("settling"), the mode Codex confirmed decides: a mode switch asked for after yes is a newer choice, and the
         plan is not carried out (`PLAN_NOT_STARTED`); with the user's mode taken at yes, Codex must have confirmed
-        it, and no leaving update is written: refused or never answered, the plan is not carried out
-        (`PLAN_NOT_SWITCHED`) and the session stays in plan; with the approval's choice, still in plan, one leaving
-        update is written for it. Its `turn/start` goes through the gate (`_gate`): it is written only when no newer
-        mode switch is unanswered or queued and Codex confirmed that mode, after one update confirming it when the
-        mode is not confirmed; otherwise the turn ends `failed` with one line and nothing is written.
+        it, and no leaving update is written: refused (`PLAN_NOT_SWITCHED`) or never answered (`PLAN_NOT_SETTLED`,
+        the line the plan's own bound gives), the plan is not carried out and the session stays in plan; with the
+        approval's choice, still in plan, one leaving update is written for it. Its `turn/start` goes through the
+        gate (`_gate`): it is written only when no newer mode switch is unanswered or queued and Codex confirmed that
+        mode, after one update confirming it when the mode is not confirmed; otherwise the turn ends `failed` with
+        one line and nothing is written.
 
         A refused call ends the turn `failed` with the session in plan, and so does a `prepareApprovedPlan` with no
         reply within the bound (`PREPARE` in `_holds`; a late reply is dropped). A Stop before `turn/start` is written
@@ -3858,6 +3864,13 @@ class CodexOrchestrator:
         # The user's choice at yes, when it is not plan; else the approval's own, read once the modes settle.
         intended, latest_ask = self._mode_asked(), self._asked
         users = intended != PLAN
+        # The user's switch still unanswered or queued at yes, by its number: the one the plan waits for. None when
+        # there is none, or it has ended already (given up on before yes included).
+        awaited: int | None = None
+        if latest_ask is not None:
+            number = latest_ask[0]
+            if self._holds.held(MODE, number) or any(queued.number == number for queued in self._mode_queue):
+                awaited = number
 
         def fail(message: str) -> None:
             self._close_turn("failed", error=message, usage=self._turn_tokens, duration_s=self._duration())
@@ -3923,14 +3936,21 @@ class CodexOrchestrator:
                 if self._asked != latest_ask:
                     fail(PLAN_NOT_STARTED)  # a switch asked for after yes: a newer choice than the one approved
                     return
+                # The switch the plan was to be carried out in was never answered: given up on at its own bound,
+                # which can come a moment before the plan's or after it, so the line is the plan's bound's either way.
+                unanswered = awaited is not None and awaited == self._mode_given_up
                 if self._mode != PLAN:
+                    if unanswered:
+                        fail(PLAN_NOT_SETTLED)  # an earlier switch left plan, and the one asked for last never came
+                        return
                     if not users or self._mode != intended:
                         fail(PLAN_NOT_STARTED)  # yes was in plan, and the session is no longer in it
                         return
                     implement(prompt, intended)  # the user left plan for it, and Codex confirmed it
                     return
                 if users:
-                    fail(PLAN_NOT_SWITCHED.format(mode=intended))  # the user's switch out of plan did not go through
+                    # The user's switch out of plan did not go through: refused, the line names the switch.
+                    fail(PLAN_NOT_SETTLED if unanswered else PLAN_NOT_SWITCHED.format(mode=intended))
                     return
                 self._plan_stage = "leaving"
                 chosen = mode_after_plan(self._mode_before_plan)  # the plan entered last, as Codex confirmed it
