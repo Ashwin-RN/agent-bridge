@@ -17,10 +17,11 @@ going into a turn). Nothing is written to disk.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -186,8 +187,9 @@ def for_message(store: ImageStore, text: str, takes_images: bool) -> Resolved:
 def pasted_path(text: str) -> str | None:
     """The path a terminal paste names when its text is exactly one path of an image file by its name (see
     `MEDIA_TYPES`): surrounding spaces and quotes taken off, a `file://` URL read as its path. None for any other
-    text, and for a path on another machine or a device (`\\\\host\\share`, `//host/share`, `\\\\.\\pipe`), however
-    it is written: that one stays text. Nothing here looks at the disk."""
+    text, and for a path on another machine or a device (`\\\\host\\share`, `//host/share`, `\\\\.\\pipe`,
+    `\\??\\UNC\\host\\share`), however it is written (`_elsewhere`): that one stays text. Nothing here looks at the
+    disk."""
     value = text.strip()
     if not value or "\n" in value or "\r" in value:
         return None
@@ -205,11 +207,36 @@ def pasted_path(text: str) -> str | None:
         return None  # a URL of another kind is no file
     if not value or Path(value).suffix.lower() not in MEDIA_TYPES:
         return None
-    if value[:1] in "\\/" and value[1:2] in ("\\", "/"):
-        # Another machine's share, a device or a pipe, with either slash in either place (Windows reads `\/host`
-        # and `/\host` as `\\host`): looking at it would sign in to that machine, and could wait on the network.
+    if _elsewhere(value):
         return None
     return value
+
+
+# Names of Windows' object namespace that a path after one slash may start with, besides `??`: read through `Path`
+# they were folders on this drive, but nothing is lost when a path that names them stays text.
+_NAMESPACES = ("dosdevices", "device")
+_WINDOWS = os.name == "nt"  # the namespace names mean something to Windows only: elsewhere they are folders
+
+
+def _elsewhere(value: str) -> bool:
+    """Whether a pasted path may name another machine, a device or a pipe on Windows: looking at it would sign in
+    to that machine, and could wait on the network. Decided on the text alone:
+    - two slashes first, of either kind (`\\\\host`, `//host`, `\\/host`, `\\\\?\\`, `\\\\.\\`): Windows reads each as
+      `\\\\`;
+    - on Windows, one slash and a first name with `?` in it, or of the namespace (`_NAMESPACES`). Windows hands a
+      path that starts `\\??\\` to its object namespace as it is, so `\\??\\UNC\\host\\share` is that machine's share,
+      and `Path` writes `/??/` and `\\.\\??\\` so first. No file's name holds a `?` on Windows, so the rest name
+      nothing. Elsewhere these are folders like any other.
+    A path with a drive letter, or none and no slash first, is on this machine's drives."""
+    if value[:1] in "\\/" and value[1:2] in ("\\", "/"):
+        return True
+    if not _WINDOWS:
+        return False  # `/Device/photos/x.png` is a folder like any other there
+    path = PureWindowsPath(value)  # as `Path` hands it to Windows: either slash a backslash, a `.` name dropped
+    if path.drive or not path.root or len(path.parts) < 2:
+        return False
+    first = path.parts[1]
+    return "?" in first or first.casefold() in _NAMESPACES
 
 
 def media_type(path: str) -> str:

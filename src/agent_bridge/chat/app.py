@@ -243,8 +243,21 @@ UNKNOWN_THEME = "The saved theme {name} is not one abc has, so this window uses 
 # line, about what a widget takes (twelve answers of 400 lines each, a hundred widgets, took a second; one block of
 # 700 lines 0.6 s), so its lines count, this many as one widget. Other tall widgets (a long message, a long notice)
 # were measured and cost no more than short ones; a list or a table is a widget per item or cell, counted as such.
+# A long line costs by its length: measured, about 10 us a character of Python and 3 us of JSON or code with no
+# language, so twelve answers of one 25,000-character line each, counted as twelve lines, took 3.3 s in Python and
+# 1.2 s in JSON. So each this many characters of a line, or part of them, count as one line: windows at the limit
+# made of lines of 400 or 2,000 characters then took 0.42 to 0.57 s in Python and 0.26 to 0.31 s in JSON.
+# Text a row draws again in the new colours (its own `redraw`) costs by its length too: forty-eight steps whose result
+# was one line of 25,000 characters counted 269 and took 1.4 s (4.4 s on a busy machine, where 48 short ones took
+# 0.8 s), and twelve steps opened on 400 lines of output 1.2 to 1.6 s. So each whole this many characters of such a
+# row's text count as one widget more: windows at the limit of such steps, or of sub-agents' answers or quiet lines
+# of 5,000 or 25,000 characters, then took 0.16 to 0.43 s, beside 0.21 s for twelve answers of short code. A long
+# paragraph, table cell, message or notice is not drawn again and took about as long as a short one, and a diff shows
+# each line cut to the window's width: none of those count.
 THEME_SWITCH_MOST_WIDGETS = 400
 THEME_SWITCH_CODE_LINES = 1
+THEME_SWITCH_LINE_CHARS = 80
+THEME_SWITCH_TEXT_CHARS = 500
 SAVED_THEME_LATER = ("Saved: the {value} theme. The conversation on screen is long, so this window keeps its colours "
                      "and the theme is used from the next start.")
 REMOVED_THEME_LATER = ("Removed the saved theme, so it is the {value} one from the next start. The conversation on "
@@ -673,14 +686,22 @@ class ChatApp(App[int]):
         return sum(1 for _ in self.walk_children(Widget))
 
     def _restyle_cost(self) -> int:
-        """What a restyle of the window takes, in widgets: each widget, and the lines of each code block
-        (`THEME_SWITCH_CODE_LINES` of them as one widget)."""
-        widgets = lines = 0
+        """What a restyle of the window takes, in widgets: each widget; the lines of each code block
+        (`THEME_SWITCH_CODE_LINES` of them as one widget), a line longer than `THEME_SWITCH_LINE_CHARS` characters
+        counted as one line for each of them it holds, or part of one; and each whole `THEME_SWITCH_TEXT_CHARS`
+        characters of the text a row draws again in the new colours (its own `redraw`: a step's result, a sub-agent's
+        answer), as one widget more."""
+        widgets = lines = text = 0
         for widget in self.walk_children(Widget):
             widgets += 1
             if isinstance(widget, MarkdownFence):
-                lines += widget.code.count("\n") + 1
-        return widgets + lines // THEME_SWITCH_CODE_LINES
+                lines += sum(max(1, -(-len(line) // THEME_SWITCH_LINE_CHARS)) for line in widget.code.split("\n"))
+            elif isinstance(widget, Row) and type(widget).redraw is not Row.redraw:
+                for part in (widget, *widget.children):
+                    content = part.content if isinstance(part, Static) else None
+                    shown = getattr(content, "plain", content)
+                    text += len(shown) // THEME_SWITCH_TEXT_CHARS if isinstance(shown, str) else 0
+        return widgets + lines // THEME_SWITCH_CODE_LINES + text
 
     def _redraw_colours(self, tasks: tuple[str, ...]) -> None:
         """Draws again everything on screen whose text carries a colour, after a switch of theme: what takes its colours
