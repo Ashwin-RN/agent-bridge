@@ -5,13 +5,15 @@ file manager), None when the clipboard holds no image, or raises `ClipboardError
 blocks: the screen runs it in a thread. Nothing is written to the clipboard.
 
 - Windows: `ctypes` on user32, kernel32 and shell32. The clipboard is opened (tried again for a moment while another
-  program holds it) and always closed. The registered `PNG` format is taken as it is; else a copied file list
-  (`CF_HDROP`) of exactly one image file, as its path; else `CF_DIBV5`, else `CF_DIB`, turned into a PNG by
-  `dib_to_png`. The calls go through a small seam (`WindowsClipboard`) so that the order can be tested without the
-  real clipboard.
+  program holds it) and always closed. The registered `PNG` format is taken as it is when its bytes are a PNG (a
+  program may put anything under that name: then it is passed over as if absent); else a copied file list
+  (`CF_HDROP`) of exactly one image file, as its path (the screen reads it and checks its bytes); else `CF_DIBV5`,
+  else `CF_DIB`, turned into a PNG by `dib_to_png`. The calls go through a small seam (`WindowsClipboard`) so that
+  the order can be tested without the real clipboard.
 - macOS: `osascript` writes the clipboard's PNG data to a temp file, read and deleted here.
 - Linux: `wl-paste` when `WAYLAND_DISPLAY` is set and it is installed, else `xclip`; each is asked first which
   types the clipboard holds, then for `image/png`.
+- On macOS and Linux what the tool hands over is taken only when its bytes are a PNG; else it is refused (`NOT_READ`).
 
 Each outside program gets `TOOL_SECONDS`. The macOS and Linux readers are written from the tools' documentation and
 were not run on those systems (see the known limits); their command lines and failures are tested with a fake runner.
@@ -33,7 +35,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from agent_bridge.chat.contract import ImageAttachment
-from agent_bridge.chat.images import MEDIA_TYPES, media_type
+from agent_bridge.chat.images import MEDIA_TYPES, kind_of, media_type
 
 TOOL_SECONDS = 5.0
 OPEN_TRIES = 10  # the clipboard is tried this many times while another program holds it
@@ -115,7 +117,7 @@ def read_windows(clip: WindowsClipboard, *, tries: int = OPEN_TRIES, wait: float
         png = clip.register("PNG")
         if png and clip.available(png):
             data = clip.data(png)
-            if data:
+            if data and kind_of(data) == "image/png":  # else what a program put there under that name is no PNG
                 return ImageAttachment(data=data, media_type="image/png")
         if clip.available(CF_HDROP):
             files = clip.files()
@@ -294,6 +296,13 @@ def _png(width: int, height: int, colour_type: int, raw: bytes) -> bytes:
 # --- macOS and Linux -------------------------------------------------------------------------------
 
 
+def _png_from(data: bytes) -> ImageAttachment:
+    """What a tool handed over as the clipboard's PNG, when its bytes are one. Raises `PictureRefused` otherwise."""
+    if kind_of(data) != "image/png":
+        raise PictureRefused(NOT_READ)
+    return ImageAttachment(data=data, media_type="image/png")
+
+
 @dataclass(frozen=True)
 class ToolResult:
     returncode: int
@@ -362,7 +371,7 @@ def read_macos(runner: Runner, *, temp_dir: str | None = None) -> ImageAttachmen
         if result.stdout.strip() == b"none":
             return None
         data = path.read_bytes()
-        return ImageAttachment(data=data, media_type="image/png") if data else None
+        return _png_from(data) if data else None
     except OSError as exc:
         raise ClipboardError(TOOL_FAILED.format(tool="osascript", error=exc.strerror or exc)) from exc
     finally:
@@ -395,4 +404,4 @@ def read_linux(runner: Runner, env: Mapping[str, str], which: Callable[[str], An
     result = _run(runner, tool, read_png)
     if result.returncode != 0:
         raise _failed(tool, result)
-    return ImageAttachment(data=result.stdout, media_type="image/png") if result.stdout else None
+    return _png_from(result.stdout) if result.stdout else None

@@ -199,8 +199,8 @@ def read(clip: FakeClip, **kw: Any) -> ImageAttachment | None:
 
 
 def test_the_registered_png_format_comes_first_as_it_is() -> None:
-    clip = FakeClip({PNG_FORMAT: b"png bytes", CF_DIB: dib(PICTURE), CF_DIBV5: dib(PICTURE)}, files=["C:\\a.png"])
-    assert read(clip) == ImageAttachment(data=b"png bytes", media_type="image/png")
+    clip = FakeClip({PNG_FORMAT: b"\x89PNG\r\n\x1a\npng bytes", CF_DIB: dib(PICTURE), CF_DIBV5: dib(PICTURE)}, files=["C:\\a.png"])
+    assert read(clip) == ImageAttachment(data=b"\x89PNG\r\n\x1a\npng bytes", media_type="image/png")
     assert clip.closed == 1
 
 
@@ -229,8 +229,8 @@ def test_a_clipboard_with_no_picture_gives_none_and_is_closed() -> None:
 
 
 def test_a_clipboard_another_program_holds_is_tried_again() -> None:
-    clip = FakeClip({PNG_FORMAT: b"png bytes"}, opens=[False, False, True])
-    assert read(clip) == ImageAttachment(data=b"png bytes")
+    clip = FakeClip({PNG_FORMAT: b"\x89PNG\r\n\x1a\npng bytes"}, opens=[False, False, True])
+    assert read(clip) == ImageAttachment(data=b"\x89PNG\r\n\x1a\npng bytes")
     assert clip.open_calls == 3 and clip.closed == 1
 
 
@@ -269,13 +269,13 @@ class FakeRunner:
 
 
 def _writes_png(argv: Sequence[str]) -> ToolResult:
-    Path(argv[-1]).write_bytes(b"png from osascript")
+    Path(argv[-1]).write_bytes(b"\x89PNG\r\n\x1a\npng from osascript")
     return ToolResult(0, b"ok\n")
 
 
 def test_macos_reads_the_png_osascript_writes_and_deletes_the_file(tmp_path: Path) -> None:
     runner = FakeRunner(_writes_png)
-    assert clipboard.read_macos(runner, temp_dir=str(tmp_path)) == ImageAttachment(data=b"png from osascript")
+    assert clipboard.read_macos(runner, temp_dir=str(tmp_path)) == ImageAttachment(data=b"\x89PNG\r\n\x1a\npng from osascript")
     command, = runner.commands
     assert command[0] == "osascript" and command[1::2][:len(clipboard.MAC_SCRIPT)] == ["-e"] * len(clipboard.MAC_SCRIPT)
     assert "«class PNGf»" in " ".join(command) and Path(command[-1]).parent == tmp_path
@@ -305,17 +305,17 @@ def _which(*present: str) -> Any:
 
 
 def test_linux_on_wayland_asks_wl_paste_for_its_types_then_the_png() -> None:
-    runner = FakeRunner(ToolResult(0, b"text/plain\nimage/png\n"), ToolResult(0, b"png bytes"))
+    runner = FakeRunner(ToolResult(0, b"text/plain\nimage/png\n"), ToolResult(0, b"\x89PNG\r\n\x1a\npng bytes"))
     found = clipboard.read_linux(runner, {"WAYLAND_DISPLAY": "wayland-0"}, _which("wl-paste", "xclip"))
-    assert found == ImageAttachment(data=b"png bytes")
+    assert found == ImageAttachment(data=b"\x89PNG\r\n\x1a\npng bytes")
     assert runner.commands == [["wl-paste", "--list-types"], ["wl-paste", "--no-newline", "--type", "image/png"]]
 
 
 @pytest.mark.parametrize(("env", "present"), [({}, ("wl-paste", "xclip")), ({"WAYLAND_DISPLAY": "w"}, ("xclip",))],
                          ids=["x11", "wayland-without-wl-paste"])
 def test_linux_otherwise_asks_xclip(env: dict[str, str], present: tuple[str, ...]) -> None:
-    runner = FakeRunner(ToolResult(0, b"TARGETS\nimage/png\n"), ToolResult(0, b"png bytes"))
-    assert clipboard.read_linux(runner, env, _which(*present)) == ImageAttachment(data=b"png bytes")
+    runner = FakeRunner(ToolResult(0, b"TARGETS\nimage/png\n"), ToolResult(0, b"\x89PNG\r\n\x1a\npng bytes"))
+    assert clipboard.read_linux(runner, env, _which(*present)) == ImageAttachment(data=b"\x89PNG\r\n\x1a\npng bytes")
     assert runner.commands == [["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
                                ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]]
 

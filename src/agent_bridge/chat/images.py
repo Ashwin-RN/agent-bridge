@@ -37,7 +37,8 @@ MARK_AFTER = re.compile("^" + _MARK)  # a mark that starts right where the curso
 _MARK_AND_SPACE = re.compile(_MARK + " ?")
 MAX_HELD = 20  # images held at once
 MAX_HELD_BYTES = 60 * 1024 * 1024
-# The image files a pasted path may name, and the media type each is sent as.
+# The image files a pasted path may name, by its name, and the media type each name suggests. A file is sent as
+# what its bytes say (`kind_of`), and refused when they are no picture.
 MEDIA_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
                ".webp": "image/webp"}
 
@@ -55,6 +56,7 @@ FROM_CLIPBOARD = "from the clipboard"  # the image's name in EMPTY
 CLIPBOARD_FAILED = "Could not read the clipboard: {error}"
 UNREADABLE = "Could not read the image {path}: {error}"
 GONE = "The image {path} is no longer there."
+NOT_A_PICTURE = "{path} is named as an image, but its bytes are not a PNG, JPEG, GIF or WebP picture."
 NO_ROOM = ("There is no room for another image: the window holds as many as it keeps for messages not sent yet. "
            "Send or delete one of them first.")
 
@@ -216,7 +218,8 @@ def media_type(path: str) -> str:
 
 def kind_of(data: bytes) -> str | None:
     """The media type the first bytes of an image file say it is, or None when they are none abc knows. A file is
-    sent as what it is: an agent refuses a picture whose bytes are not of the type it was given as."""
+    sent as what it is, and one of none of these is not sent: an agent refuses a picture whose bytes are not of the
+    type it was given as."""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     if data.startswith(b"\xff\xd8\xff"):
@@ -238,7 +241,8 @@ def check(data: bytes, name: str) -> None:
 
 def read_file(path: str) -> ImageAttachment | None:
     """The image file at `path`, its bytes read now, or None when no file is there. Raises `ImageError` for a file
-    that cannot be read, is empty, or is larger than `MAX_IMAGE_BYTES` (by its size, before it is read). Blocking."""
+    that cannot be read, is empty, is larger than `MAX_IMAGE_BYTES` (by its size, before it is read), or whose bytes
+    are no picture `kind_of` knows (its name is not trusted). Blocking."""
     file = Path(path)
     try:
         if not file.is_file():
@@ -254,4 +258,7 @@ def read_file(path: str) -> ImageAttachment | None:
     except OSError as exc:
         raise ImageError(UNREADABLE.format(path=path, error=exc.strerror or exc)) from exc
     check(data, path)
-    return ImageAttachment(data=data, media_type=kind_of(data) or media_type(path))  # its bytes, else its name
+    kind = kind_of(data)
+    if kind is None:
+        raise ImageError(NOT_A_PICTURE.format(path=path))
+    return ImageAttachment(data=data, media_type=kind)  # sent as what its bytes say it is, whatever its name

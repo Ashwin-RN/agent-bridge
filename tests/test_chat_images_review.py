@@ -126,7 +126,7 @@ async def test_an_image_read_while_the_draft_is_still_there_is_attached_where_th
 async def test_an_image_file_read_after_the_box_was_replaced_is_not_attached(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     photo = tmp_path / "red.png"
-    photo.write_bytes(b"png bytes")
+    photo.write_bytes(b"\x89PNG\r\n\x1a\npng bytes")
     gate = threading.Event()
     read_file = images.read_file
 

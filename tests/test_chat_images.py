@@ -232,8 +232,6 @@ def test_an_empty_image_file_is_refused(tmp_path: Path) -> None:
     ("shot.png", b"\xff\xd8\xff\xe0 rest", "image/jpeg"),
     ("shot.png", b"GIF89a rest", "image/gif"),
     ("shot.png", b"RIFF\x10\x00\x00\x00WEBPVP8 ", "image/webp"),
-    ("shot.webp", b"RIFF\x10\x00\x00\x00WAVEfmt ", "image/webp"),  # bytes abc does not know: by its name
-    ("shot.gif", b"something else", "image/gif"),
 ])
 def test_an_image_file_is_sent_as_what_its_bytes_say_it_is(tmp_path: Path, name: str, data: bytes, kind: str) -> None:
     file = tmp_path / name
@@ -243,8 +241,8 @@ def test_an_image_file_is_sent_as_what_its_bytes_say_it_is(tmp_path: Path, name:
 
 def test_an_image_file_is_held_as_its_bytes_with_its_media_type(tmp_path: Path) -> None:
     photo = tmp_path / "photo.JPG"
-    photo.write_bytes(b"jpeg bytes")
-    assert images.read_file(str(photo)) == ImageAttachment(data=b"jpeg bytes", media_type="image/jpeg")
+    photo.write_bytes(b"\xff\xd8\xffjpeg bytes")
+    assert images.read_file(str(photo)) == ImageAttachment(data=b"\xff\xd8\xffjpeg bytes", media_type="image/jpeg")
     assert images.read_file(str(tmp_path / "missing.png")) is None
 
 
@@ -363,7 +361,7 @@ async def test_a_clipboard_image_over_the_limit_is_refused_with_its_size() -> No
 
 async def test_a_copied_image_file_is_read_when_pasted_and_the_route_gets_its_bytes(tmp_path: Path) -> None:
     photo = tmp_path / "photo.jpg"
-    photo.write_bytes(b"jpeg bytes")
+    photo.write_bytes(b"\xff\xd8\xffjpeg bytes")
     app, orch = make([TURN], caps=IMAGES)
     async with app.run_test(size=SIZE) as pilot:
         await started(pilot, app)
@@ -371,7 +369,7 @@ async def test_a_copied_image_file_is_read_when_pasted_and_the_route_gets_its_by
         photo.unlink()  # read when it was pasted: nothing is read at send time
         await pilot.press("enter")
         await wait_until(pilot, lambda: bool(orch.called("send")))
-        assert last_send(orch) == ("[Image #1]", (ImageAttachment(data=b"jpeg bytes", media_type="image/jpeg"),))
+        assert last_send(orch) == ("[Image #1]", (ImageAttachment(data=b"\xff\xd8\xffjpeg bytes", media_type="image/jpeg"),))
 
 
 async def test_on_a_route_without_images_the_key_attaches_nothing_and_says_so() -> None:
@@ -495,7 +493,7 @@ async def test_delete_right_before_a_mark_takes_it_out_whole() -> None:
 
 async def test_a_pasted_image_path_attaches_the_file_in_its_place(tmp_path: Path) -> None:
     photo = tmp_path / "red picture.png"
-    photo.write_bytes(b"png bytes")
+    photo.write_bytes(b"\x89PNG\r\n\x1a\npng bytes")
     app, orch = make([TURN], caps=IMAGES)
     async with app.run_test(size=SIZE) as pilot:
         await started(pilot, app)
@@ -504,7 +502,7 @@ async def test_a_pasted_image_path_attaches_the_file_in_its_place(tmp_path: Path
         await wait_until(pilot, lambda: app.prompt.text == "look at [Image #1]")
         await pilot.press("enter")
         await wait_until(pilot, lambda: bool(orch.called("send")))
-        assert last_send(orch) == ("look at [Image #1]", (ImageAttachment(data=b"png bytes"),))
+        assert last_send(orch) == ("look at [Image #1]", (ImageAttachment(data=b"\x89PNG\r\n\x1a\npng bytes"),))
 
 
 async def test_a_pasted_path_with_no_file_there_is_text(tmp_path: Path) -> None:
