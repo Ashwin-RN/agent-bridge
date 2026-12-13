@@ -287,6 +287,15 @@ class SessionOptions:
     # Codex only: big command results are saved outside the conversation and the model is given a short version
     # (`big_results.py`). Off, as here, starts Codex as it starts by itself; `cli.py` fills it for abc's own starts.
     short_results: bool = False
+    # Claude Code only: big shell results are saved outside the conversation and the model is given a short version,
+    # by a hook abc answers itself (`claude.py`, `big_results.claude_answer`). Off, as here; `cli.py` fills it.
+    claude_short_results: bool = False
+    # The routes (by `Orchestrator.name`) whose session is given abc's tool server, `abc-tools` (`toolsvc/launch.py`).
+    # None, as here, gives it to none; `cli.py` fills it for abc's own starts.
+    tools_routes: frozenset[str] = frozenset()
+    # abc's own record (`trace.py`, the `tracing` setting): off, the hooks abc answers or starts and its tool server
+    # write no counts line. On, as here; `cli.py` fills it for abc's own starts.
+    tracing: bool = True
 
 
 @dataclass(frozen=True)

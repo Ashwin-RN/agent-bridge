@@ -194,6 +194,7 @@ async def run_print(
     settle: float = SETTLE_SECONDS,
     drain: float = DRAIN_SECONDS,
     ctrl_c: CtrlC | None = None,
+    trace: Any = None,
 ) -> PrintResult:
     """Run one message through a session with no screen and print its answer. Never raises for what the session
     does; Ctrl+C (the task cancelled, or KeyboardInterrupt) stops the turn, closes the session and gives 130. Given
@@ -201,10 +202,13 @@ async def run_print(
     press while the session closes says so instead of cutting the close short."""
     run = _PrintRun(orchestrator, options, message, output_format=output_format, verbose=verbose, out=out, err=err,
                     settle=settle, drain=drain, ctrl_c=ctrl_c)
+    run.trace = trace  # abc's own record (`trace.py`), when tracing is on: it sees every event, and ends at the close
     return await run.run()
 
 
 class _PrintRun:
+    trace: Any = None
+
     def __init__(self, orchestrator: Any, options: SessionOptions, message: str, *, output_format: str,
                  verbose: bool, out: TextIO, err: TextIO, settle: float, drain: float,
                  ctrl_c: CtrlC | None = None) -> None:
@@ -484,6 +488,8 @@ class _PrintRun:
         """Copies the session's events into the run's own queue, which can be waited on with a time limit."""
         try:
             async for event in self.orchestrator.events():
+                if self.trace is not None:
+                    self.trace.event(event)
                 self.queue.put_nowait(event)
         except Exception as exc:  # noqa: BLE001 - reported as the events stopping
             self.pump_error = exc
@@ -742,6 +748,11 @@ class _PrintRun:
             try:
                 await self.pump
             except asyncio.CancelledError:
+                pass
+        if self.trace is not None:  # after the route is closed and its events read: the record keeps no agent running
+            try:  # the session's last rows written, a short bounded wait (`trace.py`)
+                await self.trace.finish()
+            except Exception:  # noqa: BLE001
                 pass
 
     def answer(self) -> str:

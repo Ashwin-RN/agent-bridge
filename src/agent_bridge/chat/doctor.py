@@ -10,7 +10,11 @@ Rows, in order: abc itself (version, the code it runs from, Python, Textual, eve
 each route (the CLI the route would start, found by the route's own lookup, its version against the floor and the
 version abc was checked on, sign-in), the bridge each route's agent starts (the host registrations the bridge's own
 `agent-bridge doctor` checks, and whether each runs the same code as abc), the bridge's state folder, abc's own
-settings file, and the nesting marker.
+settings file, and the nesting marker. Under them, in the text output only, what abc's own tracing record holds
+(`trace.doctor_lines`: every recorded session, what each mechanism did and an estimate of what it saved), or one line
+saying it is not recording and how to turn it on; read as the state folder is, writing nothing. Before it, also in the
+text output only, what abc's settings turn on for each route (`mechanism_lines`): the tool server and each hook, as a
+start with no launch flag would have them.
 
 A route that is not set up, a bridge registration that does not work, a bridge setting that does not load, a
 state folder that does not read and a settings file with something abc could not read are warnings, never
@@ -710,6 +714,52 @@ def check_settings(state_dir: Path) -> Check:
     return Check("settings", "ok", f"{path} reads")
 
 
+MECHANISMS_HEAD = "abc's own additions, as a start with no launch flag has them (abc's settings file):"
+SERVER_ON = "tool server abc-tools on (a trial: inspect and recall, approved in advance)"
+SERVER_OFF = ("  abc's tool server (a trial): off on {routes}; to turn it on, set {keys} to \"on\" in abc's settings "
+              "file, or start with {flags}.")
+
+
+def mechanism_lines(state_dir: Path) -> list[str]:
+    """What abc's settings turn on for each route: the tool server, the big-results hook and, on Claude Code, the
+    sub-agent hook and the small start. Read as abc reads its settings at start; nothing is written or started."""
+    import argparse as _argparse
+
+    from agent_bridge.chat import cli, settings
+
+    saved = settings.load_settings(state_dir.expanduser().resolve() / "chat" / settings.FILE_NAME)
+    none = _argparse.Namespace()
+    routes = cli.tools_routes(none, saved)
+    left_out = cli.claude_left_out(none, saved)
+    parts = [part for part in settings.CLAUDE_PARTS if part in left_out]
+    claude = [SERVER_ON] if "claude" in routes else []
+    claude += [f"big shell results hook {'on' if cli.claude_short_results(none, saved) else 'off'}",
+               f"sub-agent adviser hook {'on' if settings.CLAUDE_SUBAGENT_ADVISER in left_out else 'off'}",
+               f"small start: {', '.join(parts) + ' left out' if parts else 'off'}"]
+    codex = [SERVER_ON] if "codex" in routes else []
+    codex += ["big command results hook " + ("on (it runs once trusted in Codex's /hooks)"
+                                             if cli.short_results(none, saved) else "off")]
+    lines = [MECHANISMS_HEAD, "  Claude Code: " + "; ".join(claude) + ".", "  Codex: " + "; ".join(codex) + "."]
+    off = [(name, route) for route, name in (("claude", "Claude Code"), ("codex", "Codex")) if route not in routes]
+    if off:  # the one line about the server when it is off: that it is, and how to turn it on
+        lines.append(SERVER_OFF.format(
+            routes=" and ".join(name for name, _ in off),
+            keys=" or ".join(f"`{settings.TOOLS_KEYS[route]}`" for _, route in off),
+            flags=" or ".join(f"`--{route}-tools on`" for _, route in off)))
+    # What this folder's settings change, as a session started here would find them (read only).
+    from agent_bridge.chat import tools_policy
+
+    here = os.getcwd()
+    if "claude" in routes:
+        lines += [f"  Claude Code, in this folder: {line}" for line in
+                  tools_policy.claude_policy(here, os.environ, ()).lines()]
+    if "codex" in routes:
+        conflict = tools_policy.codex_conflict(here, os.environ, ())
+        if conflict:
+            lines.append("  Codex, in this folder: " + tools_policy.NO_SERVER.format(why=conflict))
+    return lines
+
+
 # --- the command ------------------------------------------------------------------------------------------------
 
 
@@ -845,6 +895,29 @@ def run(
     step("settings check", settings_file)
     step("nesting check", nesting)
 
+    def tracing() -> None:  # abc's own record (`trace.py`): read only, never folded or written here
+        from agent_bridge.chat import trace
+
+        import argparse as _argparse
+
+        from agent_bridge.chat import cli, settings
+
+        raw_state = (ctx["env"].get("AGENT_BRIDGE_STATE_DIR") or "").strip()
+        state_dir = Path(raw_state).expanduser() if raw_state else roots().home / ".agent-bridge"
+        saved = settings.load_settings(state_dir.expanduser().resolve() / "chat" / settings.FILE_NAME)
+        ctx["tracing"] = trace.doctor_lines(state_dir, off=not cli.tracing_on(_argparse.Namespace(), saved))
+
+    try:
+        tracing()
+    except Exception as exc:  # noqa: BLE001 - doctor never raises
+        ctx["tracing"] = [f"Tracing: could not be read: {type(exc).__name__}"]
+    try:
+        raw_state = (ctx["env"].get("AGENT_BRIDGE_STATE_DIR") or "").strip()
+        ctx["mechanisms"] = mechanism_lines(Path(raw_state).expanduser() if raw_state
+                                            else roots().home / ".agent-bridge")
+    except Exception as exc:  # noqa: BLE001 - doctor never raises
+        ctx["mechanisms"] = [f"abc's own additions: could not be read: {type(exc).__name__}"]
+
     failed = any(c.status == "fail" for c in checks)
     if args.json:
         out(json.dumps({"ok": not failed, "checks": [c.__dict__ for c in checks]}, indent=2))
@@ -857,4 +930,9 @@ def run(
         out("\nTo fix:")
         for c in fixes:
             out(f"  {c.name}: {c.fix}")
+    for key in ("mechanisms", "tracing"):
+        if ctx.get(key):
+            out("")
+            for line in ctx[key]:
+                out(line)
     return 1 if failed else 0

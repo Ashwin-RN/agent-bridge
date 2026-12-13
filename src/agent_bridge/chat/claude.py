@@ -106,6 +106,32 @@ this host does not handle, and gets the usual error answer, so Claude Code does 
 event is answered with `{}`, a hook output that changes nothing. An answer that cannot be written is the process's
 end, which the supervisor reports. Delegation itself is
 unchanged. Without the part, `initialize` carries `"hooks": null`, as before.
+
+abc's tool server (`toolsvc/launch.py`), with `claude` in `SessionOptions.tools_routes`. abc hands Claude Code the
+`abc-tools` server for this session only, as one `--mcp-config=<JSON>` word beside the user's own servers (not
+strict), and never with `claude mcp add` or a write to Claude Code's files. It offers `inspect` and `recall` only, and
+is loaded at the start (`alwaysLoad`): measured on Claude Code 2.1.346 with Opus 5.5, its two tools add 653 tokens to
+the start, while one ToolSearch call to find them costs a model call more. The two are approved in advance in every
+mode by their full names, `mcp__abc-tools__inspect` and `mcp__abc-tools__recall`, in one word,
+`--allowedTools=<the two>,<the user's own values>`: a user's `--allowedTools` (or `--allowed-tools`) in `extra_args`
+is taken out and its values follow abc's, as `--disallowedTools` is merged, so neither list is lost and none of the
+user's values becomes an argument of its own. An exact name approves that tool of that server only: not a third
+tool on it, nor a tool of the same name on a server of another name. A server of the same name in the project's
+`.mcp.json` is replaced by abc's for the session (checked on 2.1.346: `--mcp-config` wins). A user's
+`--disallowedTools` naming either tool still refuses it. The server is told the session's folder, the window's
+results id (`ClaudeOrchestrator.results_session`, below) and the state folder as the child sees it.
+
+Big shell results (`big_results.claude_answer`), with `SessionOptions.claude_short_results`: abc registers one
+`PostToolUse` hook for `Bash` and one for `PowerShell` in `initialize`, both with its callback id `RESULTS_HOOK`, and
+answers it itself, off the event loop: a big result that is not a file read is kept under the state folder and the
+model is given its ends and one line naming the `recall` call (the server on) or the file (off). A failed command
+goes to `PostToolUseFailure`, which abc does not register, so it comes whole. Whatever goes wrong, the answer is `{}`,
+which changes nothing: the result goes whole and the session goes on.
+
+The results id (`results_session`): one per launch, for the server and the hook alike (see `toolsvc/launch.py`):
+the id given to a new session with `--session-id`, or a UUID given to `--resume`; for `--continue` or a resume by
+name, a new one of abc's own. `/clear` and a session opened in the window keep it: the server's environment cannot
+change.
 """
 
 from __future__ import annotations
@@ -117,13 +143,14 @@ import json
 import math
 import os
 import re
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from agent_bridge.chat import mcp_edit
+from agent_bridge.chat import big_results, mcp_edit, tools_policy
 from agent_bridge.chat.contract import (
     Activity,
     ApprovalClosed,
@@ -162,6 +189,7 @@ from agent_bridge.chat.contract import (
 from agent_bridge.chat.settings import CLAUDE_SUBAGENT_ADVISER
 from agent_bridge.nesting import CLAUDE_SESSION_ENV, ENV_PARENT_JOB, ENV_PARENT_OWNER
 from agent_bridge.stream_events import StreamEvent, StreamParser
+from agent_bridge.toolsvc import launch as tools_launch
 
 ROUTE_ARGS: tuple[str, ...] = (
     "-p",
@@ -185,6 +213,13 @@ LEFT_OUT_TOOLS: dict[str, tuple[str, ...]] = {
     "findings": ("ReportFindings",),
 }
 DISALLOWED_FLAGS = ("--disallowedTools", "--disallowed-tools")  # Claude Code's two names for the one flag
+ALLOWED_FLAGS = ("--allowedTools", "--allowed-tools")  # the same, for the tools approved in advance
+MCP_CONFIG_FLAG = "--mcp-config"
+TOOLS_ROUTE = "claude"  # this route's name in `SessionOptions.tools_routes`
+# abc's hook for big shell results (see the module's docstring): its callback id and the tools it is given.
+RESULTS_HOOK = "abc_big_results"
+RESULTS_DEADLINE = 5.0  # seconds abc's big-results hook may take before the result goes whole
+COUNTS_AT_CLOSE = 2.0  # seconds abc waits at close for counts lines still being written
 
 # The sub-agent adviser (see the module's docstring): the part's name in `settings.CLAUDE_SWITCHES`, the id of abc's
 # one hook, and the words every sub-agent is given at its start.
@@ -235,6 +270,7 @@ NAME_HELD = ("A bridge job holds Claude Code session {id}, named {name}, so abc 
 # names the same way (`backends/claude.py`), with its label; a week scoped to one model is `seven_day_<model>`.
 LIMITS_REQUEST = {"subtype": "get_usage", "skip_behaviors": True}
 LIMITS_WAIT = 30.0  # seconds a `get_usage` reply is waited for (Claude Code 2.1.345 answered at once)
+QUIET_LIMITS = "abc_trace_get_usage"  # the pending mark of abc's own read of the limits (`read_limits_quietly`)
 LIMIT_NAMES = {"session": ("five_hour", "5-hour session"), "weekly_all": ("seven_day", "Week, all models")}
 SCOPED_WEEK = "weekly_scoped"
 SCOPED_LABEL = "Week, {model}"
@@ -332,15 +368,18 @@ def small_start_env(env: dict[str, str], left_out: frozenset[str]) -> dict[str, 
     return env
 
 
-def _split_disallowed(extra: Sequence[str]) -> tuple[list[str], list[str]]:
-    """`extra` without the user's `--disallowedTools` flags, and the values they gave, each as it was given: the word
-    after `=`, or every word after the flag up to the next one that starts with `-`, as Claude Code reads it."""
+def _split_disallowed(extra: Sequence[str], flags: Sequence[str] = DISALLOWED_FLAGS) -> tuple[list[str], list[str]]:
+    """`extra` without the user's `--disallowedTools` flags (or those of `flags`), and the values they gave, each as it
+    was given: the word after `=`, or every word after the flag up to the next one that starts with `-`, as Claude
+    Code reads it. Nothing from a `--` on is a flag: it is kept, as it was, at the end of what is left."""
     rest: list[str] = []
     values: list[str] = []
     taking = False  # in the words that follow a flag given without `=`
-    for word in extra:
+    extra = list(extra)
+    end = extra.index("--") if "--" in extra else len(extra)
+    for word in extra[:end]:
         name, eq, value = word.partition("=")
-        if name in DISALLOWED_FLAGS:
+        if name in flags:
             taking = not eq
             if eq:
                 values.append(value)
@@ -349,15 +388,48 @@ def _split_disallowed(extra: Sequence[str]) -> tuple[list[str], list[str]]:
         else:
             taking = False
             rest.append(word)
-    return rest, values
+    return rest + extra[end:], values
 
 
-def initialize_hooks(left_out: frozenset[str]) -> dict[str, Any] | None:
+def _in_thread(function: Callable[..., Any], *args: Any, **kwargs: Any) -> asyncio.Future[Any]:
+    """`function(*args, **kwargs)` in a daemon thread of its own, as a future of the running loop: unlike the loop's
+    executor, a thread stuck on a slow disk never holds up abc's exit."""
+    import threading
+
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[Any] = loop.create_future()
+
+    def settle(outcome: tuple[bool, Any]) -> None:
+        if future.done():
+            return
+        ok, value = outcome
+        future.set_result(value) if ok else future.set_exception(value)
+
+    def run() -> None:
+        try:
+            outcome: tuple[bool, Any] = (True, function(*args, **kwargs))
+        except BaseException as exc:  # noqa: BLE001 - handed to the waiting side
+            outcome = (False, exc)
+        try:
+            loop.call_soon_threadsafe(settle, outcome)
+        except RuntimeError:
+            pass  # the loop has closed: nobody waits
+
+    threading.Thread(target=run, name="abc-results-hook", daemon=True).start()
+    return future
+
+
+def initialize_hooks(left_out: frozenset[str], short_results: bool = False) -> dict[str, Any] | None:
     """The hooks abc registers in `initialize`: its `SubagentStart` hook, with no matcher, when `left_out` names the
-    sub-agent adviser; otherwise none, as Claude Code starts by itself."""
-    if SUBAGENT_ADVISER not in left_out:
-        return None
-    return {"SubagentStart": [{"hookCallbackIds": [SUBAGENT_HOOK]}]}
+    sub-agent adviser; its `PostToolUse` hook for each shell (`big_results.CLAUDE_TOOLS`) with `short_results`;
+    otherwise none, as Claude Code starts by itself."""
+    hooks: dict[str, Any] = {}
+    if SUBAGENT_ADVISER in left_out:
+        hooks["SubagentStart"] = [{"hookCallbackIds": [SUBAGENT_HOOK]}]
+    if short_results:
+        hooks["PostToolUse"] = [{"matcher": tool, "hookCallbackIds": [RESULTS_HOOK]}
+                                for tool in big_results.CLAUDE_TOOLS]
+    return hooks or None
 
 
 def hook_answer(req: Mapping[str, Any]) -> dict[str, Any]:
@@ -370,17 +442,27 @@ def hook_answer(req: Mapping[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def build_args(options: SessionOptions, *, session_id: str | None = None) -> list[str]:
+def build_args(options: SessionOptions, *, session_id: str | None = None, tools_server: str | None = None,
+               approved: Sequence[str] | None = None) -> list[str]:
     """The `claude` arguments after the executable, for `options`. With the small start, abc's `--disallowedTools`
     comes right after the route's own flags as one word, `--disallowedTools=<abc's tools>,<the user's values>`, a
     comma list as Claude Code reads it: the user's own values from `extra_args` are kept in it as text, whatever they
-    start with, so none of them can become an argument of its own."""
+    start with, so none of them can become an argument of its own. `tools_server` is the `--mcp-config` JSON of abc's
+    tool server; with it, `--mcp-config=<it>` follows, and `--allowedTools=<approved>,<the user's values>`, merged the
+    same way, `approved` being the tools of it abc approves in advance (both by default; none: no `--allowedTools`
+    of abc's). Nothing after the user's `--` is read as a flag."""
     args = list(ROUTE_ARGS)
     extra = list(options.extra_args)
     tools = [tool for part, names in LEFT_OUT_TOOLS.items() if part in options.left_out for tool in names]
     if tools:
         extra, theirs = _split_disallowed(extra)
         args.append(f"{DISALLOWED_FLAGS[0]}=" + ",".join([*tools, *(value for value in theirs if value)]))
+    if tools_server is not None:
+        args.append(f"{MCP_CONFIG_FLAG}={tools_server}")
+        names = tools_launch.claude_names() if approved is None else tuple(approved)
+        if names:
+            extra, theirs = _split_disallowed(extra, ALLOWED_FLAGS)
+            args.append(f"{ALLOWED_FLAGS[0]}=" + ",".join([*names, *(v for v in theirs if v)]))
     if options.model:
         args += ["--model", options.model]
     if options.effort:
@@ -517,6 +599,29 @@ class ClaudeOrchestrator:
         self._bridge_runs: dict[str, dict[str, str | None]] = {}
         self._task_info: dict[str, _Task] = {}
         self._changes = mcp_edit.Changes(self._emit, mcp_seconds)  # `/mcp add` and `/mcp remove` (rule 16)
+        # abc's own counts (`trace.py`): given the raw lines when set; None, and nothing is counted, by default
+        self.trace: Any = None
+        # abc's own reads of the limits (`read_limits_quietly`) that a `/usage` read took over, by request id: the
+        # one reply answers both.
+        self._quiet_also: dict[str, asyncio.Future[Any]] = {}
+        # The current results id (see the module's docstring): the session's own id, once known, while the tool
+        # server or the big-results hook is on; the state folder both use, as the child sees it; whether the tool
+        # server is given (`_results_server`) and reported connected with `recall` in the tools (`_results_recall`);
+        # the launch's files for the server (`tools_launch.LaunchFiles`); the lines said at start about it.
+        self.results_session: str | None = None
+        self._results_state: Path | None = None
+        self._results_on = False
+        self._results_server = False
+        self._results_recall = False
+        self._recall_denied = False  # the user's own rules deny `recall`: the hook's note names the file
+        self._launch_files: tools_launch.LaunchFiles | None = None
+        self._pointer_failed = False  # the last pointer write failed: the notes name the file
+        self._rules_at: tuple[str, dict[str, str], tuple[str, ...]] | None = None  # cwd, env, extra: for each turn
+        self._deny_written: dict[str, Any] | None = None  # the deny file's content as last written
+        self.launch_id = str(uuid.uuid4())  # this window's launch: its files' folder, and the id its count lines carry
+        self._tools_lines: list[str] = []
+        self._hook_work: set[asyncio.Task[Any]] = set()
+        self._count_lines: set[asyncio.Future[Any]] = set()  # counts lines being written, waited for briefly at close
 
     # --- saved sessions, before start ---------------------------------------------------------
 
@@ -635,8 +740,10 @@ class ClaudeOrchestrator:
                 from agent_bridge.backends.claude import resolve_claude_command
 
                 base = resolve_claude_command(self.configured_claude_bin())
-            argv = [*base, *build_args(options, session_id=session_id)]
             env = small_start_env(host_env(self._base_env, options.env), options.left_out)
+            tools_launch.clean_env(tools_launch.absolute_state(env))
+            server, approved = await asyncio.to_thread(self._tools_at_start, options, env, session_id)
+            argv = [*base, *build_args(options, session_id=session_id, tools_server=server, approved=approved)]
             self._proc, self._managed = await spawn_managed_process(
                 *argv,
                 cwd=options.cwd,
@@ -654,12 +761,113 @@ class ClaudeOrchestrator:
         self._reader = asyncio.create_task(self._read_stdout())
         self._tasks += [self._reader, asyncio.create_task(self._read_stderr()), asyncio.create_task(self._supervise())]
         try:
-            hooks = initialize_hooks(options.left_out)
+            hooks = initialize_hooks(options.left_out, options.claude_short_results)
             self._hook_ids = frozenset(hook_id for groups in (hooks or {}).values() for group in groups
                                        for hook_id in group["hookCallbackIds"])
             await self._control({"subtype": "initialize", "hooks": hooks})
         except OrchestratorError:
             pass  # the supervisor reports the exit
+
+    def _tools_at_start(self, options: SessionOptions, env: dict[str, str],
+                        session_id: str | None) -> tuple[str | None, tuple[str, ...] | None]:
+        """The tool server's `--mcp-config` (None: not given) and the tools of it approved in advance, worked out at
+        start from the user's settings (`tools_policy.claude_policy`), with the launch's files written; the results
+        id the session starts with. Off the event loop: it reads files."""
+        self._results_on = TOOLS_ROUTE in options.tools_routes or options.claude_short_results
+        if not self._results_on:
+            return None, None
+        self._results_state = tools_launch.state_dir_of(env)
+        known = session_id or options.resume
+        self.results_session = known.lower() if tools_launch.is_results_id(known) else None
+        if TOOLS_ROUTE not in options.tools_routes:
+            return None, None
+        policy = tools_policy.claude_policy(options.cwd, env, options.extra_args)
+        self._tools_lines = policy.lines()
+        if policy.no_server:
+            return None, None
+        try:
+            files = tools_launch.LaunchFiles(self._results_state, self.launch_id)
+            files.write_deny(policy.deny_content())
+            files.point(self.results_session)
+        except OSError as exc:
+            self._tools_lines = [tools_policy.NO_SERVER.format(why=tools_policy.launch_refused(exc))]
+            return None, None
+        self._launch_files = files
+        self._rules_at = (options.cwd, dict(env), tuple(options.extra_args))
+        self._deny_written = policy.deny_content()
+        self._results_server = True
+        self._recall_denied = "recall" not in policy.offered()
+        return (tools_launch.claude_mcp_config(options.cwd, files, offer=policy.offered(), counts=options.tracing),
+                policy.approved())
+
+    def _refresh_rules(self) -> list[str]:
+        """The user's permission rules resolved again (each turn: Claude Code reloads them too), and the server's
+        deny file rewritten when they changed; the lines to say. Off the event loop: it reads files."""
+        files, given = self._launch_files, self._rules_at
+        if files is None or given is None:
+            return []
+        before = self._deny_written
+        try:
+            content = tools_policy.claude_policy(*given, rules_only=True).deny_content()
+        except Exception as exc:  # noqa: BLE001 - the rules are unknown now: inspect refuses every read
+            kept = before if isinstance(before, dict) and "patterns" in before else {"patterns": [], "refuse": []}
+            content = {"patterns": kept["patterns"], "refuse": kept["refuse"],
+                       "off": f"abc could not read your settings again ({type(exc).__name__})"}
+        self._deny_written = content
+        if content == before:
+            return []
+        try:
+            files.write_deny(content)
+        except OSError as exc:
+            self._deny_written = {"not written": True}  # tried again at the next turn
+            self._recall_denied = True  # the notes name the file from here
+            stale = isinstance(exc, tools_launch.PointerStale)
+            then = tools_policy.RULES_STALE if stale else tools_policy.RULES_BLANKED
+            return [tools_policy.RULES_NOT_WRITTEN.format(why=type(exc).__name__, then=then)]
+        out = []
+        if content["off"] and not (before or {}).get("off"):
+            out.append(tools_policy.RULES_NOW_OFF.format(why=content["off"]))
+        for tool in content["refuse"]:
+            if tool not in (before or {}).get("refuse", ()):
+                out.append(tools_policy.RULES_NOW_TOOL.format(tool=tool))
+        if "recall" in content["refuse"]:
+            self._recall_denied = True
+        return out
+
+    async def _rules_before_turn(self) -> None:
+        """`_refresh_rules` before a turn starts, its lines said; whatever goes wrong only costs the refresh."""
+        if self._launch_files is None:
+            return
+        try:
+            lines = await asyncio.to_thread(self._refresh_rules)
+        except Exception as exc:  # noqa: BLE001 - never the old rules: the deny file is emptied, so both refuse
+            files = self._launch_files
+            self._deny_written = {"not written": True}
+            self._recall_denied = True
+            clean = files is not None and await asyncio.to_thread(tools_launch.blank, files.deny_file)
+            then = tools_policy.RULES_BLANKED if clean else tools_policy.RULES_STALE
+            lines = [tools_policy.RULES_NOT_WRITTEN.format(why=type(exc).__name__, then=then)]
+        for line in lines:
+            self._emit(Notice(line, always=True))
+
+    def _point_results(self, session_id: str | None) -> None:
+        """The session the window shows is now `session_id` (its first `init`, `/clear`): the results id follows it,
+        for the hook and, through the pointer file, the server."""
+        if not self._results_on:
+            return
+        self.results_session = session_id.lower() if tools_launch.is_results_id(session_id) else None
+        if self._launch_files is not None:
+            try:
+                self._launch_files.point(self.results_session)
+                self._pointer_failed = False
+            except OSError as exc:
+                # The server then reads no session (its newest pointer is emptied or gone), or, when even that
+                # failed, maybe the earlier one: either way the notes name the file, and one line says which.
+                self._pointer_failed = True
+                stale = isinstance(exc, tools_launch.PointerStale)
+                then = tools_policy.POINTER_STALE if stale else tools_policy.POINTER_BLANKED
+                self._emit(Notice(tools_policy.POINTER_NOT_WRITTEN.format(why=type(exc).__name__, then=then),
+                                  always=True))
 
     async def events(self) -> AsyncIterator[ChatEvent]:
         while True:
@@ -674,6 +882,9 @@ class ClaudeOrchestrator:
             raise Busy("A turn is still running.")
         content: list[dict[str, Any]] = [_image_block(a) for a in attachments]
         content.append({"type": "text", "text": text})
+        await self._rules_before_turn()  # the user's rules as they are now reach the server before the turn
+        if self._turn_id is not None:
+            raise Busy("A turn is still running.")
         self._open_turn("user")
         try:
             await self._write({"type": "user", "message": {"role": "user", "content": content}})
@@ -753,6 +964,14 @@ class ClaudeOrchestrator:
         self._require_running()
         if any(request.subtype == LIMITS_REQUEST["subtype"] for request in self._pending.values()):
             raise Busy(LIMITS_BUSY)
+        quiet = next((request_id for request_id, request in self._pending.items()
+                      if request.subtype == QUIET_LIMITS and not request.value.done()), None)
+        if quiet is not None:  # abc's own read is on its way: this read takes it over, one get_usage for both
+            self._quiet_also[quiet] = self._pending[quiet].value
+            self._pending[quiet] = _Pending(LIMITS_REQUEST["subtype"], None)
+            self._limits_timer = asyncio.get_running_loop().call_later(
+                self._limits_wait, self._limits_unanswered, quiet)
+            return
         # As `_control` does, with the bound started before the line is written: a Claude Code that has stopped
         # reading holds the write, and the call still gets its outcome, and the next `/usage` is not Busy for good.
         self._request_count += 1
@@ -767,8 +986,39 @@ class ClaudeOrchestrator:
                 self._limits_settled()
             raise
 
+    async def read_limits_quietly(self, timeout: float = LIMITS_WAIT) -> tuple[RateLimit, ...] | None:
+        """The limits for abc's own record (`trace.py`): `get_usage` as `read_limits` writes it, its windows
+        returned here and no event sent, so the screen shows nothing of it and a `/usage` is never Busy because of
+        it. One read at a time (contract rule 15): None at once, nothing asked, while a read is on its way; a
+        `/usage` read that comes while this one is on its way takes it over (`read_limits`), so it is never Busy
+        or late because of it. None when the session is not running, Claude Code refuses or does not answer within
+        `timeout`."""
+        if self._proc is None or self._ended or self._closing:
+            return None
+        if any(request.subtype in (LIMITS_REQUEST["subtype"], QUIET_LIMITS) for request in self._pending.values()):
+            return None
+        answer: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._request_count += 1
+        request_id = f"chat_{self._request_count}"
+        mine = self._pending[request_id] = _Pending(QUIET_LIMITS, answer)
+        try:
+            await self._write({"type": "control_request", "request_id": request_id, "request": dict(LIMITS_REQUEST)})
+            body = await asyncio.wait_for(asyncio.shield(answer), timeout)
+        except (Exception, asyncio.TimeoutError):  # noqa: BLE001 - the record goes without this reading
+            return None
+        finally:
+            if self._pending.get(request_id) is mine:  # not taken over by a `/usage` read, which keeps its own
+                self._pending.pop(request_id, None)
+        try:
+            return claude_limits(body) if body is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+
     def _limits_unanswered(self, request_id: str) -> None:
         self._limits_timer = None
+        also = self._quiet_also.pop(request_id, None)
+        if also is not None and not also.done():
+            also.set_result(None)
         if self._pending.pop(request_id, None) is not None:  # a reply after this finds nothing waiting for it
             self._emit(CallFailed("read_limits", LIMITS_UNANSWERED.format(seconds=self._limits_wait)))
 
@@ -906,6 +1156,13 @@ class ClaudeOrchestrator:
         if self._closing:
             return
         self._closing = True
+        for task in list(self._hook_work):
+            task.cancel()
+        if self._count_lines:  # a counts line on its way is kept, within a bound: a stuck disk never holds the exit
+            await asyncio.wait(list(self._count_lines), timeout=COUNTS_AT_CLOSE)
+        if self._launch_files is not None:
+            files, self._launch_files = self._launch_files, None
+            await asyncio.to_thread(files.remove)
         self._changes.end()  # an MCP call on its way: its outcome, and its command ended and waited for (rule 16)
         await self._changes.settle()
         if self._proc is None:
@@ -1076,6 +1333,8 @@ class ClaudeOrchestrator:
     async def _dispatch(self, obj: dict[str, Any]) -> None:
         if self._is_stale(obj):
             return
+        if self.trace is not None:
+            self.trace.claude_line(obj)
         etype = obj.get("type")
         if etype == "control_response":
             self._on_control_response(obj)
@@ -1109,9 +1368,17 @@ class ClaudeOrchestrator:
         if not isinstance(resp, dict):
             return
         pending = self._pending.pop(str(resp.get("request_id")), None)
+        also = self._quiet_also.pop(str(resp.get("request_id")), None)
+        if also is not None and not also.done():  # abc's own read, taken over by a `/usage` read: answered too
+            reply = resp.get("response") if isinstance(resp.get("response"), dict) else {}
+            also.set_result(reply if resp.get("subtype") == "success" else None)
         if pending is None:
             return
         body = resp.get("response") if isinstance(resp.get("response"), dict) else {}
+        if pending.subtype == QUIET_LIMITS:  # abc's own read (`read_limits_quietly`): its answer, and nothing shown
+            if not pending.value.done():
+                pending.value.set_result(body if resp.get("subtype") == "success" else None)
+            return
         if pending.subtype == LIMITS_REQUEST["subtype"]:
             self._limits_settled()
         if pending.subtype == MCP_STATUS:
@@ -1168,14 +1435,74 @@ class ClaudeOrchestrator:
             self._emit(event)
             return
         hook_id = req.get("callback_id")
+        if sub == "hook_callback" and hook_id == RESULTS_HOOK and hook_id in self._hook_ids:
+            # Worked out beside the reader, never in its way: approvals, cancels and results go on meanwhile. The
+            # conversation it belongs to is taken now, as the request arrives: a `/clear` read before the task runs
+            # must not move it to the next conversation.
+            taken = (self._results_state, self.results_session,
+                     self._results_recall and not self._recall_denied and not self._pointer_failed, time.time())
+            task = asyncio.create_task(self._answer_results_hook(request_id, req, taken))
+            self._hook_work.add(task)
+            task.add_done_callback(self._hook_work.discard)
+            return
         if sub == "hook_callback" and isinstance(hook_id, str) and hook_id in self._hook_ids:
             await self._respond(request_id, hook_answer(req))
+            if self.trace is not None and hook_id == SUBAGENT_HOOK:
+                given = req.get("input") if isinstance(req.get("input"), dict) else {}
+                self.trace.subagent_instructed(given.get("agent_id"))
             return
         await self._write({
             "type": "control_response",
             "response": {"subtype": "error", "request_id": request_id,
                          "error": f"This chat host does not handle {sub!r} requests."},
         })
+
+    async def _answer_results_hook(self, request_id: str, req: dict[str, Any],
+                                   taken: tuple[Path | None, str | None, bool, float]) -> None:
+        try:
+            answer = await self._results_answer(req, taken)
+        except Exception:  # noqa: BLE001 - whatever went wrong, the result goes to the model whole
+            answer = {}
+        try:
+            await self._respond(request_id, answer)
+        except OrchestratorError:
+            pass  # the process is gone: the supervisor says so
+
+    async def _results_answer(self, req: dict[str, Any],
+                              taken: tuple[Path | None, str | None, bool, float]) -> dict[str, Any]:
+        """abc's answer to its big-results hook (`big_results.claude_answer`), worked out in a thread of its own within
+        `RESULTS_DEADLINE` seconds; `{}` (the result whole) when anything goes wrong or the deadline passes. Its
+        counts line is written after, in the same way, not waited for here (close waits for it, `COUNTS_AT_CLOSE` at
+        most); a late answer's line says it was too slow, so no line claims a shortening the model never got. The
+        threads never hold abc's exit past those bounds. `taken`: the state folder, the conversation, whether the
+        note may name recall and the time, as they were when the request arrived (the line carries that time, not
+        the thread's); a result whose own `session_id` is another conversation's goes whole, and nothing is saved."""
+        state, session, recall, arrived = taken
+        if state is None or session is None:
+            return {}
+        given = req.get("input")
+        own = given.get("session_id") if isinstance(given, dict) else None
+        if isinstance(own, str) and own.lower() != session.lower():
+            return {}
+        work = _in_thread(big_results.claude_answer, given, state, session, recall=recall, at=arrived)
+        try:
+            answer, counts = await asyncio.wait_for(asyncio.shield(work), RESULTS_DEADLINE)
+        except (TimeoutError, asyncio.TimeoutError):
+            work.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            answer, counts = {}, {**big_results.first_counts(given, arrived), "whole": None, "sent": None,
+                                  "shortened": False, "why_not": "too slow"}
+        except Exception:  # noqa: BLE001 - whatever went wrong, the result goes to the model whole
+            return {}
+        if self._options is not None and not self._options.tracing:
+            return answer  # tracing off (`SessionOptions.tracing`): the shortening, and no counts line
+        number = tools_launch.launch_key(self.launch_id)  # this window's: its /usage takes its own lines only
+        if number is not None:
+            counts = {**counts, "launch": number}
+        line = _in_thread(big_results.count_line, state, counts)
+        self._count_lines.add(line)
+        line.add_done_callback(self._count_lines.discard)
+        line.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return answer
 
     def _approval(self, request_id: str, req: dict[str, Any]) -> tuple[_Approval, ApprovalRequested]:
         tool = str(req.get("tool_name") or "")
@@ -1267,7 +1594,11 @@ class ClaudeOrchestrator:
         self._init_seen = True
         if not first and session_id != facts.session_id:
             self._changes.drop()  # another session (Claude Code's own /clear): a prepared change is confirmed again
+        self._results_recall = self._results_server and not self._recall_denied and any(
+            server.name == tools_launch.SERVER and server.status == "connected" for server in mcp) and any(
+            tool == tools_launch.claude_names()[1] for tool in tools)
         if first or session_id != facts.session_id:
+            self._point_results(session_id)
             facts.session_id = session_id or facts.session_id
             facts.model = model or facts.model
             facts.mode = mode or facts.mode
@@ -1425,6 +1756,10 @@ class ClaudeOrchestrator:
     def _ensure_turn(self) -> None:
         if self._turn_id is None:
             self._open_turn("agent")
+            if self._launch_files is not None:  # a turn Claude Code started itself: the rules follow as soon as can be
+                work = asyncio.get_running_loop().create_task(self._rules_before_turn())
+                self._hook_work.add(work)
+                work.add_done_callback(self._hook_work.discard)
 
     def _close_turn(self, status: str, *, error: str | None = None, usage: dict[str, int] | None = None,
                     duration_s: float | None = None) -> None:
@@ -1511,6 +1846,9 @@ class ClaudeOrchestrator:
         if self._fresh_instead:
             self._fresh_instead = False
             self._emit(Notice(CONTINUE_NONE))
+        lines, self._tools_lines = self._tools_lines, []
+        for line in lines:
+            self._emit(Notice(line, always=True))
 
     def _capabilities(self) -> Capabilities:
         facts = self._facts
@@ -1596,6 +1934,12 @@ class ClaudeOrchestrator:
                 self._report(request.subtype, ENDED_UNCONFIRMED.format(what=_ENDED_WHAT[request.subtype]))
             elif request.subtype == LIMITS_REQUEST["subtype"]:  # a read of the limits, too (contract rule 15)
                 self._report(request.subtype, LIMITS_ENDED)
+            elif request.subtype == QUIET_LIMITS and not request.value.done():
+                request.value.set_result(None)  # abc's own read: no answer, and nothing to show
+        for also in self._quiet_also.values():
+            if not also.done():
+                also.set_result(None)
+        self._quiet_also.clear()
         self._changes.end()  # an MCP call on its way: its CallFailed, its command stopped (contract rule 16)
         self._queue.put_nowait(SessionEnded(reason, code, error))
         self._ended = True

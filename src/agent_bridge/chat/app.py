@@ -277,6 +277,7 @@ USAGE_ENDED = "The session has ended: this is what abc knew, and nothing was ask
 USAGE_FAILED = "read_limits failed: {error}"
 USAGE_COST = "Session cost"  # the routes report the session's running total, not a turn's
 USAGE_KEY_WIDTH = 18  # a key longer than this has its own line in a /usage panel
+TRACE_FINISH_SECONDS = 1.0  # the most the close waits, after the route is closed, for abc's own record's last rows
 USE_NOT_REPORTED = "use not reported"
 BAR_CELLS = 20
 BAR_FULL, BAR_EMPTY = "█", "░"
@@ -400,6 +401,10 @@ class ChatApp(App[int]):
     CSS = theme.CSS
     TITLE = "abc"
     ENABLE_COMMAND_PALETTE = False
+    # abc's own record of the session (`trace.py`), set by the command line when tracing is on; None: nothing counted,
+    # and `trace_off` the /usage line that says why
+    trace: Any = None
+    trace_off: str | None = None
 
     BINDINGS = [
         Binding("escape", "escape", show=False, priority=True),
@@ -784,6 +789,8 @@ class ChatApp(App[int]):
             await self.show_error(f"Could not start the session: {exc}")
         try:
             async for event in self.orchestrator.events():
+                if self.trace is not None:
+                    self.trace.event(event)
                 if self._quitting:
                     break
                 try:
@@ -2358,6 +2365,7 @@ class ChatApp(App[int]):
         """One panel at once, filled in place as the answers come: the limits read now, and the context asked for as
         after a turn. Once the session has ended it shows what is known and asks nothing."""
         row = UsageRow()
+        self._trace_lines(row)
         if self.ended:
             row.ended = True
             await self.add_row(row)
@@ -2383,6 +2391,29 @@ class ChatApp(App[int]):
         except Exception as exc:  # noqa: BLE001
             self._refused_read(row, USAGE_FAILED.format(error=exc))
         self._redraw_usage()
+
+    def _trace_lines(self, row: UsageRow) -> None:
+        """The panel's lines about abc's own record (`trace.py`): one line at once when it is not recording; else this
+        session's counts, worked out off the event loop and drawn in when ready."""
+        from agent_bridge.chat import trace as tracing
+
+        session = self.trace
+        if session is None:
+            row.trace_lines = tracing.usage_lines(None, None, (), off=self.trace_off)
+            return
+        rows, sid, state_dir = session.pending_rows(), session.session_id, session.state_dir
+        also = (session.results_session,)  # abc's tool server counts under the window's results id
+
+        async def fill() -> None:
+            try:
+                lines = await asyncio.to_thread(tracing.usage_lines, state_dir, sid, rows, fold_first=True, also=also)
+            except Exception:  # noqa: BLE001 - the panel goes on without them
+                return
+            row.trace_lines = lines
+            if row.is_attached:
+                row.show(self.usage_text(row))
+
+        self.run_worker(fill(), group="trace", exit_on_error=False)
 
     def _reading(self, row: UsageRow) -> bool:
         return any(waiting is row for waiting in self._limits_rows)
@@ -2442,6 +2473,7 @@ class ChatApp(App[int]):
                 lines.append(f"  {key.ljust(width)}{value}")
             else:
                 lines += [f"  {key}", f"    {value}"]
+        lines += row.trace_lines  # abc's own record (`trace.py`), above the line that says the session has ended
         text = USAGE_TITLE.format(name=name) + "\n" + "\n".join(lines)
         return text + (f"\n  {USAGE_ENDED}" if row.ended else "")
 
@@ -3049,6 +3081,11 @@ class ChatApp(App[int]):
             await asyncio.wait_for(self.orchestrator.close(), timeout=10)
         except Exception:  # noqa: BLE001 - leaving anyway
             pass
+        if self.trace is not None:  # after the route is closed: the record keeps no agent running
+            try:  # the session's last rows written, a short bounded wait (`trace.py`)
+                await asyncio.wait_for(self.trace.finish(), timeout=TRACE_FINISH_SECONDS)
+            except Exception:  # noqa: BLE001 - leaving anyway
+                pass
 
     async def action_quit(self) -> None:
         self._quitting = True

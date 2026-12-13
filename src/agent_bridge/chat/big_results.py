@@ -1,5 +1,5 @@
-"""Big command results outside the conversation, on the Codex route: the hook program, and what abc gives Codex to
-run it.
+"""Big command results outside the conversation: on the Codex route the hook program, and what abc gives Codex to
+run it; on the Claude Code route the answer abc gives its own hook (`claude_answer`, below).
 
 Each call to the model sends the whole conversation again, so a big command result is paid for on every later call.
 abc gives the Codex sessions it starts a `PostToolUse` hook (`hook_override`, passed as `-c` at launch when the
@@ -20,7 +20,16 @@ work. Codex gives the hook no exit code, so a failed command is shortened like a
 kept, and the whole text is in the file.
 
 Every result the hook is given adds one line of counts to `results/counts.jsonl` (`count_line`): no content, no
-command. The files are kept: clean-up is a later phase.
+command. The session's id is written only when it has the shape of one (`SESSION_ID`), else null, and the tool only
+as one of `TOOLS`, else "other". A shortened result's line carries a number that stands for its saved file
+(`result`, `result_key`: a hash of the file's name, so removing a file changes no other's number), and the line of a
+command that reads or searches a saved result of its session (`reads_saved`: a reader of `READERS` or a searcher of
+`SEARCHERS` given the file) carries theirs (`fetched`): whether the rest was read later, never what was read or how.
+A command that only names the file (`echo`), and a searcher's pattern that holds its name, are not a read; a file
+given as a command's input (`< file`) is. The time is UTC to the microsecond (`line_time`). The Codex hook's line
+carries the number of the window abc started that Codex in (`launch`: `launch.launch_key` of `launch.RUN_ENV`), as
+abc's own Claude Code hook's and the tool server's do. abc folds these lines into its tracing record (`trace.fold`);
+the hook never opens the database. The files are kept: clean-up is a later phase.
 
 Codex runs a hook only once the user has trusted it in Codex's own `/hooks` screen. abc never passes
 `--dangerously-bypass-hook-trust` and never writes Codex's trust state: it asks `hooks/list` at the start of a
@@ -28,11 +37,35 @@ session, and when its hook is there and not trusted it says so in one line (`not
 
 The hook imports nothing of abc's at the top, so a small result costs only Python's start; the state folder's rule
 (`config.state_dir_from_env`) is loaded when a line is written.
+
+The hook always keeps a result under Codex's own session id, so a thread reopened later, in any window, recalls
+its earlier results. With abc's tool server on (`toolsvc/launch.py`), abc puts its launch folder in the Codex
+process's environment (`launch.LAUNCH_ENV`; the hook's command, which the user trusted, is unchanged), and the note
+names the `recall` call that brings back the exact lines left out (`RECALL_NOTE`) instead of the file only when
+`recall_ready`: Codex reported the server connected and the server's current session is this one. A session folder
+that is a link or a junction is refused, as the server's store refuses one: the result then goes whole.
+
+Claude Code (`claude_answer`). abc registers a `PostToolUse` hook for `Bash` and for `PowerShell` in the session's
+`initialize` and answers it itself (`claude.py`), with `{"hookSpecificOutput": {"hookEventName": "PostToolUse",
+"updatedToolOutput": <the tool's result, its stdout replaced>}}`, which Claude Code gives the model in place of the
+result (checked on Claude Code 2.1.346 for both shells). The same rules hold: a result of `LIMIT` characters or fewer
+and a command that reads a file are left whole (the answer is `{}`, which changes nothing), and so is anything that is
+not a plain finished text result (an image, a command interrupted or sent to the background, any other shape). A
+failed command never reaches this hook: Claude Code sends it to `PostToolUseFailure`, which abc does not register, so
+it comes through whole. stdout and stderr are kept as one text, stdout first and stderr after a `[stderr]` line, so
+the kept end carries the end of stderr, where an error is said; the model is given that text shortened as stdout and
+an empty stderr. The whole text is saved under the current results id (the session's own id, which `/clear` changes, and which a
+sub-agent's shell shares with its parent), as the Codex hook saves one, with the same checks, named by Claude Code's
+tool use id. The note names `recall` when the tool server is given and Claude Code reported it connected with
+`recall` among its tools, else the file. Anything that goes wrong is the answer `{}`: the result goes whole. The counts line is the
+Codex hook's, with Claude Code's own session id, so the tracing record takes both in the same way.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import shlex
 import subprocess
@@ -44,6 +77,10 @@ from typing import Any
 LIMIT = 4000  # a result of more characters than this is shortened
 KEEP = 2000  # about this many characters of it are given to the model: half from its start, half from its end
 MATCHER = "^Bash$"  # the tools whose results the hook is given: shell commands only
+TOOLS = ("Bash", "PowerShell")  # the tool names a count line may carry; any other is written as "other"
+CLAUDE_TOOLS = ("Bash", "PowerShell")  # the Claude Code tools whose results abc's own hook is given
+STDERR_MARK = "[stderr]\n"  # where a Claude Code result's stderr starts in the text kept and shortened
+SESSION_ID = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
 TIMEOUT = 30  # seconds Codex gives the hook
 MODULE = "agent_bridge.chat.big_results"
 RESULTS = "results"  # under the state folder
@@ -53,6 +90,9 @@ HEAD = ("The command ran, and this is its output, shortened by abc to keep the c
         "is marked as failed, the shortening is why; whether the command itself succeeded is not shown here.\n")
 LEFT_OUT = ("[abc left out {chars:,} characters ({lines:,} lines) here. The whole output is in {path}; it can be "
             "searched or read in part.]")
+RECALL_NOTE = ("[abc left out {chars:,} characters ({lines:,} lines) here: lines {first:,}-{last:,} of {total:,}. "
+               'recall(id="{id}", start={first}, end={last}) brings them back exactly; recall can also search them '
+               "(find).]")
 NO_SAFE_HOOK = ("Big command results are not being shortened: abc could not give Codex its hook safely, because the "
                 "path of abc's Python ({path}) has a character that Codex's shell or the command to trust the hook "
                 "would read. Installed in a folder whose path has none of `\"`$%` or a line end, abc gives it.")
@@ -63,6 +103,7 @@ NOT_TRUSTED = ("Big command results are not being shortened: Codex has not been 
 # `cat-file` of a `<rev>:<path>` reads a file.
 READERS = frozenset({"cat", "type", "gc", "get-content", "head", "tail", "nl", "bat", "batcat", "less", "more",
                      "sed", "awk"})
+SEARCHERS = frozenset({"rg", "grep", "egrep", "fgrep", "findstr", "select-string", "sls"})  # they read a file given
 SCRIPTED = frozenset({"sed", "awk"})  # their first word that is not an option is the script, not a file
 # The options whose value is the next word: `head -n 40`, `sed -e 's/a/b/'` (then the script is not an operand).
 VALUED = {"head": {"-n", "-c", "--lines", "--bytes"}, "tail": {"-n", "-c", "--lines", "--bytes"},
@@ -90,7 +131,7 @@ def hook_command(python: str | None = None, *, windows: bool | None = None) -> s
     exe = python or sys.executable
     exe = exe.replace("\\", "/") if windows else exe
     tail = f" -I -m {MODULE}"
-    if _PLAIN.match(exe):
+    if _PLAIN.fullmatch(exe):
         return exe + tail
     if "\n" in exe or "\r" in exe or (windows and set(exe) & _POWERSHELL_UNSAFE):
         return None
@@ -146,7 +187,7 @@ def reads_a_file(command: Any, depth: int = 0) -> bool:
     holding `$( )` or backticks. A reader given no file only
     filters what is piped to it (`git log | head -n 50`). Not seen: a file read by a program's own code
     (`python -c "open(...)"`, `[IO.File]::ReadAllText(...)`). A `#` is not taken as a comment, which errs towards
-    whole."""
+    whole. A command given a file as its input (`< file`, not a here-document) reads it."""
     if isinstance(command, list) and all(isinstance(word, str) for word in command):
         command = " ".join(shlex.quote(word) if " " in word else word for word in command)
     if not isinstance(command, str) or depth > 2:
@@ -160,7 +201,10 @@ def reads_a_file(command: Any, depth: int = 0) -> bool:
     except ValueError:  # quotes that do not close
         return True
     words: list[str] = []
-    for token in [*tokens, ";"]:
+    tokens = [*tokens, ";"]
+    for i, token in enumerate(tokens):
+        if token == "<" and i + 1 < len(tokens) and not all(char in PUNCTUATION for char in tokens[i + 1]):
+            return True  # `cat < big.txt`: a file given as the command's input
         if token and all(char in PUNCTUATION for char in token):
             if _command_reads(words, depth):
                 return True
@@ -221,9 +265,11 @@ def _unquote(word: str) -> str:
     return word[1:-1] if len(word) >= 2 and word[0] == word[-1] and word[0] in "'\"" else word
 
 
-def shorten(text: str, path: Path) -> str:
+def shorten(text: str, path: Path, *, recall_id: str | None = None, lead: str = HEAD) -> str:
     """The short version of `text`: its start and its end, each cut at a line end, about `KEEP` characters in all,
-    with one line between them. A text with no line end where it is cut is cut there all the same."""
+    with one line between them. A text with no line end where it is cut is cut there all the same. The line names
+    the file, or with `recall_id` the `recall` call that brings back the lines left out (numbered as `recall`
+    numbers a stored text's lines). `lead` goes first."""
     half = KEEP // 2
     head_end = text.rfind("\n", 0, half) + 1 or half
     tail_start = text.find("\n", len(text) - half, len(text) - 1) + 1 or len(text) - half
@@ -231,9 +277,16 @@ def shorten(text: str, path: Path) -> str:
         tail_start = head_end
     middle = text[head_end:tail_start]
     lines = middle.count("\n") + (0 if middle.endswith("\n") or not middle else 1)
-    note = LEFT_OUT.format(chars=len(middle), lines=lines, path=path)
+    if recall_id is None:
+        note = LEFT_OUT.format(chars=len(middle), lines=lines, path=path)
+    else:
+        first = text.count("\n", 0, head_end) + 1
+        last = text.count("\n", 0, max(tail_start - 1, head_end)) + 1
+        total = text.count("\n") + (0 if text.endswith("\n") else 1)
+        note = RECALL_NOTE.format(chars=len(middle), lines=lines, first=first, last=max(first, last), total=total,
+                                  id=recall_id)
     head = text[:head_end]
-    return HEAD + head + ("" if head.endswith("\n") or not head else "\n") + note + "\n" + text[tail_start:]
+    return lead + head + ("" if head.endswith("\n") or not head else "\n") + note + "\n" + text[tail_start:]
 
 
 def _name(value: Any) -> str:
@@ -242,36 +295,293 @@ def _name(value: Any) -> str:
     return name if name.strip(".") else "unknown"
 
 
-def handle(given: Any, state_dir: Path) -> tuple[str | None, dict[str, Any]]:
-    """What the hook prints for one result (None: nothing, the result goes to the model whole), and its counts."""
+def line_time(now: float | None = None) -> str:
+    """A count line's time: UTC, to the microsecond, so the record can tell what came after it in the same second."""
+    now = time.time() if now is None else now
+    # Cut to its microsecond exactly as the record cuts a call's time (`trace._micro`): taken as `now - whole` instead,
+    # float error could write the microsecond before, and a call at the very same clock reading would count as after.
+    whole, micro = divmod(math.floor(now * 1_000_000), 1_000_000)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(whole)) + f".{micro:06d}Z"
+
+
+def first_counts(given: Any, at: float | None = None) -> dict[str, Any]:
+    """The counts every line starts with; its time is `at` (when the hook request reached abc) or now."""
     tool = given.get("tool_name") if isinstance(given, dict) else None
-    counts: dict[str, Any] = {"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                              "session": given.get("session_id") if isinstance(given, dict) else None,
-                              "tool": tool if isinstance(tool, str) else None}
+    session = given.get("session_id") if isinstance(given, dict) else None
+    return {"time": line_time(at),
+            "session": session if isinstance(session, str) and SESSION_ID.fullmatch(session) else None,
+            "tool": None if tool is None else (tool if tool in TOOLS else "other")}
+
+
+def save(text: str, state_dir: Path, folder: Any, stem: Any) -> Path:
+    """Keeps `text` whole as `<state>/results/<folder>/<stem>.txt` (`-2`, `-3`, ... when taken), both names made
+    plain (`_name`), never outside the real state folder (`_inside`); its path. The session's folder must BE
+    `<real state>/results/<folder>`, as the tool server's store requires: a folder that is a link or a junction, even
+    to another session's inside the state folder, is refused (ValueError), and the result goes whole."""
+    real = _real(state_dir)
+    results = _folder(real / RESULTS, real)
+    where = _folder(results / _name(folder), real)
+    expected = real / RESULTS / _name(folder)
+    if os.path.normcase(str(where.resolve(strict=True))) != os.path.normcase(str(expected)):
+        raise ValueError(f"{where} is not a plain folder")
+    name = _name(stem)
+    for n in range(1, 100):
+        path = _inside(where / (f"{name}.txt" if n == 1 else f"{name}-{n}.txt"), real)
+        try:
+            with path.open("x", encoding="utf-8", newline="") as fh:
+                fh.write(text)
+            return path
+        except FileExistsError:
+            continue
+    raise FileExistsError(where)
+
+
+def handle(given: Any, state_dir: Path, recall: bool = False) -> tuple[str | None, dict[str, Any]]:
+    """What the hook prints for one result (None: nothing, the result goes to the model whole), and its counts.
+    The result is kept in the folder of Codex's session id; with `recall` (abc's tool server connected for this
+    session, `recall_ready`) the note names `recall`, else the file."""
+    counts = first_counts(given)
+    session = given.get("session_id") if isinstance(given, dict) else None
+    tool_input = given.get("tool_input") if isinstance(given, dict) else None
+    fetched = named_results(state_dir, session,
+                            tool_input.get("command") if isinstance(tool_input, dict) else None)
+    if fetched:
+        counts["fetched"] = fetched
     response = given.get("tool_response") if isinstance(given, dict) else None
     if not isinstance(response, str):
         return None, {**counts, "whole": None, "sent": None, "shortened": False, "why_not": "not text"}
     counts.update(whole=len(response), sent=len(response), shortened=False)
-    tool_input = given.get("tool_input")
     if len(response) <= LIMIT:
         return None, {**counts, "why_not": "small"}
     if reads_a_file(tool_input.get("command") if isinstance(tool_input, dict) else None):
         return None, {**counts, "why_not": "reads a file"}
-    real = _real(state_dir)
-    folder = _folder(_folder(real / RESULTS, real) / _name(given.get("session_id")), real)
-    stem = _name(given.get("tool_use_id"))
-    for n in range(1, 100):
-        path = _inside(folder / (f"{stem}.txt" if n == 1 else f"{stem}-{n}.txt"), real)
-        try:
-            with path.open("x", encoding="utf-8", newline="") as fh:
-                fh.write(response)
-            break
-        except FileExistsError:
+    path = save(response, state_dir, session, given.get("tool_use_id"))
+    short = shorten(response, path, recall_id=path.stem if recall else None)
+    return short, {**counts, "sent": len(short), "shortened": True, "why_not": None,
+                   "result": result_key(path.stem)}
+
+
+def claude_answer(given: Any, state_dir: Path, results_session: str, *,
+                  recall: bool, at: float | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """abc's answer to its Claude Code `PostToolUse` hook for one shell result (`{}`: the result goes whole), and the
+    counts line (see the module's docstring). Kept in `results_session`'s folder; the note names `recall` when
+    `recall`, else the file. `at`: when the request reached abc, the line's time (a call after it is credited with
+    the shortening), whenever this thread runs. Raises on what goes wrong: the caller answers `{}` then."""
+    counts = first_counts(given, at)
+    tool_input = given.get("tool_input") if isinstance(given, dict) else None
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    fetched = named_results(state_dir, results_session, command)
+    if fetched:
+        counts["fetched"] = fetched
+    response = given.get("tool_response") if isinstance(given, dict) else None
+    tool = given.get("tool_name") if isinstance(given, dict) else None
+    event = given.get("hook_event_name") if isinstance(given, dict) else None
+    plain = (event == "PostToolUse" and tool in CLAUDE_TOOLS and isinstance(response, dict)
+             and isinstance(response.get("stdout"), str)
+             and isinstance(response.get("stderr", ""), str) and not response.get("isImage")
+             and not response.get("interrupted") and not response.get("backgroundTaskId"))
+    if not plain:
+        return {}, {**counts, "whole": None, "sent": None, "shortened": False, "why_not": "not text"}
+    stdout, stderr = response["stdout"], response.get("stderr") or ""
+    text = stdout + (("" if not stdout or stdout.endswith("\n") else "\n") + STDERR_MARK + stderr if stderr else "")
+    counts.update(whole=len(text), sent=len(text), shortened=False)
+    if len(text) <= LIMIT:
+        return {}, {**counts, "why_not": "small"}
+    if reads_a_file(command):
+        return {}, {**counts, "why_not": "reads a file"}
+    path = save(text, state_dir, results_session, given.get("tool_use_id"))
+    short = shorten(text, path, recall_id=path.stem if recall else None, lead="")
+    output = {**response, "stdout": short, "stderr": ""}
+    return ({"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": output}},
+            {**counts, "sent": len(short), "shortened": True, "why_not": None, "result": result_key(path.stem)})
+
+
+# What the tool service names the output it keeps in the same session folder (`toolsvc.results.Store.save`):
+# not this hook's, so never counted as one of its results read again.
+_TOOL_SERVICE_SAVED = re.compile(r"x\d{14}-[0-9a-f]{6}\.txt")
+
+
+def result_key(stem: str) -> int:
+    """The number that stands for a saved result in the counts: a hash of its file's name (lower case, no `.txt`),
+    under 2**52, so it is the same whichever other files there are."""
+    import hashlib
+
+    return int(hashlib.sha256(stem.lower().encode("utf-8")).hexdigest()[:13], 16)
+
+
+def _saved_stems(folder: Path) -> list[str]:
+    """The names (lower case, no `.txt`) of the results this hook saved in a session's folder; the tool service's
+    files there are left out."""
+    import os
+
+    return [entry.name[:-4].lower() for entry in os.scandir(folder) if entry.name.endswith(".txt")
+            and entry.is_file() and not _TOOL_SERVICE_SAVED.fullmatch(entry.name)]
+
+
+# The options of a searcher whose value is the next word (`grep -A 3 x f`), and those that give the pattern, so no
+# word after them is the pattern (`grep -e x f`).
+GREP_VALUED = frozenset({"-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D", "--regexp", "--file", "--max-count",
+                         "--after-context", "--before-context", "--context", "--include", "--exclude", "--exclude-dir",
+                         "--label", "--devices", "--directories", "--binary-files"})
+RG_VALUED = frozenset({"-e", "-f", "-m", "-A", "-B", "-C", "-d", "-g", "-t", "-T", "-M", "-j", "-r", "-E",
+                       "--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context",
+                       "--max-depth", "--glob", "--iglob", "--type", "--type-not", "--type-add", "--replace",
+                       "--encoding", "--max-columns", "--threads", "--sort", "--sortr", "--pre", "--pre-glob",
+                       "--ignore-file", "--max-filesize", "--path-separator", "--context-separator", "--colors"})
+PATTERN_GIVEN = frozenset({"-e", "-f", "--regexp", "--file"})
+# `Select-String`'s parameters that take a value (any unambiguous start of one names it, as PowerShell reads them).
+SLS_PARAMETERS = ("pattern", "path", "literalpath", "inputobject", "include", "exclude", "encoding", "context",
+                  "culture", "simplematch", "casesensitive", "quiet", "list", "noemphasis", "notmatch", "allmatches",
+                  "raw")
+SLS_VALUED = frozenset({"pattern", "path", "literalpath", "inputobject", "include", "exclude", "encoding", "context",
+                        "culture"})
+
+
+def reads_saved(command: str, stems: list[str], depth: int = 0) -> set[str]:
+    """Which of `stems` the command reads or searches: a file given to a reader (`READERS`, `gc`, `Get-Content`) or
+    a searcher (`SEARCHERS`) whose name is exactly `<stem>.txt` (`_saved_named`), or such a file given as a command's
+    input (`< file`), in any of its commands (split as `reads_a_file` splits them), a shell given a command looked
+    into. A searcher's pattern is not a file: `grep <stem> other.txt` reads no saved result. A name that is only
+    printed or passed to another program is not a read."""
+    if depth > 2:
+        return set()
+    try:
+        lexer = shlex.shlex(command, posix=False, punctuation_chars=PUNCTUATION)
+        lexer.whitespace = " \t\r"
+        lexer.commenters = ""
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:  # quotes that do not close: nothing is claimed
+        return set()
+    found: set[str] = set()
+    words: list[str] = []
+    tokens = [*tokens, ";"]
+    given = False  # the word after `<`: a file given as the command's input
+    for token in tokens:
+        punctuation = bool(token) and all(char in PUNCTUATION for char in token)
+        if given and not punctuation:
+            found |= _saved_named([token], stems)
+            given = False
             continue
-    else:
-        raise FileExistsError(folder)
-    short = shorten(response, path)
-    return short, {**counts, "sent": len(short), "shortened": True, "why_not": None}
+        given = False
+        if not punctuation:
+            words.append(token)
+            continue
+        given = token == "<"
+        while words and (words[0].lower() in PREFIXES or _ASSIGN.match(words[0])):
+            words = words[1:]
+        if words:
+            verb, rest = _verb(words[0]), words[1:]
+            if verb == "xargs":
+                named = [word for word in rest if not word.startswith("-")]
+                verb, rest = (_verb(named[0]), []) if named else ("", [])
+            if verb in SHELLS:
+                for i, word in enumerate(rest):
+                    if word.lower() in ("-c", "-lc", "-command", "/c", "/k"):
+                        inner = " ".join(rest[i + 1:]) if verb == "cmd" else _unquote(" ".join(rest[i + 1:]))
+                        found |= reads_saved(inner, stems, depth + 1)
+                        break
+            elif verb in READERS or verb in ("gc", "get-content"):
+                found |= _saved_named(_reader_files(verb, rest), stems)
+            elif verb in SEARCHERS:
+                found |= _saved_named(_searcher_files(verb, rest), stems)
+        words = []
+    return found
+
+
+def _saved_named(words: list[str], stems: list[str]) -> set[str]:
+    """The stems of the saved results the words name: a word (or one of its comma-separated parts, as PowerShell
+    lists paths) whose last part, after its folders, is exactly `<stem>.txt`, in any case."""
+    names = {re.split(r"[\\/]", _unquote(part))[-1].lower() for word in words for part in _unquote(word).split(",")}
+    return {stem for stem in stems if f"{stem}.txt" in names}
+
+
+def _reader_files(verb: str, rest: list[str]) -> list[str]:
+    """The files a reader is given: its words that are not options nor an option's value, and not `sed`'s or
+    `awk`'s script (as `reads_a_file` takes them)."""
+    valued = VALUED.get(verb, set())
+    operands: list[str] = []
+    scripted = verb in SCRIPTED
+    skip = False
+    for word in rest:
+        if skip:
+            skip = False
+        elif word in valued:
+            skip = True
+            scripted = scripted and word not in ("-e", "-f", "--expression", "--file")
+        elif not word.startswith("-"):
+            operands.append(word)
+    return operands[1:] if scripted else operands
+
+
+def _searcher_files(verb: str, rest: list[str]) -> list[str]:
+    """The files a searcher is given: its words that are not options nor an option's value, but for the first,
+    which is the pattern unless an option gave it (`-e`, `-f`, `--regexp`, `--file`; findstr's `/c:`, `/g:`;
+    Select-String's `-Pattern`). Select-String's `-Path` and `-LiteralPath` name files too."""
+    if verb in ("select-string", "sls"):
+        return _select_string_files(rest)
+    operands: list[str] = []
+    if verb == "findstr":  # its options start with `/` (or `-`); `/c:` and `/g:` give the pattern
+        given = any(word.lower().startswith(("/c:", "/g:", "-c:", "-g:")) for word in rest)
+        operands = [word for word in rest if not word.startswith(("/", "-"))]
+        return operands if given else operands[1:]
+    valued = RG_VALUED if verb == "rg" else GREP_VALUED
+    given = skip = False
+    for word in rest:
+        if skip:
+            skip = False
+        elif word in valued:
+            skip = True
+            given = given or word in PATTERN_GIVEN
+        elif word.startswith("-"):
+            given = given or word.startswith(("--regexp=", "--file="))
+        else:
+            operands.append(word)
+    return operands if given else operands[1:]
+
+
+def _select_string_files(rest: list[str]) -> list[str]:
+    files: list[str] = []
+    positional: list[str] = []
+    given = False
+    taking: str | None = None
+    for word in rest:
+        if taking is not None:
+            if taking in ("path", "literalpath"):
+                files.append(word)
+            given = given or taking == "pattern"
+            taking = None
+        elif word.startswith("-") and len(word) > 1:
+            name, _, value = word[1:].lower().partition(":")
+            name = "literalpath" if name == "lp" else name
+            known = [parameter for parameter in SLS_PARAMETERS if parameter.startswith(name)]
+            parameter = name if name in SLS_PARAMETERS else (known[0] if len(known) == 1 else None)
+            if parameter in SLS_VALUED:
+                if value:
+                    files += [value] if parameter in ("path", "literalpath") else []
+                    given = given or parameter == "pattern"
+                else:
+                    taking = parameter
+        else:
+            positional.append(word)
+    return files + (positional if given else positional[1:])
+
+
+def named_results(state_dir: Path, session: Any, command: Any) -> list[int]:
+    """The keys (`result_key`) of the session's saved results the command reads or searches (`reads_saved`); empty
+    when none, or when the session has saved none. Only numbers leave here."""
+    if isinstance(command, list):
+        command = " ".join(word for word in command if isinstance(word, str))
+    if not isinstance(command, str) or not command:
+        return []
+    try:
+        folder = state_dir.resolve() / RESULTS / _name(session)
+        if not folder.is_dir():
+            return []
+        stems = [stem for stem in _saved_stems(folder) if len(stem) >= 4]
+        return sorted(result_key(stem) for stem in reads_saved(command, stems))
+    except Exception:  # noqa: BLE001 - a count lost, never the result's shortening
+        return []
 
 
 def count_line(state_dir: Path, counts: dict[str, Any]) -> None:
@@ -300,17 +610,38 @@ def _folder(path: Path, real: Path) -> Path:
     return _inside(path, real)
 
 
+def recall_ready(state_dir: Path, given: Any) -> bool:
+    """Whether the note may name `recall`: abc gave the session its tool server (`LAUNCH_ENV` names this launch's
+    folder), Codex reported it connected (`RECALL_FLAG` there), and the server's current session (its pointer file)
+    is the one this result is kept under. Any doubt: no."""
+    try:
+        from agent_bridge.toolsvc import launch
+
+        folder = launch.launch_folder_of(state_dir, os.environ.get(launch.LAUNCH_ENV))
+        session = given.get("session_id") if isinstance(given, dict) else None
+        if folder is None or not isinstance(session, str) or not (folder / launch.RECALL_FLAG).is_file():
+            return False
+        current = launch.read_newest(state_dir, folder / launch.SESSION_FILE, cap=4096).decode("utf-8").strip()
+        return bool(current) and current.lower() == session.lower()
+    except Exception:  # noqa: BLE001 - the file then
+        return False
+
+
 def main() -> int:
     try:
         given = json.loads(sys.stdin.buffer.read().decode("utf-8"))
         from agent_bridge.config import state_dir_from_env
 
         state_dir = state_dir_from_env()
-        short, counts = handle(given, state_dir)
+        short, counts = handle(given, state_dir, recall_ready(state_dir, given))
     except Exception:  # noqa: BLE001 - whatever went wrong, the result goes to the model whole
         return 0
     try:
-        count_line(state_dir, counts)
+        from agent_bridge.toolsvc import launch
+
+        if (os.environ.get(launch.COUNTS_ENV) or "").strip().lower() != launch.COUNTS_OFF:  # tracing off: no line
+            number = launch.launch_key(os.environ.get(launch.RUN_ENV))  # the window abc started this Codex in
+            count_line(state_dir, {**counts, "launch": number} if number is not None else counts)
     except Exception:  # noqa: BLE001 - the counts are for abc's own use: their loss changes nothing for the model
         pass
     if short is not None:

@@ -344,6 +344,7 @@ class UsageRow(Static, Row):
         self.text = ""
         self.limits_line: str | None = None
         self.ended = False
+        self.trace_lines: list[str] = []  # abc's own record of the session (`trace.py`), under the rest
 
     def show(self, text: str) -> None:
         self.text = text

@@ -88,7 +88,7 @@ def test_by_default_abc_registers_one_subagent_start_hook_for_every_agent_type(r
     child = run()
     assert _abc(how) == 0
     hooks = child.initialize()["hooks"]
-    assert list(hooks) == ["SubagentStart"]  # nothing for the main conversation
+    assert [name for name in hooks if name != "PostToolUse"] == ["SubagentStart"]  # nothing else for the main conversation
     [group] = hooks["SubagentStart"]
     assert "matcher" not in group and group["hookCallbackIds"] == [claude.SUBAGENT_HOOK]
 
@@ -115,9 +115,9 @@ def test_the_switch_leaves_initialize_as_claude_code_gets_it_without_abc(run: An
     child = run()
     if where == "settings":
         _save({word: True})
-        assert _abc(how) == 0
+        assert _abc(how, "--claude-results", "whole") == 0
     else:
-        assert _abc(how, "--claude-with", word) == 0
+        assert _abc(how, "--claude-with", word, "--claude-results", "whole") == 0
     assert child.initialize() == {"subtype": "initialize", "hooks": None}
 
 

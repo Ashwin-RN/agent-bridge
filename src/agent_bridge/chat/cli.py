@@ -1,4 +1,4 @@
-"""`abc`: the agent bridge chat app. Textual is an optional extra, so nothing here imports it at the top."""
+"""`abc`: the Agent Bridge Console, the bridge's chat app. Textual is an optional extra, so nothing here imports it at the top."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ ORCHESTRATORS = {
 DEFAULT_AGENT = "claude"  # the agent with no --orchestrator and no default agent saved
 
 DOCTOR_FLAGS = {"--json", "-h", "--help"}  # `abc doctor` takes only these
+MIGRATE_FLAGS = {"--apply", "-h", "--help"}  # `abc migrate` takes only these
 
 # Settings (see `settings.py`). The start takes each of agent, model, effort and mode from its flag, else from the
 # settings file, else abc's own default; the screen takes a saved mode, print mode never does.
@@ -68,13 +69,22 @@ def claude_with(text: str) -> frozenset[str]:
 CODEX_RESULTS_HELP = ("Codex only, for this start: {short} saves a big command result under abc's state folder and "
                       "gives the model a short version, {whole} gives it whole. In place of the codex_results setting "
                       "(default {short})")
+CLAUDE_RESULTS_HELP = ("Claude Code only, for this start: {short} saves a big shell result under abc's state folder and "
+                       "gives the model a short version, {whole} gives it whole. In place of the claude_results "
+                       "setting (default {short})")
+TOOLS_HELP = ("{route} only, for this start: {on} gives the session abc's tool server, a trial (inspect and recall), "
+              "{off} sends nothing of it. In place of the {key} setting (default {off})")
+TRACING_HELP = ("for this start: {on} keeps abc's own record of what the session uses (counts only, on this PC, once "
+                "`abc migrate --apply` has made its table), {off} records nothing new. In place of the tracing "
+                "setting (default {on})")
 
 
 def build_parser() -> argparse.ArgumentParser:
     from agent_bridge import __version__
-    from agent_bridge.chat.settings import CLAUDE_ALL, CLAUDE_SWITCHES, CODEX_RESULTS
+    from agent_bridge.chat.settings import (CLAUDE_ALL, CLAUDE_RESULTS, CLAUDE_SWITCHES, CODEX_RESULTS, TOOLS_SWITCH,
+                                            TRACING)
 
-    parser = argparse.ArgumentParser(prog="abc", description="Chat with an agent through the agent bridge.",
+    parser = argparse.ArgumentParser(prog="abc", description="Agent Bridge Console: chat with an agent through the agent bridge.",
                                      epilog="To check what abc needs: abc doctor. It writes nothing itself (Codex, "
                                             "asked for its version and sign-in, keeps its own helper files under its "
                                             "home, as any codex command does).")
@@ -97,6 +107,14 @@ def build_parser() -> argparse.ArgumentParser:
                                                      none=CLAUDE_NONE))
     parser.add_argument("--codex-results", choices=CODEX_RESULTS, default=None,
                         help=CODEX_RESULTS_HELP.format(short=CODEX_RESULTS[0], whole=CODEX_RESULTS[1]))
+    parser.add_argument("--claude-results", choices=CLAUDE_RESULTS, default=None,
+                        help=CLAUDE_RESULTS_HELP.format(short=CLAUDE_RESULTS[0], whole=CLAUDE_RESULTS[1]))
+    for route, flag in (("Claude Code", "--claude-tools"), ("Codex", "--codex-tools")):
+        parser.add_argument(flag, choices=TOOLS_SWITCH, default=None,
+                            help=TOOLS_HELP.format(route=route, on=TOOLS_SWITCH[0], off=TOOLS_SWITCH[1],
+                                                   key=flag.removeprefix("--").replace("-", "_")))
+    parser.add_argument("--tracing", choices=TRACING, default=None,
+                        help=TRACING_HELP.format(on=TRACING[0], off=TRACING[1]))
     parser.add_argument("--demo", action="store_true", help="play a built-in script instead of a real agent")
     parser.add_argument("-p", "--print", dest="print_mode", action="store_true",
                         help="no screen: send the message (or what is piped in), wait for the run to end, print "
@@ -170,10 +188,57 @@ def short_results(args: argparse.Namespace, saved: Any) -> bool:
     return chosen == CODEX_RESULTS[0]
 
 
+def _claude_own(flag: str | None, saved_value: str | None, on: str, args: argparse.Namespace, saved: Any) -> bool:
+    """Whether one of abc's own additions to Claude Code's start (the big-results hook) is on: its own
+    flag when given; else off when `--claude-with` names `all`; else its own setting; else off when the settings
+    file's `claude_start` puts `all` back (Claude Code as it starts by itself); else on, abc's default."""
+    from agent_bridge.chat.settings import CLAUDE_ALL
+
+    if flag is not None:
+        return flag == on
+    given = getattr(args, "claude_with", None)
+    if given is not None and CLAUDE_ALL in given:
+        return False
+    if saved_value is not None:
+        return saved_value == on
+    return not (given is None and saved.claude_start.get(CLAUDE_ALL))
+
+
+def claude_short_results(args: argparse.Namespace, saved: Any) -> bool:
+    """Whether abc's Claude Code sessions shorten big shell results (`big_results.claude_answer`): `--claude-results`,
+    else `all` on the command line, else the settings file's `claude_results`, else its `all`, else abc's default."""
+    from agent_bridge.chat.settings import CLAUDE_RESULTS
+
+    return _claude_own(getattr(args, "claude_results", None), saved.claude_results, CLAUDE_RESULTS[0], args, saved)
+
+
+def tools_routes(args: argparse.Namespace, saved: Any) -> frozenset[str]:
+    """The routes whose sessions are given abc's tool server (`toolsvc/launch.py`), a trial: on Claude Code by
+    `--claude-tools`, else the settings file's `claude_tools`; on Codex by `--codex-tools`, else `codex_tools`; else
+    abc's default, off."""
+    from agent_bridge.chat.settings import TOOLS_SWITCH
+
+    on, off = TOOLS_SWITCH
+    routes = set()
+    if (getattr(args, "claude_tools", None) or saved.claude_tools or off) == on:
+        routes.add("claude")
+    if (getattr(args, "codex_tools", None) or saved.codex_tools or off) == on:
+        routes.add("codex")
+    return frozenset(routes)
+
+
+def tracing_on(args: argparse.Namespace, saved: Any) -> bool:
+    """Whether abc keeps its own record (`trace.py`) for this start: `--tracing`, else the settings file's
+    `tracing`, else abc's default, on."""
+    from agent_bridge.chat.settings import TRACING
+
+    return (getattr(args, "tracing", None) or saved.tracing or TRACING[0]) == TRACING[0]
+
+
 def session_options(args: argparse.Namespace, cwd: str | None = None, saved: Any = None) -> Any:
     """The session's options from the flags. With `saved` (the settings file), also what only the file and abc's own
-    defaults decide beside the flags: which parts of Claude Code's start are left out, and whether Codex's big
-    command results are shortened."""
+    defaults decide beside the flags: which parts of Claude Code's start are left out, whether big command results
+    are shortened on Codex and on Claude Code, and which routes are given abc's tool server."""
     from agent_bridge.chat.contract import SessionOptions
 
     return SessionOptions(
@@ -187,6 +252,9 @@ def session_options(args: argparse.Namespace, cwd: str | None = None, saved: Any
         chrome=args.chrome,
         left_out=claude_left_out(args, saved) if saved is not None else frozenset(),
         short_results=short_results(args, saved) if saved is not None else False,
+        claude_short_results=claude_short_results(args, saved) if saved is not None else False,
+        tools_routes=tools_routes(args, saved) if saved is not None else frozenset(),
+        tracing=tracing_on(args, saved) if saved is not None else True,
     )
 
 
@@ -263,6 +331,37 @@ def saved_agent_line(args: argparse.Namespace, saved: Any, agent: str) -> str | 
     return None
 
 
+def session_trace(orchestrator: Any, agent: str, options: Any) -> Any:
+    """abc's own record of the session (`trace.py`), attached to its route, when tracing is on (the `tracing`
+    setting, and its migration applied: `abc migrate`); None otherwise, and then nothing is counted or written."""
+    if not getattr(options, "tracing", True):
+        return None
+    try:
+        from agent_bridge.chat import trace
+        from agent_bridge.config import state_dir_from_env
+
+        session = trace.SessionTrace.open(state_dir_from_env(), route=agent, options=options)
+        if session is not None:
+            session.attach(orchestrator)
+        return session
+    except Exception:  # noqa: BLE001 - no record is ever a reason not to start
+        return None
+
+
+def trace_off_line(options: Any = None) -> str | None:
+    """The /usage line that says why abc's own record is not recording (`trace.off_line`): turned off by the
+    `tracing` setting or `--tracing`, else no table."""
+    try:
+        from agent_bridge.chat import trace
+        from agent_bridge.config import state_dir_from_env
+
+        if not getattr(options, "tracing", True):
+            return trace.OFF_SETTING_USAGE
+        return trace.off_line(state_dir_from_env())
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _screen(orchestrator: Any, options: Any, asks: dict[str, Any], saved: Any, notices: list[str],
             used: dict[str, str], *, failed_note: str | None = None, hold_message: bool = False) -> Any:
     """The screen, with the settings handed to it. They go on as attributes after it is made, not as arguments:
@@ -281,12 +380,22 @@ def _screen(orchestrator: Any, options: Any, asks: dict[str, Any], saved: Any, n
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    # A relative state folder is made absolute once, here: abc, its tool server and a hook run in the session's
+    # folder then all use the same one.
+    from agent_bridge.toolsvc.launch import absolute_state
+
+    absolute_state(os.environ)  # type: ignore[arg-type]
     if argv[:1] == ["doctor"] and set(argv[1:]) <= DOCTOR_FLAGS:
         # Before the Textual check: doctor runs where abc cannot start. With any other option (`abc doctor -c`), or
         # after `--` (`abc -- doctor`), the word doctor is a message.
         from agent_bridge.chat.doctor import run
 
         return run(argv[1:])
+    if argv[:1] == ["migrate"] and set(argv[1:]) <= MIGRATE_FLAGS:
+        # As doctor: before the Textual check, and with any other option the word is a message.
+        from agent_bridge.chat.trace import migrate_main
+
+        return migrate_main(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.resume is PICK and args.continue_last:
@@ -332,6 +441,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
 
     app = _screen(orchestrator, options, start_asks(args), saved, notices, used, failed_note=failed_note)
+    if not args.demo:
+        app.trace = session_trace(orchestrator, agent, options)
+        app.trace_off = trace_off_line(options) if app.trace is None else None
     app.run()
     if used and getattr(app, "start_failed", False):
         # The session ended before it was ready, and its start used saved values: one fresh start without them, on a
@@ -352,6 +464,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         # A message given with `-r` is never sent into a session the user has only picked: it stays in the box.
         app = _screen(orchestrator, options, asks, saved, [*notices, retry], {}, failed_note=failed_note,
                       hold_message=picked)
+        app.trace = session_trace(orchestrator, agent, options)
+        app.trace_off = trace_off_line(options) if app.trace is None else None
         app.run()
     if not args.demo:  # the demo plays a script: there is nothing to reopen
         line = reopen_line(agent, app.session_to_reopen(), default_saved=saved.default_agent is not None)
@@ -423,9 +537,11 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
     if orchestrator is None:
         print(problem, file=sys.stderr)
         return 1
+    trace = session_trace(orchestrator, agent, options)
     result = asyncio.run(printmode.run_print(orchestrator, options, message,
                                              output_format=args.output_format or "text", verbose=args.verbose,
-                                             out=sys.stdout, err=sys.stderr, ctrl_c=ctrl_c))
+                                             out=sys.stdout, err=sys.stderr, ctrl_c=ctrl_c,
+                                             **({"trace": trace} if trace is not None else {})))
     if used and result.start_refused:  # print mode never starts again: it says which saved values the start used
         printmode.write_line(sys.stderr, PRINT_SAVED.format(values=saved_words(used), path=saved.path))
     note = saved_agent_line(args, saved, agent)

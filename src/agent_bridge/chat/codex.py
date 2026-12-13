@@ -22,8 +22,18 @@ Start-up is exactly this, and no other call:
    ask about when it may not ask, and the approval can be given at `thread/start` only, so a session that
    started without it could never switch to a mode that does not ask and keep the bridge. A Codex with no `agent-bridge` server refuses that config with an
    error that names `mcp_servers.agent-bridge`; on that error alone `thread/start` is sent once more
-   without `config`. `ephemeral` is not sent. A reopened session sends `thread/resume` here instead (see
-   Reopening);
+   without the bridge's entry. `ephemeral` is not sent. A reopened session sends `thread/resume` here instead (see
+   Reopening). With `codex` in `SessionOptions.tools_routes`, `config` also gives the thread abc's own tool server,
+   `abc-tools` (`toolsvc/launch.py`), whole: its command, its environment (the session's folder, the window's
+   results id, the two tools offered, the state folder) and `inspect` and `recall` approved in advance by name, the
+   only two it offers. It is in every `thread/start` and `thread/resume` abc writes, the retry without the bridge's
+   entry too, unless Codex's error names `abc-tools` (then that entry is dropped and the call goes again, so a
+   session always starts). abc never adds it to Codex's own config, and gives none when the user's Codex config
+   already names an `abc-tools` server (`tools_policy.codex_conflict`). The server reads the current results id from
+   the launch's pointer file, which abc writes as soon as the thread id is known and again on every switch
+   (`_point_results`); abc's big-results hook keeps each result under Codex's own session id, the same id, so a
+   reopened thread recalls its earlier results. The hook is told the launch's folder
+   (`tools_launch.LAUNCH_ENV`), and names `recall` only once Codex reports the server ready for the thread;
 5. its reply gives the thread id (the session id), the model, the effort and the CLI version, and
    `SessionReady` follows (for a reopened session, once its history call has been answered). Usage and
    limits that arrive earlier are held and sent right after it.
@@ -581,11 +591,13 @@ of the user's own, and searching the saved sessions.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import math
 import os
 import sys
 import tempfile
+import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -653,6 +665,8 @@ from agent_bridge.chat.contract import (
 from agent_bridge.chat.rpc import METHOD_NOT_FOUND, Reply, RequestId, RpcClosed, RpcError, RpcPeer, RpcStartError
 from agent_bridge.nesting import ENV_PARENT_JOB, ENV_PARENT_OWNER
 from agent_bridge.stream_events import StreamEvent, unwrap_shell_command
+from agent_bridge.chat import tools_policy
+from agent_bridge.toolsvc import launch as tools_launch
 
 ROUTE_ARGS: tuple[str, ...] = ("app-server", "--stdio")
 CLIENT_NAME = "abc"
@@ -761,6 +775,7 @@ def jobs_running(count: int, agents: int = 0) -> str:
 BRIDGE_SERVER = "agent-bridge"
 BRIDGE_TOOLS: tuple[str, ...] = ("run", "jobs", "cancel", "usage", "backends")
 BRIDGE_CONFIG_KEY = f"mcp_servers.{BRIDGE_SERVER}"  # how a Codex config error names the bridge's settings
+TOOLS_CONFIG_KEY = f"mcp_servers.{tools_launch.SERVER}"  # and abc's tool server's
 TOOL_CALL = "mcpServer/tool/call"  # the client calling an MCP tool of the thread itself (a bridge `cancel`)
 
 # At close, how long in all to wait for the bridge's replies to the cancels of the jobs still running.
@@ -1268,6 +1283,15 @@ class CodexOrchestrator:
         # started with it, and the line saying Codex does not trust it, until it is sent after the first SessionReady
         self._results_hook: tuple[str, str] | None = None
         self._hook_line: Notice | None = None
+        # abc's tool server (see the module's docstring): the window's results id and the `mcp_servers` entry every
+        # thread is opened with, when this session was started with it; None otherwise
+        # abc's tool server (see step 4): its `thread/start` config entry while given, the launch's files, the
+        # threads Codex reported it ready for, and the current results id (the thread id, once known).
+        self.results_session: str | None = None
+        self._tools_entry: dict[str, Any] | None = None
+        self._launch_files: tools_launch.LaunchFiles | None = None
+        self._tools_ready: dict[str, bool] = {}
+        self.launch_id = str(uuid.uuid4())  # this window's launch: its files' folder, and the id its count lines carry
         # `turn/start` carries the effort last asked for: in a session started with one, and in a fresh session
         # started in the window, whose effort can go nowhere else (see Sessions in one window)
         self._effort_on_turns = False
@@ -1357,6 +1381,9 @@ class CodexOrchestrator:
         # The `read_limits` call on its way (contract rule 15) and its bound. Kept apart from `_holds`: it holds
         # nothing back, and a switch of session neither cancels it nor drops its reply.
         self._limits_read: object | None = None
+        # abc's own counts (`trace.py`): given each thread's token counts when set; None, and nothing is counted
+        self.trace: Any = None
+        self._quiet_waiters: list[Callable[[Reply], Any]] | None = None  # abc's own read of the limits on its way
         self._limits_timer: asyncio.TimerHandle | None = None
         # The faster tier (contract rule 17): on or off as last reported (None on a route that offers none), each
         # `set_fast` written and not yet answered with what it asked for and its bound, and the tier the last
@@ -1431,6 +1458,26 @@ class CodexOrchestrator:
         `config_overrides` as `-c <value>`, then the session's extra arguments; and `child_env`. A route built on
         this one (`nvidia.py`) gives its own."""
         overrides = [part for value in self._config_overrides for part in ("-c", value)]
+        env = tools_launch.clean_env(tools_launch.absolute_state(child_env(self._base_env, options.env)))
+        if self.name in options.tools_routes:
+            # the constructor's own `-c` values reach Codex too, so they are checked with the user's
+            conflict = tools_policy.codex_conflict(options.cwd, env, [*overrides, *options.extra_args])
+            if conflict is None:
+                try:
+                    files = tools_launch.LaunchFiles(tools_launch.state_dir_of(env), self.launch_id)
+                    files.write_deny([])  # Codex has no per-path read rules to carry over (`tools_policy`)
+                except OSError as exc:
+                    conflict = tools_policy.launch_refused(exc)
+                else:
+                    self._launch_files = files
+                    self._tools_entry = tools_launch.codex_config(options.cwd, files, counts=options.tracing)
+                    env[tools_launch.LAUNCH_ENV] = str(files.folder)
+            if conflict is not None:
+                self._after_ready.append(Notice(tools_policy.NO_SERVER.format(why=conflict), always=True))
+        if self.name in options.tools_routes or options.short_results:
+            env[tools_launch.RUN_ENV] = self.launch_id
+        if not options.tracing:  # the results hook writes no counts line (`big_results.main`)
+            env[tools_launch.COUNTS_ENV] = tools_launch.COUNTS_OFF
         if options.short_results:
             command = big_results.hook_command()
             if command is None:  # no safe form for this path: the hook is left off, and one line says why
@@ -1438,7 +1485,7 @@ class CodexOrchestrator:
             else:
                 self._results_hook = (command, big_results.hook_override(command))
                 overrides += ["-c", self._results_hook[1]]
-        return [*base, *ROUTE_ARGS, *overrides, *options.extra_args], child_env(self._base_env, options.env)
+        return [*base, *ROUTE_ARGS, *overrides, *options.extra_args], env
 
     async def events(self) -> AsyncIterator[ChatEvent]:
         while True:
@@ -1868,14 +1915,48 @@ class CodexOrchestrator:
         if self._limits_read is not None:
             raise Busy(LIMITS_BUSY)
         read = object()
-        try:
-            peer.request(LIMITS_READ, {}, on_reply=lambda reply: self._on_limits_read(read, reply))
-        except RpcClosed as exc:
-            raise OrchestratorError(f"Codex is not running: {exc}") from exc
+        if self._quiet_waiters is not None:  # abc's own read is on its way: its one reply answers this read too
+            self._quiet_waiters.append(lambda reply: self._on_limits_read(read, reply))
+        else:
+            try:
+                peer.request(LIMITS_READ, {}, on_reply=lambda reply: self._on_limits_read(read, reply))
+            except RpcClosed as exc:
+                raise OrchestratorError(f"Codex is not running: {exc}") from exc
         self._limits_read = read
         self._limits_timer = asyncio.get_running_loop().call_later(
             self._hold_seconds, lambda: self._limits_outcome(read, CallFailed(
                 "read_limits", LIMITS_UNANSWERED.format(seconds=self._hold_seconds))))
+
+    async def read_limits_quietly(self, timeout: float = 5.0) -> tuple[RateLimit, ...] | None:
+        """The limits for abc's own record (`trace.py`): `account/rateLimits/read`, its windows returned here and no
+        event sent, so the screen shows nothing of it and a `/usage` is never Busy because of it. None when the session
+        is not running, or Codex refuses or does not answer within `timeout`. One read at a time (contract rule 15):
+        None at once, nothing asked, while a read is on its way; a `/usage` read that comes meanwhile is answered by
+        this one's reply (`read_limits`), so it is never Busy or late because of it."""
+        peer = self._peer
+        if peer is None or self._ended or self._closing or not peer.running:
+            return None
+        if self._limits_read is not None or self._quiet_waiters is not None:
+            return None
+        answer: asyncio.Future[Reply] = asyncio.get_running_loop().create_future()
+        waiters: list[Callable[[Reply], Any]] = [lambda reply: answer.done() or answer.set_result(reply)]
+
+        def replied(reply: Reply) -> None:
+            if self._quiet_waiters is waiters:
+                self._quiet_waiters = None
+            for waiter in list(waiters):
+                waiter(reply)
+
+        self._quiet_waiters = waiters
+        try:
+            peer.request(LIMITS_READ, {}, on_reply=replied)
+            reply = await asyncio.wait_for(asyncio.shield(answer), timeout)
+            return _labelled_limits(reply.result) if reply.error is None else None
+        except (Exception, asyncio.TimeoutError):  # noqa: BLE001 - the record goes without this reading
+            return None
+        finally:
+            if self._quiet_waiters is waiters:  # no reply in time: a later read asks again; one that joined is still answered
+                self._quiet_waiters = None
 
     def _on_limits_read(self, read: object, reply: Reply) -> None:
         if self._ended or self._closing:
@@ -2461,6 +2542,11 @@ class CodexOrchestrator:
             self._emit(CallFailed("run_command", RENAME_LEFT))  # its reply would name the session left
         self._late_renames.clear()
         self._thread_id = facts.thread_id
+        # abc's tool server is ready for a thread only once that thread says so, in this opening: what an earlier
+        # opening of it, or another thread, said is not carried over; the target's own report held meanwhile counts.
+        held_tools = switch.statuses.get((facts.thread_id, tools_launch.SERVER))
+        self._tools_ready = {facts.thread_id: bool(held_tools) and held_tools.get("status") == "ready"}
+        self._point_results()
         self._left.discard(facts.thread_id)  # a session left earlier and opened again is read again (fact 3)
         if old is not None:
             self._left.add(old)
@@ -2749,9 +2835,16 @@ class CodexOrchestrator:
         `base` is what goes with `extra` (the start-up's `_thread_params` by default); `on_started` reads the
         reply (`_on_thread_started` by default); `fail` and `alive` are `_call`'s."""
         assert self._options is not None
-        params = {**extra, **(base if base is not None else self._thread_params(model=self._options.model))}
-        without = dict(params)
-        params["config"] = self._bridge_config()
+        plain = {**extra, **(base if base is not None else self._thread_params(model=self._options.model))}
+
+        def with_config(bridge: bool, tools: bool) -> dict[str, Any]:
+            """The call's params with the bridge's config and abc's tool server (its entry whole), as asked."""
+            config = copy.deepcopy(self._bridge_config()) if bridge else {}
+            if tools and self._tools_entry is not None:
+                config.setdefault("mcp_servers", {}).update(copy.deepcopy(self._tools_entry))
+            return {**plain, "config": config} if config else dict(plain)
+
+        params = with_config(True, True)
         started = on_started or self._on_thread_started
         failed = fail or self._fail_start
         in_window = fail is not None
@@ -2760,14 +2853,37 @@ class CodexOrchestrator:
             failed(self._open_refusal_line(method, thread_id, reply.error.message if reply.error is not None else "",
                                            in_window=in_window))
 
-        def refused(reply: Reply) -> None:
-            message = reply.error.message if reply.error is not None else ""
-            if self._retry_without_config and BRIDGE_CONFIG_KEY in message:
-                self._call(method, without, started, on_error=refusal, fail=fail, alive=alive, late=late)
-            else:
-                refusal(reply)
+        def retry(bridge: bool, tools: bool) -> Callable[[Reply], None]:
+            """The answer to a refusal of the call sent with `bridge` and `tools`: an error naming a server sent
+            drops that server and the call goes again (each time one fewer, so at most twice), else the refusal."""
+            def refused(reply: Reply) -> None:
+                message = reply.error.message if reply.error is not None else ""
+                drop_tools = tools and self._tools_entry is not None and TOOLS_CONFIG_KEY in message
+                drop_bridge = bridge and self._retry_without_config and BRIDGE_CONFIG_KEY in message
+                if not (drop_tools or drop_bridge):
+                    refusal(reply)
+                    return
+                if drop_tools:
+                    self._drop_tools(message)
+                again = (bridge and not drop_bridge, tools and not drop_tools)
+                self._call(method, with_config(*again), started, on_error=retry(*again), fail=fail, alive=alive,
+                           late=late)
+            return refused
 
-        self._call(method, params, started, on_error=refused, fail=fail, alive=alive, late=late)
+        self._call(method, params, started, on_error=retry(True, True), fail=fail, alive=alive, late=late)
+
+    def _drop_tools(self, message: str) -> None:
+        """Codex refused abc's tool server's entry: no later call sends it, its notes name files, and one line says
+        so."""
+        self._tools_entry = None
+        if self._launch_files is not None:
+            self._launch_files.mark_recall(False)
+        line = Notice(tools_policy.NO_SERVER.format(why=f"Codex refused its entry ({message.strip()[:200]})"),
+                      always=True)
+        if self._ready:
+            self._emit(line)
+        else:
+            self._after_ready.append(line)
 
     def _open_refusal_line(self, method: str, thread_id: str | None, message: str, *, in_window: bool) -> str:
         """The line a refused `thread/start` or `thread/resume` is shown with (`_open_refusal`). A route built on
@@ -2836,6 +2952,7 @@ class CodexOrchestrator:
             return
         thread_id = facts.thread_id
         self._thread_id = thread_id
+        self._point_results()
         self._model = facts.model or (self._options and self._options.model)
         self._effort = self._effort_asked or facts.effort
         self._version = facts.version
@@ -3366,6 +3483,10 @@ class CodexOrchestrator:
         elif method in {"item/started", "item/completed"}:
             self._track_file_change(method, params.get("item"))
         thread = params.get("threadId")
+        if method == "turn/started" and self.trace is not None:
+            self.trace.codex_turn(params)
+        if method == "thread/tokenUsage/updated" and self.trace is not None:
+            self.trace.codex_usage(params, main=thread is None or self._thread_id is None or thread == self._thread_id)
         if thread is None or self._thread_id is None or thread == self._thread_id:
             if method == "turn/started" and thread is not None:
                 self._took_start()  # the turn a start written before this asked for
@@ -4172,10 +4293,45 @@ class CodexOrchestrator:
             return
         self._emit_usage(UsageUpdated(context_used=self._context_used, context_size=self._context_size, limits=limits))
 
+    def _point_results(self) -> None:
+        """The thread the window shows changed: the server's pointer follows its id, and the hook's note names
+        `recall` once Codex reports the server ready for it."""
+        if self._launch_files is None:
+            return
+        self.results_session = self._thread_id if tools_launch.is_results_id(self._thread_id) else None
+        try:
+            self._launch_files.mark_recall(False)  # first, on its own: the notes name the file until all is done
+        except OSError:
+            pass
+        try:
+            self._launch_files.point(self.results_session)
+        except OSError as exc:
+            # The server then reads no session, or, when even emptying the old pointer failed, maybe the earlier one;
+            # the notes keep naming the file (the flag stays off), and one line says which.
+            stale = isinstance(exc, tools_launch.PointerStale)
+            line = Notice(tools_policy.POINTER_NOT_WRITTEN.format(
+                why=type(exc).__name__, then=tools_policy.POINTER_STALE if stale else tools_policy.POINTER_BLANKED),
+                always=True)
+            if self._ready:
+                self._emit(line)
+            else:
+                self._after_ready.append(line)
+            return
+        try:
+            self._launch_files.mark_recall(self._tools_entry is not None
+                                           and self._tools_ready.get(self._thread_id or "", False))
+        except OSError:
+            pass
+
     def _on_mcp_status(self, params: dict[str, Any]) -> None:
         name = _str(params.get("name"))
         if not name:
             return
+        if name == tools_launch.SERVER and self._launch_files is not None:
+            thread = _str(params.get("threadId")) or self._thread_id or ""
+            self._tools_ready[thread] = params.get("status") == "ready"
+            if thread == self._thread_id:
+                self._point_results()
         self._mcp[name] = _str(params.get("status")) or ""
         if not self._ready:
             return  # the first SessionReady carries what is known by then
@@ -4186,6 +4342,9 @@ class CodexOrchestrator:
     # --- the end ------------------------------------------------------------------------------
 
     async def _shutdown(self, reason: str, error: str | None) -> None:
+        if self._launch_files is not None:
+            files, self._launch_files = self._launch_files, None
+            files.remove()
         if self._ended:
             await self._wait_bridges()
             if self._peer is not None:

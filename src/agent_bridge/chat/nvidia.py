@@ -220,6 +220,7 @@ from agent_bridge.config import EffortLevel, Settings
 from agent_bridge.host_limits import HOST_LIMIT_VAR
 from agent_bridge.hosts import WANTED_TIMEOUT_SECONDS
 from agent_bridge.nesting import ENV_PARENT_JOB, ENV_PARENT_OWNER
+from agent_bridge.toolsvc import launch as tools_launch
 
 NO_KEY = ("The NVIDIA route needs an API key in the environment variable {name}, and it is not set. Set it in the "
           "terminal that starts abc, then start abc again.")
@@ -423,7 +424,8 @@ class NvidiaOrchestrator(CodexOrchestrator):
 
     def _launch(self, base: list[str], options: SessionOptions) -> tuple[list[str], dict[str, str]]:
         assert self._nvidia_settings is not None
-        return launch(self._nvidia_settings, base, environ=child_env(self._base_env, options.env),
+        environ = tools_launch.clean_env(tools_launch.absolute_state(child_env(self._base_env, options.env)))
+        return launch(self._nvidia_settings, base, environ=environ,
                       config_overrides=self._config_overrides, extra_args=options.extra_args)
 
     def _bridge_config(self) -> dict[str, Any]:

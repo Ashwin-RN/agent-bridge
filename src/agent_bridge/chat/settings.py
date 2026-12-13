@@ -5,7 +5,8 @@
      "theme": "dark", "vim": false,
      "claude_start": {"connectors": true, "workflow": true, "scheduling": true, "findings": true,
                       "subagent-adviser": true, "all": true},
-     "codex_results": "short"}
+     "codex_results": "short", "claude_results": "short", "claude_tools": "off", "codex_tools": "off",
+     "tracing": "on"}
 
 Every key is optional. Reading never stops abc: a missing file is no settings, said by nobody; a file that cannot be
 read, or is not a JSON object, is left out as a whole, and a known key whose value has the wrong type is left out on
@@ -34,6 +35,18 @@ known key of the wrong type is. `/config` has no row for it: it is edited by han
 not there) saves it under the state folder and gives the model a short version, `whole` gives it to the model whole
 (`big_results.py`). Any other value is of the wrong type. `/config` has no row for it either: it is edited by hand,
 or given for one start with `--codex-results`.
+
+`claude_results` is the same for abc's Claude Code sessions (`short`, the default, or `whole`; abc answers the hook
+itself, `claude.py`), given for one start with `--claude-results`. `claude_tools` and `codex_tools` turn abc's tool
+server (`toolsvc/launch.py`), a trial, on or off for each route: `off`, the default, which sends nothing of the
+server and writes none of its files, or `on`; given for one start with `--claude-tools` and `--codex-tools`.
+`claude_start`'s `all` turns Claude's hook off too, unless `claude_results` says otherwise. Edited by hand, as the
+two above.
+
+`tracing` is abc's own record of what its sessions use (`trace.py`): `on`, the default, records once
+`abc migrate --apply` has made its table; `off` records nothing new (no row, no hook's or tool server's counts line,
+no fold, no limits reading for it) and leaves what was recorded as it is. Given for one start with `--tracing`;
+edited by hand, as the others.
 
 Nothing here imports Textual: the command line, `abc doctor` and `abc -p` read the settings without the screen.
 """
@@ -75,6 +88,12 @@ CLAUDE_SWITCHES = (*CLAUDE_PARTS, CLAUDE_SUBAGENT_ADVISER)  # every word `claude
 CLAUDE_ALL = "all"
 # How abc's Codex sessions take a big command result (`big_results.py`): the first is abc's default.
 CODEX_RESULTS = ("short", "whole")
+CLAUDE_RESULTS = CODEX_RESULTS  # the same two words for abc's Claude Code sessions: the first is abc's default
+# abc's tool server for each route (`toolsvc/launch.py`): the first is abc's default.
+TOOLS_SWITCH = ("on", "off")
+TOOLS_KEYS = {"claude": "claude_tools", "codex": "codex_tools"}  # the routes that take the server, and their keys
+# abc's own record (`trace.py`): the first is abc's default.
+TRACING = ("on", "off")
 
 # The modes in which an agent acts without asking and is not held to the project folder: Claude Code's
 # `bypassPermissions` and Codex's `full-access` (NVIDIA's are Codex's). abc never saves one, so it never starts in one
@@ -127,6 +146,10 @@ class Settings:
     vim: bool | None = None
     claude_start: dict[str, bool] = field(default_factory=dict)  # the known switches of `claude_start` that are set
     codex_results: str | None = None  # one of `CODEX_RESULTS`, when the file sets it
+    claude_results: str | None = None  # one of `CLAUDE_RESULTS`, when the file sets it
+    claude_tools: str | None = None  # one of `TOOLS_SWITCH`, when the file sets it
+    codex_tools: str | None = None  # the same, for Codex
+    tracing: str | None = None  # one of `TRACING`, when the file sets it
     problem: str | None = None
 
     def agent(self, name: str) -> dict[str, str]:
@@ -161,6 +184,9 @@ class Settings:
         self.default_agent, self.agents, self.theme, self.vim = (values.default_agent, values.agents, values.theme,
                                                                  values.vim)
         self.claude_start, self.codex_results = values.claude_start, values.codex_results
+        self.claude_results, self.claude_tools, self.codex_tools = (values.claude_results, values.claude_tools,
+                                                                    values.codex_tools)
+        self.tracing = values.tracing
         return None
 
     def _set_memory(self, key: tuple[str, ...], value: str | bool | None) -> None:
@@ -247,11 +273,13 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
                     settings.claude_start[key] = start[key]
                 else:
                     bad.append(f"claude_start.{key}")
-    if "codex_results" in raw:
-        if raw["codex_results"] in CODEX_RESULTS:
-            settings.codex_results = raw["codex_results"]
-        else:
-            bad.append("codex_results")
+    for key, allowed in (("codex_results", CODEX_RESULTS), ("claude_results", CLAUDE_RESULTS),
+                         ("claude_tools", TOOLS_SWITCH), ("codex_tools", TOOLS_SWITCH), ("tracing", TRACING)):
+        if key in raw:
+            if raw[key] in allowed:
+                setattr(settings, key, raw[key])
+            else:
+                bad.append(key)
     agents = raw.get("agents")
     if "agents" in raw and not isinstance(agents, dict):
         bad.append("agents")
