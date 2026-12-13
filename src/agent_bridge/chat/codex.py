@@ -669,6 +669,12 @@ from agent_bridge.chat import tools_policy
 from agent_bridge.toolsvc import launch as tools_launch
 
 ROUTE_ARGS: tuple[str, ...] = ("app-server", "--stdio")
+# Codex gives an app-server client one tool its own command line does not get, `request_plugin_install`, inside
+# the `exec` tool's description. With it the start of every request differs from the one Codex's own CLI sends, and
+# the first call of a session was then read from the provider's cache about half the time (5 of 10 one-word runs,
+# against 10 of 10 with it off and 10 of 10 for `codex exec`; Codex 0.177.3, gpt-6.3-astra). abc has no screen for a
+# plugin suggestion, so it is switched off. It goes before every other `-c`, so one given later wins.
+NO_TOOL_SUGGEST = "features.tool_suggest=false"
 CLIENT_NAME = "abc"
 NOT_LOGGED_IN = "Codex is not logged in. Run `codex login` in a terminal, then start abc again."
 DECLINED_NOTICE = "Codex asked for approval ({what}); it was declined, because abc does not handle {method} yet."
@@ -1454,10 +1460,10 @@ class CodexOrchestrator:
         return None
 
     def _launch(self, base: list[str], options: SessionOptions) -> tuple[list[str], dict[str, str]]:
-        """The argv and the environment Codex is started with: `base`, the route's arguments, each of
-        `config_overrides` as `-c <value>`, then the session's extra arguments; and `child_env`. A route built on
+        """The argv and the environment Codex is started with: `base`, the route's arguments, `NO_TOOL_SUGGEST`
+        and each of `config_overrides` as `-c <value>`, then the session's extra arguments; and `child_env`. A route built on
         this one (`nvidia.py`) gives its own."""
-        overrides = [part for value in self._config_overrides for part in ("-c", value)]
+        overrides = [part for value in (NO_TOOL_SUGGEST, *self._config_overrides) for part in ("-c", value)]
         env = tools_launch.clean_env(tools_launch.absolute_state(child_env(self._base_env, options.env)))
         if self.name in options.tools_routes:
             # the constructor's own `-c` values reach Codex too, so they are checked with the user's

@@ -26,6 +26,7 @@ from agent_bridge.chat import codex as codex_adapter
 from agent_bridge.chat.codex import (
     BRIDGE_TOOLS,
     DEFAULT_MODE,
+    NO_TOOL_SUGGEST,
     NOT_LOGGED_IN,
     UNHANDLED_NOTICE,
     CodexOrchestrator,
@@ -224,7 +225,7 @@ async def test_start_up_writes_exactly_the_handshake_and_session_ready_comes_fir
     assert written[2]["params"] == {} and written[3]["params"] == {}
     assert written[4]["params"] == {"cwd": str(tmp_path), **DEFAULT_THREAD}
     assert s.records("mismatch") == []
-    assert s.records("start")[0]["argv"] == ["app-server", "--stdio"]
+    assert s.records("start")[0]["argv"] == ["app-server", "--stdio", "-c", NO_TOOL_SUGGEST]
 
     assert (ready.orchestrator, ready.version, ready.session_id) == ("codex", "0.172.0", THREAD)
     assert (ready.model, ready.effort, ready.mode, ready.cwd) == ("gpt-6.2-sol", "xhigh", "workspace", str(tmp_path))
@@ -263,7 +264,8 @@ async def test_a_model_and_effort_asked_for_go_to_thread_start_and_every_turn_st
 async def test_config_overrides_and_extra_args_follow_the_route_arguments(tmp_path: Path) -> None:
     s = Session(tmp_path, "stream", config_overrides=['model_provider="nvidia"', "model_reasoning_effort=low"])
     await s.ready(extra_args=("--some-flag",))
-    assert s.records("start")[0]["argv"] == ["app-server", "--stdio", "-c", 'model_provider="nvidia"',
+    assert s.records("start")[0]["argv"] == ["app-server", "--stdio", "-c", NO_TOOL_SUGGEST,
+                                             "-c", 'model_provider="nvidia"',
                                              "-c", "model_reasoning_effort=low", "--some-flag"]
     await s.close()
 
@@ -889,7 +891,7 @@ async def test_the_bridge_env_goes_in_the_thread_config_in_every_mode(tmp_path: 
     await s.ready()
     server = s.params("thread/start")[0]["config"]["mcp_servers"]["agent-bridge"]
     assert server == {**BRIDGE_CONFIG["mcp_servers"]["agent-bridge"], "env": env}
-    assert s.records("start")[0]["argv"] == ["app-server", "--stdio"]  # nothing about it at launch
+    assert s.records("start")[0]["argv"] == ["app-server", "--stdio", "-c", NO_TOOL_SUGGEST]  # nothing about it at launch
     await s.close()
 
     s = Session(tmp_path / "ask", "stream", bridge_env=env)
