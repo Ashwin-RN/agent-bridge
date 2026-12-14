@@ -253,9 +253,9 @@ def test_the_agents_path_starts_with_abcs_launchers_and_they_run_recall(
     assert via_sh.returncode == 0 and "retry limit of five" in via_sh.stdout, via_sh.stdout + via_sh.stderr
 
 
-@pytest.mark.parametrize("route", ["agy", "nvidia"])
-def test_agy_and_nvidia_are_not_given_the_launchers(route: str, state: Path, project: Path,
-                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("route", ["nvidia"])
+def test_nvidia_is_not_given_the_launchers(route: str, state: Path, project: Path,
+                                           monkeypatch: pytest.MonkeyPatch) -> None:
     migrate()
     orch = ScriptedOrchestrator(ready(S1, project, route), [claude_turn(project)])
     assert play(monkeypatch, orch, "--orchestrator", route, "-p", ASK) == 0

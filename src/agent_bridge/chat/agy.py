@@ -579,6 +579,9 @@ REPLY_WAIT = 30.0  # seconds a session list, and the `session/new` of `/clear`, 
 NO_REPLY = "no answer came within {seconds:g} seconds"
 FOLDER_WAIT = 15.0  # seconds a prompt waits for the list that tells the session's folder (152 sessions took 4.3 s)
 HELD_FOR_FOLDER = "Your message goes once agy says which folder this session works in."
+# The work record on, but agy does not offer to take more instructions (`_standing`): the session is not told of it
+NO_STANDING_LINE = ("This agy does not take abc's line about the work record, so the model is not told of abc recall: "
+                    "ask it to run abc recall when earlier work matters.")
 HELD_FOR_MODE = "agy did not switch to {mode} mode, so your message waits. Pick a mode with /mode."
 FOLDER_UNCONFIRMED = "agy did not say which folder this session works in, so your message went without it."
 FOLDER_UNKNOWN = "agy did not say which folder this session works in."  # the same, with no message waiting
@@ -796,6 +799,7 @@ class AgyOrchestrator:
         self._limits_wait = limits_seconds
         self._program: list[str] = []  # the argv agy was started with, before the route's arguments
         self._child_env: dict[str, str] = {}  # the environment it was started in
+        self._standing_told = False  # the line saying agy takes no standing line was shown (`_standing`)
         self._limits: asyncio.Task[None] | None = None  # the read of the limits running (see Limits)
         self._shutting = False  # `close()` has begun, before `_closing`: it waits for a Stop and for a read's end
         self._limits_ending: asyncio.Task[None] | None = None  # one agy's exit cancelled, until its process is gone
@@ -1128,7 +1132,7 @@ class AgyOrchestrator:
         self._changes.check_no_apply()  # a change being written: the window stays (contract rule 16)
         switch = _Switch("new_session", None)
         self._switch = switch
-        self._call(NEW_SESSION, {"cwd": self._window_cwd(), "mcpServers": []},
+        self._call(NEW_SESSION, {"cwd": self._window_cwd(), "mcpServers": [], **self._standing(switch)},
                    lambda reply: self._switch_started(switch, reply),
                    on_error=lambda error: self._switch_refused(switch, NEW_REFUSED.format(
                        message=error.message or "no reason given")),
@@ -1467,7 +1471,7 @@ class AgyOrchestrator:
         opens a new session in place of the one it looked for, which that `SessionReady` marks `fresh_instead`."""
         switch = _Switch("start", None, after=list(after), fresh_instead=bool(after))
         self._switch = switch
-        self._call(NEW_SESSION, {"cwd": self._window_cwd(), "mcpServers": []},
+        self._call(NEW_SESSION, {"cwd": self._window_cwd(), "mcpServers": [], **self._standing(switch)},
                    lambda reply: self._switch_started(switch, reply),
                    on_error=lambda error: self._fail_start(SESSION_REFUSED.format(message=error.message)))
 
@@ -1526,8 +1530,29 @@ class AgyOrchestrator:
             else:
                 self._switch_refused(switch, message)
 
-        self._call(LOAD_SESSION, {"sessionId": target, "cwd": self._window_cwd(), "mcpServers": []}, loaded,
-                   refused, fail=self._fail_of(switch))
+        self._call(LOAD_SESSION, {"sessionId": target, "cwd": self._window_cwd(), "mcpServers": [],
+                                  **self._standing(switch)}, loaded, refused, fail=self._fail_of(switch))
+
+    def _standing(self, switch: _Switch) -> dict[str, Any]:
+        """What `session/new` and `session/load` carry for abc's standing line (`record_cli.AGY_STANDING_LINE`), with
+        the work record on and shared (`share_note`): `_meta.antigravity.systemPrompt.append`, which agy appends to
+        the session's own instructions (seen on agy 1.5.30, on both calls; on `initialize` and `session/prompt` it was
+        not taken). Only when agy's `initialize` reply offers it (`agentCapabilities._meta.antigravity.systemPrompt.
+        append`); when it does not, nothing is sent and one notice after the session's `SessionReady` says so, once
+        in the window's life."""
+        if self._options is None or not self._options.share_note:
+            return {}
+        meta = self._agent_capabilities.get("_meta")
+        ours = meta.get("antigravity") if isinstance(meta, dict) else None
+        prompt = ours.get("systemPrompt") if isinstance(ours, dict) else None
+        if not (isinstance(prompt, dict) and prompt.get("append") is True):
+            if not self._standing_told:
+                self._standing_told = True
+                switch.after.append(Notice(NO_STANDING_LINE))
+            return {}
+        from agent_bridge.chat.record_cli import AGY_STANDING_LINE
+
+        return {"_meta": {"antigravity": {"systemPrompt": {"append": AGY_STANDING_LINE}}}}
 
     def _switch_started(self, switch: _Switch, reply: Reply) -> None:
         """The reply of `session/new` or `session/load`: what it says of the session is kept in `switch`, then the

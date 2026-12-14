@@ -177,7 +177,7 @@ def sessions(state: Path) -> list[tuple[str, str]]:
 # --- recorded, written only --------------------------------------------------------------------------------------------
 
 
-def test_an_agy_session_is_recorded_with_its_search_and_its_failed_command_and_given_no_launchers(
+def test_an_agy_session_is_recorded_with_its_search_and_its_failed_command(
         state: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`record_reads` without the `.env` read. Real agy ran `cmd /c exit 3` and said it ended with 1."""
     code, log = play(monkeypatch, tmp_path, reads_no_env(project))
@@ -190,10 +190,6 @@ def test_an_agy_session_is_recorded_with_its_search_and_its_failed_command_and_g
     assert got[1] == ("looked", "searched: findstr /s /n 5521 *")
     assert got[2][1].startswith("cmd /c exit 3\nexit code: 1\n")
     assert got[3] == ("reply", "done")
-    # agy's shell is not given abc or the share setting: nothing of the record is offered to it
-    names = next(json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()
-                 if json.loads(line).get("k") == "start")["env_names"]
-    assert record_cli.SHARE_ENV not in names
 
 
 def test_agys_list_of_steps_changes_nothing_of_what_a_turn_keeps(
@@ -386,30 +382,6 @@ def test_the_record_off_writes_nothing_for_agy(state: Path, project: Path, tmp_p
                                                monkeypatch: pytest.MonkeyPatch) -> None:
     assert play(monkeypatch, tmp_path, reads_no_env(project), "--record", "off")[0] == 0
     assert conversations(state) == [] and entries(state) == []
-
-
-def test_abc_recall_from_agys_shell_finds_no_record(state: Path, project: Path, tmp_path: Path,
-                                                     monkeypatch: pytest.MonkeyPatch) -> None:
-    """agy gives its shell `ANTIGRAVITY_CONVERSATION_ID`, the session's id: it is not read yet."""
-    assert play(monkeypatch, tmp_path, reads_no_env(project))[0] == 0
-    assert sessions(state) == [(S2, "agy")]
-    got = run(state, "recall", "findstr 5521", env={"ANTIGRAVITY_CONVERSATION_ID": S2})
-    assert got.returncode == 1 and got.stdout.strip() == record_cli.NO_RECORD, got.stdout + got.stderr
-
-
-@pytest.mark.parametrize("given", ["id", "none"])
-def test_carry_on_to_claude_code_refuses_an_agy_conversation(given: str, state: Path, project: Path, tmp_path: Path,
-                                                               monkeypatch: pytest.MonkeyPatch,
-                                                               capsys: pytest.CaptureFixture[str]) -> None:
-    assert play(monkeypatch, tmp_path, reads_no_env(project))[0] == 0
-    [conversation] = [c["id"] for c in conversations(state)]
-    capsys.readouterr()
-    started = ScriptedOrchestrator(ready(S1, project), [])  # what Claude Code would be: never started
-    monkeypatch.setattr(cli, "load_orchestrator", lambda name: (started, None))
-    argv = ["--orchestrator", "claude", "-p", "go on", "--carry-on", *([conversation] if given == "id" else [])]
-    assert cli.main(argv) == 2
-    assert carry.FROM_AGY.format(conversation=conversation) in capsys.readouterr().err
-    assert started.called("start") == []
 
 
 def test_abc_record_shows_and_deletes_an_agy_conversation_and_doctor_says_agy_is_recorded(

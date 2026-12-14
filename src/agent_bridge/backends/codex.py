@@ -47,11 +47,47 @@ DEFAULT_CODEX_MODEL = "gpt-6.3-astra"
 DEFAULT_CODEX_EFFORT: EffortLevel = "high"
 
 
+BRIDGE_SERVER = "agent-bridge"  # the bridge's MCP server as a Codex config names it
+
+
+def user_codex_home() -> Path:
+    """The Codex home a Codex job uses: `CODEX_HOME` if set, else `~/.codex`."""
+    codex_home_raw = os.environ.get("CODEX_HOME", "").strip()
+    return Path(codex_home_raw).expanduser() if codex_home_raw else Path.home() / ".codex"
+
+
+def bridge_env_flags(handed: Sequence[tuple[str, str]], codex_home: Path) -> list[str]:
+    """The `-c` flags that give the bridge server a Codex job starts the variables in `handed` (`Settings.
+    codex_bridge_env`: the bridge's state folder, when it was given one, and the CLI paths named beside it).
+
+    Codex gives an MCP server only the variables its config names, so without these the bridge server Codex starts
+    from the user's config opens the usual state folder, not the one this bridge was given. One flag per variable
+    (`mcp_servers.agent-bridge.env.NAME`) adds to the server's own `env` and keeps the rest of it.
+
+    Codex refuses to start at all when such a flag names a server its config does not have ("invalid transport in
+    `mcp_servers.agent-bridge`"), or one it reaches by URL ("env is not supported for streamable_http"). So the flags
+    are given only when `config.toml` in `codex_home` names a server `agent-bridge` started by command; with nothing
+    handed, no such server, or a config that cannot be read, none. A server named only in a project's
+    `.codex/config.toml` is not looked for."""
+    if not handed:
+        return []
+    try:
+        data = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return []
+    servers = data.get("mcp_servers")
+    entry = servers.get(BRIDGE_SERVER) if isinstance(servers, dict) else None
+    if not isinstance(entry, dict) or "command" not in entry or "url" in entry:
+        return []
+    flags: list[str] = []
+    for name, value in handed:
+        flags.extend(["-c", f"mcp_servers.{BRIDGE_SERVER}.env.{name}={json.dumps(value, ensure_ascii=False)}"])
+    return flags
+
+
 def read_codex_local_defaults() -> dict[str, str | None]:
     """Read non-secret model/effort/sandbox defaults from `~/.codex/config.toml` if present."""
-    codex_home_raw = os.environ.get("CODEX_HOME", "").strip()
-    codex_home = Path(codex_home_raw).expanduser() if codex_home_raw else Path.home() / ".codex"
-    cfg_path = codex_home / "config.toml"
+    cfg_path = user_codex_home() / "config.toml"
     out: dict[str, str | None] = {
         "model": None,
         "model_reasoning_effort": None,
@@ -1128,12 +1164,14 @@ class CodexRunner:
         effective_model: str | None,
         effective_effort: str | None,
     ) -> tuple[list[str], bool]:
-        """Build Codex argv and return `(argv, use_stdin_prompt)`."""
+        """Build Codex argv and return `(argv, use_stdin_prompt)`. A bridge given a state folder hands it to the
+        bridge server Codex starts (`bridge_env_flags`)."""
         return build_codex_args(
             request,
             base=self.resolve_command(),
             effective_model=effective_model,
             effective_effort=effective_effort,
+            extra_config_flags=bridge_env_flags(self._settings.codex_bridge_env, user_codex_home()),
         )
 
     async def _run_once(

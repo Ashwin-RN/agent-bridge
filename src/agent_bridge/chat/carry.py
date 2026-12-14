@@ -8,16 +8,19 @@ written from the record with no model call (`handover.handover_text`, under this
 the owner's words only. The other CLI's own session history, approvals still waiting, Claude Code's todo list, plan
 state and images do not move.
 
-Routes: Claude Code and Codex, the two the record is read back on, in any direction. agy's sessions are recorded but
-not carried on, from or to (`FROM_AGY`). Going to the other provider sends the handover, and later whatever
-`abc recall` finds, to that provider: one line says so when the conversation has never been on the target route
-before (`Carry.crosses`).
+Routes: Claude Code, Codex and agy, the three the record is read back on, in any direction. Going to another
+provider sends the handover, and later whatever `abc recall` finds, to that provider: one line says so when the
+conversation has never been on it. The providers are `record.providers`: on agy Google, whatever the model, and the
+model's maker; the providers it has been on are read from the record (`record.conversation_providers`). Whether the
+line is said is decided where the new session's row is written, as for any session (`record._row`, `CROSS` given to
+`SessionRecord.opening`): at the model the session has, and a model agy has not named counts as a new maker. The
+window says the line at its start as well, at the model asked for (`Carry.lines`), and the record then says only a
+provider that line did not name; print mode says the first line (`Carry.head`) once the session is ready.
 
 Refused, with one plain line and nothing started (`Refused`): the work record off or not made; an id that names no
 conversation, or several; no conversation on record in this folder; a conversation of another project folder (the
-record is scoped by conversation, and a carry-on never crosses folders); a conversation held on agy (its record is
-written only, for now: nothing of it goes to a model), also when it is the newest in this folder and no id is given;
-another route; `--resume` or `--continue` given as well.
+record is scoped by conversation, and a carry-on never crosses folders); another route; `--resume` or `--continue`
+given as well.
 """
 
 from __future__ import annotations
@@ -29,9 +32,8 @@ from pathlib import Path
 
 from agent_bridge.chat import handover, record
 
-ROUTES = ("claude", "codex")  # the routes a conversation is carried on between
-ROUTE_NAMES = {"claude": "Claude Code", "codex": "Codex"}
-PROVIDERS = {"claude": "Anthropic", "codex": "OpenAI"}
+ROUTES = ("claude", "codex", "agy")  # the routes a conversation is carried on between
+ROUTE_NAMES = {"claude": "Claude Code", "codex": "Codex", "agy": "agy"}
 
 HEAD = ("[abc wrote this handover. This conversation is carried on from earlier sessions into this new one, so they "
         "are not in front of you.]")
@@ -52,9 +54,7 @@ SEVERAL = ("{given} starts more than one conversation's id: give more of it (abc
 NONE_HERE = "abc has no conversation on record in this folder (abc record lists them). Nothing was started."
 ELSEWHERE = ("Conversation {conversation} belongs to another project folder ({project}). Run abc there to carry it on. "
              "Nothing was started.")
-OTHER_ROUTE = "abc can carry a conversation on to Claude Code or Codex only. Nothing was started."
-FROM_AGY = ("Conversation {conversation} was held on agy, and abc does not carry an agy conversation on yet. Nothing "
-            "was started.")
+OTHER_ROUTE = "abc can carry a conversation on to Claude Code, Codex or agy only. Nothing was started."
 WITH_RESUME = "--carry-on starts a new session: give it without --resume or --continue. Nothing was started."
 NOT_READ = "abc could not read the work record ({why}). Nothing was started."
 
@@ -66,28 +66,42 @@ class Refused(Exception):
 @dataclass(frozen=True)
 class Carry:
     """A conversation to carry on: one of its sessions (for `SessionRecord.opening`), the route and model it was last
-    on, the route it goes to, and the handover (None when the record holds nothing useful for it)."""
+    on, the route it goes to and the model asked for there (None: the route's own), the providers the conversation has
+    been on (`record.conversation_providers`), and the handover (None when the record holds nothing useful for it)."""
 
     conversation: str
     session: str
     from_route: str | None
     from_model: str | None
     to_route: str
-    crosses: bool
+    to_model: str | None
+    known: frozenset[str]
     handover: str | None
+
+    def going_to(self) -> frozenset[str]:
+        """The providers the new session sends to, at the model asked for, that the conversation has never been on."""
+        return record.providers(self.to_route, self.to_model) - self.known
+
+    @property
+    def crosses(self) -> bool:
+        return bool(self.going_to())
 
     def message(self, text: str) -> str:
         """What the owner's first message goes as: the handover, then the message, marked as the owner's and whole."""
         return f"{self.handover}\n\n{handover.OWNER_MARK}\n{text}" if self.handover else text
 
-    def lines(self) -> list[str]:
-        """What the window shows, and print mode writes on stderr, once."""
+    def head(self) -> str:
+        """The first line: what is carried on, and how the first message goes."""
         route = ROUTE_NAMES.get(self.from_route or "", self.from_route or "an unknown route")
-        model = f", {self.from_model}" if self.from_model else ""
-        out = [(LINE if self.handover else EMPTY).format(conversation=self.conversation, route=route, model=model)]
-        if self.crosses:
-            out.append(CROSS.format(provider=PROVIDERS.get(self.to_route, self.to_route)))
-        return out
+        shown = f", {self.from_model}" if self.from_model else ""
+        return (LINE if self.handover else EMPTY).format(conversation=self.conversation, route=route, model=shown)
+
+    def lines(self) -> list[str]:
+        """What the window shows at its start, once: the first line, and at the model asked for the providers the
+        conversation has never been on (`going_to`). The record says, when the session is filed, any other its
+        model sends to (`SessionRecord.opening`)."""
+        new = self.going_to()
+        return [self.head(), *([CROSS.format(provider=record.provider_words(new))] if new else [])]
 
 
 def same_folder(stored: str | None, cwd: str) -> bool:
@@ -103,10 +117,11 @@ def same_folder(stored: str | None, cwd: str) -> bool:
     return norm(stored) == norm(record.scrub(cwd))
 
 
-def resolve(state_dir: Path, given: str | None, cwd: str, route: str, *, record_on: bool = True) -> Carry:
+def resolve(state_dir: Path, given: str | None, cwd: str, route: str, *, record_on: bool = True,
+            model: str | None = None) -> Carry:
     """The conversation `given` names (a session id, or a conversation id or its start), or with none the one last
-    used in `cwd` that has something on record, ready to carry on to `route`. Raises `Refused` with the line to
-    show."""
+    used in `cwd` that has something on record, ready to carry on to `route` (at `model`, when one is asked for).
+    Raises `Refused` with the line to show."""
     if route not in ROUTES:
         raise Refused(OTHER_ROUTE)
     if not record_on or not record.recording(state_dir):
@@ -125,17 +140,13 @@ def resolve(state_dir: Path, given: str | None, cwd: str, route: str, *, record_
                                 (conversation,)).fetchone()
             if main is None:
                 raise Refused(UNKNOWN.format(given=given or conversation))
-            if conn.execute("SELECT 1 FROM sessions WHERE conversation = ? AND parent_session IS NULL AND "
-                            "route = 'agy' LIMIT 1", (conversation,)).fetchone() is not None:
-                raise Refused(FROM_AGY.format(conversation=conversation))  # agy's record is written only, for now
-            been = conn.execute("SELECT 1 FROM sessions WHERE conversation = ? AND parent_session IS NULL AND "
-                                "route = ? LIMIT 1", (conversation, route)).fetchone()
+            known = record.conversation_providers(conn, conversation)
         finally:
             conn.close()
         text = handover.handover_text(state_dir, conversation, head=HEAD)
     except (sqlite3.Error, OSError, handover.Unreadable) as exc:
         raise Refused(NOT_READ.format(why=type(exc).__name__)) from exc
-    return Carry(conversation, main[0], main[1], main[2], route, crosses=been is None, handover=text)
+    return Carry(conversation, main[0], main[1], main[2], route, to_model=model, known=known, handover=text)
 
 
 def _conversation(conn: sqlite3.Connection, given: str | None, cwd: str) -> str:

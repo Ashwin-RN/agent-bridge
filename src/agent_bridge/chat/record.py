@@ -30,14 +30,16 @@ in which a file that usually holds secrets was read or named (`toolsvc.gate.is_s
 message. Every text is scrubbed before it is stored (`scrub`): spotting secrets by their shape is not perfect, so
 some can get through and some plain words can be removed.
 
-agy. Its sessions are recorded under the same rules, and nothing of them is read back yet (`READ_ROUTES`). On agy
-only a read, an edit and a command show abc all they touch (and its list of steps touches nothing); a turn that used
+agy. Its sessions are recorded under the same rules and read back as the other two (`READ_ROUTES`): agy gives its
+shell the session's id (`record_cli.SESSION_ENV`), and what was cut to the owner's message stays cut. On agy only a
+read, an edit and a command show abc all they touch (and its list of steps touches nothing); a turn that used
 any other tool of agy's (a sub-agent, a workflow, a timer, the web, any MCP tool, a tool not known yet) keeps only
 the owner's message, and after one that hands work off (`AGY_DELEGATES`, any MCP tool) every later turn of that
 session does too, also when the session is reopened and its history shows one, or has turns or steps left out. A
 call that never says what it touched counts the same, and so does a command given a folder of its own. A reopened
 agy session is filed only once agy has said which folder it works in (`folder`); a turn checked before then keeps
-only the owner's message, and when it never says, nothing of that session is written. A command counts by the line
+only the owner's message, and when it never says, none of that session's turns is written (a session on record from
+before still has its row take the model agy names, `Writer.model`). A command counts by the line
 agy gave it (`CommandLine`), never by its title.
 
 When. `SessionRecord` is fed as `trace.SessionTrace` is: the contract's events, and the owner's message as it is sent.
@@ -134,9 +136,8 @@ class Unsupported(Exception):
 KINDS = ("owner", "reply", "unsure", "tried", "looked", "changed")
 ROUTES = ("claude", "codex", "agy")  # the routes whose sessions are recorded: NVIDIA's are not, yet
 # The routes whose sessions read the record: given `abc` on their shell's PATH and the standing line, and their
-# sub-agents and bridge jobs filed under the conversation. agy's sessions are written only, for now: nothing of
-# theirs reaches a model (`abc recall` finds no record for an agy session, and `--carry-on` refuses one).
-READ_ROUTES = ("claude", "codex")
+# sub-agents and bridge jobs filed under the conversation (agy's route shows abc neither, so none is filed there).
+READ_ROUTES = ("claude", "codex", "agy")
 KEEP_DAYS = 90
 BUSY_MS = 250  # how long a write waits for a lock before the batch is let go
 FLUSH_SECONDS = 0.5  # how long closing waits for the session's last entries to be written
@@ -166,6 +167,99 @@ _JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
 def job_id(value: Any) -> str | None:
     """`value` when it has the shape of a bridge job id (`<backend>-<8 hex>`, as `jobs.py` makes one), else None."""
     return value if isinstance(value, str) and _JOB_ID.fullmatch(value) else None
+
+
+# --- who a session's input goes to ------------------------------------------------------------------------------------
+
+# Claude Code's input goes to Anthropic, Codex's to OpenAI, NVIDIA's to NVIDIA. agy is Google's service, whatever model
+# it runs, and it serves other makers' models too: a session or a job on agy (the bridge's `neon`, and its shortcuts
+# such as `agy-claude`) goes to Google and to the model's maker. A route is read as the bridge reads a backend: through
+# its registry of backends and their spellings (`backends.registry`: `claude-code` and `anthropic` are Claude Code,
+# `gpt` and `openai` Codex, `nim` NVIDIA, `agy` and `agy-claude` neon), so abc's own route names are read the same way.
+# Only the names in `PLACED` are providers abc can name; anything else (a model abc cannot place, `UNKNOWN_MAKER`; a
+# backend it does not know; none) is never taken as one the conversation has been on, nor as one already told of.
+UNKNOWN_MAKER = "the maker of agy's model"
+PLACED = frozenset({"Anthropic", "OpenAI", "Google", "NVIDIA"})
+_BY_BACKEND = {"claude": "Anthropic", "codex": "OpenAI", "nvidia": "NVIDIA"}  # neon: Google and the model's maker
+_MAKERS = ((re.compile(r"(?:^|[-_/])(?:claude|opus|sonnet|haiku)(?:[-_.]|$)", re.I), "Anthropic"),
+           (re.compile(r"(?:^|[-_/])(?:gpt|oss)(?:[-_.]|$)", re.I), "OpenAI"),
+           (re.compile(r"(?:^|[-_/])(?:gemini|neon|carbon|hydrogen)(?:[-_.]|$)", re.I), "Google"))
+# A bridge job on neon with no model runs on the bridge's default, as the bridge reads it (`config.py`)
+_NEON_DEFAULT_ENV, _NEON_DEFAULT = "AGENT_BRIDGE_NEON_MODEL", "neon-high"
+
+
+def _backend(route: str | None) -> Any:
+    """The bridge's adapter for `route` in any spelling it takes, or None."""
+    if not route or not route.strip():
+        return None
+    try:
+        from agent_bridge.backends.registry import get_adapter_optional
+
+        return get_adapter_optional(route)
+    except Exception:  # noqa: BLE001 - a registry that cannot be read places nothing
+        return None
+
+
+def providers(route: str | None, model: str | None = None, *, job: bool = False) -> frozenset[str]:
+    """The providers a session or a job on `route` sends its input to. The model counts on agy only: the one named, else
+    the one a shortcut stands for (`agy-claude`), else for a bridge job (`job`) the bridge's default; a session's own
+    with none is not known (`UNKNOWN_MAKER`)."""
+    adapter = _backend(route)
+    name = getattr(adapter, "name", None)
+    if name in _BY_BACKEND:
+        return frozenset({_BY_BACKEND[name]})
+    if name == "neon":
+        hint = (model or "").strip() or (adapter.resolve_alias_model_hint(route, None) or "")
+        if not hint and job:
+            hint = os.environ.get(_NEON_DEFAULT_ENV, "").strip() or _NEON_DEFAULT
+        maker = next((who for shape, who in _MAKERS if hint and shape.search(hint)), UNKNOWN_MAKER)
+        return frozenset({"Google", maker})
+    return frozenset({f"the provider of {route}" if route else "an unknown provider"})
+
+
+def on_agy(route: str | None) -> bool:
+    """Whether `route` is agy, in any spelling the bridge takes (abc's `agy`, the bridge's `neon`, `agy-claude`)."""
+    return getattr(_backend(route), "name", None) == "neon"
+
+
+# The line the owner is shown the first time a sub-agent or a bridge job on a provider the conversation has never been
+# on is given its record (`SessionRecord.take_lines`), and the first time an agy session goes on at a model of a maker
+# the conversation has never been on (a model switched to, a session reopened at another model): the same notice as a
+# carry-on's (`carry.CROSS`). It warns, and blocks nothing; `"record_share": "off"` gives such a job nothing.
+SHARED = ("This conversation's record goes to another provider for the first time: whatever {who} finds with abc "
+          "recall goes to {provider}.")
+SHARED_JOB = "the bridge job {job} on {route}"
+SHARED_AGENT = "the sub-agent"
+SHARED_MODEL = "agy on {model}"
+SHARED_AGY = "agy"  # at a model agy did not name
+SHARED_SESSION = "this session"  # a session on another route: its route decides its provider, so seldom said
+
+
+def provider_words(names: Iterable[str]) -> str:
+    """`Google`, `Google and Anthropic`: the providers named, Google (agy's own service) first, the unknown maker
+    last."""
+    names = set(names)
+    named = sorted(names - {UNKNOWN_MAKER}, key=lambda name: (name != "Google", name))
+    named += [UNKNOWN_MAKER] if UNKNOWN_MAKER in names else []
+    return named[0] if len(named) == 1 else ", ".join(named[:-1]) + " and " + named[-1]
+
+
+def conversation_providers(conn: sqlite3.Connection, conversation: str) -> frozenset[str]:
+    """The providers the conversation has been on, from what the record holds: the route and model of each of its
+    sessions (a sub-agent's and a bridge job's included) and of each of its entries. Only what is stored counts, never
+    today's defaults: a row on agy with no model (a job filed before its model was kept, or one that never named it)
+    counts as Google only, never as a maker. Anything not in `PLACED` is left out, so it is never taken as known."""
+    rows = conn.execute("SELECT route, model FROM sessions WHERE conversation = ? UNION "
+                        "SELECT route, model FROM entries WHERE conversation = ?", (conversation, conversation))
+    seen: set[str] = set()
+    for route, model in rows:
+        if not route:
+            continue
+        if on_agy(route) and not (model or "").strip():
+            seen.add("Google")
+        else:
+            seen |= providers(route, model)
+    return frozenset(seen & PLACED)
 
 
 # --- scrubbing ------------------------------------------------------------------------------------------------------
@@ -572,6 +666,7 @@ class Batch:
     project: str | None
     entries: list[Entry] = field(default_factory=list)
     joins: str | None = None  # a session reopened under a new id: the session whose conversation it goes on
+    tell: Tell | None = None  # told when filing the session puts its conversation on a new provider (`_row`)
 
 
 def file_hash(path: str) -> str | None:
@@ -595,52 +690,159 @@ def _conversation_of(conn: sqlite3.Connection, session_id: str) -> str | None:
     return got[0] if got else None
 
 
+# --- the one place a session's row gets its route and model ---------------------------------------------------------
+#
+# Whether a conversation has been on a provider is read from the record (`conversation_providers`), so the owner is
+# told when a row would put it on one it has never been on, at the moment the row is written, and in the same
+# transaction: every insert or change of a session row's route or model goes through `_row` (a main session filed,
+# reopened, gone on after `/clear` or a carry-on, or at another model; a sub-agent or bridge job filed, or naming its
+# route or model later). `_decide` is the decision, and it only reads: a write the writer cannot make is decided the
+# same way through a read-only connection (`Writer._unwritten`), since `abc recall` still reads the record then.
+
+NOTHING: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class Tell:
+    """Who is told, and how, when a write puts a conversation on providers it has never been on: `said` is called with
+    the conversation and those providers; `job` marks a bridge job (on neon with no model: the bridge's default,
+    `providers`); `settled` is called once the write is done or let go, whatever came of it."""
+    said: Said
+    job: bool = False
+    settled: Callable[[], None] | None = None
+
+
+def _decide(conn: sqlite3.Connection, session_id: str, conv: str, *, route: str | None, model: str | None,
+            child: bool, force: bool = False, job: bool = False, new: bool = False,
+            ) -> tuple[tuple[str, str | None, str | None] | None, frozenset[str]]:
+    """What writing the row of `session_id` in `conv` at `route` and `model` changes, and what it puts the conversation
+    on that it had never been on; reads only. The row is inserted when there is none; when there is, its route is
+    filled if it had none and its model changed when one is given. A row that does not change decides nothing, unless
+    `force` (a session that goes on at the model it has now, named or not). `model` is the model the session or job
+    has now: None when it named none, so on agy its maker is not known. A conversation that starts with this row (`new`)
+    had been on nothing: where it starts is not news. A session filed under another conversation is let be."""
+    got = conn.execute("SELECT route, model, conversation FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+    stored = model_name(model) if child else (model or None)
+    if got is None:
+        write: tuple[str, str | None, str | None] | None = ("insert", route, stored)
+        route_now = route
+    else:
+        if got[2] != conv:
+            return None, NOTHING
+        route_now, model_now = got[0] or route, stored or got[1]
+        write = ("update", route_now, model_now) if (route_now, model_now) != (got[0], got[1]) else None
+        if write is None and not force:
+            return None, NOTHING
+    if new:
+        return write, NOTHING
+    return write, providers(route_now, model, job=job) - conversation_providers(conn, conv)
+
+
+def _row(conn: sqlite3.Connection, session_id: str, conv: str, *, route: str | None, model: str | None,
+         parent: str | None = None, now: float, force: bool = False, job: bool = False, new: bool = False,
+         write: bool = True) -> frozenset[str]:
+    """Every insert or change of a session row's route or model, in the caller's transaction: `_decide`, then the row
+    as it decides (with `write`; without, the decision only). What it puts the conversation on for the first time."""
+    change, news = _decide(conn, session_id, conv, route=route, model=model, child=parent is not None, force=force,
+                           job=job, new=new)
+    if write and change is not None:
+        kind, route_now, model_now = change
+        if kind == "insert":
+            conn.execute("INSERT INTO sessions (session_id, conversation, route, model, parent_session, created) "
+                         "VALUES (?, ?, ?, ?, ?, ?)", (session_id, conv, route_now, model_now, parent, now))
+        else:
+            conn.execute("UPDATE sessions SET route = ?, model = ? WHERE session_id = ?",
+                         (route_now, model_now, session_id))
+    return news
+
+
 def ensure_session(conn: sqlite3.Connection, session_id: str, *, route: str | None, model: str | None,
                    project: str | None, now: float) -> str:
     """The conversation the session belongs to: the one it joined before (a session reopened), else a new one."""
+    return _ensured(conn, session_id, route=route, model=model, project=project, now=now)[0]
+
+
+def _ensured(conn: sqlite3.Connection, session_id: str, *, route: str | None, model: str | None,
+             project: str | None, now: float, write: bool = True) -> tuple[str | None, frozenset[str]]:
     conv = _conversation_of(conn, session_id)
     if conv is not None:
-        conn.execute("UPDATE conversations SET last_used = ? WHERE id = ?", (now, conv))
-        if model:
-            conn.execute("UPDATE sessions SET model = ? WHERE session_id = ?", (model, session_id))
-        return conv
+        if write:
+            conn.execute("UPDATE conversations SET last_used = ? WHERE id = ?", (now, conv))
+        return conv, _row(conn, session_id, conv, route=route, model=model, now=now, write=write)
+    if not write:
+        return None, NOTHING
     conv = str(uuid.uuid4())
     conn.execute("INSERT INTO conversations (id, project, created, last_used) VALUES (?, ?, ?, ?)",
                  (conv, project, now, now))
-    conn.execute("INSERT INTO sessions (session_id, conversation, route, model, created) VALUES (?, ?, ?, ?, ?)",
-                 (session_id, conv, route, model, now))
-    return conv
+    _row(conn, session_id, conv, route=route, model=model, now=now, new=True)
+    return conv, NOTHING
 
 
-def _join(conn: sqlite3.Connection, session_id: str, conversation: str, *, route: str | None, model: str | None,
-          parent: str | None, now: float) -> bool:
+def _join_row(conn: sqlite3.Connection, session_id: str, conversation: str, *, route: str | None, model: str | None,
+            parent: str | None, now: float, job: bool = False, write: bool = True) -> tuple[bool, frozenset[str]]:
+    """Files `session_id` under `conversation` (`_row`): whether it is in it, and what that put it on first. One filed
+    there before (a job seen again in a later run) takes the route and model it has now, decided the same way."""
     if conn.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation,)).fetchone() is None:
-        return False
-    if _conversation_of(conn, session_id) is not None:
-        return _conversation_of(conn, session_id) == conversation
-    conn.execute("INSERT INTO sessions (session_id, conversation, route, model, parent_session, created) "
-                 "VALUES (?, ?, ?, ?, ?, ?)", (session_id, conversation, route, model, parent, now))
-    conn.execute("UPDATE conversations SET last_used = ? WHERE id = ?", (now, conversation))
-    return True
+        return False, NOTHING
+    there = _conversation_of(conn, session_id)
+    if there is not None and there != conversation:
+        return False, NOTHING
+    if there is not None and parent is not None and conn.execute(
+            "SELECT 1 FROM sessions WHERE session_id = ? AND parent_session IS NOT NULL",
+            (session_id,)).fetchone() is None:
+        return True, NOTHING  # a main session's row is never changed as a sub-agent's or job's
+    news = _row(conn, session_id, conversation, route=route, model=model, parent=parent, now=now, job=job,
+                write=write)
+    if write and there is None:
+        conn.execute("UPDATE conversations SET last_used = ? WHERE id = ?", (now, conversation))
+    return True, news
 
 
 def join_conversation(state_dir: Path, session_id: str, conversation: str, *, route: str | None = None,
-                      model: str | None = None, parent: str | None = None) -> bool:
+                      model: str | None = None, parent: str | None = None, tell: Tell | None = None) -> bool:
     """Files the session `session_id` under an existing conversation, so it reads that conversation's record. False
-    when there is no record, the conversation is not there, or the session already belongs to another."""
+    when there is no record, the conversation is not there, or the session already belongs to another. With `tell`,
+    what that puts the conversation on for the first time is told of (`_row`); when it cannot be written, as decided
+    through a read-only connection, and with none, all the providers it names."""
+    news: frozenset[str] | None = None
+    done = False
     try:
         conn = open_rw(state_dir)
-        if conn is None:
-            return False
+        if conn is not None:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                done, news = _join_row(conn, session_id, conversation, route=route, model=model, parent=parent,
+                                       now=time.time(), job=bool(tell and tell.job))
+                conn.execute("COMMIT" if done else "ROLLBACK")
+            finally:
+                conn.close()
+    except (sqlite3.Error, OSError):
+        done, news = False, None
+    if tell is not None:
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            done = _join(conn, session_id, conversation, route=route, model=model, parent=parent, now=time.time())
-            conn.execute("COMMIT" if done else "ROLLBACK")
-            return done
+            if news is None:  # not written: what it would have told of
+                news = _read_only(state_dir, lambda ro: _join_row(
+                    ro, session_id, conversation, route=route, model=model, parent=parent, now=0.0, job=tell.job,
+                    write=False)[1], providers(route, model, job=tell.job))
+            _say(tell, conversation, news)
+        finally:
+            settle(tell)
+    return done
+
+
+def _read_only(state_dir: Path, decide: Callable[[sqlite3.Connection], frozenset[str]],
+               unread: frozenset[str]) -> frozenset[str]:
+    """`decide` through a read-only connection; `unread` when the record cannot be read."""
+    try:
+        conn = open_ro(state_dir)
+        if conn is None:
+            return unread
+        try:
+            return decide(conn)
         finally:
             conn.close()
     except (sqlite3.Error, OSError):
-        return False
+        return unread
 
 
 def prune(conn: sqlite3.Connection, now: float, days: float = KEEP_DAYS) -> int:
@@ -688,22 +890,32 @@ def _insert(conn: sqlite3.Connection, conv: str, project: str | None, batch: Bat
 def session_conversation(conn: sqlite3.Connection, batch: Batch, now: float) -> str:
     """The conversation of the batch's session: the one it belongs to already; else, for a session that goes on from
     another (`joins`: Claude Code's `/clear`, a session reopened under a new id), that one's; else a new one."""
+    return _filed_session(conn, batch, now)[0]  # type: ignore[return-value]
+
+
+def _filed_session(conn: sqlite3.Connection, batch: Batch, now: float, *,
+                   write: bool = True) -> tuple[str | None, frozenset[str]]:
+    """`session_conversation`, and what filing the session put the conversation on first (`_row`)."""
     batch.project = scrub(batch.project) if batch.project else None  # stored as any other text is
     if _conversation_of(conn, batch.session_id) is None and batch.joins:
         before = _conversation_of(conn, batch.joins)
-        if before is not None and _join(conn, batch.session_id, before, route=batch.route, model=batch.model,
-                                        parent=None, now=now):
-            return before
-    return ensure_session(conn, batch.session_id, route=batch.route, model=batch.model, project=batch.project,
-                          now=now)
+        if before is not None:
+            joined, news = _join_row(conn, batch.session_id, before, route=batch.route, model=batch.model,
+                                     parent=None, now=now, write=write)
+            if joined:
+                return before, news
+    return _ensured(conn, batch.session_id, route=batch.route, model=batch.model, project=batch.project, now=now,
+                    write=write)
 
 
 # One file has many spellings on Windows (`C:\x`, `c:\X`): there a file's entries are found whatever the case.
 _SAME_FILE = "path = ? COLLATE NOCASE" if os.name == "nt" else "path = ?"
 
 
-def write_batch(conn: sqlite3.Connection, batch: Batch, *, now: float | None = None) -> None:
-    """Writes one turn's entries in one transaction, under the session's conversation."""
+def write_batch(conn: sqlite3.Connection, batch: Batch, *,
+                now: float | None = None) -> tuple[str | None, frozenset[str]]:
+    """Writes one turn's entries in one transaction, under the session's conversation. Its conversation, and what
+    filing the session put it on first (`_filed_session`)."""
     now = time.time() if now is None else now
     for entry in batch.entries:  # every text once more as it is stored, whoever made the entry
         entry.text = scrub(entry.text)
@@ -718,7 +930,8 @@ def write_batch(conn: sqlite3.Connection, batch: Batch, *, now: float | None = N
 
     conn.execute("BEGIN IMMEDIATE")
     try:
-        conv = session_conversation(conn, batch, now)
+        conv, news = _filed_session(conn, batch, now)
+        assert conv is not None
         for entry in batch.entries:
             if entry.kind not in KINDS:
                 continue
@@ -747,6 +960,7 @@ def write_batch(conn: sqlite3.Connection, batch: Batch, *, now: float | None = N
     except BaseException:
         conn.execute("ROLLBACK")
         raise
+    return conv, news
 
 
 def drop_turn(conn: sqlite3.Connection, session_id: str, turn: int, since: float) -> None:
@@ -796,17 +1010,36 @@ class Writer:
         self._lock = threading.Lock()
         self._pruned_at: float | None = None
 
+    # Each write that gives a session's row its route or model goes through `_row` (see above), and is told of with
+    # the batch's or the call's `Tell`: after the write, on this thread.
+
     def session(self, batch: Batch) -> None:
+        """Files the batch's session (`session_conversation`)."""
         self._put(("session", batch))
 
     def batch(self, batch: Batch) -> None:
         self._put(("batch", batch))
 
-    def join(self, child: str, parent: str, route: str | None) -> None:
-        self._put(("join", (child, parent, route)))
+    def model(self, session_id: str, *, route: str | None, model: str | None, tell: Tell | None = None) -> None:
+        """A session on record goes on at `model` (None: one it has not named): a session reopened, or its model
+        switched. Its row takes the model, and what that puts its conversation on first is told of. A session not on
+        record is let be: it is filed, and decided, when it is."""
+        self._put(("model", (session_id, route, model, tell)))
 
-    def unjoin(self, child: str, parent: str) -> None:
-        self._put(("unjoin", (child, parent)))
+    def join(self, child: str, parent: str, route: str | None, *, model: str | None = None,
+             tell: Tell | None = None) -> None:
+        """Files `child` (a sub-agent or a bridge job) under `parent`'s conversation, with its route and the model its
+        task names (`model_name`) on its row."""
+        self._put(("join", (child, parent, route, model, tell)))
+
+    def named(self, child: str, parent: str, *, route: str | None, model: str | None,
+              tell: Tell | None = None) -> None:
+        """A child filed before names its route or model, or another model, later: its row takes them."""
+        self._put(("named", (child, parent, route, model, tell)))
+
+    def unjoin(self, child: str, parent: str, *, done: Callable[[], None] | None = None) -> None:
+        """Takes `child` out of `parent`'s conversation again, then calls `done` on this thread."""
+        self._put(("unjoin", (child, parent, done)))
 
     def drop_turn(self, session_id: str, turn: int, since: float) -> None:
         self._put(("drop", (session_id, turn, since)))
@@ -836,19 +1069,49 @@ class Writer:
             if job == "flush":
                 value.set()
                 continue
+            placed: tuple[str | None, frozenset[str]] | None = None
             for attempt in range(WRITE_TRIES):
                 try:
-                    self._do(job, value)
+                    placed = self._do(job, value)
                     break
                 except Exception as exc:  # noqa: BLE001 - a lost entry is never a lost turn
                     if not _locked(exc) or attempt + 1 == WRITE_TRIES:
                         break
                     time.sleep(RETRY_SECONDS)
+            tell = _tell_of(job, value)
+            if tell is not None:
+                try:
+                    conv, news = placed if placed is not None else self._unwritten(job, value)
+                    _say(tell, conv, news)
+                finally:
+                    settle(tell)
 
-    def _do(self, job: str, value: Any) -> None:
+    def _unwritten(self, job: str, value: Any) -> tuple[str | None, frozenset[str]]:
+        """What a write that could not be made would have told of: decided as it would have been (`_place`), through
+        a read-only connection, since `abc recall` still reads the record. When it cannot be read, nothing can be
+        looked up in it, so nothing, but for a session that goes on from another (a carry-on: its handover goes
+        anyway), told of all the providers it names."""
+        try:
+            conn = open_ro(self.state_dir)
+            if conn is not None:
+                try:
+                    return _place(conn, job, value, now=self.clock(), write=False)
+                finally:
+                    conn.close()
+        except (sqlite3.Error, OSError):
+            pass
+        if job in ("session", "batch") and value.joins:
+            # its conversation cannot be read either: the session it goes on from stands for it, so what was told of
+            # for the conversation is not known here, and the line can repeat one said before
+            return value.joins, providers(value.route, value.model)
+        return None, NOTHING
+
+    def _do(self, job: str, value: Any) -> tuple[str | None, frozenset[str]] | None:
+        """The write: what it put a conversation on first, for the jobs that can (`_place`). A record that cannot be
+        written raises, so that a job with a `Tell` is decided read-only (`_unwritten`)."""
         conn = open_rw(self.state_dir)
         if conn is None:
-            return
+            raise sqlite3.OperationalError("the record cannot be written")
         try:
             now = self.clock()
             if self._pruned_at is None or now - self._pruned_at >= PRUNE_EVERY:
@@ -860,29 +1123,93 @@ class Writer:
                 except sqlite3.Error:
                     if conn.in_transaction:
                         conn.execute("ROLLBACK")
-            if job == "batch":
-                write_batch(conn, value, now=now)
-            elif job == "drop":
+            if job == "drop":
                 drop_turn(conn, *value)
-            elif job == "session":
-                conn.execute("BEGIN IMMEDIATE")
-                session_conversation(conn, value, now)
-                conn.execute("COMMIT")
-            elif job == "join":
-                child, parent, route = value
-                conn.execute("BEGIN IMMEDIATE")
-                conv = _conversation_of(conn, parent)
-                if conv is not None:
-                    _join(conn, child, conv, route=route, model=None, parent=parent, now=now)
-                conn.execute("COMMIT")
             elif job == "unjoin":
-                child, parent = value
+                child, parent, done = value
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("DELETE FROM sessions WHERE session_id = ? AND parent_session = ? AND NOT EXISTS "
                              "(SELECT 1 FROM entries WHERE session_id = ?)", (child, parent, child))
                 conn.execute("COMMIT")
+                if done is not None:
+                    with contextlib.suppress(Exception):
+                        done()
+            else:
+                return _place(conn, job, value, now=now)
+            return None
         finally:
             conn.close()
+
+
+def _place(conn: sqlite3.Connection, job: str, value: Any, *, now: float,
+           write: bool = True) -> tuple[str | None, frozenset[str]]:
+    """The writer's jobs that give a session's row its route or model, each through `_row`: the conversation, and what
+    the job put it on first. Without `write`, the decision only, as `_row` would make it (`Writer._unwritten`)."""
+    if job == "batch" and write:
+        return write_batch(conn, value, now=now)
+    if job in ("session", "batch"):
+        if not write:
+            return _filed_session(conn, value, now, write=False)
+        conn.execute("BEGIN IMMEDIATE")
+        placed = _filed_session(conn, value, now)
+        conn.execute("COMMIT")
+        return placed
+    if write:
+        conn.execute("BEGIN IMMEDIATE")
+    news = NOTHING
+    if job == "model":
+        session_id, route, model, _tell = value
+        conv = _conversation_of(conn, session_id)
+        if conv is not None:
+            news = _row(conn, session_id, conv, route=route, model=model, now=now, force=True, write=write)
+    else:  # "join", "named"
+        child, parent, route, model, tell = value
+        job_like = bool(tell and tell.job)
+        conv = _conversation_of(conn, parent)
+        if conv is not None and job == "join":
+            news = _join_row(conn, child, conv, route=route, model=model, parent=parent, now=now, job=job_like,
+                             write=write)[1]
+        elif conv is not None and conn.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ? AND conversation = ? AND parent_session IS NOT NULL",
+                (child, conv)).fetchone() is not None:  # a sub-agent or job filed there, never a main session
+            news = _row(conn, child, conv, route=route, model=model, parent=parent, now=now, job=job_like,
+                        write=write)
+    if write:
+        conn.execute("COMMIT")
+    return conv, news
+
+
+def _tell_of(job: str, value: Any) -> Tell | None:
+    if job in ("session", "batch"):
+        return getattr(value, "tell", None)
+    if job in ("model", "join", "named"):
+        return value[-1]
+    return None
+
+
+def settle(tell: Tell) -> None:
+    """The write `tell` was given for is done or let go (`Tell.settled`)."""
+    if tell.settled is not None:
+        with contextlib.suppress(Exception):
+            tell.settled()
+
+
+# What `Writer` calls with a conversation and the providers it had never been on (`SessionRecord._shared`)
+Said = Callable[[str, frozenset[str]], None]
+MODEL_MOST = 120  # of a model's name as it is stored
+
+
+def model_name(model: Any) -> str | None:
+    """A sub-agent's or a bridge job's model as its row keeps it: the name only, scrubbed as any text is, or None."""
+    if not isinstance(model, str) or not model.strip():
+        return None
+    return scrub(model.strip())[:MODEL_MOST] or None
+
+
+def _say(tell: Tell | None, conv: str | None, new: frozenset[str]) -> None:
+    if tell is not None and conv is not None and new:
+        with contextlib.suppress(Exception):
+            tell.said(conv, new)
 
 
 _WRITERS: dict[Path, Writer] = {}
@@ -1045,8 +1372,24 @@ class SessionRecord:
         # are filed under the conversation, so `abc recall` run there answers from it (`record_cli.conversation_for`).
         self.share = bool(getattr(options, "record_share", True)) and route in READ_ROUTES
         self._filed: set[str] = set()  # the sub-agents filed so far
+        # a sub-agent or job filed -> the route and model it was last filed or checked at: one that names another
+        # later is checked again (`Writer.named`)
+        self._named: dict[str, tuple[str | None, str | None]] = {}
         self._job_of: dict[str, str] = {}  # a bridge task's job id as filed: one the wire corrects is taken out
         self._runs_on: dict[str, tuple[str | None, str | None]] = {}  # a task -> the route and model it names
+        # The lines to show the owner (`take_lines`): a sub-agent or bridge job filed on a provider the conversation
+        # had never been on, or an agy session gone on at another maker's model. Put by the writer's thread. `_told`
+        # keeps, for each conversation, the providers told of in this run (`PLACED` ones only), and `_told_by` which
+        # a sub-agent or job had told of, so a job taken out again (`unjoin`) leaves them to be told of again.
+        self._lines: list[str] = []
+        self._told: dict[str, set[str]] = {}
+        self._told_by: dict[str, tuple[str, set[str]]] = {}
+        self._lines_lock = threading.Lock()
+        self._deciding = 0  # writes given a `Tell` and not yet done: a line may still come (`pending_lines`)
+        # A conversation carried on (`opening` with `crossing`): the new session's own lines are in the carry-on's
+        # words (`carry.CROSS`), which name the handover as well
+        self._crossing: str | None = None
+        self._carry: tuple[str, str] | None = None  # the carried-on session and those words
 
     @classmethod
     def open(cls, state_dir: Path, *, route: str | None, options: Any = None, **kwargs: Any) -> SessionRecord | None:
@@ -1080,11 +1423,18 @@ class SessionRecord:
         self._steers.pop(message_id, None)
 
     @_guarded
-    def opening(self, session_id: str | None) -> None:
+    def opening(self, session_id: str | None, *, crossing: str | None = None,
+                told: tuple[str, Iterable[str]] | None = None) -> None:
         """The window asks to open a saved session by its id (None: the switch was refused): the next new session id
-        goes on in that session's conversation."""
+        goes on in that session's conversation. A carry-on gives the words of its line (`crossing`, with `{provider}`)
+        and what its line at the start named (`told`: the conversation and those providers), so that filing the new
+        session tells only of the rest."""
         self._reopens = safe_id(session_id)
         self._opening = session_id is not None
+        self._crossing = crossing if session_id is not None else None
+        if told is not None:
+            with self._lines_lock:
+                self._told.setdefault(told[0], set()).update(set(told[1]) & PLACED)
 
     # --- the events ---
 
@@ -1096,7 +1446,12 @@ class SessionRecord:
         if kind == "SessionReady":
             self._ready(event)
         elif kind == "StateChanged" and getattr(event, "model", None):
+            switched = event.model != self.model
             self.model = event.model
+            if switched and self.route == "agy" and self.session_id:
+                # on agy the model decides the maker: a switch to another's puts the conversation on a new provider,
+                # also while the session waits for its folder (a reopened one's shell reads its conversation already)
+                self._moved(self.session_id)
         elif kind == "TurnStarted":
             self._turn_no += 1
             self._open = True
@@ -1137,10 +1492,17 @@ class SessionRecord:
 
     def _ready(self, ready: Any) -> None:
         sid = safe_id(getattr(ready, "session_id", None))
-        self.model = getattr(ready, "model", None) or self.model
+        was = self.model
+        named = getattr(ready, "model", None)
+        # On agy the model decides the maker: a model agy has not named is not known, never the one before it
+        self.model = named if self.route == "agy" else (named or self.model)
         before_cwd = self.cwd
         self.cwd = getattr(ready, "cwd", None) or self.cwd
-        if sid is None or sid == self.session_id:
+        if sid is None:
+            return
+        if sid == self.session_id:
+            if self.route == "agy" and self.model != was:  # agy says a model switch so when it leaves no level
+                self._moved(sid)
             return
         # The session left never had its folder: nothing of it is written, and the next one does not go on in its
         # conversation, which an earlier run may have filed under another folder than this one's
@@ -1154,6 +1516,14 @@ class SessionRecord:
         else:  # `/clear`, or the id of the session started: the window's conversation goes on
             self._joins = before
             self._joins_folder = before_cwd if before is not None else None
+        carried = self._opening and self._joins is not None
+        self._carry = (sid, self._crossing) if carried and self._crossing else None
+        self._crossing = None
+        # On agy the model decides the maker: a reopened session's row takes the model it has now, and is decided
+        # (`_row`), at once, whether or not agy ever names its folder (its shell reads its conversation already). A
+        # session not on record yet (a new one, after `/clear`, a carry-on) is decided when it is filed.
+        if self.route == "agy":
+            self._moved(sid)
         self._reopens, self._opening = None, False
         if self.folder is not None:
             self._unfiled = sid  # filed once the route knows its folder: now, or later
@@ -1193,7 +1563,7 @@ class SessionRecord:
         if self._joins_folder is not None and not _same_folder(self._joins_folder, self.cwd):
             self._joins = None
         self._joins_folder = None
-        self.writer.session(self._batch())
+        self.writer.session(self._telling(self._batch(), wait=True))
         held, self._held = self._held, []
         for batch in held:
             batch.session_id, batch.joins = sid, self._joins
@@ -1202,7 +1572,7 @@ class SessionRecord:
                 batch.entries = [entry for entry in batch.entries if entry.kind == "owner"]
                 batch.project = project
             if batch.entries:
-                self.writer.batch(batch)
+                self.writer.batch(self._telling(batch))
 
     def _here(self) -> _Origin | None:
         return _Origin(self.session_id, self._turn_no, self._since) if self.session_id else None
@@ -1248,14 +1618,110 @@ class SessionRecord:
             if (child and before is not None and before != child
                     and not any(job == before for task, job in self._job_of.items() if task != event.task_id)):
                 # the job first found for the call (from the bridge's logs) was another's: it loses the record,
-                # unless another call of this session holds it now (two calls' log matches swapped)
+                # unless another call of this session holds it now (two calls' log matches swapped), and what it was
+                # told of is told of again for the next
                 self._filed.discard(before)
-                self.writer.unjoin(before, self.session_id)
+                self._named.pop(before, None)
+                self.writer.unjoin(before, self.session_id, done=functools.partial(self._untell, before))
             if child:
                 self._job_of[event.task_id] = child
-        if child and child != self.session_id and child not in self._filed:
+        if not child or child == self.session_id:
+            return
+        bridge = kind == "bridge"
+        model = getattr(event, "model", None)
+        if child not in self._filed:
             self._filed.add(child)
-            self.writer.join(child, self.session_id, route)
+            self._named[child] = (route, model)
+            self.writer.join(child, self.session_id, route, model=model,
+                             tell=self._tell(self._job_words(child, route, bridge), child, job=bridge))
+            return
+        # filed before: a backend or a model named only now, or another model (the bridge's resolver can move a job
+        # from Claude to GPT in their shared pool): its row takes them, and is decided again (`_row`)
+        was_route, was_model = self._named.get(child, (None, None))
+        now = (route or was_route, model or was_model)
+        if now != (was_route, was_model):
+            self._named[child] = now
+            self.writer.named(child, self.session_id, route=now[0], model=now[1],
+                              tell=self._tell(self._job_words(child, now[0], bridge), child, job=bridge))
+
+    @staticmethod
+    def _job_words(child: str, route: str | None, bridge: bool) -> Callable[..., str]:
+        who = SHARED_JOB.format(job=child, route=route or "an unknown backend") if bridge else SHARED_AGENT
+        return functools.partial(SHARED.format, who=who)
+
+    def _main_words(self, sid: str) -> Callable[..., str]:
+        """The words of a line for the session itself: a carried-on one's in the carry-on's own (`carry.CROSS`)."""
+        if self._carry is not None and self._carry[0] == sid:
+            return self._carry[1].format
+        if self.route == "agy":
+            who = SHARED_MODEL.format(model=self.model) if self.model else SHARED_AGY
+        else:
+            who = SHARED_SESSION
+        return functools.partial(SHARED.format, who=who)
+
+    def _tell(self, words: Callable[..., str], child: str | None, *, job: bool = False, wait: bool = True) -> Tell:
+        """How a write tells of a new provider (`Tell`). One abc is to wait for before a message goes (`wait`,
+        `pending_lines`): a session filed, reopened or at another model, a sub-agent or job filed or named; not a
+        turn's entries, whose session was filed before them."""
+        if not wait:
+            return Tell(said=functools.partial(self._shared, words, child), job=job)
+        with self._lines_lock:
+            self._deciding += 1
+        return Tell(said=functools.partial(self._shared, words, child), job=job, settled=self._settled)
+
+    def tell_for(self, sid: str) -> Tell:
+        """How a write of the session `sid`'s own row tells of a new provider (`handover.ensure_joined`, when abc files
+        a new session itself)."""
+        return self._tell(self._main_words(sid), None)
+
+    def _telling(self, batch: Batch, *, wait: bool = False) -> Batch:
+        batch.tell = self._tell(self._main_words(batch.session_id), None, wait=wait)
+        return batch
+
+    def _moved(self, sid: str) -> None:
+        """An agy session goes on at the model it has now (`Writer.model`). Whether or not the record is shared: the
+        session's own shell reads it."""
+        self.writer.model(sid, route=self.route, model=self.model, tell=self._tell(self._main_words(sid), None))
+
+    def _settled(self) -> None:
+        with self._lines_lock:
+            self._deciding = max(0, self._deciding - 1)
+
+    def pending_lines(self) -> bool:
+        """Whether a line may still come, or has come and is not shown: abc shows it before a message goes."""
+        with self._lines_lock:
+            return self._deciding > 0 or bool(self._lines)
+
+    def _shared(self, words: Callable[..., str], child: str | None, conversation: str, new: frozenset[str]) -> None:
+        """On the writer's thread: a sub-agent or job (`child`), or the session itself (None), goes to providers
+        `conversation` had never been on. One line, naming those not told of in this run for this conversation; a
+        provider abc cannot name (not in `PLACED`) is never taken as told of."""
+        with self._lines_lock:
+            told = self._told.setdefault(conversation, set())
+            fresh = frozenset(name for name in new if name not in told or name not in PLACED)
+            if not fresh:
+                return
+            named = fresh & PLACED
+            told |= named
+            if child is not None and named:
+                self._told_by.setdefault(child, (conversation, set()))[1].update(named)
+            self._lines.append(words(provider=provider_words(fresh)))
+
+    def _untell(self, child: str) -> None:
+        """On the writer's thread, once `child` is taken out of its conversation again: what it told of is not."""
+        with self._lines_lock:
+            conversation, names = self._told_by.pop(child, ("", set()))
+            self._told.get(conversation, set()).difference_update(names)
+
+    def take_lines(self) -> list[str]:
+        """The lines to show the owner since the last call (`SHARED`), each once."""
+        with self._lines_lock:
+            lines, self._lines = self._lines, []
+        return lines
+
+    def has_lines(self) -> bool:
+        with self._lines_lock:
+            return bool(self._lines)
 
     def _run(self, task: str) -> None:
         """A task at work: a task that had ended and runs again (contract rule 14) is the open turn's from now on."""
@@ -1317,8 +1783,8 @@ class SessionRecord:
             return
         for entry in sink.entries:
             entry.turn = origin.turn
-        self.writer.batch(Batch(origin.session_id, self.route, self.model, self.cwd, sink.entries,
-                                joins=self._joins))
+        self.writer.batch(self._telling(Batch(origin.session_id, self.route, self.model, self.cwd, sink.entries,
+                                              joins=self._joins)))
 
     def _taint(self, turn: _Turn, task: str | None) -> None:
         turn.tainted = True
@@ -1544,7 +2010,7 @@ class SessionRecord:
         if self.session_id is None or self._unfiled is not None:
             self._held.append(batch)
         else:
-            self.writer.batch(batch)
+            self.writer.batch(self._telling(batch))
 
     async def finish(self) -> None:
         """The session's end, after the route is closed: what is still open is written, with a short bounded wait."""
@@ -1652,8 +2118,8 @@ def doctor_line(state_dir: Path, *, off: bool = False) -> str:
     except (sqlite3.Error, OSError, AssertionError):
         return "Work record: on, but record.db could not be read just now."
     return (f"Work record: on ({conversations} conversation{'' if conversations == 1 else 's'}, {entries} "
-            f"entr{'y' if entries == 1 else 'ies'}); a model reads its own conversation's with `abc recall`. agy's "
-            "sessions are recorded too, but nothing of theirs is read back to a model yet.")
+            f"entr{'y' if entries == 1 else 'ies'}); a model on Claude Code, Codex or agy reads its own "
+            "conversation's with `abc recall`. NVIDIA's sessions are not recorded.")
 
 
 def sessions_of(conn: sqlite3.Connection, conv: str) -> Sequence[tuple[str, str | None]]:

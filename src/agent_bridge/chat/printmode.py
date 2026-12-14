@@ -221,6 +221,7 @@ class _PrintRun:
     fresh: Any = None
     fresh_failed = False
     carry: Any = None
+    lines_free = False  # under --carry-on the record's lines wait for the carry-on's first line (`_record_lines`)
 
     def __init__(self, orchestrator: Any, options: SessionOptions, message: str, *, output_format: str,
                  verbose: bool, out: TextIO, err: TextIO, settle: float, drain: float,
@@ -423,6 +424,7 @@ class _PrintRun:
                 return self._fail(f"/{name} is a command of the chat screen{instead}. Nothing was sent.")
             listed = next((c for c in self.commands if c.name.lower() == key), None)
             if listed is not None and caps.run_command:
+                await self._lines_before_send()  # a session filed under a conversation carried on: its line first
                 return await self._run_command(listed.name, argument)
             if listed is not None and not caps.slash_passthrough:
                 return self._fail(f"this session cannot run /{name} from here. Nothing was sent.")
@@ -433,6 +435,7 @@ class _PrintRun:
             sent = await self._fresh_message(text)
             if sent is None:
                 return EXIT_FAILED
+        await self._lines_before_send()
         self.sent = True
         owner = self.record.owner(text) if self.record is not None else None  # before its turn's events can come
         try:
@@ -451,14 +454,35 @@ class _PrintRun:
 
         carry, ready = self.carry, self.ready
         session = ready.session_id if ready is not None else None
+        self._line(carry.head())
+        self.lines_free = True
+        tell = getattr(self.record, "tell_for", None)
         joined = self.record is not None and await asyncio.to_thread(
             handover.ensure_joined, self.record.state_dir, session, carry.conversation, writer=self.record.writer,
-            route=carry.to_route, model=ready.model if ready is not None else None)
-        for line in carry.lines():
-            self._line(line)
+            route=carry.to_route, model=ready.model if ready is not None else None,
+            tell=tell(session) if callable(tell) and session else None)
+        # the line when it goes to a provider the conversation has never been on: the record's own decision, made as
+        # the session was filed (`record._row`, in the carry-on's words)
+        self._record_lines()
         if not joined:
             self._line(NOT_FILED)
         return carry.message(text)
+
+    async def _lines_before_send(self) -> None:
+        """A line the work record may still owe (a session or job on a provider its conversation has never been on,
+        `record.Tell`), shown before anything goes: also before a command typed under `--carry-on`, which goes with
+        no handover in a session already filed under the conversation."""
+        self.lines_free = True
+        pending = getattr(self.record, "pending_lines", None)
+        try:
+            if callable(pending) and pending():
+                from agent_bridge.chat import handover
+
+                await asyncio.to_thread(self.record.writer.flush,  # type: ignore[union-attr]
+                                        handover.JOIN_WAIT_SECONDS)
+        except Exception:  # noqa: BLE001 - a line not waited for is said when it comes
+            pass
+        self._record_lines()
 
     async def _fresh_message(self, text: str) -> str | None:
         """The handover and the message, once the new session is filed under its conversation in the work record,
@@ -553,6 +577,7 @@ class _PrintRun:
                     self.trace.event(event)
                 if self.record is not None:
                     self.record.event(event)
+                    self._record_lines()
                 self.queue.put_nowait(event)
         except Exception as exc:  # noqa: BLE001 - reported as the events stopping
             self.pump_error = exc
@@ -822,6 +847,21 @@ class _PrintRun:
                 await self.record.finish()
             except Exception:  # noqa: BLE001
                 pass
+            self.lines_free = True  # a run that ends before it sends: a session filed still says its line
+            self._record_lines()
+
+    def _record_lines(self) -> None:
+        """The work record's lines for the owner (`SessionRecord.take_lines`: a sub-agent or bridge job given the
+        record on another provider for the first time), each once, on stderr."""
+        if self.carry is not None and not self.lines_free:
+            return  # under --carry-on, the first line goes first (`_carry_message`), or the run ends (`finish`)
+        take = getattr(self.record, "take_lines", None)
+        try:
+            lines = take() if callable(take) else []
+        except Exception:  # noqa: BLE001 - a line not shown is never a reason to stop
+            lines = []
+        for line in lines or ():
+            self._line(line)
 
     def answer(self) -> str:
         """The last message; when it follows a refused plan the agent wrote as a message of its own, in the turn

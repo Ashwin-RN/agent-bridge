@@ -164,6 +164,9 @@ class Settings:
     nvidia_key_env: str = DEFAULT_NVIDIA_KEY_ENV
     nvidia_base_url: str = DEFAULT_NVIDIA_BASE_URL
     nvidia_codex_home: Path = field(default_factory=default_nvidia_codex_home)
+    # What a Codex job hands the bridge server Codex starts (`backends.codex.bridge_env_flags`): set by `from_env`
+    # only when the bridge was given a state folder (`AGENT_BRIDGE_STATE_DIR`), else empty and nothing is handed.
+    codex_bridge_env: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         validate_nvidia_key_env(self.nvidia_key_env)
@@ -299,7 +302,23 @@ class Settings:
             nvidia_key_env=nvidia_key_env,
             nvidia_base_url=nvidia_base_url,
             nvidia_codex_home=nvidia_codex_home,
+            codex_bridge_env=handed_to_codex_bridge(os.environ, state_dir),
         )
+
+
+def handed_to_codex_bridge(environ: Mapping[str, str], state_dir: Path) -> tuple[tuple[str, str], ...]:
+    """What the bridge hands the bridge server a Codex job starts: as abc does for its own Codex sessions
+    (`chat.cli.codex_bridge_env`), the state folder when one was given, and the CLI paths named beside it; nothing
+    when none was given. The folder goes as the absolute path this bridge uses, since that server starts elsewhere."""
+    if not (environ.get("AGENT_BRIDGE_STATE_DIR") or "").strip():
+        return ()
+    from agent_bridge.chat.cli import codex_bridge_env
+
+    handed = codex_bridge_env(environ)
+    if not handed:
+        return ()
+    handed["AGENT_BRIDGE_STATE_DIR"] = os.path.abspath(state_dir)
+    return tuple(handed.items())
 
 
 __all__ = [

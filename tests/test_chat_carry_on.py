@@ -121,7 +121,7 @@ def test_with_no_id_the_conversation_last_used_in_this_folder_is_carried_on(
 # --- the refusals ------------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("case", ["record off", "unknown", "several", "none here", "other folder", "agy",
+@pytest.mark.parametrize("case", ["record off", "unknown", "several", "none here", "other folder", "nvidia",
                                   "with resume"])
 def test_a_carry_on_that_cannot_be_made_is_refused_with_one_line_and_starts_nothing(
         state: Path, project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -150,12 +150,12 @@ def test_a_carry_on_that_cannot_be_made_is_refused_with_one_line_and_starts_noth
             "several": ["--carry-on", "abcdef12"],
             "none here": ["--carry-on"],
             "other folder": ["--carry-on", conv],
-            "agy": ["--orchestrator", "agy", "--carry-on", conv],
+            "nvidia": ["--orchestrator", "nvidia", "--carry-on", conv],
             "with resume": ["-r", S1, "--carry-on", conv]}[case]
     expected = {"record off": carry.OFF, "unknown": carry.UNKNOWN.format(given=argv[-1]),
                 "several": carry.SEVERAL.format(given="abcdef12"), "none here": carry.NONE_HERE,
                 "other folder": carry.ELSEWHERE.format(conversation=conv, project=str(project.parent / "other")),
-                "agy": carry.OTHER_ROUTE, "with resume": carry.WITH_RESUME}[case]
+                "nvidia": carry.OTHER_ROUTE, "with resume": carry.WITH_RESUME}[case]
     for mode in (["-p"], []):  # print mode and the window alike
         code = cli.main([*mode, ASK, *[a for a in argv if a is not None]])
         err = capsys.readouterr().err

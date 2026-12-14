@@ -2,7 +2,8 @@
 owner's view. Both are caught by `cli.main` before its parser, as `abc doctor` is, and import nothing heavy.
 
 `abc recall "question"` serves one conversation only: the one the calling session belongs to. Claude Code gives its
-shell the session's id in `CLAUDE_CODE_SESSION_ID`, Codex in `CODEX_THREAD_ID` (`SESSION_ENV`); each id is looked up
+shell the session's id in `CLAUDE_CODE_SESSION_ID`, Codex in `CODEX_THREAD_ID`, agy in `ANTIGRAVITY_CONVERSATION_ID`
+(`SESSION_ENV`); each id is looked up
 in the record, and with none, or one no conversation holds, or two that name different conversations, it says there
 is no record for this session and exits 1. The question is free text: its words are taken (`query`), the common ones
 dropped, and the rest searched for (FTS5, any of them, best first by bm25, newer first on a tie), so no question can
@@ -16,7 +17,7 @@ can run it; a record busy with a write is waited for briefly, then one plain lin
 nothing is deleted).
 
 `launchers` writes the two small files that let a model's shell reach abc as `abc`, in `<state folder>/bin`, and
-`path_env` puts that folder first on the PATH of the agent's process (Claude Code and Codex only).
+`path_env` puts that folder first on the PATH of the agent's process (Claude Code, Codex and agy).
 """
 
 from __future__ import annotations
@@ -32,7 +33,10 @@ from typing import Any
 
 from agent_bridge.chat import record
 
-SESSION_ENV = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
+# agy gives its shell the session's id in `ANTIGRAVITY_CONVERSATION_ID` (seen on agy 1.5.30, and agy's own docs say
+# so). The `ANTIGRAVITY_ROOT_CONVERSATION_ID` beside it is not read: what it holds in a sub-agent was never seen, and a
+# sub-agent of agy's, whose own id is not on record, gets nothing.
+SESSION_ENV = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID")
 # The bridge gives each job's processes its job id (`nesting.ENV_PARENT_JOB`); abc files a job it sees started under
 # the conversation, by that id (`SessionRecord._task`).
 JOB_ENV = "AGENT_BRIDGE_PARENT_JOB"
@@ -53,6 +57,11 @@ SUBAGENT_LINE = ("abc keeps a record of the earlier work of the conversation you
 STANDING_LINE = ("abc keeps a record of this conversation's earlier work. To look something up, run in the shell: abc "
                  "recall \"your question\". When you give a sub-agent or a bridge job a task that depends on earlier "
                  "work, tell it to run the same.")
+# On agy (`_meta.antigravity.systemPrompt.append` on `session/new` and `session/load`, `agy.py`): the line without
+# its last sentence, since abc files neither agy's own sub-agents nor the bridge jobs agy starts, so `abc recall`
+# there finds nothing.
+AGY_STANDING_LINE = ("abc keeps a record of this conversation's earlier work. To look something up, run in the shell: "
+                     "abc recall \"your question\".")
 ANSWER_MOST = 2000
 ENTRY_MOST = 6000
 TEXT_MOST = 420  # of one entry's text in an answer, cut around the words that matched

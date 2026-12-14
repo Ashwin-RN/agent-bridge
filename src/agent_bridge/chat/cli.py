@@ -341,7 +341,7 @@ def carry_on(args: argparse.Namespace, options: Any, agent: str) -> Any:
     if options.resume or options.continue_last or args.resume is PICK:
         raise carry.Refused(carry.WITH_RESUME)
     return carry.resolve(state_dir_from_env(), args.carry_on or None, options.cwd, agent,
-                         record_on=bool(options.record))
+                         record_on=bool(options.record), model=options.model)
 
 
 def record_notice(args: argparse.Namespace, saved: Any) -> str | None:
@@ -495,8 +495,8 @@ def session_record(orchestrator: Any, agent: str, options: Any) -> Any:
 def record_reach(options: Any, agent: str) -> Any:
     """The options with abc reachable as `abc` from the agent's own shell, when the work record is on for this
     route: the two launchers (`record_cli.launchers`) written in the state folder's `bin`, and that folder first on
-    the PATH the agent is started with. Claude Code and Codex only (`record.READ_ROUTES`: agy's sessions are recorded
-    but read nothing yet); the options as they were otherwise, or when the launchers cannot be written."""
+    the PATH the agent is started with. Claude Code, Codex and agy (`record.READ_ROUTES`; NVIDIA is not recorded); the
+    options as they were otherwise, or when the launchers cannot be written."""
     if not getattr(options, "record", True):
         return options
     try:
@@ -627,8 +627,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - `carry.Refused`: its line, and nothing is started
         print(str(exc), file=sys.stderr)
         return 2
-    if carried is not None:
-        notices.extend(carried.lines())  # on the screen once it is ready
+    carried_lines = carried.lines() if carried is not None else []  # on the screen once it is ready
     if args.demo:
         from agent_bridge.chat.demo import demo_orchestrator
 
@@ -641,7 +640,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(failed_note, file=sys.stderr)
             return 1
 
-    app = _screen(orchestrator, options, start_asks(args), saved, notices, used, failed_note=failed_note)
+    app = _screen(orchestrator, options, start_asks(args), saved, [*notices, *carried_lines], used,
+                  failed_note=failed_note)
     if not args.demo:
         app.trace = session_trace(orchestrator, agent, options)
         app.trace_off = trace_off_line(options) if app.trace is None else None
@@ -664,9 +664,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         error = getattr(app, "start_error", None)
         if error:
             retry += " " + RETRY_ERROR.format(error=error)
+        if carried is not None:  # its line again, at the model this start asks for (none: agy picks its own)
+            carried = dataclasses.replace(carried, to_model=options.model)
+            carried_lines = carried.lines()
         # A message given with `-r` is never sent into a session the user has only picked: it stays in the box.
-        app = _screen(orchestrator, options, asks, saved, [*notices, retry], {}, failed_note=failed_note,
-                      hold_message=picked)
+        app = _screen(orchestrator, options, asks, saved, [*notices, *carried_lines, retry], {},
+                      failed_note=failed_note, hold_message=picked)
         app.trace = session_trace(orchestrator, agent, options)
         app.trace_off = trace_off_line(options) if app.trace is None else None
         app.record = session_record(orchestrator, agent, options)
@@ -684,7 +687,11 @@ def _carry_into(app: Any, carried: Any) -> None:
     record, and the first message goes with the handover."""
     app.carry = carried
     if carried is not None and app.record is not None:
-        app.record.opening(carried.session)
+        from agent_bridge.chat import carry
+
+        # the line said at the start names the providers of the model asked for; the record says, as the session is
+        # filed, any other the model it has sends to, in the carry-on's words
+        app.record.opening(carried.session, crossing=carry.CROSS, told=(carried.conversation, carried.going_to()))
 
 
 PRINT_USAGE = 'usage: abc -p "MESSAGE", or pipe the message in: abc -p < message.txt'
@@ -802,7 +809,11 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
                 continue
             work_record.opening(fresh.old_session)  # the new session goes on in the old one's conversation
         if carried is not None and work_record is not None:
-            work_record.opening(carried.session)  # the new session goes on in the conversation carried on
+            from agent_bridge.chat import carry
+
+            # the new session goes on in the conversation carried on; the line, when its model sends to a provider
+            # the conversation has never been on, is said as it is filed (`record._row`), in the carry-on's words
+            work_record.opening(carried.session, crossing=carry.CROSS)
         result = asyncio.run(printmode.run_print(orchestrator, run_options, message,
                                                  output_format=args.output_format or "text", verbose=args.verbose,
                                                  out=sys.stdout, err=sys.stderr, ctrl_c=ctrl_c,

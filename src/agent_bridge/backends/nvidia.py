@@ -23,6 +23,7 @@ from agent_bridge.backends.base import (
 from agent_bridge.backends.codex import (
     _describe_codex_event,
     _redact_text,
+    bridge_env_flags,
     build_codex_args,
     normalize_codex_usage,
     parse_codex_jsonl_events,
@@ -203,6 +204,9 @@ def build_nvidia_args(
     base_url = settings.nvidia_base_url if settings is not None else DEFAULT_NVIDIA_BASE_URL
     key_env = settings.nvidia_key_env if settings is not None else DEFAULT_NVIDIA_KEY_ENV
     flags = nvidia_config_flags(base_url=base_url, key_env=key_env, is_windows=is_windows)
+    if settings is not None:
+        # The NVIDIA home's own config may name the bridge's server too: hand it the state folder as Codex jobs do.
+        flags.extend(bridge_env_flags(settings.codex_bridge_env, Path(settings.nvidia_codex_home).expanduser()))
     return build_codex_args(
         request,
         base=base,

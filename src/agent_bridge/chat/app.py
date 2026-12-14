@@ -313,6 +313,17 @@ class ConfigRow:
     removed_line: str
 
 
+def _record_tell(work_record: Any, session_id: str | None) -> Any:
+    """How abc's own filing of a session tells of a new provider (`SessionRecord.tell_for`), or None."""
+    tell_for = getattr(work_record, "tell_for", None)
+    if not callable(tell_for) or not session_id:
+        return None
+    try:
+        return tell_for(session_id)
+    except Exception:  # noqa: BLE001 - a line not shown is never a reason to stop the carry-on
+        return None
+
+
 def session_label(info: SessionInfo) -> str:
     """A saved session's row in the picker: its name, else the start of its first message."""
     text = info.name or " ".join(info.preview.split()) or info.session_id
@@ -804,6 +815,7 @@ class ChatApp(App[int]):
                     self.trace.event(event)
                 if self.record is not None:
                     self.record.event(event)
+                    await self._record_lines()
                 if self._quitting:
                     break
                 try:
@@ -816,6 +828,16 @@ class ChatApp(App[int]):
         self._before_start = self._starting = False  # events that stopped with no SessionReady: nothing to wait for
         if not self._quitting:
             self._keep_first_message()  # the events ended with it still waiting for its history
+
+    async def _record_lines(self) -> None:
+        """The work record's lines for the owner (`SessionRecord.take_lines`: a sub-agent or bridge job given the
+        record on another provider for the first time), each once, as a notice."""
+        take = getattr(self.record, "take_lines", None)
+        try:
+            for line in (take() if callable(take) else None) or ():
+                await self.add_row(NoticeRow(line))
+        except Exception:  # noqa: BLE001 - a line not shown is never a reason to stop the events
+            pass
 
     async def handle_event(self, event: Any) -> None:
         clearing = self._fresh
@@ -1994,6 +2016,9 @@ class ChatApp(App[int]):
         self._show_task_rows()
         if self._flash_text and now >= self._flash_until:
             self._draw_footer()
+        waiting = getattr(self.record, "has_lines", None)
+        if callable(waiting) and waiting() is True:  # put by the record's writer between two events of the session
+            self.call_later(self._record_lines)
 
     # --- sending ---
 
@@ -2092,6 +2117,7 @@ class ChatApp(App[int]):
             sent = await self._carry_message(text)  # the conversation carried on: its handover and the message
         else:
             sent = await self._fresh_start(text)  # the handover and the message, when the session was started again
+        await self._lines_before_send()
         # the work record (`record.py`) keeps it before its turn's events can come, and takes it back if it is not sent;
         # the owner's own words only, never a handover
         owner = self.record.owner(text) if self.record is not None else None
@@ -2175,7 +2201,8 @@ class ChatApp(App[int]):
                 await self.add_row(NoticeRow(handover.NO_CLEAR.format(why="Claude Code started no new session")))
                 return text
             filed = await asyncio.to_thread(handover.ensure_joined, work_record.state_dir, clearing.new_session,
-                                            plan.conversation, writer=work_record.writer, model=self.model)
+                                            plan.conversation, writer=work_record.writer, model=self.model,
+                                            tell=_record_tell(work_record, clearing.new_session))
             await self._keep_settings(model, effort, mode)
             trace.fresh_start(plan.set_aside, len(plan.handover))
             await self.add_row(NoticeRow(plan.notice(filed)))
@@ -2197,12 +2224,27 @@ class ChatApp(App[int]):
             try:
                 filed = await asyncio.to_thread(handover.ensure_joined, work_record.state_dir, ready.session_id,
                                                 carry.conversation, writer=work_record.writer, model=self.model,
-                                                route=carry.to_route)
+                                                route=carry.to_route, tell=_record_tell(work_record, ready.session_id))
             except Exception:  # noqa: BLE001 - not filed: said below
                 filed = False
         if not filed:
             await self.add_row(NoticeRow(NOT_FILED))
+        # what filing the session told of (the record's one decision, `record._row`), before the handover goes
+        await self._record_lines()
         return carry.message(text)
+
+    async def _lines_before_send(self) -> None:
+        """A line the work record may still owe (a session or job on a provider its conversation has never been on,
+        `record.Tell`) is shown before a message goes."""
+        work_record = self.record
+        pending = getattr(work_record, "pending_lines", None)
+        try:
+            if not callable(pending) or not pending():
+                return
+            await asyncio.to_thread(work_record.writer.flush, handover.JOIN_WAIT_SECONDS)  # type: ignore[union-attr]
+        except Exception:  # noqa: BLE001 - a line not waited for is shown when it comes
+            pass
+        await self._record_lines()
 
     async def _keep_settings(self, model: str | None, effort: str | None, mode: str | None) -> None:
         """The model, effort and mode as they were before a fresh start's `/clear`, where the new session's differ;

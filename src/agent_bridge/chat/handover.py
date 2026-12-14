@@ -271,23 +271,30 @@ def handover_text(state_dir: Path, conversation: str, *, head: str = HEAD) -> st
 
 
 def ensure_joined(state_dir: Path, session_id: str | None, conversation: str, *, writer: Any = None,
-                  wait: float = JOIN_WAIT_SECONDS, model: str | None = None, route: str = ROUTE) -> bool:
+                  wait: float = JOIN_WAIT_SECONDS, model: str | None = None, route: str = ROUTE,
+                  tell: Any = None) -> bool:
     """Whether the new session is in the conversation in the record: the record's writer is given `wait` seconds to
-    file it (`SessionRecord` does at the session's `SessionReady`), then abc files it itself. False when it cannot."""
-    if not record.safe_id(session_id):
-        return False
-    assert session_id is not None
-    if writer is not None:
+    file it (`SessionRecord` does at the session's `SessionReady`), then abc files it itself. False when it cannot.
+    Filed here, its row goes through the record's one decision (`record.join_conversation`, `tell`) as the writer's
+    does."""
+    joined = None
+    if record.safe_id(session_id):
+        assert session_id is not None
+        if writer is not None:
+            try:
+                writer.flush(wait)
+            except Exception:  # noqa: BLE001
+                pass
         try:
-            writer.flush(wait)
-        except Exception:  # noqa: BLE001
+            if conversation_of(state_dir, session_id) == conversation:
+                joined = True
+        except (sqlite3.Error, OSError):
             pass
-    try:
-        if conversation_of(state_dir, session_id) == conversation:
-            return True
-    except (sqlite3.Error, OSError):
-        pass
-    return record.join_conversation(state_dir, session_id, conversation, route=route, model=model)
+        if joined is None:
+            return record.join_conversation(state_dir, session_id, conversation, route=route, model=model, tell=tell)
+    if tell is not None:
+        record.settle(tell)
+    return bool(joined)
 
 
 # --- the plan ------------------------------------------------------------------------------------------------------

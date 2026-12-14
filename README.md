@@ -14,8 +14,8 @@ abc also tries to spend less of your plan than the agent's own CLI does on the s
 
 - **A smaller start on Claude Code**: the account connectors and three rarely used tool groups are left out until you put them back.
 - **Big command results kept outside the conversation** on Claude Code and Codex: the model gets the start and the end, and the whole text stays in a file.
-- **A work record of each conversation** (`record.db`), which a later session, a sub-agent or another model looks up with `abc recall "question"` instead of working it out again. Claude Code, Codex and agy sessions are recorded; on agy it is written only, for now.
-- **Carrying a conversation on** in a new session, on Claude Code or Codex, from that record (`abc --carry-on`).
+- **A work record of each conversation** (`record.db`), which a later session, a sub-agent or another model looks up with `abc recall "question"` instead of working it out again. Claude Code, Codex and agy sessions are recorded, and each can look it up.
+- **Carrying a conversation on** in a new session, on Claude Code, Codex or agy, from that record (`abc --carry-on`).
 - **A fresh start** for a long Claude Code conversation after an hour's gap, from a short handover abc writes itself.
 - **Counts of what each session used** (`/usage`, `abc doctor`): numbers only, never content.
 
