@@ -1262,7 +1262,19 @@ AGY_DELEGATES = frozenset({"invoke_subagent", "define_subagent", "manage_subagen
                            "swarm", "schedule", "manage_task"})
 # agy's tools that touch nothing outside the session, so they change nothing of what a turn keeps: its own list of
 # steps, which agy 1.5.30 was seen to update before and after each step of a plain read-and-run turn.
+# The bridge's own two lookups (quota and what ran; the CLIs' health): MCP tools that hand no work off and bring
+# nothing back later. They change nothing of what a turn keeps, as `AGY_QUIET`'s do: the turn that calls one is kept
+# as any other, and the session is not sealed. `run`, `jobs` and `cancel` start, collect and stop jobs: their turn
+# keeps only the owner's message and they seal the session. The owner's decision, 2026-12-14; named by the server
+# name the bridge is registered under.
+AGY_BRIDGE_LOOKUPS = frozenset({"agent-bridge.usage", "agent-bridge.backends"})
 AGY_QUIET = frozenset({"update_steps"})
+
+
+def agy_hands_off(tool: str) -> bool:
+    """Whether an agy tool hands work to something abc does not see (`AGY_DELEGATES`, an MCP tool that is not one
+    of the bridge's own lookups)."""
+    return tool in AGY_DELEGATES or ("." in tool and tool not in AGY_BRIDGE_LOOKUPS)
 HISTORY_CUT = "history:left_out"  # the line a reopened session's history gives in place of a long turn's cut steps
 # An input key that names a path, in agy's spelling (`Path`, `AbsolutePath`, `TargetFile`, `DirectoryPath`, ...)
 _PATH_KEY = re.compile(r"(?i)(path|paths|file|files|dir|directory|folder)$")
@@ -1540,7 +1552,7 @@ class SessionRecord:
                  if getattr(entry, "kind", None) in ("tool_call", "tool_result")]
         cut = any(getattr(entry, "raw_type", None) == HISTORY_CUT for entry in steps)  # steps of a long turn left out
         if self.session_id and (getattr(history, "older", False) or cut or any(
-                isinstance(tool, str) and (tool in AGY_DELEGATES or "." in tool) for tool in tools)):
+                isinstance(tool, str) and agy_hands_off(tool) for tool in tools)):
             self._sealed.add(self.session_id)
 
     def _settle(self) -> None:
@@ -1820,13 +1832,13 @@ class SessionRecord:
         paths are looked at in both, and a call whose start named nothing waits (`_pending`) for its result or its
         `file_edit` to say what it touched. One that never says leaves only the owner's message of its turn."""
         tool, call = step.tool or "", step.item_id or ""
-        if tool in AGY_QUIET:
+        if tool in AGY_QUIET or tool in AGY_BRIDGE_LOOKUPS:
             return
         if kind == "tool_call" and step.item_id:
             self._calls[step.item_id] = (tool, step.input, task)
         if tool not in AGY_READS and tool not in AGY_EDITS:
             self._taint(turn, task)
-            if (tool in AGY_DELEGATES or "." in tool) and self.session_id:
+            if agy_hands_off(tool) and self.session_id:
                 self._sealed.add(self.session_id)
             return
         paths = named_paths(step.input, step.path, getattr(step, "paths", ()))

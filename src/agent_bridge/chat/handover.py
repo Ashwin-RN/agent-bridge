@@ -76,7 +76,7 @@ WARM = False
 WARM_CALLS = 11
 WARM_ABOVE = 100_000
 
-CLEAR_WAIT_SECONDS = 30.0  # how long the window waits for Claude Code's new session after `/clear`
+CLEAR_WAIT_SECONDS = 30.0  # after this long without Claude Code's new session after `/clear`, the window says so
 JOIN_WAIT_SECONDS = 2.0  # how long the record's writer is given to file the new session before abc files it itself
 
 HEAD = ("[abc wrote this handover. The earlier sessions of this conversation were set aside to keep it small, so "
@@ -85,6 +85,10 @@ LOOKUP = ('When a question or a task depends on something from those sessions, l
           'shell: abc recall "your question". Run it yourself, do not ask the user to. Work that this message and '
           'the files fully describe needs no lookup.')
 OWNER_MARK = "The owner's new message:"
+LAST_REPLY = "Your last reply:"
+# The record keeps no reply for a turn whose work it does not keep (`record.py`), so its newest reply can be an old one.
+LAST_REPLY_OLD = ("The last reply on record, which may not be your latest (the owner's later messages with no reply "
+                  "on record: {count}):")
 
 NOTICE = ("abc started the session again from a short handover: about {tokens} tokens of earlier context set aside. "
           "The details are on record, and the agent looks them up when it needs them.")
@@ -94,8 +98,8 @@ PRINT_LINE = ("started a new session ({session}) from a short handover in place 
               "earlier context set aside. The details are on record.")
 NOT_READ = "abc could not read its work record to start the session again, so your message went to the session as it was."
 NO_CLEAR = "abc could not start the session again ({why}), so your message went to the session as it was."
-CLEAR_LATE = ("abc asked Claude Code to start the session again and it did not finish within {seconds} seconds, so "
-              "your message goes to the session as it was once that is done.")
+CLEAR_LATE = ("abc asked Claude Code to start the session again and it has not finished after {seconds} seconds. "
+              "Your message is held until it has, and then goes with the handover.")
 PRINT_NOT_FILED = ("the new session could not be filed under this conversation's record, so it was left and the "
                    "session asked for goes on with your message as it was.")
 PRINT_NOT_READ = "could not read the work record to start the session again, so the session asked for goes on."
@@ -226,8 +230,11 @@ def handover_text(state_dir: Path, conversation: str, *, head: str = HEAD) -> st
             owners = rows(f"SELECT id, text FROM entries WHERE {current} AND kind = 'owner' ORDER BY id LIMIT 1")
             recent = rows(f"SELECT id, text FROM entries WHERE {current} AND kind = 'owner' ORDER BY id DESC LIMIT ?",
                           OWNERS_RECENT)
-            reply = rows(f"SELECT text FROM entries WHERE {current} AND kind = 'reply' AND source = 'model' "
+            reply = rows(f"SELECT text, id FROM entries WHERE {current} AND kind = 'reply' AND source = 'model' "
                          "ORDER BY id DESC LIMIT 1")
+            # The owner's messages after that reply: turns whose reply the record did not keep.
+            unanswered = rows(f"SELECT COUNT(*) FROM entries WHERE {current} AND kind = 'owner' AND id > ?",
+                              reply[0][1])[0][0] if reply else 0
             changed = rows(f"SELECT path FROM entries WHERE {current} AND kind = 'changed' AND path IS NOT NULL "
                            "ORDER BY id DESC LIMIT ?", FILES_SHOWN + 1)
             unsure = rows(f"SELECT text FROM entries WHERE {current} AND kind = 'unsure' ORDER BY id DESC LIMIT ?",
@@ -248,7 +255,8 @@ def handover_text(state_dir: Path, conversation: str, *, head: str = HEAD) -> st
         state.append("The owner's latest messages, oldest first:\n"
                      + "\n".join("- " + record.cap(_one_line(text), OWNER_MOST) for text in later))
     if reply:
-        state.append("Your last reply:\n" + record.cap(reply[0][0].strip(), REPLY_MOST))
+        label = LAST_REPLY_OLD.format(count=unanswered) if unanswered else LAST_REPLY
+        state.append(label + "\n" + record.cap(reply[0][0].strip(), REPLY_MOST))
     if state:
         parts.append("Where things stand.\n" + "\n".join(state))
     if changed:
@@ -419,6 +427,7 @@ class Clearing:
     old_session: str
     new_session: str | None = None
     ended: asyncio.Event = field(default_factory=asyncio.Event)
+    lost: bool = False  # the session's events stopped before the clear's turn ended
 
 
 def doctor_line(*, setting: bool, record_on: bool, tracing_on: bool) -> str:

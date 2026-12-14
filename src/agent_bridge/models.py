@@ -277,6 +277,13 @@ class JobRecord:
             }
         if self.is_terminal and self.usage_status != "exact":
             out["usage_status"] = self.usage_status
+        changed = (self.provider_metrics or {}).get("files_changed")
+        if self.is_terminal and isinstance(changed, list):
+            # Files that changed in the job's folder while a job kept read-only by its prompt alone ran.
+            out["files_changed"] = changed
+            total = (self.provider_metrics or {}).get("files_changed_count")
+            if isinstance(total, int) and total > len(changed):
+                out["files_changed_count"] = total
         if self.is_terminal and self.status != "completed":
             out.update(self._failure_fields())
         if verbose:

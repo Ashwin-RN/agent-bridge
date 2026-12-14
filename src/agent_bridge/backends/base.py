@@ -49,6 +49,8 @@ class Capabilities:
     cumulative_session_usage: bool = False
     tracks_native_subagents: bool = False
     strict_session_ownership: bool = False
+    # A read_only job is kept so by words in its prompt only: the bridge looks for changed files itself.
+    read_only_by_instruction: bool = False
 
 
 @dataclass(frozen=True, slots=True)

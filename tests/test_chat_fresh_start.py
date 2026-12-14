@@ -514,7 +514,7 @@ async def test_a_message_typed_during_the_clear_goes_after_the_handover(state: P
         assert [row.text for row in rows(app, UserRow)] == [ASK, "typed during the clear"]
 
 
-async def test_a_clear_that_takes_too_long_sends_the_message_once_as_typed_after_it(
+async def test_a_clear_that_takes_too_long_holds_the_handover_and_sends_it_once_after_it(
         state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seed_record(state, project)
     cold(state)
@@ -527,16 +527,18 @@ async def test_a_clear_that_takes_too_long_sends_the_message_once_as_typed_after
         await app.submit(ASK)
         await wait_until(pilot, lambda: any("done" in row.text for row in rows(app, AssistantRow)))
         await wait_until(pilot, lambda: not app.busy and app.turn_id is None and not app.queue)
-        # the first try at the message meets the clear's turn still running and is refused (`Busy`: nothing reaches
-        # the agent); it waits behind that turn and goes once, as typed, with no handover
-        assert [call.args[0] for call in orch.called("send")] == [handover.CLEAR, ASK, ASK]
+        # past the wait the message is held, not sent; once the clear's turn has ended and the new session is
+        # known, the handover and the message go once
+        sent = [call.args[0] for call in orch.called("send")]
+        assert len(sent) == 2 and sent[0] == handover.CLEAR
+        assert sent[1].startswith(handover.HEAD) and sent[1].endswith(ASK)
         assert sum(1 for row in rows(app, AssistantRow) if "done" in row.text) == 1
         assert [row.text for row in rows(app, UserRow)] == [ASK]
         late = [text for text in notices(app) if text == handover.CLEAR_LATE.format(seconds=0)]
         assert len(late) == 1
     settle_record(state)
     assert [row["text"] for row in entries(state) if row["kind"] == "owner"] == [GOAL, ASK]
-    assert fresh_rows(state) == []
+    assert len(fresh_rows(state)) == 1
 
 
 async def test_a_window_that_cannot_file_the_new_session_says_so_in_its_line(state: Path, project: Path) -> None:

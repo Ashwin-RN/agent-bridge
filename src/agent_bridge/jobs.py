@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from agent_bridge import stream_log
+from agent_bridge import file_changes, stream_log
 from agent_bridge.backends.base import BackendAdapter
 from agent_bridge.backends.registry import BackendRegistry, get_default_registry
 from agent_bridge.config import (
@@ -1175,6 +1175,9 @@ class JobManager:
         progress_pending: list[dict[str, Any]] = []
         progress_flusher: asyncio.Task[None] | None = None
         fatal_progress_exc: BaseException | None = None
+        progress_unstored: str | None = None  # why a progress line could not be stored, said once
+        files_before: file_changes.Snapshot | None = None  # Git's state before a job read-only by its prompt
+        files_changed: list[str] | None = None
         active_runner_task: asyncio.Task[RunResult] | None = None
         committed_session_ids: set[str] = {request.session_id} if request.session_id else set()
         pending_session_ids: set[str] = set()
@@ -1183,7 +1186,7 @@ class JobManager:
         recorded_attempts: list[dict[str, Any]] = []
 
         async def _flush_progress_loop() -> None:
-            nonlocal progress_flusher, fatal_progress_exc
+            nonlocal progress_flusher, progress_unstored
             try:
                 while progress_pending:
                     merged: dict[str, Any] = {}
@@ -1207,11 +1210,16 @@ class JobManager:
                         if is_sqlite_lock_error(exc):
                             logger.debug("Skipping locked progress write for %s: %s", record.job_id, exc)
                             continue
-                        # Non-lock storage failure (e.g., disk/schema/injected error): abort runner so child dies!
-                        fatal_progress_exc = exc
-                        if active_runner_task is not None and not active_runner_task.done():
-                            active_runner_task.cancel()
-                        return
+                        # Any other storage failure: these writes are for display only (the activity line, the
+                        # model shown, a new worktree's place), the record in memory has them and the final
+                        # write stores them again. The job goes on; it is said once.
+                        if progress_unstored is None:
+                            progress_unstored = f"{type(exc).__name__}: {exc}"
+                            logger.warning(
+                                "Could not store a progress line of %s (%s); the job goes on and later ones "
+                                "are not reported", record.job_id, progress_unstored,
+                            )
+                        continue
             finally:
                 progress_flusher = None
 
@@ -1361,6 +1369,24 @@ class JobManager:
                 record.usage = result.usage
                 record.usage_status = result.usage_status
                 record.provider_metrics = result.provider_metrics
+
+        async def _files_changed(*, within: float | None = None) -> list[str] | None:
+            """The files that changed in the job's folder since it started; None when not watched or not known.
+            `within` bounds it for a job being stopped, whose stop must not wait on Git."""
+            if files_before is None:
+                return None
+            try:
+                return await asyncio.wait_for(file_changes.changed_since(files_before), within)
+            except asyncio.TimeoutError:
+                return None
+
+        def _note_files_changed(changed: list[str] | None) -> None:
+            if changed is not None:
+                record.provider_metrics = {
+                    **(record.provider_metrics or {}),
+                    "files_changed": changed[: file_changes.LISTED_MOST],
+                    "files_changed_count": len(changed),
+                }
 
         def _attach_interrupted_attempts() -> list[dict[str, Any]] | None:
             if not recorded_attempts:
@@ -1529,6 +1555,11 @@ class JobManager:
                 else None
             )
 
+            # Read-only by its prompt's words only (`agy`): the folder's Git state before and after says whether
+            # a file changed, in place of a line the model was once asked to end its answer with.
+            if adapter.capabilities.read_only_by_instruction and request.mode == "read_only":
+                files_before = await file_changes.snapshot(request.cwd)
+
             _start_stream_log()
             active_runner_task = asyncio.create_task(
                 runner.run(
@@ -1556,6 +1587,9 @@ class JobManager:
             await _drain_progress()
             if fatal_progress_exc is not None:
                 raise fatal_progress_exc
+            # Read here, where a stop that comes meanwhile is still handled with the runner's result in hand, and
+            # before the record is given its end: once it has a final status, a reader may take it as whole.
+            files_changed = await _files_changed()
         except asyncio.CancelledError as exc:
             self._cancelled_ids.discard(record.job_id)
             # agy may have said its turn goes on at the server, which stopping the local CLI cannot change:
@@ -1573,6 +1607,8 @@ class JobManager:
             cleanup_secs = round(max(time.monotonic() - c0, tracker.total_cleanup_seconds), 2)
             await _drain_progress(cancel_session_claims=True)
             _keep_cancelled_usage(exc.result if isinstance(exc, RunCancelled) else result)
+            with contextlib.suppress(asyncio.CancelledError):  # a second stop: the job still ends as cancelled
+                _note_files_changed(await _files_changed(within=2.0))
             record.status = "cancelled"
             record.failure_reason = "cancelled"
             record.provider_state = "stopped" if (stopped and not remote_running) else "possibly_running"
@@ -1647,6 +1683,7 @@ class JobManager:
             stopped = await tracker.terminate_all_and_verify()
             cleanup_secs = round(max(time.monotonic() - c0, tracker.total_cleanup_seconds), 2)
             await _drain_progress(cancel_session_claims=True)
+            _note_files_changed(await _files_changed(within=2.0))
             _prepare_session_for_finalization(None)
             record.status = "timed_out"
             record.failure_reason = "timeout"
@@ -1680,6 +1717,7 @@ class JobManager:
             stopped = await tracker.terminate_all_and_verify()
             cleanup_secs = round(max(time.monotonic() - c0, tracker.total_cleanup_seconds), 2)
             await _drain_progress(cancel_session_claims=True)
+            _note_files_changed(await _files_changed(within=2.0))
             record.session_id = request.session_id
             self._uncommitted_session_ids.discard(record.job_id)
             record.status = "failed"
@@ -1710,6 +1748,7 @@ class JobManager:
             stopped = await tracker.terminate_all_and_verify()
             cleanup_secs = round(max(time.monotonic() - c0, tracker.total_cleanup_seconds), 2)
             await _drain_progress(cancel_session_claims=True)
+            _note_files_changed(await _files_changed(within=2.0))
             _prepare_session_for_finalization(None)
             record.status = "failed"
             record.failure_reason = (
@@ -1765,6 +1804,8 @@ class JobManager:
                 cleanup_secs = round(max(time.monotonic() - c0, tracker.total_cleanup_seconds), 2)
                 await _drain_progress(cancel_session_claims=True)
                 _keep_cancelled_usage(result)
+                with contextlib.suppress(asyncio.CancelledError):
+                    _note_files_changed(await _files_changed(within=2.0))
                 record.status = "cancelled"
                 record.failure_reason = "cancelled"
                 record.provider_state = "stopped" if (stopped and not remote_running) else "possibly_running"
@@ -1824,6 +1865,11 @@ class JobManager:
                 )
             if result.model_notice:
                 notice_parts.append(result.model_notice)
+            if progress_unstored is not None:
+                notice_parts.append(
+                    f"The bridge could not store this job's progress while it ran ({progress_unstored}); "
+                    "the result is not affected."
+                )
             record.model_notice = " ".join(notice_parts) if notice_parts else None
 
             if result.effective_cwd:
@@ -1836,6 +1882,7 @@ class JobManager:
                 record.worktree_commit = result.worktree_commit
             record.usage = result.usage
             record.provider_metrics = result.provider_metrics
+            _note_files_changed(files_changed)
             record.usage_status = result.usage_status
             record.attempts = result.attempts if len(result.attempts) > 1 else None
             record.exit_code = result.exit_code
@@ -2118,7 +2165,13 @@ class JobManager:
                 return self._visible_record(fin_rec)
             return await self.get_async(job_id)
 
-        record = await self.get_async(job_id)
+        # A job this window runs is stopped from what the window holds; reading it from the database first would
+        # let a failed read leave it running.
+        held = self._local_jobs.get(job_id)
+        if held is not None and held.owner_id == self.owner_id and not held.is_terminal:
+            record = held
+        else:
+            record = await self.get_async(job_id)
         if record.is_terminal:
             return record
 
@@ -2185,7 +2238,11 @@ class JobManager:
         uncommitted = self._terminal_uncommitted.get(job_id)
         if uncommitted is not None and uncommitted.is_terminal:
             return self._visible_record(uncommitted)
-        latest = await self._db(self.store.get_job, job_id)
+        try:
+            latest = await self._db(self.store.get_job, job_id)
+        except Exception:  # noqa: BLE001 - a read that fails is no reason to leave the job running
+            logger.warning("Could not read job %s from the database while stopping it", job_id, exc_info=True)
+            latest = None
         if latest is not None and latest.is_terminal:
             return latest
 
@@ -2240,7 +2297,11 @@ class JobManager:
             if task_finished and committed:
                 self._cleanup_local_job(job_id)
 
-        return await self.get_async(job_id)
+        try:
+            return await self.get_async(job_id)
+        except Exception:  # noqa: BLE001 - the job is stopped; what the window holds says so
+            logger.warning("Could not read job %s from the database after stopping it", job_id, exc_info=True)
+            return self._visible_record(local_record)
 
     def list_jobs(
         self,

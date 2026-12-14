@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -44,8 +44,7 @@ logger = logging.getLogger("agent_bridge.backends.agy")
 AGY_MAX_INLINE_PROMPT_CHARS = 20_000
 AGY_READ_ONLY_GUARD = (
     "This is a read-only run. Do not create, edit, move or delete any file, and do not run any command "
-    "that changes anything. Put your whole answer in your final reply, and end it with one line saying "
-    "whether you changed any file.\n\n"
+    "that changes anything. Put your whole answer in your final reply.\n\n"
 )
 AGY_REMOTE_TURN_CANCEL_ERROR = (
     "Job cancelled. agy had reported that its turn may still be running at the server; stopping the local "
@@ -71,12 +70,49 @@ def _agy_remote_turn_cancel_guidance(job_id: str) -> str:
     )
 
 
-def agy_reports_turn_still_running(exit_code: int | None, text: str) -> bool:
-    """Whether `agy` said its turn may still be going on at the server: exit code 3, or words to that effect.
+def agy_reports_turn_still_running(exit_code: int | None, text: str, *, stderr: str | None = None) -> bool:
+    """Whether `agy` said its turn may still be going on at the server: in words, or by exit code 3 unless its own
+    error lines in `stderr` say it refused the turn for quota.
 
-    Stopping the local CLI does not stop that turn, so a job that saw this keeps `possibly_running`.
+    Stopping the local CLI does not stop that turn, so a job that saw this keeps `possibly_running`. agy also ends
+    with exit code 3 when it refuses a turn for quota, which starts no turn: the code alone is then no sign. Its own
+    words that a turn goes on still are, whatever else is said. Only agy's error lines count as a refusal, never
+    quota words elsewhere: `text` can hold the model's own reply, and a retry line can hold "429".
     """
-    return exit_code == 3 or any(p.search(text) for p in _AGY_TIMEOUT_PATTERNS)
+    if any(p.search(text) for p in _AGY_TIMEOUT_PATTERNS):
+        return True
+    return exit_code == 3 and not agy_refused_for_quota(stderr)
+
+
+# agy's own two lines for a refusal, as seen in the job history:
+#   error: 5-hour third-party usage limit reached. ... Resets in 4h56m3s.
+#   AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): ...","status":"RESOURCE_EXHAUSTED","error_code":429,...}
+_AGY_QUOTA_REFUSAL_PATTERNS = (
+    re.compile(r"^AGY_ERROR:.*\"status\"\s*:\s*\"RESOURCE_EXHAUSTED\"", re.M),
+    re.compile(r"^error:.*\b(?:usage\s+limit|quota)\b.*\b(?:reached|exceeded|exhausted)\b", re.M | re.I),
+)
+
+
+def agy_refused_for_quota(stderr: str | None) -> bool:
+    """Whether agy's own error lines say it refused the turn for quota."""
+    return bool(stderr) and any(p.search(stderr) for p in _AGY_QUOTA_REFUSAL_PATTERNS)
+
+
+_AGY_RESETS_IN_RE = re.compile(r"\bresets?\s+in\s+((?:\d+\s*[dhms](?![a-z])\s*)+)", re.I)
+_AGY_SPAN_PART_RE = re.compile(r"(\d+)\s*([dhms])", re.I)
+_SPAN_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
+def agy_quota_reset(text: str, *, now: float | None = None) -> tuple[str, str] | None:
+    """agy's "Resets in 4h56m3s" as `(the length as agy wrote it, the time it ends at in UTC to the minute)`, or
+    None when the text gives no such length. agy gives no time of day, so it is counted from `now`."""
+    found = _AGY_RESETS_IN_RE.search(text)
+    if found is None:
+        return None
+    span = "".join(found.group(1).split())
+    seconds = sum(int(n) * _SPAN_SECONDS[unit.lower()] for n, unit in _AGY_SPAN_PART_RE.findall(span))
+    at = datetime.fromtimestamp((time.time() if now is None else now) + seconds, tz=timezone.utc)
+    return span, at.strftime("%Y-%m-%dT%H:%MZ")
 
 
 def resolve_agy_command(configured: str | None = None) -> list[str]:
@@ -981,7 +1017,9 @@ class NeonRunner:
         if cancelled:
             # The timeout path honours agy's word that its turn goes on at the server; so does a cancel.
             env_error = str(envelope.get("error") or "") if isinstance(envelope, dict) else ""
-            remote_running = agy_reports_turn_still_running(proc.returncode, f"{env_error}\n{stderr_text}")
+            remote_running = agy_reports_turn_still_running(
+                proc.returncode, f"{env_error}\n{stderr_text}", stderr=stderr_text,
+            )
             raise RunCancelled(
                 RunResult(
                     status="cancelled",
@@ -1576,6 +1614,7 @@ class AgyAdapter(BackendAdapter):
         model_encodes_effort=True,
         cumulative_session_usage=True,
         tracks_native_subagents=False,
+        read_only_by_instruction=True,
     )
     quota_pools = (
         QuotaPoolSpec(
@@ -1893,9 +1932,8 @@ class AgyAdapter(BackendAdapter):
         timed_out_locally: bool = False,
         process_stopped: bool = True,
     ) -> tuple[JobStatus, str, ProviderState, str] | None:
-        _ = (timed_out_locally, process_stopped)
         combined = f"{error_text or ''}\n{stderr_text or ''}"
-        if agy_reports_turn_still_running(exit_code, combined):
+        if agy_reports_turn_still_running(exit_code, combined, stderr=stderr_text):
             return (
                 "timed_out",
                 "provider_timeout_still_running",
@@ -1903,6 +1941,17 @@ class AgyAdapter(BackendAdapter):
                 "Antigravity reported that the server-side turn may still be in progress (even after local "
                 "process cleanup). Keep any partial response and session_id; confirm the prior turn finished "
                 "(and inspect git diff for edits) before resuming.",
+            )
+        if exit_code == 3 and not timed_out_locally and agy_refused_for_quota(stderr_text):
+            # agy refused the turn for quota and ended with the code it also ends a print timeout with.
+            reset = agy_quota_reset(stderr_text or "")
+            return (
+                "failed",
+                "quota_exceeded",
+                "stopped" if process_stopped else "possibly_running",
+                "Subscription quota or rate limit reached"
+                + (f": agy says it resets in {reset[0]}, at about {reset[1]}" if reset else "")
+                + ". Call usage(quota=True) to check reset times or delegate to another backend.",
             )
         return None
 

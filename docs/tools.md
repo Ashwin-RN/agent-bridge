@@ -288,6 +288,7 @@ Null fields are omitted.
 | `response_offset`, `response_truncated`, `response_total_chars`, `next_offset`, `response_note` | Present when a reply is paged or was cut at the 200,000-character storage cap |
 | `response_file`, `response_head`, `response_total_chars` | File path, first 400 characters, and original reply length. If the reply was cut at the storage cap, the file contains the kept portion and the tool result includes `response_truncated: true` and `response_note` |
 | `warning` | Present on an empty completed reply, when `fast=True` is used on `codex` (higher quota burn) or a backend without a fast tier, or when `response_file=True` fell back to a paged reply |
+| `files_changed`, `files_changed_count` | A finished `read_only` job on `agy` in a Git repository only: the paths that changed in the job's folder while it ran (`[]` when none), and their number when more than 200. Left out when not known |
 | `usage`, `usage_status` | `{"total_tokens": N}` by default (full token breakdown with `verbose=True`). `usage_status` is omitted when `"exact"` and shown for `"delta"`, `"partial"` or `"missing"` |
 | `failure_reason`, `provider_state`, `retry_guidance`, `error`, `exit_code`, `cleanup_seconds`, `stderr_tail` | Present on non-completed terminal jobs |
 | `provider_metrics`, `attempts` | Included only with `verbose=True` (`attempts` when more than one attempt ran) |

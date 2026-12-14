@@ -826,6 +826,9 @@ class ChatApp(App[int]):
         except Exception as exc:  # noqa: BLE001
             await self.show_error(f"The session's events stopped: {exc}")
         self._before_start = self._starting = False  # events that stopped with no SessionReady: nothing to wait for
+        if self._fresh is not None:
+            self._fresh.lost = True  # a fresh start held for its clear's turn: no event will end that wait now
+            self._fresh.ended.set()
         if not self._quitting:
             self._keep_first_message()  # the events ended with it still waiting for its history
 
@@ -2194,9 +2197,14 @@ class ChatApp(App[int]):
                 return text
             try:
                 await asyncio.wait_for(clearing.ended.wait(), handover.CLEAR_WAIT_SECONDS)
-            except asyncio.TimeoutError:  # the message goes behind the clear's turn, as typed (the route says Busy)
+            except asyncio.TimeoutError:
+                # Sent now, the message would go behind the clear's turn as typed, and into the new session with no
+                # handover and without the saved model, effort and mode. It is held until that turn has ended (or
+                # the session has), which says whether there is a new session: one line says so meanwhile.
                 await self.add_row(NoticeRow(handover.CLEAR_LATE.format(seconds=round(handover.CLEAR_WAIT_SECONDS))))
-                return text
+                await clearing.ended.wait()
+            if self.ended or clearing.lost:
+                return text  # the session ended meanwhile: nothing was started again, and the send says so
             if clearing.new_session is None:
                 await self.add_row(NoticeRow(handover.NO_CLEAR.format(why="Claude Code started no new session")))
                 return text
@@ -2209,8 +2217,9 @@ class ChatApp(App[int]):
             return plan.message(text)
         finally:
             self._fresh = None
-            self.busy = True  # the clear's turn ended: the message's own turn is on its way
-            self.turn_started_at = self.clock()
+            if not self.ended:
+                self.busy = True  # the clear's turn ended: the message's own turn is on its way
+                self.turn_started_at = self.clock()
             self._draw_working()
 
     async def _carry_message(self, text: str) -> str:

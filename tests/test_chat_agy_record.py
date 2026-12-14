@@ -247,9 +247,10 @@ def test_a_tool_abc_does_not_know_leaves_only_the_owners_message(
 
 async def test_after_an_mcp_tool_every_later_turn_of_the_session_keeps_only_the_owners_message(
         state: Path, tmp_path: Path) -> None:
-    """`tools` (a command allowed, one refused, a read and an edit, the bridge's `usage` tool), then a fifth turn:
+    """`tools` (a command allowed, one refused, a read and an edit, an MCP tool: the recording's call of the bridge's
+    `usage`, given another server's name, since the bridge's own lookups no longer seal), then a fifth turn:
     `record_reads`'s turn without the `.env` read, moved into this session."""
-    steps = _steps("tools")
+    steps = json.loads(json.dumps(_steps("tools")).replace('"ServerName": "agent-bridge"', '"ServerName": "notes"'))
     session = next(s["msg"]["result"]["sessionId"] for s in steps
                    if s["dir"] == "in" and "sessionId" in (s["msg"].get("result") or {}))
     reads = reads_no_env(tmp_path)
