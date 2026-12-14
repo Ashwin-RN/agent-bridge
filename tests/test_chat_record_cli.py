@@ -260,7 +260,8 @@ def test_agy_and_nvidia_are_not_given_the_launchers(route: str, state: Path, pro
     orch = ScriptedOrchestrator(ready(S1, project, route), [claude_turn(project)])
     assert play(monkeypatch, orch, "--orchestrator", route, "-p", ASK) == 0
     assert orch.called("start")[0].args[0].env is None
-    assert entries(state) == []  # nor recorded, yet
+    if route == "nvidia":
+        assert entries(state) == []  # nor recorded, yet; agy is (test_chat_agy_record.py)
 
 
 def _plain_env(state: Path) -> dict[str, str]:

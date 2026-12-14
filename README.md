@@ -6,6 +6,21 @@ agent-bridge lets the coding CLI you're working in hand a task to another one on
 
 It runs locally and uses the subscriptions you already have. You can also use a [hosted model API](#hosted-model-apis) with a key. You don't need a web app or a background service. The bridge starts when your CLI opens and stops when it closes.
 
+## abc, the Agent Bridge Console
+
+`abc` is the terminal chat app that comes with the bridge. One window talks to Claude Code, Codex, Antigravity (`agy`) or a hosted model, and shows each sub-agent the agent starts as a row you can open and stop. `abc -p "message"` runs one message with no screen. Install it with [one line](docs/install.md#install-abc-with-one-line); everything it does is in [Chat app](docs/install.md#chat-app).
+
+abc also tries to spend less of your plan than the agent's own CLI does on the same work. What it adds, all of it on your PC and each with its own switch:
+
+- **A smaller start on Claude Code**: the account connectors and three rarely used tool groups are left out until you put them back.
+- **Big command results kept outside the conversation** on Claude Code and Codex: the model gets the start and the end, and the whole text stays in a file.
+- **A work record of each conversation** (`record.db`), which a later session, a sub-agent or another model looks up with `abc recall "question"` instead of working it out again. Claude Code, Codex and agy sessions are recorded; on agy it is written only, for now.
+- **Carrying a conversation on** in a new session, on Claude Code or Codex, from that record (`abc --carry-on`).
+- **A fresh start** for a long Claude Code conversation after an hour's gap, from a short handover abc writes itself.
+- **Counts of what each session used** (`/usage`, `abc doctor`): numbers only, never content.
+
+How far this goes today: on the tasks it is measured on, abc sent about a fifth fewer tokens than Claude Code by itself and 3% fewer than Codex by itself, at 17% to 18% less list price on both, and is level with agy by itself. The dated runs are in the [verification log](docs/verification-log.md), and what is missing in [known limits](docs/known-limits.md).
+
 ## How it works
 
 The bridge is a small MCP server that your CLI calls like any other tool. It starts the other CLI, hands over the task and passes the reply back.
@@ -257,7 +272,7 @@ Talk to your CLI in plain words and it picks the right call. Mentioning agent-br
 - By default, environment variables whose names look like credentials are stripped before a job starts. The filter checks names, not values, and some backends handle this their own way. The bridge server passes the hosted API key only to its own backend's job CLI, even with `AGENT_BRIDGE_CHILD_ENV=inherit` or a keep-list entry. See [docs/safety.md](docs/safety.md).
 - The bridge itself never commits, pushes or merges. An agent in edit mode can commit, and not every backend blocks a push, so check its work before you bring it over.
 - A task and the files it reads go to the job's model provider. For key-based jobs, that's the operator of the configured endpoint.
-- Replies are stored as plain text in `~/.agent-bridge`.
+- Replies are stored as plain text in `~/.agent-bridge`. So are abc's work record (`record.db`) and the big command results it keeps (`results/`): they stay on your PC, and a model reads the record only when it runs `abc recall`. See [abc's work record](docs/safety.md#abcs-work-record).
 
 Modes, worktrees, environment filtering and nesting limits are covered in [docs/safety.md](docs/safety.md).
 
@@ -266,10 +281,10 @@ Modes, worktrees, environment filtering and nesting limits are covered in [docs/
 | Page | What's in it |
 |---|---|
 | [Install](docs/install.md) | The installer, registering by hand, other MCP clients, skills, updating and uninstalling |
-| [Chat app](docs/install.md#chat-app) | abc, the Agent Bridge Console: the terminal chat app, its one-line install, options, commands, settings, vim mode, themes and `abc doctor` |
+| [Chat app](docs/install.md#chat-app) | abc, the Agent Bridge Console: the terminal chat app, its one-line install, options, commands, settings, vim mode, themes and `abc doctor`; the small start, big results, the work record and `abc recall`, carrying a conversation on and the fresh start |
 | [Backends and models](docs/backends-and-models.md) | Backend names, model shortcuts, defaults, plan rules and API-key jobs |
 | [Tools](docs/tools.md) | The five MCP tools: arguments, replies, paging, failures and retries |
-| [Safety](docs/safety.md) | What a job can touch, environment filtering, worktree edits and nesting |
+| [Safety](docs/safety.md) | What a job can touch, environment filtering, worktree edits and nesting; what abc stores and what reaches a provider |
 | [Quota and usage](docs/quota-and-usage.md) | The 5 quota pools, reading quota and usage history |
 | [Troubleshooting](docs/troubleshooting.md) | Common problems, timeouts and resuming a session |
 | [Known limits](docs/known-limits.md) | What's untested or not yet handled |

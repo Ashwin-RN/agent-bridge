@@ -26,7 +26,7 @@ import re
 import shlex
 import time
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -194,6 +194,9 @@ class StreamEvent:
     usage: dict[str, int] | None = None
     raw_type: str | None = None
     status: str | None = None
+    # Every path the step names where a CLI gives more than one (agy's locations), `path` first among them. Not
+    # compared: it adds to `path`, for abc's work record, and changes nothing shown.
+    paths: tuple[str, ...] = field(default=(), compare=False)
 
 
 def _token_counts(raw: Any) -> dict[str, int] | None:

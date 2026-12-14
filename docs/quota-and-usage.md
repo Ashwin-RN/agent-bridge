@@ -79,6 +79,8 @@ Without `quota=True`, `usage()` reports only what the bridge itself ran: `scope`
 - For `claude`, `input_tokens` includes cache reads and cache writes, and `cached_tokens` is the cache-read part. `provider_metrics.session_cost_usd_estimate` is Claude Code's own list-price estimate (on a resume it includes earlier turns). For new sessions with native subagents, the bridge sums Claude Code's per-model token counts when available and sets `provider_metrics.usage_scope` to `whole_job`. Resumed sessions use the main agent's per-turn counts. Provider metrics retain the main agent's token figures and report `native_subagents` when Claude Code supplies it, including zero.
 - The built-in CLI review (`run` with `review` and no `focus` or `prompt` on `codex` or `nvidia`) can finish without a token count. Check `runs_without_full_count`.
 
+abc has a usage view of its own: `/usage` in the chat app reads the agent's limits and shows what abc's own additions saved in that window, and `abc doctor` shows abc's whole record of counts. They are separate from the bridge's `usage` tool and are told in [abc's record](install.md#abcs-record-tracing-and-abc-migrate).
+
 ## Skills
 
 Two skills ship in `skills/`:

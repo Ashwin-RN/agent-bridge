@@ -8,14 +8,16 @@ written from the record with no model call (`handover.handover_text`, under this
 the owner's words only. The other CLI's own session history, approvals still waiting, Claude Code's todo list, plan
 state and images do not move.
 
-Routes: Claude Code and Codex, the two the record covers, in any direction. Going to the other provider sends the
-handover, and later whatever `abc recall` finds, to that provider: one line says so when the conversation has never
-been on the target route before (`Carry.crosses`).
+Routes: Claude Code and Codex, the two the record is read back on, in any direction. agy's sessions are recorded but
+not carried on, from or to (`FROM_AGY`). Going to the other provider sends the handover, and later whatever
+`abc recall` finds, to that provider: one line says so when the conversation has never been on the target route
+before (`Carry.crosses`).
 
 Refused, with one plain line and nothing started (`Refused`): the work record off or not made; an id that names no
 conversation, or several; no conversation on record in this folder; a conversation of another project folder (the
-record is scoped by conversation, and a carry-on never crosses folders); another route; `--resume` or `--continue`
-given as well.
+record is scoped by conversation, and a carry-on never crosses folders); a conversation held on agy (its record is
+written only, for now: nothing of it goes to a model), also when it is the newest in this folder and no id is given;
+another route; `--resume` or `--continue` given as well.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from pathlib import Path
 
 from agent_bridge.chat import handover, record
 
-ROUTES = ("claude", "codex")  # the routes the work record covers
+ROUTES = ("claude", "codex")  # the routes a conversation is carried on between
 ROUTE_NAMES = {"claude": "Claude Code", "codex": "Codex"}
 PROVIDERS = {"claude": "Anthropic", "codex": "OpenAI"}
 
@@ -51,6 +53,8 @@ NONE_HERE = "abc has no conversation on record in this folder (abc record lists 
 ELSEWHERE = ("Conversation {conversation} belongs to another project folder ({project}). Run abc there to carry it on. "
              "Nothing was started.")
 OTHER_ROUTE = "abc can carry a conversation on to Claude Code or Codex only. Nothing was started."
+FROM_AGY = ("Conversation {conversation} was held on agy, and abc does not carry an agy conversation on yet. Nothing "
+            "was started.")
 WITH_RESUME = "--carry-on starts a new session: give it without --resume or --continue. Nothing was started."
 NOT_READ = "abc could not read the work record ({why}). Nothing was started."
 
@@ -121,6 +125,9 @@ def resolve(state_dir: Path, given: str | None, cwd: str, route: str, *, record_
                                 (conversation,)).fetchone()
             if main is None:
                 raise Refused(UNKNOWN.format(given=given or conversation))
+            if conn.execute("SELECT 1 FROM sessions WHERE conversation = ? AND parent_session IS NULL AND "
+                            "route = 'agy' LIMIT 1", (conversation,)).fetchone() is not None:
+                raise Refused(FROM_AGY.format(conversation=conversation))  # agy's record is written only, for now
             been = conn.execute("SELECT 1 FROM sessions WHERE conversation = ? AND parent_session IS NULL AND "
                                 "route = ? LIMIT 1", (conversation, route)).fetchone()
         finally:

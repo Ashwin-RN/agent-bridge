@@ -30,6 +30,16 @@ in which a file that usually holds secrets was read or named (`toolsvc.gate.is_s
 message. Every text is scrubbed before it is stored (`scrub`): spotting secrets by their shape is not perfect, so
 some can get through and some plain words can be removed.
 
+agy. Its sessions are recorded under the same rules, and nothing of them is read back yet (`READ_ROUTES`). On agy
+only a read, an edit and a command show abc all they touch (and its list of steps touches nothing); a turn that used
+any other tool of agy's (a sub-agent, a workflow, a timer, the web, any MCP tool, a tool not known yet) keeps only
+the owner's message, and after one that hands work off (`AGY_DELEGATES`, any MCP tool) every later turn of that
+session does too, also when the session is reopened and its history shows one, or has turns or steps left out. A
+call that never says what it touched counts the same, and so does a command given a folder of its own. A reopened
+agy session is filed only once agy has said which folder it works in (`folder`); a turn checked before then keeps
+only the owner's message, and when it never says, nothing of that session is written. A command counts by the line
+agy gave it (`CommandLine`), never by its title.
+
 When. `SessionRecord` is fed as `trace.SessionTrace` is: the contract's events, and the owner's message as it is sent.
 It holds a turn's entries in memory until the turn ends, then gives them, or only the owner's message, to one writer
 thread (`Writer`) that opens a short connection of its own (`mode=rw`: it never makes the file) for each batch. A
@@ -122,7 +132,11 @@ class Unsupported(Exception):
 
 
 KINDS = ("owner", "reply", "unsure", "tried", "looked", "changed")
-ROUTES = ("claude", "codex")  # the routes whose sessions are recorded: agy's and NVIDIA's are not, yet
+ROUTES = ("claude", "codex", "agy")  # the routes whose sessions are recorded: NVIDIA's are not, yet
+# The routes whose sessions read the record: given `abc` on their shell's PATH and the standing line, and their
+# sub-agents and bridge jobs filed under the conversation. agy's sessions are written only, for now: nothing of
+# theirs reaches a model (`abc recall` finds no record for an agy session, and `--carry-on` refuses one).
+READ_ROUTES = ("claude", "codex")
 KEEP_DAYS = 90
 BUSY_MS = 250  # how long a write waits for a lock before the batch is let go
 FLUSH_SECONDS = 0.5  # how long closing waits for the session's last entries to be written
@@ -904,6 +918,52 @@ PATH_KEYS = ("file_path", "notebook_path", "path")
 EDIT_DONE = frozenset({None, "ok", "completed", "success", "succeeded", "applied"})
 SWITCH_CALLS = ("new_session", "open_session")
 RUN_ENDS = ("finished", "failed", "stopped")
+# agy's tools. agy 1.5.30 listed run_command, read_file, write_file, edit_file, search_web, ask_question,
+# update_steps, manage_task, schedule, invoke_subagent, define_subagent, manage_subagents, send_message,
+# run_workflow and swarm; an MCP tool comes as `<server>.<tool>`. Only a read and the two edits show abc all they
+# touch: a read is kept once its result says it read (`AGY_READS`), an edit by its `file_edit`, and a command comes
+# as a command and is read as one. Any other tool, one not known yet among them, leaves only the owner's message of
+# its turn: abc cannot tell what it touched (a workflow is a script that may open any file, and was seen to walk the
+# whole folder), and the web counts as the browser does.
+AGY_READS = frozenset({"read_file"})
+AGY_EDITS = frozenset({"write_file", "edit_file"})
+# The tools that hand work to something abc does not see, which can go on after the call and come back in a later
+# turn with no tool call to show it: agy's sub-agents, workflows, swarms and timers, its background tasks
+# (`manage_task` sends one input), and every MCP tool (the bridge's `run` starts a job that way). After one, every
+# later turn of that session keeps only the owner's message too.
+AGY_DELEGATES = frozenset({"invoke_subagent", "define_subagent", "manage_subagents", "send_message", "run_workflow",
+                           "swarm", "schedule", "manage_task"})
+# agy's tools that touch nothing outside the session, so they change nothing of what a turn keeps: its own list of
+# steps, which agy 1.5.30 was seen to update before and after each step of a plain read-and-run turn.
+AGY_QUIET = frozenset({"update_steps"})
+HISTORY_CUT = "history:left_out"  # the line a reopened session's history gives in place of a long turn's cut steps
+# An input key that names a path, in agy's spelling (`Path`, `AbsolutePath`, `TargetFile`, `DirectoryPath`, ...)
+_PATH_KEY = re.compile(r"(?i)(path|paths|file|files|dir|directory|folder)$")
+_DRIVE_SLASH = re.compile(r"^[\\/](?=[A-Za-z]:(?:[\\/]|$))")  # agy wrote some paths as `/C:/...`
+
+
+def _own_folder(given: Any) -> bool:
+    """Whether an agy command's input names a folder of its own to run in."""
+    return isinstance(given, Mapping) and any(
+        isinstance(key, str) and (_PATH_KEY.search(key) or key.lower() in ("cwd", "workdir")) for key in given)
+
+
+def _same_folder(one: Any, other: Any) -> bool:
+    if not isinstance(one, str) or not isinstance(other, str):
+        return one == other
+    return os.path.normcase(os.path.normpath(one)) == os.path.normcase(os.path.normpath(other))
+
+
+def named_paths(given: Any, path: Any = None, more: Any = ()) -> list[str]:
+    """The paths a tool call names: `path` and `more` (an agy route's, from the call's locations) and each input
+    value under a key that names a path or a file, a list of them too."""
+    out = [path] if isinstance(path, str) and path.strip() else []
+    out += [p for p in (more or ()) if isinstance(p, str) and p.strip()]
+    if isinstance(given, Mapping):
+        for key, value in given.items():
+            if isinstance(key, str) and _PATH_KEY.search(key):
+                out += [v for v in (value if isinstance(value, list) else [value]) if isinstance(v, str) and v.strip()]
+    return out
 
 
 @dataclass
@@ -913,6 +973,7 @@ class _Turn:
     reply: str | None = None
     files: list[str] = field(default_factory=list)
     tainted: bool = False
+    checked: bool = False  # a tool, a command or an edit of the turn was checked against the session's folder
 
     def add_file(self, path: str) -> None:
         if all(os.path.normcase(path) != os.path.normcase(known) for known in self.files):
@@ -946,11 +1007,19 @@ class SessionRecord:
     out again (`Writer.drop_turn`); the turn open meanwhile is not touched."""
 
     def __init__(self, state_dir: Path, *, route: str | None, options: Any = None, writer: Writer | None = None,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 folder: Callable[[str], str | None] | None = None) -> None:
         self.state_dir = Path(state_dir)
         self.route = route
         self.writer = writer or writer_for(self.state_dir)
         self.clock = clock
+        # A route that learns late where a reopened session works (agy's `known_folder`): asked for the session's
+        # folder, None while it is not known. Such a session is filed only once it is known; until then its turns
+        # wait, and when it never is (a list that failed), nothing of it is written.
+        self.folder = folder
+        self._unfiled: str | None = None  # the session waiting for its folder
+        self._pending: set[str] = set()  # agy calls that have not yet said what they touch
+        self._sealed: set[str] = set()  # the agy sessions that handed work to something abc does not see
         self.cwd = getattr(options, "cwd", None) or os.getcwd()
         self.session_id: str | None = None
         self.model: str | None = getattr(options, "model", None)
@@ -958,6 +1027,7 @@ class SessionRecord:
         self._reopens = safe_id(getattr(options, "resume", None))
         self._opening = bool(getattr(options, "resume", None))  # a session asked for by its id, not a fresh one
         self._joins: str | None = None  # the session this one goes on from, sent with each batch (`Batch.joins`)
+        self._joins_folder: str | None = None  # the folder of the session `/clear` left, until this one is filed
         self._turn_no = 0
         self._turn = _Turn()
         self._open = False
@@ -973,7 +1043,7 @@ class SessionRecord:
         self._steers: dict[str, str] = {}
         # The record shared with sub-agents (the `record_share` setting): a Codex sub-agent's thread and a bridge job
         # are filed under the conversation, so `abc recall` run there answers from it (`record_cli.conversation_for`).
-        self.share = bool(getattr(options, "record_share", True))
+        self.share = bool(getattr(options, "record_share", True)) and route in READ_ROUTES
         self._filed: set[str] = set()  # the sub-agents filed so far
         self._job_of: dict[str, str] = {}  # a bridge task's job id as filed: one the wire corrects is taken out
         self._runs_on: dict[str, tuple[str | None, str | None]] = {}  # a task -> the route and model it names
@@ -1021,6 +1091,8 @@ class SessionRecord:
     @_guarded
     def event(self, event: Any) -> None:
         kind = type(event).__name__
+        if self._unfiled is not None:
+            self._settle()
         if kind == "SessionReady":
             self._ready(event)
         elif kind == "StateChanged" and getattr(event, "model", None):
@@ -1042,6 +1114,8 @@ class SessionRecord:
             self._answer(event)
         elif kind == "TaskUpdated":
             self._task(event)
+        elif kind == "SessionHistory" and self.route == "agy":
+            self._history(event)
         elif kind == "CallFailed" and getattr(event, "call", None) in SWITCH_CALLS:
             self._reopens, self._opening = None, False
         elif kind == "SteerDelivered":
@@ -1056,6 +1130,7 @@ class SessionRecord:
             else:  # the agent never took it: its message did not reach the session
                 self._turn = _Turn()
                 self._calls.clear()
+                self._pending.clear()
                 self._open = False
         elif kind == "SessionEnded":
             self._end_turn()
@@ -1063,20 +1138,71 @@ class SessionRecord:
     def _ready(self, ready: Any) -> None:
         sid = safe_id(getattr(ready, "session_id", None))
         self.model = getattr(ready, "model", None) or self.model
+        before_cwd = self.cwd
         self.cwd = getattr(ready, "cwd", None) or self.cwd
         if sid is None or sid == self.session_id:
             return
-        before, self.session_id = self.session_id, sid
+        # The session left never had its folder: nothing of it is written, and the next one does not go on in its
+        # conversation, which an earlier run may have filed under another folder than this one's
+        left_unfiled = self._unfiled is not None
+        if left_unfiled:
+            self._unfiled, self._held = None, []
+        before, self.session_id = (None if left_unfiled else self.session_id), sid
+        self._joins_folder = None
         if self._opening:  # a session opened by its id: its own conversation, or the one of the id it was asked by
             self._joins = self._reopens if self._reopens and self._reopens != sid else None
         else:  # `/clear`, or the id of the session started: the window's conversation goes on
             self._joins = before
+            self._joins_folder = before_cwd if before is not None else None
         self._reopens, self._opening = None, False
+        if self.folder is not None:
+            self._unfiled = sid  # filed once the route knows its folder: now, or later
+            self._settle()
+            return
+        self._file(sid)
+
+    def _history(self, history: Any) -> None:
+        """A reopened agy session's earlier turns: when one handed work off (`AGY_DELEGATES`, an MCP tool), or older
+        turns or steps of a long turn are left out so abc cannot tell, the session is sealed as if it had happened
+        in this window."""
+        steps = [entry for turn in getattr(history, "turns", ()) for entry in turn.entries]
+        tools = [getattr(entry, "tool", None) for entry in steps
+                 if getattr(entry, "kind", None) in ("tool_call", "tool_result")]
+        cut = any(getattr(entry, "raw_type", None) == HISTORY_CUT for entry in steps)  # steps of a long turn left out
+        if self.session_id and (getattr(history, "older", False) or cut or any(
+                isinstance(tool, str) and (tool in AGY_DELEGATES or "." in tool) for tool in tools)):
+            self._sealed.add(self.session_id)
+
+    def _settle(self) -> None:
+        """The session waiting for its folder, filed under it once the route knows it."""
+        sid = self._unfiled
+        known = self.folder(sid) if sid is not None and self.folder is not None else None
+        if sid is None or not isinstance(known, str) or not known:
+            return
+        # The turn open now, when a tool of it was checked against another folder's files. A message that waited
+        # for the folder (agy holds it, unwritten, until then) has had no tool yet: its turn is kept as any other.
+        if not _same_folder(known, self.cwd) and (self._turn.checked or self._turn.entries):
+            self._turn.tainted = True
+        self._unfiled, self.cwd = None, known
+        self._file(sid, project=known)
+
+    def _file(self, sid: str, project: str | None = None) -> None:
+        """The session filed in the record, then the turns that waited for it (under `project`, when given). A
+        session that goes on from the window's last one (`/clear`) in another folder (agy's `/new` after a session
+        reopened from elsewhere) starts a conversation of its own: a conversation keeps one project folder."""
+        if self._joins_folder is not None and not _same_folder(self._joins_folder, self.cwd):
+            self._joins = None
+        self._joins_folder = None
         self.writer.session(self._batch())
         held, self._held = self._held, []
         for batch in held:
             batch.session_id, batch.joins = sid, self._joins
-            self.writer.batch(batch)
+            if project is not None and not _same_folder(project, batch.project):
+                # its tools were checked for secrets files in another folder than the session's: owner only
+                batch.entries = [entry for entry in batch.entries if entry.kind == "owner"]
+                batch.project = project
+            if batch.entries:
+                self.writer.batch(batch)
 
     def _here(self) -> _Origin | None:
         return _Origin(self.session_id, self._turn_no, self._since) if self.session_id else None
@@ -1203,6 +1329,8 @@ class SessionRecord:
         if not isinstance(raw, str) or not raw.strip():
             return None
         raw = raw.strip().strip("'\"")
+        if os.name == "nt":
+            raw = _DRIVE_SLASH.sub("", raw)  # `/C:/x` is `C:/x`
         return os.path.normpath(raw if os.path.isabs(raw) else os.path.join(self.cwd, raw))
 
     def _looked(self, turn: _Turn, raw: Any, who: str, name: str | None) -> None:
@@ -1218,11 +1346,45 @@ class SessionRecord:
         turn.entries.append(Entry("looked", f"searched: {text}", "tool" if who == "model" else who, name,
                                   path=f"search:{text}", ts=self.clock()))
 
+    def _agy_tool(self, step: Any, kind: str, who: str, name: str | None, turn: _Turn, task: str | None) -> None:
+        """An agy tool's start or result (`AGY_READS`, `AGY_EDITS`, `AGY_DELEGATES`). agy gives a call's start once,
+        when it is first seen, and fills it in with later updates, which the route merges into the result: so the
+        paths are looked at in both, and a call whose start named nothing waits (`_pending`) for its result or its
+        `file_edit` to say what it touched. One that never says leaves only the owner's message of its turn."""
+        tool, call = step.tool or "", step.item_id or ""
+        if tool in AGY_QUIET:
+            return
+        if kind == "tool_call" and step.item_id:
+            self._calls[step.item_id] = (tool, step.input, task)
+        if tool not in AGY_READS and tool not in AGY_EDITS:
+            self._taint(turn, task)
+            if (tool in AGY_DELEGATES or "." in tool) and self.session_id:
+                self._sealed.add(self.session_id)
+            return
+        paths = named_paths(step.input, step.path, getattr(step, "paths", ()))
+        if any(secret_path(path) or secret_path(self._path(path)) for path in paths):
+            self._taint(turn, task)
+            return
+        if kind == "tool_call":
+            if not paths:
+                self._pending.add(call)
+            return
+        if not paths:  # the call ended and never said what it touched
+            self._taint(turn, task)
+            return
+        self._pending.discard(call)
+        if tool in AGY_READS and step.status == "completed":  # a read that failed read nothing
+            self._looked(turn, paths[0], who, name)
+
     def _step(self, step: Any, who: str, name: str | None, turn: _Turn, task: str | None = None) -> None:
         kind = getattr(step, "kind", None)
         if task in self._tainted_tasks:
             turn.tainted = True
-        if kind == "tool_call":
+        if kind in ("tool_call", "tool_result", "command", "command_result", "file_edit"):
+            turn.checked = True
+        if self.route == "agy" and kind in ("tool_call", "tool_result"):
+            self._agy_tool(step, kind, who, name, turn, task)
+        elif kind == "tool_call":
             tool, given = step.tool or "", step.input
             if step.item_id:
                 self._calls[step.item_id] = (tool, given, task)
@@ -1249,9 +1411,14 @@ class SessionRecord:
             elif isinstance(given, str) and names_a_secret(given, self.cwd):
                 self._taint(turn, task)
         elif kind == "command":
-            command = self._command_text(step)
+            command = self._agy_command(step) if self.route == "agy" else self._command_text(step)
             if step.item_id:
                 self._calls[step.item_id] = (step.tool or "command", command, task)
+                if self.route == "agy" and not command.strip():
+                    self._pending.add(step.item_id)  # its command line may come with its result
+            if self.route == "agy" and _own_folder(step.input):
+                self._taint(turn, task)  # run in a folder of its own: what it names is not looked for there
+                return
             if names_a_secret(command, self.cwd):
                 self._taint(turn, task)
                 return
@@ -1261,10 +1428,22 @@ class SessionRecord:
             if searched:
                 self._searched(turn, command, who, name)
         elif kind == "command_result":
-            command = self._command_text(step)
+            command = self._agy_command(step) if self.route == "agy" else self._command_text(step)
+            if self.route == "agy" and _own_folder(step.input):
+                self._taint(turn, task)
+                return
+            late = self.route == "agy" and (step.item_id or "") in self._pending  # its line comes only now
+            if command.strip():
+                self._pending.discard(step.item_id or "")
             if names_a_secret(command, self.cwd):
                 self._taint(turn, task)
                 return
+            if late and command.strip():
+                read, searched = command_files(command)
+                for path in read:
+                    self._looked(turn, path, who, name)
+                if searched:
+                    self._searched(turn, command, who, name)
             if command_files(command)[1] and lists_a_secret_file(step.output, command_folders(command, self.cwd)):
                 self._taint(turn, task)  # a search whose results came from a secrets file
                 return
@@ -1285,6 +1464,12 @@ class SessionRecord:
                 self._taint(turn, task)
         elif kind == "file_edit":
             path = self._path(step.path)
+            if path is not None:  # agy's edit of several files gives each `<call id>:<n>`
+                self._pending.discard(re.sub(r":\d+$", "", step.item_id or ""))
+            # agy gives each diff every file its call names (`paths`), a file with no diff among them
+            if any(secret_path(given) or secret_path(self._path(given)) for given in getattr(step, "paths", ()) or ()):
+                self._taint(turn, task)
+                return
             if path is None or step.status not in EDIT_DONE:
                 return
             if secret_path(path):
@@ -1306,6 +1491,13 @@ class SessionRecord:
             return [self.cwd, _joined(self.cwd, os.path.expanduser(where.strip().strip("'\"")))]
         return [self.cwd]
 
+    def _agy_command(self, step: Any) -> str:
+        """An agy command's line as agy gave it (`CommandLine`); "" when agy has not given one. The route shows the
+        call's title in its place, which names nothing abc can check."""
+        given = step.input if isinstance(step.input, Mapping) else None  # the result carries the call's input
+        line = given.get("CommandLine") if given is not None else None
+        return line if isinstance(line, str) else ""
+
     def _command_text(self, step: Any) -> str:
         if isinstance(step.text, str) and step.text:
             return step.text
@@ -1325,6 +1517,11 @@ class SessionRecord:
         self._calls = {key: call for key, call in self._calls.items() if call[2] is not None
                        and call[2] not in self._ended}
         self._open = False
+        if self._pending:  # an agy call that never said what it touched
+            turn.tainted = True
+            self._pending.clear()
+        if self.session_id in self._sealed:
+            turn.tainted = True  # work handed off in this session may come back in any turn
         entries = list(turn.owners)
         if turn.tainted:
             here = self._here()
@@ -1344,7 +1541,7 @@ class SessionRecord:
             entry.turn = self._turn_no or None
         batch = self._batch()
         batch.entries = entries
-        if self.session_id is None:
+        if self.session_id is None or self._unfiled is not None:
             self._held.append(batch)
         else:
             self.writer.batch(batch)
@@ -1353,6 +1550,7 @@ class SessionRecord:
         """The session's end, after the route is closed: what is still open is written, with a short bounded wait."""
         import asyncio
 
+        _guarded(self._settle)()
         _guarded(self._end_turn)()
         try:
             await asyncio.wait_for(asyncio.to_thread(self.writer.flush, FLUSH_SECONDS), FLUSH_SECONDS + 0.25)
@@ -1454,7 +1652,8 @@ def doctor_line(state_dir: Path, *, off: bool = False) -> str:
     except (sqlite3.Error, OSError, AssertionError):
         return "Work record: on, but record.db could not be read just now."
     return (f"Work record: on ({conversations} conversation{'' if conversations == 1 else 's'}, {entries} "
-            f"entr{'y' if entries == 1 else 'ies'}); a model reads its own conversation's with `abc recall`.")
+            f"entr{'y' if entries == 1 else 'ies'}); a model reads its own conversation's with `abc recall`. agy's "
+            "sessions are recorded too, but nothing of theirs is read back to a model yet.")
 
 
 def sessions_of(conn: sqlite3.Connection, conv: str) -> Sequence[tuple[str, str | None]]:

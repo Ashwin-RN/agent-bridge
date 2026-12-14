@@ -477,14 +477,17 @@ def session_trace(orchestrator: Any, agent: str, options: Any) -> Any:
 
 def session_record(orchestrator: Any, agent: str, options: Any) -> Any:
     """abc's work record of the session (`record.py`), when it is on (the `record` setting, and `record.db` made by
-    `abc migrate --apply`) and the route is one it covers; None otherwise, and then nothing is written."""
+    `abc migrate --apply`) and the route is one it covers; None otherwise, and then nothing is written. A route that
+    learns a reopened session's folder late (agy's `known_folder`) is asked for it, so the session is filed only
+    under its real folder."""
     if not getattr(options, "record", True):
         return None
     try:
         from agent_bridge.chat import record
         from agent_bridge.config import state_dir_from_env
 
-        return record.SessionRecord.open(state_dir_from_env(), route=agent, options=options)
+        return record.SessionRecord.open(state_dir_from_env(), route=agent, options=options,
+                                         folder=getattr(orchestrator, "known_folder", None))
     except Exception:  # noqa: BLE001 - no record is ever a reason not to start
         return None
 
@@ -492,8 +495,8 @@ def session_record(orchestrator: Any, agent: str, options: Any) -> Any:
 def record_reach(options: Any, agent: str) -> Any:
     """The options with abc reachable as `abc` from the agent's own shell, when the work record is on for this
     route: the two launchers (`record_cli.launchers`) written in the state folder's `bin`, and that folder first on
-    the PATH the agent is started with. Claude Code and Codex only; the options as they were otherwise, or when the
-    launchers cannot be written."""
+    the PATH the agent is started with. Claude Code and Codex only (`record.READ_ROUTES`: agy's sessions are recorded
+    but read nothing yet); the options as they were otherwise, or when the launchers cannot be written."""
     if not getattr(options, "record", True):
         return options
     try:
@@ -501,7 +504,7 @@ def record_reach(options: Any, agent: str) -> Any:
         from agent_bridge.config import state_dir_from_env
 
         state_dir = state_dir_from_env()
-        if agent not in record.ROUTES or not record.recording(state_dir):
+        if agent not in record.READ_ROUTES or not record.recording(state_dir):
             return options
         folder = record_cli.launchers(state_dir)
         env = record_cli.path_env(options.env, folder)

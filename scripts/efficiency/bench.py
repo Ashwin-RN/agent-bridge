@@ -6,6 +6,14 @@ CONFIG says which CLI runs the task and how:
   claude-abc    the same through this checkout's `abc -p`
   codex-own     Codex with its owner's config
   codex-abc     the same through this checkout's `abc -p`
+  agy-own       agy (Antigravity) with its owner's settings and MCP servers, as `abc -p` starts it: every tool
+                without asking (`--dangerously-skip-permissions`), except in plan mode, which asks
+  agy-abc       the same through this checkout's `abc -p --orchestrator agy`
+  The model is BENCH_CLAUDE_MODEL, BENCH_CODEX_MODEL or BENCH_AGY_MODEL (agy: a base id such as gemini-4-neon; native
+  agy is given the flat id agy lists, base-effort), the effort BENCH_EFFORT. agy's tasks with `mcp` or `setup` are
+  skipped: neither is wired for agy (its MCP servers live in its own config, and the setups know Claude and Codex).
+  agy's counts come from its own transcript_full.jsonl, one call a PLANNER_RESPONSE step, on both routes (see
+  agy_calls); its price is left empty: no list price for a Gemini model is in the repo or in agy's output.
 PASS is a label (1, 2, ...). A run already in the ledger is skipped, so a stopped pass can be started again.
 
 Tasks come from abc-notes, never from this repo, because they hold the answers:
@@ -47,11 +55,14 @@ ROUND = os.environ.get("ROUND", "step1")
 OUT = NOTES / "efficiency" / ROUND
 RAW, LEDGER = OUT / "raw", OUT / "ledger.jsonl"
 WORK = Path(tempfile.gettempdir()) / "abc-eff"
-MODEL = {"claude": os.environ.get("BENCH_CLAUDE_MODEL", "claude-opus-5-5"), "codex": os.environ.get("BENCH_CODEX_MODEL", "gpt-6.3-astra")}
+MODEL = {"claude": os.environ.get("BENCH_CLAUDE_MODEL", "claude-opus-5-5"), "codex": os.environ.get("BENCH_CODEX_MODEL", "gpt-6.3-astra"),
+         "agy": os.environ.get("BENCH_AGY_MODEL", "gemini-4-neon")}
 EFFORT = os.environ.get("BENCH_EFFORT", "high")
 LIMIT = 1800  # seconds one turn may take
 ABC = REPO / ".venv" / "Scripts" / "abc.exe"
-CONFIGS = ("claude-bare", "claude-own", "claude-abc", "codex-own", "codex-abc")
+CONFIGS = ("claude-bare", "claude-own", "claude-abc", "codex-own", "codex-abc", "agy-own", "agy-abc")
+AGY_HOME = Path.home() / ".gemini" / "antigravity-cli"  # read only: agy keeps each conversation's transcript in brain/<id>/
+AGY_LEVELS = ("low", "medium", "high", "xhigh")
 # list prices, dollars a million tokens: stored 1 hour, stored 5 minutes, cached, written, new (as lean-design/evidence/limits.py)
 PRICE = {"fable": (16, 10, .2, 40, 8), "opus": (8, 5, .2, 20, 4), "sonnet": (4, 2.5, .1, 10, 2), "haiku": (.2, .125, .01, .5, .1),
          "astra": (8, 8, .4, 40, 8), "sol": (2, 2, .1, 10, 2), "terra": (1, 1, .05, 5, 1), "luna": (.1, .1, .01, .5, .1)}
@@ -80,7 +91,7 @@ def run_env(config="", task=None):
     """The owner's environment without the marks of the session this was started from, with the bridge held to a
     temp state folder and unable to start a job. abc finds its own CLI through the same variable as the bridge does,
     so through abc the CLI under test stays reachable (and a bridge job on it would be real: no task asks for one)."""
-    e = {k: v for k, v in T.env().items() if not re.match(r"(?i)CLAUDECODE$|CLAUDE_CODE_(ENTRYPOINT|SSE_PORT|SESSION)|CLAUDE_AGENT|AGENT_BRIDGE_PARENT|CODEX_(THREAD|SANDBOX|MANAGED)", k)}
+    e = {k: v for k, v in T.env().items() if not re.match(r"(?i)CLAUDECODE$|CLAUDE_CODE_(ENTRYPOINT|SSE_PORT|SESSION)|CLAUDE_AGENT|AGENT_BRIDGE_PARENT|CODEX_(THREAD|SANDBOX|MANAGED)|ANTIGRAVITY_", k)}
     if task and task.get("python"):
         e["PATH"] = str(Path(task["python"]).parent) + os.pathsep + e["PATH"]
     e["AGENT_BRIDGE_STATE_DIR"] = str(WORK / "bridge-state")
@@ -90,13 +101,26 @@ def run_env(config="", task=None):
     return e
 
 
-def command(config, task, session, copy):
+def agy_flat(model, effort):
+    """The id `agy models` lists for a base model at a level (gemini-4-neon, high -> gemini-4-neon-high)."""
+    return model if model.rsplit("-", 1)[-1] in AGY_LEVELS else f"{model}-{effort}"
+
+
+def command(config, task, session, copy, prompt):
     """(argv, stdin) for one turn."""
     cli, how = config.split("-")
     plan = task.get("mode") == "plan"
     if how == "abc":
         a = [str(ABC), "-p", "--orchestrator", cli, "--model", MODEL[cli], "--effort", EFFORT, "--output-format", "json"]
-        return a + (["--mode", "plan"] if plan else []) + (["-r", session] if session else []), True
+        return a + (["--mode", "plan"] if plan else []) + (["-r", session] if session else []), prompt
+    if cli == "agy":
+        # As `abc -p` starts agy (cli.SKIP_BY_DEFAULT): every tool without asking, unless a mode is given; plan mode
+        # asks, as abc's does. The prompt goes in argv as the bridge passes it (backends/agy.py); agy reads no stdin.
+        if len(prompt) > 20_000:
+            raise SystemExit("an agy prompt over 20,000 characters needs the bridge's file indirection: not built here")
+        a = [shutil.which("agy"), "--output-format", "stream-json", "--model", agy_flat(MODEL[cli], EFFORT)]
+        a += ["--mode", "plan"] if plan else ["--dangerously-skip-permissions"]
+        return a + (["--conversation", session] if session else []) + [f"--print={prompt}"], ""
     if cli == "claude":
         a = [shutil.which("claude"), "-p", "--output-format", "stream-json", "--verbose", "--model", MODEL[cli], "--effort", EFFORT]
         if how == "bare":
@@ -106,7 +130,7 @@ def command(config, task, session, copy):
                 a += ["--mcp-config", json.dumps({"mcpServers": task["mcp"]})]
         else:
             a += ["--permission-mode", "plan" if plan else "bypassPermissions"]
-        return a + (["--resume", session] if session else []), True
+        return a + (["--resume", session] if session else []), prompt
     a = [shutil.which("codex"), "exec", "--json", "--skip-git-repo-check", "-m", MODEL[cli], "-c", f"model_reasoning_effort={EFFORT}"]
     for name, s in (task.get("mcp") or {}).items():
         a += ["-c", f"mcp_servers.{name}.command={json.dumps(s['command'])}", "-c", f"mcp_servers.{name}.args={json.dumps(s.get('args') or [])}"]
@@ -118,7 +142,7 @@ def command(config, task, session, copy):
     e = run_env(config, task)
     held = {k: e[k] for k in ("AGENT_BRIDGE_STATE_DIR", "AGENT_BRIDGE_AGY_BIN", "AGENT_BRIDGE_CODEX_BIN", "AGENT_BRIDGE_CLAUDE_BIN") if k in e}
     a += ["-c", "mcp_servers.agent-bridge.env={" + ", ".join(f"{k} = {json.dumps(v)}" for k, v in held.items()) + "}"]
-    return a + (["resume", session] if session else []) + ["-"], True
+    return a + (["resume", session] if session else []) + ["-"], prompt
 
 
 def harness_files(copy, config, task):
@@ -153,6 +177,11 @@ def read_out(config, text):
         if how == "abc":
             if r.get("type") == "result":
                 sid, reply = r.get("session_id") or sid, r.get("result") or ""
+        elif cli == "agy":  # stream-json: `init` names the conversation, `result` (or a bare envelope) has the reply
+            env = r.get("result") if r.get("event") == "result" and isinstance(r.get("result"), dict) else r if "response" in r else None
+            sid = r.get("conversation_id") or (env or {}).get("conversation_id") or sid
+            if env is not None:
+                reply = str(env.get("response") or "")
         elif cli == "claude":
             sid = r.get("session_id") or sid
             if r.get("type") == "result":
@@ -283,6 +312,101 @@ def codex_calls(path):
     return calls, tools, names, meter
 
 
+def agy_logs(sid):
+    return AGY_HOME / "brain" / sid / ".system_generated" / "logs"
+
+
+def agy_settle(sid, wait=30.0):
+    """Waits until agy's transcript of the conversation exists and has not changed for 3 seconds (at most `wait`)."""
+    f, end, last = agy_logs(sid) / "transcript_full.jsonl", time.time() + wait, None
+    while time.time() < end:
+        if f.exists():
+            m = f.stat().st_mtime
+            if m == last and time.time() - m >= 3:
+                return True
+            last = m
+        time.sleep(1)
+    return f.exists()
+
+
+def agy_calls(path):
+    """agy's own transcript of one conversation (`transcript_full.jsonl`; the short one cuts tool arguments), the
+    same file on both routes. One model call a step of type PLANNER_RESPONSE: its `input_tokens` are the new input
+    only, beside `cache_read_tokens` (a call read 8,461 from cache and 2,134 new where the one before it, nothing
+    cached, sent 10,510), and `output_tokens`. The transcript has no thinking count. A PLANNER_RESPONSE with no token
+    fields is counted in `missing`, not guessed. Every other step the model's side wrote is a tool's result."""
+    steps = {}
+    for r in rows(path):
+        if isinstance(r.get("step_index"), int):
+            steps[r["step_index"]] = r  # a step written again keeps its last state
+    calls, tools, names, missing = [], [], {}, 0
+    for i in sorted(steps):
+        r = steps[i]
+        if r.get("source") != "MODEL":
+            continue
+        if r.get("type") == "PLANNER_RESPONSE":
+            if "input_tokens" in r:
+                n, c = r.get("input_tokens") or 0, r.get("cache_read_tokens") or 0
+                calls.append(dict(id=i, model=r.get("model"), adviser=False, ctx=n + c, read=c, w1=0, w5=0, new=n,
+                                  out=r.get("output_tokens") or 0, think=0))
+            else:
+                missing += 1
+            for k, tc in enumerate(r.get("tool_calls") or []):
+                names[f"{i}#{k}"] = tc.get("name") or "?"
+                if peeks(json.dumps(tc.get("args"))):
+                    PEEKS.add(f"{i}#{k}")
+        else:
+            tools.append((r.get("type") or "?", size(r.get("content"))))
+    return calls, tools, names, missing
+
+
+AGY_KEYS = (("new", ("input_tokens", "inputTokens")), ("cached", ("cache_read_tokens", "cachedReadTokens")),
+            ("cache_write", ("cachedWriteTokens",)), ("output", ("output_tokens", "outputTokens")),
+            ("thinking", ("thinking_tokens", "thoughtTokens")), ("total", ("total_tokens", "totalTokens")))
+
+
+def agy_norm(u):
+    return {k: sum(int(u.get(n) or 0) for n in names) for k, names in AGY_KEYS}
+
+
+def agy_reported(config, text):
+    """What agy itself reported for one turn, beside the transcript: natively the sum of the turn's step_update
+    usages (as the bridge sums them) and the result envelope's `usage` (cumulative over the conversation); through
+    abc the `usage` of `abc -p`'s JSON, which is ACP's TurnEnded.usage summed over the turn. -> (turn, envelope)"""
+    steps, envelope = {}, None
+    for line in text.splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        if config == "agy-abc":
+            if r.get("type") == "result" and isinstance(r.get("usage"), dict):
+                return agy_norm(r["usage"]), None
+            continue
+        su = r.get("step_update") if r.get("event") == "step_update" else None
+        if isinstance(su, dict) and su.get("state") == "DONE" and isinstance(su.get("usage"), dict):
+            steps[su.get("step_index", len(steps))] = su["usage"]
+        env = r.get("result") if r.get("event") == "result" and isinstance(r.get("result"), dict) else r if "response" in r else None
+        if env is not None and isinstance(env.get("usage"), dict):
+            envelope = dict(agy_norm(env["usage"]), num_turns=env.get("num_turns"))
+    turn = {k: sum(agy_norm(u)[k] for u in steps.values()) for k, _ in AGY_KEYS} if steps else None
+    return turn, envelope
+
+
+def agy_meter(env):
+    """agy's plan limits with no model turn (`agy usage --json`): {"group/window": percent used}."""
+    try:
+        p = subprocess.run([shutil.which("agy"), "usage", "--json"], env=env, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=60)
+        d = json.loads(p.stdout.strip().splitlines()[-1])
+        return {f"{g['name']}/{b.get('window')}": round(100 * (1 - b["remaining_fraction"]), 2)
+                for g in d["command"]["data"]["groups"] for b in g.get("buckets") or [] if b.get("remaining_fraction") is not None}
+    except Exception as x:  # noqa: BLE001 - a meter that cannot be read is noted, never a failed run
+        return {"error": f"{type(x).__name__}: {str(x)[:200]}"}
+
+
 def usd(c):
     h, f5, rd, out, new = price(c["model"])
     return (c["w1"] * h + c["w5"] * f5 + c["read"] * rd + c["out"] * out + c["new"] * new) / 1e6
@@ -291,10 +415,16 @@ def usd(c):
 def counts(config, sids, label, since=0):
     """The run's counts from the CLI's own session files (copied to raw/). Every session id the run used is read."""
     cli = config.split("-")[0]
-    main, subs, tools, names, meter, files = [], [], [], {}, [], 0
+    main, subs, tools, names, meter, files, missing = [], [], [], {}, [], 0, 0
     PEEKS.clear()
     for sid in dict.fromkeys(s for s in sids if s):
-        if cli == "claude":
+        if cli == "agy":
+            f = agy_logs(sid) / "transcript_full.jsonl"
+            if f.exists():
+                shutil.copy(f, RAW / f"{label}.session{'' if not files else files}.jsonl")
+                c, t, nm, miss = agy_calls(f)
+                main += c; tools += t; names.update(nm); files += 1; missing += miss
+        elif cli == "claude":
             mf, sf = claude_files(sid)
             for n, f in enumerate(mf):
                 shutil.copy(f, RAW / f"{label}.session{n or ''}.jsonl")
@@ -330,6 +460,14 @@ def counts(config, sids, label, since=0):
     rec["peeks"] = len(PEEKS)
     if meter:
         rec["codex_meter"] = {"before": meter[0], "after": meter[-1]}
+    if cli == "agy":
+        # No list price for a Gemini model is known here: left empty, never 0. No thinking count in the transcript.
+        rec.update(usd=None, adviser_usd=None, thinking=None, calls_without_usage=missing)
+        # agy's sub-agents (if any) write conversations of their own; which belong to this run is not known, so they
+        # are named by number only and not counted (the owner's own agy may be writing at the same time)
+        mine = set(sids)
+        brain = AGY_HOME / "brain"
+        rec["agy_other_conversations"] = sum(1 for d in brain.iterdir() if d.is_dir() and d.name not in mine and d.stat().st_mtime >= since) if brain.exists() else None
     return rec
 
 
@@ -347,13 +485,14 @@ def one(config, label, name, task):
     else:
         T.prepare(copy, task.get("bug"), task.get("log"))
     base = harness_files(copy, config, task)
-    before = claude_meter.read() if cli == "claude" else None
+    before = claude_meter.read() if cli == "claude" else agy_meter(run_env(config, task)) if cli == "agy" else None
     session, sids, replies, code, err, out_all, t0 = None, [], [], 0, "", "", time.time()
+    reported, envelope = {}, None
     try:
         for n, prompt in enumerate(task.get("turns") or [task["prompt"]]):
-            args, _ = command(config, task, session, copy)
+            args, stdin = command(config, task, session, copy, prompt)
             try:
-                p = subprocess.run(args, cwd=copy, env=run_env(config, task), input=prompt, capture_output=True, text=True, encoding="utf-8",
+                p = subprocess.run(args, cwd=copy, env=run_env(config, task), input=stdin, capture_output=True, text=True, encoding="utf-8",
                                    errors="replace", timeout=LIMIT)
                 out, e, c = p.stdout, p.stderr, p.returncode
             except subprocess.TimeoutExpired as x:
@@ -365,6 +504,11 @@ def one(config, label, name, task):
             sids.append(sid)
             replies.append(reply)
             out_all += out
+            if cli == "agy":
+                turn, env_u = agy_reported(config, out)
+                for k, v in (turn or {}).items():
+                    reported[k] = reported.get(k, 0) + v
+                envelope = env_u or envelope
             if c:
                 code, err = c, e[-400:]
                 break
@@ -376,10 +520,18 @@ def one(config, label, name, task):
                 err += f" | after: {x}"
     secs = round(time.time() - t0, 1)
     time.sleep(2)  # the session file's last lines
+    settled = all(agy_settle(s) for s in dict.fromkeys(s for s in sids if s)) if cli == "agy" else None
     rec = dict(run=run, config=config, cli=cli, model=MODEL[cli], effort=EFFORT, passno=label, task=name, set=task["set"],
                at=datetime.now().isoformat("T", "seconds"), seconds=secs, exit=code, turns=len(replies),
-               version=subprocess.run([shutil.which(cli), "--version"], capture_output=True, text=True).stdout.strip())
+               version=subprocess.run([shutil.which(cli), "--version"], capture_output=True, text=True,
+                                      env=run_env(config, task) if cli == "agy" else None).stdout.strip())
     rec.update(counts(config, sids, run, t0 - 5))
+    if cli == "agy":
+        rec["agy_transcript_settled"] = settled
+        rec["agy_reported"] = reported or None  # agy's own per-turn figures, summed over the run's turns
+        if envelope is not None:
+            rec["agy_result_usage"] = envelope  # native only: the last result envelope's usage, cumulative
+        rec["agy_meter"] = {"before": before, "after": agy_meter(run_env(config, task))}
     if cli == "claude":
         after = claude_meter.read()
         rec["claude_meter"] = {"before": _week(before), "after": _week(after)}
@@ -518,6 +670,9 @@ def main():
     for name in names or [k for k, v in tasks.items() if v["set"] != "heldout" or held]:
         if name not in tasks:
             raise SystemExit(f"no task called {name}")
+        if config.startswith("agy-") and (tasks[name].get("mcp") or tasks[name].get("setup")):
+            print(f"{config}-{label}-{name}: skipped, its MCP servers or setup are not wired for agy", flush=True)
+            continue
         if f"{config}-{label}-{name}" not in done:
             one(config, label, name, tasks[name])
 

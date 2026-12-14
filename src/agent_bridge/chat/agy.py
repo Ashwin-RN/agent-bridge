@@ -132,9 +132,14 @@ the `toolCallId` and its `status` the ACP status. By `name` first, then `kind`:
 - kind `edit` (`edit_file` changes a file, `write_file` writes a whole one): `tool_call`, then one `file_edit`
   per `content` entry of type `diff` (`path`, `oldText`, `newText`) with a unified diff of the two; a new file has
   no `oldText` and its diff is against nothing. One diff keeps the call's item id, so it is the call's result;
-  several get `<id>:1`, `<id>:2`. A failed edit, or one with no diff, is a `tool_result` with its text.
+  several get `<id>:1`, `<id>:2`. Each also carries in `paths` every file the call names (`_call_paths`), for the
+  work record. A failed edit, or one with no diff, is a `tool_result` with its text.
 - anything else (reads and agy's other tools): `tool_call` and `tool_result` with `tool` the `name` (else the
-  `kind`).
+  `kind`), `path` the call's file as it stands then (its first `locations` entry, else a `Path`-like input) and
+  `paths` every file it names then (each `locations` entry, then the `Path`-like inputs).
+  The result is made from the call with every update merged, so a path or an input that agy gives only in a later
+  update reaches the result even though the start event went out without it (never seen on agy 1.5.30: every call
+  recorded named its input in its first update).
 
 A result's output is the text of its `content`, else `rawOutput` (a string as it is, else as JSON). Paths came both
 as `C:\\...` and as `/C:/...`; a path abc shows drops the slash before a drive letter.
@@ -263,7 +268,11 @@ What is built on that:
   fails, does not name the session or does not come within `folder_wait_seconds` is one line every time, and
   changes nothing else: `FOLDER_UNCONFIRMED` in the turn when a message waited and now goes, else `FOLDER_UNKNOWN`
   (in the turn when one is open, else a `Notice`; after `SessionReady` when the list written with the load ended
-  before it). A list that comes once the window left the session changes nothing.
+  before it). A list that comes once the window left the session changes nothing. `known_folder(session_id)` says
+  the folder the window's session works in once it is known: at once for a new session and one `--continue` found
+  in this folder, and for any other reopened session only once a list has named its folder (this one or another).
+  It answers None before that, for good when no list names it, and for any session but the window's. It sends no
+  event; the work record asks it, and files an agy session only under its real folder (`record.py`).
 - `--continue`: `session/list`, then the bridge's jobs read once the list is answered, right before the load, then
   the newest session of this folder (agy's order breaks a tie) that no bridge job made, reopened as `--resume`
   does, named by the list, with no list after. With none, a list error, or jobs that cannot be known (`--continue`
@@ -704,6 +713,8 @@ class _Switch:
     modes: tuple[Choice, ...] = ()
     name: str | None = None  # its name when abc knows it before agy says (the kept list)
     find_folder: bool = False  # its folder is not known: `session/list` follows once it is ready
+    # False for a reopened session whose folder no list can tell (agy offers none): its folder is never known
+    folder_findable: bool = True
     problems: list[ChatEvent] = field(default_factory=list)  # a value agy refused or does not offer
     after: list[ChatEvent] = field(default_factory=list)  # notices sent right after its SessionReady
     refused_mode: str | None = None  # the start's mode, when agy refused it
@@ -816,6 +827,10 @@ class AgyOrchestrator:
         self._listed: list[_Row] | None = None  # the last list of this folder's sessions, for its later pages
         self._known: dict[str, tuple[str | None, str | None]] = {}  # every listed session's folder and title
         self._lookup: _Lookup | None = None  # the list that tells the session's folder: prompts wait for it
+        # whether the session's folder is known: false for a reopened session until a list has said where it works
+        # (`known_folder`)
+        self._cwd_known = True
+        self._folders: dict[str, str] = {}  # each session of this window whose folder became known -> that folder
         self._models: tuple[ModelChoice, ...] = ()
         self._flat: dict[str, tuple[str, str]] = {}  # a flat model id -> its base value and level
         self._modes: tuple[Choice, ...] = ()
@@ -1135,7 +1150,8 @@ class AgyOrchestrator:
         listed = next((row for row in self._listed or () if row.session_id == wanted), None)
         folder, title = self._known.get(wanted, (None, None))  # any folder's session a list named
         switch = _Switch("open_session", wanted, name=listed.name if listed is not None else title,
-                         folder=folder, find_folder=wanted not in self._known)
+                         folder=folder, find_folder=wanted not in self._known,
+                         folder_findable=folder is not None or wanted not in self._known)
         self._switch = switch  # on its way from here: the other calls are Busy while the bridge's jobs are read
         self._spawn(self._check_then_load(switch))
 
@@ -1158,6 +1174,22 @@ class AgyOrchestrator:
         self._load(switch)
         if list_too:
             switch.lookup = self._find_folder(switch.target)
+
+    def known_folder(self, session_id: str | None) -> str | None:
+        """The folder the session `session_id` works in, once abc knows it (see Sessions); None while a reopened
+        session's list is on its way, and for good when no list named its folder. A session the window has left keeps
+        the folder it was known to have. Reads only and sends nothing: the work record asks it (`record.SessionRecord`),
+        maybe only once the window has moved on."""
+        if session_id and session_id == self._session_id and self._ready and self._cwd_known:
+            return self._cwd or self._window_cwd()
+        # a session the window has left since its folder became known (`/new` right after a list that confirmed it)
+        return self._folders.get(session_id or "")
+
+    def _folder_now_known(self, known: bool) -> None:
+        """Whether the window's session's folder is known (`known_folder`), kept for that session when it is."""
+        self._cwd_known = known
+        if known and self._session_id:
+            self._folders[self._session_id] = self._cwd or self._window_cwd()
 
     async def list_sessions(self, cursor: str | None = None) -> None:
         """One page of this folder's saved sessions, newest first, `SESSIONS_PAGE` at a time, and returns at once:
@@ -1418,7 +1450,7 @@ class AgyOrchestrator:
             if not wanted:
                 self._fail_start(NO_SESSION_ID)
                 return
-            switch = _Switch("start", wanted, find_folder=offered.sessions)
+            switch = _Switch("start", wanted, find_folder=offered.sessions, folder_findable=offered.sessions)
             # read at start(), and again right before the load; with no option to write first, listed while agy loads
             self._spawn(self._check_then_load(switch, list_too=switch.find_folder and not (
                 options.model or options.effort or options.mode)))
@@ -1660,6 +1692,7 @@ class AgyOrchestrator:
         self._name = self._name or switch.name
         moved = self._take_folder(lookup.folder, lookup.title) if lookup is not None and lookup.done else False
         self._ready = True
+        self._folder_now_known(_folder_known(switch, lookup))
         self._send_ready(history_follows=history is not None, fresh_instead=switch.fresh_instead)
         if history is not None:
             self._emit(history)
@@ -1761,6 +1794,7 @@ class AgyOrchestrator:
         self._mode_hold = switch.refused_mode  # the set-up asked for the mode a hold waited for, if there was one
         self._models, self._flat, self._modes = switch.models, switch.flat, switch.modes
         moved = self._take_folder(switch.folder, None)
+        self._folder_now_known(_folder_known(switch, None))
         self._send_ready(history_follows=history is not None)
         if history is not None:
             self._emit(history)
@@ -1837,6 +1871,7 @@ class AgyOrchestrator:
             try:
                 before = (self._cwd, self._name)
                 moved = self._take_folder(folder, title)
+                self._folder_now_known(True)  # also when it is this one (`known_folder`)
                 if (self._cwd, self._name) != before:
                     self._send_ready()
                 if moved:
@@ -2826,6 +2861,17 @@ def _approval_event(request_id: str, call: dict[str, Any], call_id: str | None,
                              detail=_as_json(raw_input) if raw_input is not None else None, **common)
 
 
+def _folder_known(switch: _Switch, lookup: _Lookup | None) -> bool:
+    """Whether the folder of the session `switch` opens is known when its `SessionReady` goes: a new session's is the
+    window's, a session `--continue` found was listed in this folder, and any other reopened session's is known once
+    a list has said where it works."""
+    if not switch.folder_findable:
+        return False
+    if switch.folder is not None or not switch.find_folder:
+        return True
+    return lookup is not None and lookup.done and lookup.folder is not None
+
+
 def _start_event(call_id: str, call: dict[str, Any], raw: str) -> StreamEvent:
     name, kind, status = _str(call.get("name")), _str(call.get("kind")), _str(call.get("status"))
     raw_input = call.get("rawInput")
@@ -2838,7 +2884,8 @@ def _start_event(call_id: str, call: dict[str, Any], raw: str) -> StreamEvent:
         server, tool, args = _mcp_parts(raw_input)
         return StreamEvent("tool_call", tool=f"{server}.{tool}", input=args, item_id=call_id, status=status,
                            raw_type=raw)
-    return StreamEvent("tool_call", tool=name or kind, input=raw_input, item_id=call_id, status=status, raw_type=raw)
+    return StreamEvent("tool_call", tool=name or kind, input=raw_input, path=_call_path(call),
+                       paths=_call_paths(call), item_id=call_id, status=status, raw_type=raw)
 
 
 def _result_events(call_id: str, call: dict[str, Any], raw: str) -> list[StreamEvent]:
@@ -2858,12 +2905,12 @@ def _result_events(call_id: str, call: dict[str, Any], raw: str) -> list[StreamE
     if kind == "edit" and status == "completed":
         diffs = _diffs(call)
         if diffs:
-            return [StreamEvent("file_edit", path=path, text=text, tool=name or kind,
+            return [StreamEvent("file_edit", path=path, text=text, tool=name or kind, paths=_call_paths(call),
                                 item_id=call_id if len(diffs) == 1 else f"{call_id}:{n}", status=status,
                                 raw_type=raw)
                     for n, (path, text) in enumerate(diffs, start=1)]
-    return [StreamEvent("tool_result", tool=name or kind, input=raw_input, output=_output(call), item_id=call_id,
-                        status=status, raw_type=raw)]
+    return [StreamEvent("tool_result", tool=name or kind, input=raw_input, output=_output(call), path=_call_path(call),
+                        paths=_call_paths(call), item_id=call_id, status=status, raw_type=raw)]
 
 
 def _command_output(call: dict[str, Any]) -> tuple[str | None, int | None]:
@@ -2917,6 +2964,16 @@ def _diffs(call: dict[str, Any]) -> list[tuple[str, str]]:
                                      fromfile=path if old is not None else "/dev/null", tofile=path, lineterm="")
         out.append((path, "\n".join(lines)))
     return out
+
+
+def _call_paths(call: dict[str, Any]) -> tuple[str, ...]:
+    """Every path a call's locations name, in order, then its input's: a call can name more than one file."""
+    found = [_path(entry["path"]) for entry in _list(call.get("locations")) if isinstance(entry.get("path"), str)]
+    raw_input = call.get("rawInput")
+    if isinstance(raw_input, dict):
+        found += [_path(raw_input[key]) for key in ("Path", "TargetFile", "AbsolutePath", "path")
+                  if isinstance(raw_input.get(key), str)]
+    return tuple(dict.fromkeys(found))
 
 
 def _call_path(call: dict[str, Any]) -> str | None:
