@@ -25,6 +25,8 @@ The route, as tested against Claude Code 2.1.337:
   `task_started`, `task_progress`, `task_updated`, `task_notification`. They need
   `CLAUDE_AUTO_BACKGROUND_TASKS=1` and `MCP_PROTOCOL_NEGOTIATION=auto` in the child's environment.
   When one finishes after the turn ended, Claude Code starts a turn by itself: `TurnStarted(origin="agent")`.
+  A bridge job's `task_progress` summary is the bridge's line for the job (`status_text.format_job_line`): the
+  model it names (`status_text.line_model`) is sent as `ran_on`, the model asked for stays `model`.
 
 The rules of `contract.py` hold here:
 
@@ -188,6 +190,7 @@ from agent_bridge.chat.contract import (
 )
 from agent_bridge.chat.settings import CLAUDE_SUBAGENT_ADVISER
 from agent_bridge.nesting import CLAUDE_SESSION_ENV, ENV_PARENT_JOB, ENV_PARENT_OWNER
+from agent_bridge.status_text import line_model
 from agent_bridge.stream_events import StreamEvent, StreamParser
 from agent_bridge.toolsvc import launch as tools_launch
 
@@ -547,6 +550,7 @@ class _Task:
     backend: str | None = None
     name: str | None = None
     model: str | None = None
+    ran_on: str | None = None  # a bridge job's model as its status line last named it (`TaskUpdated.ran_on`)
     ended: str | None = None  # the end state already sent, so a repeat of it is sent only with news
 
 
@@ -1739,6 +1743,9 @@ class ClaudeOrchestrator:
         summary = _str(obj.get("summary"))
         if info.kind == "bridge" and summary and not info.backend:
             info.backend = summary.split(" · ", 1)[0].strip() or None
+        if info.kind == "bridge" and summary:
+            # the bridge's line for the job names the model it runs on (or was moved to); one naming none keeps it
+            info.ran_on = line_model(summary) or info.ran_on
         detail = summary or _str(obj.get("description"))
         if sub == "task_started":
             state = "started"
@@ -1770,6 +1777,7 @@ class ClaudeOrchestrator:
             item_id=info.item_id,
             name=info.name,
             model=info.model,
+            ran_on=info.ran_on,
         ))
 
     def _track_tools(self, obj: dict[str, Any]) -> None:
@@ -1804,7 +1812,7 @@ class ClaudeOrchestrator:
                                 self._emit(TaskUpdated(
                                     task_id=task_id, state="progress", kind=info.kind, label=info.label,
                                     job_id=info.job_id, backend=info.backend, item_id=info.item_id,
-                                    name=info.name, model=info.model,
+                                    name=info.name, model=info.model, ran_on=info.ran_on,
                                 ))
 
     # --- turns and state ----------------------------------------------------------------------

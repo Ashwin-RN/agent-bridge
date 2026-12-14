@@ -11,6 +11,11 @@ folder. Nothing here writes, creates or deletes anything under it.
   `kind` is `bridge`. `detail` is the job's activity while it runs, and at its end the same words the Claude
   route ends with (`agent-bridge/run completed`), or the reason a job failed. `usage` is the job's token
   counts, when a result carries them.
+- `ran_on` is the model the job runs on as the bridge last said it: the `model` of a `run`, `jobs` or `cancel`
+  result naming the job, or the model the job's own CLI names as it starts, in its log (agy's `init` event, Claude
+  Code's `system` `init`: where the bridge reads it). It goes with the task's next event and never with one of its
+  own, so a result for a job still running changes nothing until then, and one that comes after the task ended is
+  not sent (unless it names another job, whose end is then said again). A task given another job forgets it.
 - `started` at the call's `item/started`; `progress` with the job id as soon as it is known; `progress` with
   a new `detail` when the job's activity changes, at most once per `PROGRESS_SECONDS`; one end state:
   `finished`, `failed` or `stopped`. An ended task never changes again.
@@ -92,6 +97,7 @@ class BridgeTask:
     detail: str | None = None  # the last detail sent
     detail_at: float | None = None
     usage: dict[str, int] | None = None
+    ran_on: str | None = None  # the model the job runs on, as the bridge last said it (`TaskUpdated.ran_on`)
     expected: dict[str, Any] | None = None  # the header fields its log must hold
     expected_read: bool = False  # `expected` was worked out (None then means no log can be its own)
     follower: asyncio.Task[None] | None = None
@@ -332,6 +338,7 @@ class BridgeTasks:
             report = None if _call_failed(item) else _structured(item.get("result"))
             job_id = _text(report.get("job_id")) if report else None
             if job_id is not None and job_id != task.job_id and self._learn(task, job_id, wire=True):
+                _ran_on(task, report)
                 self._send(task, task.ended)
             return
         result = item.get("result")
@@ -352,6 +359,7 @@ class BridgeTasks:
         task.backend = task.backend or _text(report.get("backend"))
         task.model = task.model or _text(report.get("model"))  # a call that named no model: the one the job got
         changed = job_id is not None and self._learn(task, job_id, wire=True)
+        _ran_on(task, report)
         state = END_STATE.get(str(report.get("status")))
         if state is not None:
             self._end(task, state, _end_detail(state, report), _counts(report.get("usage")))
@@ -361,7 +369,7 @@ class BridgeTasks:
 
     def _reports(self, report: dict[str, Any] | None) -> None:
         """A `jobs` result (`{"jobs": [...]}`) or a `cancel` result (one job): each job that has ended ends its
-        task; one still running changes nothing."""
+        task; one still running sends nothing, and the model it runs on goes with its task's next event."""
         if report is None:
             return
         entries = report.get("jobs") if isinstance(report.get("jobs"), list) else [report]
@@ -371,6 +379,8 @@ class BridgeTasks:
             job_id = _text(entry.get("job_id"))
             state = END_STATE.get(str(entry.get("status")))
             task = self._task_of(job_id)
+            if task is not None and not task.ended:
+                _ran_on(task, entry)
             if task is not None and state is not None:
                 self._end(task, state, _end_detail(state, entry), _counts(entry.get("usage")))
 
@@ -392,7 +402,10 @@ class BridgeTasks:
         return True
 
     def _set_job(self, task: BridgeTask, job_id: str | None, *, from_log: bool) -> None:
-        """Sets the task's job id and follows its log: the follower of the id before is stopped."""
+        """Sets the task's job id and follows its log: the follower of the id before is stopped. The model another job
+        was said to run on is not this one's."""
+        if job_id != task.job_id:
+            task.ran_on = None
         if task.follower is not None:
             if not task.follower.done():
                 task.follower.cancel()
@@ -453,7 +466,7 @@ class BridgeTasks:
         self._emit(TaskUpdated(task_id=task.task_id, state=state, kind="bridge",  # type: ignore[arg-type]
                                label=TASK_LABEL, detail=detail, job_id=task.job_id, backend=task.backend,
                                usage=task.usage if state in ("finished", "failed", "stopped") else None,
-                               item_id=task.task_id, name=task.name, model=task.model))
+                               item_id=task.task_id, name=task.name, model=task.model, ran_on=task.ran_on))
 
     def _task_of(self, job_id: str | None) -> BridgeTask | None:
         if not job_id:
@@ -516,6 +529,8 @@ class BridgeTasks:
             if not task.ended:
                 self._failed(call, f"The bridge did not cancel {task.title}: it says the job is {status or 'unknown'}.")
             return
+        if not task.ended:
+            _ran_on(task, report)
         self._end(task, state, _end_detail(state, report or {}), _counts((report or {}).get("usage")))
 
     # --- finding a waited run's log ---------------------------------------------------------------
@@ -649,6 +664,8 @@ class BridgeTasks:
                 return
             if task.ended or self._shut or task.job_id != job_id:
                 return
+            if follow.model is not None:
+                task.ran_on, follow.model = follow.model, None
             if follow.end is not None:
                 status = str(follow.end.get("status") or "")
                 state = END_STATE.get(status, "failed")
@@ -677,13 +694,15 @@ class BridgeTasks:
 
 
 class LogFollower:
-    """One job's stream log, read a poll at a time in a worker thread: its latest activity and its end record."""
+    """One job's stream log, read a poll at a time in a worker thread: its latest activity, the model its CLI last
+    named (`model`, until taken), and its end record."""
 
     def __init__(self, path: Path, backend: str | None) -> None:
         self._reader = StreamLogReader(path)
         self._cli: str | None = None
         self._backend = backend
         self.activity: str | None = None
+        self.model: str | None = None
         self.end: dict[str, Any] | None = None
 
     def poll(self) -> None:
@@ -694,9 +713,11 @@ class LogFollower:
                 self._cli = _text(rec.get("cli"))
                 self._backend = _text(rec.get("backend")) or self._backend
             elif kind == "out":
-                activity = activity_of(self._cli, self._backend, rec.get("line"))
+                line = rec.get("line")
+                activity = activity_of(self._cli, self._backend, line)
                 if activity:
                     self.activity = activity
+                self.model = model_of(self._cli, line) or self.model
             elif kind == "end":
                 self.end = rec
                 return
@@ -733,6 +754,32 @@ def activity_of(cli: str | None, backend: str | None, line: Any) -> str | None:
     from agent_bridge.status_text import activity_part
 
     return activity_part({"last_activity": text}, now=0.0) or None
+
+
+def model_of(cli: str | None, line: Any) -> str | None:
+    """The model a job's CLI names in one stdout line of its log, read where the bridge reads the model a job runs on
+    (`on_model(..., "observed")`): agy's `init` event and Claude Code's `system` `init`. Codex and NVIDIA name none
+    there (the bridge reports their model as asked). None when the line names none."""
+    if cli not in ("agy", "claude") or not isinstance(line, str) or '"init"' not in line:
+        return None
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if cli == "agy":
+        init = obj.get("init") if obj.get("event") == "init" else None
+        return _text(init.get("model")) if isinstance(init, dict) else None
+    return _text(obj.get("model")) if obj.get("type") == "system" and obj.get("subtype") == "init" else None
+
+
+def _ran_on(task: BridgeTask, report: dict[str, Any] | None) -> None:
+    """The model a bridge result says the task's job runs on (`model`, the one it was moved to when it was), kept for
+    the task's next event. A result that names none changes nothing."""
+    model = _text(report.get("model")) if isinstance(report, dict) else None
+    if model is not None:
+        task.ran_on = model
 
 
 def expected_header(arguments: dict[str, Any]) -> dict[str, Any] | None:

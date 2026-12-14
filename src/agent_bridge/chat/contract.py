@@ -443,6 +443,10 @@ class TaskUpdated:
     name: str | None = None  # the name the sub-agent was given (a bridge job's label), when known
     model: str | None = None  # the model asked for, when known
     activity: bool = False  # the route sends this task's own work as `TaskActivity` events (rule 14)
+    # A bridge job's model as the bridge last said the job runs on it (a result, the job's log, its status line), once
+    # it has said one: agy's resolver can move a job to another maker's model than the one asked for. Never sent by
+    # itself. The task's row shows `model`; the work record files the job at this one (`record.py`).
+    ran_on: str | None = None
 
 
 @dataclass(frozen=True)

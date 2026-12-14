@@ -3,8 +3,9 @@
 `codex · requested gpt-6.2-sol · xhigh · running 2m10s · reading jobs.py`
 
 Pure functions over a job mapping (a `jobs` row as a dict, or any mapping with the same keys). No I/O
-and no imports from the rest of the package, so the status command, the server's tool replies and
-progress notifications can all use it without paying for anything else.
+and no imports from the rest of the package at load, so the status command, the server's tool replies and
+progress notifications can all use it without paying for anything else. Only `line_model`, which reads a
+line back for abc's window, imports the config and the job model, and only when it is called.
 
 Every value that reaches the line is sanitised first: a job's activity can carry command text from a
 subagent, and a label or model name comes from a caller, so none of them may move the cursor, clear
@@ -25,6 +26,7 @@ ACTIVE_STATUSES: frozenset[str] = frozenset({"queued", "running"})
 WINDOW_CLOSED = "window closed"
 ACTIVITY_MAX_CHARS = 60
 ACTIVITY_STALE_SECONDS = 30.0
+REQUESTED = "requested "  # before a model the bridge set a job to that its CLI has not named yet
 
 # Escape sequences first (CSI with its parameters, OSC up to BEL or ST, then any other two-byte
 # escape), so their printable tails go with them; then every remaining control or invisible
@@ -113,8 +115,32 @@ def model_label(job: Mapping[str, Any]) -> str:
     if not model:
         return ""
     if source == "requested":
-        return f"requested {model}"
+        return f"{REQUESTED}{model}"
     return model
+
+
+def line_model(line: Any) -> str | None:
+    """The model a job's line names (`format_job_line`, its `model_label` read back): the one the CLI said it runs, or
+    the one the bridge set the job to (`requested ...`, on agy the resolver's pick, which can be of another maker than
+    the model asked for). None when the line names none: the CLI's default, a model not known yet (the part is then
+    left out, so the second part is the effort or the status), or text that is not a job's line."""
+    from typing import get_args
+
+    # Imported here, not at the top: building a line needs neither, and models imports this module.
+    from agent_bridge.config import EffortLevel
+    from agent_bridge.models import JobStatus
+
+    parts = line.split(SEP) if isinstance(line, str) else []
+    adapter = get_adapter_optional(parts[0].strip().lower()) if len(parts) >= 3 else None
+    if adapter is None:
+        return None
+    label = parts[1].strip()
+    if label.startswith(REQUESTED):
+        return label[len(REQUESTED):].strip() or None
+    statuses = {*get_args(JobStatus), WINDOW_CLOSED.split(" ", 1)[0]}
+    if label == adapter.default_model_label or label in get_args(EffortLevel) or label.split(" ", 1)[0] in statuses:
+        return None
+    return label or None
 
 
 def elapsed_seconds(job: Mapping[str, Any], *, now: float) -> float | None:

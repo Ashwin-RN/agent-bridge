@@ -1628,7 +1628,9 @@ class SessionRecord:
         if not child or child == self.session_id:
             return
         bridge = kind == "bridge"
-        model = getattr(event, "model", None)
+        # the model the bridge says the job runs on, over the one asked for: the bridge can move a job to a model of
+        # another maker (`TaskUpdated.ran_on`), and the row and its line follow the model the record goes to
+        model = getattr(event, "ran_on", None) or getattr(event, "model", None)
         if child not in self._filed:
             self._filed.add(child)
             self._named[child] = (route, model)

@@ -246,7 +246,8 @@ reply is the one non-answer Codex was seen to take; an error reply to a question
 
 Bridge jobs (`bridge_tasks.py`). Each `agent-bridge` `run` call of the session's own thread is one task:
 `TaskUpdated(task_id=<the call's item id>, kind="bridge", item_id=<the same>, label="agent-bridge/run",
-name=<label argument>, backend=<backend argument>, model=<model argument>)`, `started` at its `item/started`,
+name=<label argument>, backend=<backend argument>, model=<model argument>, ran_on=<the model the bridge says the
+job runs on>)`, `started` at its `item/started`,
 `progress` with the job id as soon as it is known and with `detail` when the job's activity changes (at most
 once a second), then one end, `finished`, `failed` or `stopped`, after which the task never changes. Its
 ordinary `tool_call` and `tool_result` rows are as before. What Codex 0.172.0 and the bridge were seen to do:
