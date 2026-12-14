@@ -14,7 +14,8 @@ settings file, and the nesting marker. Under them, in the text output only, what
 (`trace.doctor_lines`: every recorded session, what each mechanism did and an estimate of what it saved), or one line
 saying it is not recording and how to turn it on; read as the state folder is, writing nothing. Before it, also in the
 text output only, what abc's settings turn on for each route (`mechanism_lines`): the tool server and each hook, as a
-start with no launch flag would have them.
+start with no launch flag would have them; and one line on abc's work record (`record.doctor_line`): on, off by the
+setting, or not made yet, and one on the fresh start on Claude Code (`handover.doctor_line`), which needs it.
 
 A route that is not set up, a bridge registration that does not work, a bridge setting that does not load, a
 state folder that does not read and a settings file with something abc could not read are warnings, never
@@ -911,6 +912,28 @@ def run(
         tracing()
     except Exception as exc:  # noqa: BLE001 - doctor never raises
         ctx["tracing"] = [f"Tracing: could not be read: {type(exc).__name__}"]
+
+    def work_record() -> None:  # abc's work record (`record.py`): one line, read only
+        import argparse as _argparse
+
+        from agent_bridge.chat import cli, record, settings
+
+        raw_state = (ctx["env"].get("AGENT_BRIDGE_STATE_DIR") or "").strip()
+        state_dir = Path(raw_state).expanduser() if raw_state else roots().home / ".agent-bridge"
+        saved = settings.load_settings(state_dir.expanduser().resolve() / "chat" / settings.FILE_NAME)
+        record_on = cli.record_on(_argparse.Namespace(), saved)
+        ctx["record"] = [record.doctor_line(state_dir, off=not record_on)]
+        from agent_bridge.chat import handover, trace
+
+        ctx["record"].append(handover.doctor_line(  # the fresh start on Claude Code, which needs both records
+            setting=cli.fresh_start_on(_argparse.Namespace(), saved),
+            record_on=record_on and record.recording(state_dir),
+            tracing_on=cli.tracing_on(_argparse.Namespace(), saved) and trace.recording(state_dir)))
+
+    try:
+        work_record()
+    except Exception as exc:  # noqa: BLE001 - doctor never raises
+        ctx["record"] = [f"Work record: could not be read: {type(exc).__name__}"]
     try:
         raw_state = (ctx["env"].get("AGENT_BRIDGE_STATE_DIR") or "").strip()
         ctx["mechanisms"] = mechanism_lines(Path(raw_state).expanduser() if raw_state
@@ -930,7 +953,7 @@ def run(
         out("\nTo fix:")
         for c in fixes:
             out(f"  {c.name}: {c.fix}")
-    for key in ("mechanisms", "tracing"):
+    for key in ("mechanisms", "record", "tracing"):  # tracing last
         if ctx.get(key):
             out("")
             for line in ctx[key]:

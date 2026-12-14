@@ -419,12 +419,13 @@ def _in_thread(function: Callable[..., Any], *args: Any, **kwargs: Any) -> async
     return future
 
 
-def initialize_hooks(left_out: frozenset[str], short_results: bool = False) -> dict[str, Any] | None:
+def initialize_hooks(left_out: frozenset[str], short_results: bool = False,
+                     share: bool = False) -> dict[str, Any] | None:
     """The hooks abc registers in `initialize`: its `SubagentStart` hook, with no matcher, when `left_out` names the
-    sub-agent adviser; its `PostToolUse` hook for each shell (`big_results.CLAUDE_TOOLS`) with `short_results`;
-    otherwise none, as Claude Code starts by itself."""
+    sub-agent adviser or the work record is shared with sub-agents (`share`); its `PostToolUse` hook for each shell
+    (`big_results.CLAUDE_TOOLS`) with `short_results`; otherwise none, as Claude Code starts by itself."""
     hooks: dict[str, Any] = {}
-    if SUBAGENT_ADVISER in left_out:
+    if SUBAGENT_ADVISER in left_out or share:
         hooks["SubagentStart"] = [{"hookCallbackIds": [SUBAGENT_HOOK]}]
     if short_results:
         hooks["PostToolUse"] = [{"matcher": tool, "hookCallbackIds": [RESULTS_HOOK]}
@@ -432,14 +433,49 @@ def initialize_hooks(left_out: frozenset[str], short_results: bool = False) -> d
     return hooks or None
 
 
-def hook_answer(req: Mapping[str, Any]) -> dict[str, Any]:
-    """The output of the hook a `hook_callback` request for one of abc's own callback ids runs: `SUBAGENT_NOTE` for
-    abc's `SubagentStart` hook, and for any other event `{}`, which lets Claude Code go on unchanged."""
+def hook_answer(req: Mapping[str, Any], *, adviser: bool = True, share: bool = False) -> dict[str, Any]:
+    """The output of the hook a `hook_callback` request for one of abc's own callback ids runs: for abc's
+    `SubagentStart` hook, `SUBAGENT_NOTE` (with `adviser`) and the work record's line (`record_cli.SUBAGENT_LINE`,
+    with `share`), and for any other event `{}`, which lets Claude Code go on unchanged."""
+    from agent_bridge.chat.record_cli import SUBAGENT_LINE
+
     given = req.get("input")
     event = given.get("hook_event_name") if isinstance(given, dict) else None
-    if req.get("callback_id") == SUBAGENT_HOOK and event in (None, "SubagentStart"):
-        return {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": SUBAGENT_NOTE}}
+    notes = [note for note, on in ((SUBAGENT_NOTE, adviser), (SUBAGENT_LINE, share)) if on]
+    if req.get("callback_id") == SUBAGENT_HOOK and event in (None, "SubagentStart") and notes:
+        return {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": "\n\n".join(notes)}}
     return {}
+
+
+APPEND_SYSTEM_PROMPT_FLAG = "--append-system-prompt"
+APPEND_SYSTEM_PROMPT_FILE_FLAG = "--append-system-prompt-file"
+
+
+def _split_appended(extra: Sequence[str]) -> tuple[list[str], list[str], bool]:
+    """`extra` without the user's `--append-system-prompt` flags, the texts they gave (the word after `=`, or the one
+    word after the flag, whatever it starts with), and whether the user gives `--append-system-prompt-file`. Nothing
+    from a `--` on is a flag: it is kept, as it was, at the end of what is left."""
+    extra = list(extra)
+    end = extra.index("--") if "--" in extra else len(extra)
+    rest: list[str] = []
+    texts: list[str] = []
+    from_file = False
+    at = 0
+    while at < end:
+        word = extra[at]
+        name, eq, value = word.partition("=")
+        if name == APPEND_SYSTEM_PROMPT_FLAG:
+            if eq:
+                texts.append(value)
+            elif at + 1 < end:
+                texts.append(extra[at + 1])
+                at += 1
+            at += 1
+            continue
+        from_file = from_file or name == APPEND_SYSTEM_PROMPT_FILE_FLAG
+        rest.append(word)
+        at += 1
+    return rest + extra[end:], texts, from_file
 
 
 def build_args(options: SessionOptions, *, session_id: str | None = None, tools_server: str | None = None,
@@ -479,6 +515,15 @@ def build_args(options: SessionOptions, *, session_id: str | None = None, tools_
         args += ["--session-id", session_id]
     if options.chrome:
         args.append("--chrome")
+    if options.share_note:  # the work record on and shared: the standing line (`record_cli.STANDING_LINE`)
+        from agent_bridge.chat.record_cli import STANDING_LINE
+
+        # One flag: the user's own appended texts first, then the line, so neither is lost to the other. With the
+        # user's own `--append-system-prompt-file` abc adds nothing: how Claude Code takes both is not known.
+        rest, theirs, from_file = _split_appended(extra)
+        if not from_file:
+            extra = rest
+            args += [APPEND_SYSTEM_PROMPT_FLAG, "\n\n".join([*(text for text in theirs if text), STANDING_LINE])]
     args += extra
     return args
 
@@ -761,7 +806,7 @@ class ClaudeOrchestrator:
         self._reader = asyncio.create_task(self._read_stdout())
         self._tasks += [self._reader, asyncio.create_task(self._read_stderr()), asyncio.create_task(self._supervise())]
         try:
-            hooks = initialize_hooks(options.left_out, options.claude_short_results)
+            hooks = initialize_hooks(options.left_out, options.claude_short_results, options.share_note)
             self._hook_ids = frozenset(hook_id for groups in (hooks or {}).values() for group in groups
                                        for hook_id in group["hookCallbackIds"])
             await self._control({"subtype": "initialize", "hooks": hooks})
@@ -1430,6 +1475,10 @@ class ClaudeOrchestrator:
         sub = req.get("subtype")
         if sub == "can_use_tool":
             self._ensure_turn()
+            if self._plain_recall(req):
+                # The work record's lookup, read-only: this one call is allowed, and no rule is saved for later ones.
+                await self._respond(request_id, {"behavior": "allow", "updatedInput": req["input"]})
+                return
             approval, event = self._approval(request_id, req)
             self._approvals[request_id] = approval
             self._emit(event)
@@ -1446,8 +1495,10 @@ class ClaudeOrchestrator:
             task.add_done_callback(self._hook_work.discard)
             return
         if sub == "hook_callback" and isinstance(hook_id, str) and hook_id in self._hook_ids:
-            await self._respond(request_id, hook_answer(req))
-            if self.trace is not None and hook_id == SUBAGENT_HOOK:
+            adviser = self._options is None or SUBAGENT_ADVISER in self._options.left_out
+            await self._respond(request_id, hook_answer(
+                req, adviser=adviser, share=self._options is not None and self._options.share_note))
+            if self.trace is not None and hook_id == SUBAGENT_HOOK and adviser:
                 given = req.get("input") if isinstance(req.get("input"), dict) else {}
                 self.trace.subagent_instructed(given.get("agent_id"))
             return
@@ -1503,6 +1554,17 @@ class ClaudeOrchestrator:
         line.add_done_callback(self._count_lines.discard)
         line.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         return answer
+
+    def _plain_recall(self, req: dict[str, Any]) -> bool:
+        """Whether the request is for a Bash command that is one `abc recall` lookup and nothing more, in a session
+        whose record the model can reach (`SessionOptions.recall_unasked`). Bash only: the match is made for its
+        quoting."""
+        if self._options is None or not self._options.recall_unasked or req.get("tool_name") != "Bash":
+            return False
+        from agent_bridge.chat.record_cli import plain_recall
+
+        tool_input = req.get("input")
+        return isinstance(tool_input, dict) and plain_recall(tool_input.get("command"))
 
     def _approval(self, request_id: str, req: dict[str, Any]) -> tuple[_Approval, ApprovalRequested]:
         tool = str(req.get("tool_name") or "")

@@ -10,7 +10,7 @@ import os
 import shlex
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 INSTALL_HINT = ("abc needs the chat extra: run abc's one-line install again "
@@ -32,6 +32,10 @@ DEFAULT_AGENT = "claude"  # the agent with no --orchestrator and no default agen
 
 DOCTOR_FLAGS = {"--json", "-h", "--help"}  # `abc doctor` takes only these
 MIGRATE_FLAGS = {"--apply", "-h", "--help"}  # `abc migrate` takes only these
+# The work record's two commands (`record_cli.py`): the word first is always the command, whatever follows it (a
+# model's question is free text, and starting the screen from a model's shell would hang it). `abc -- recall` sends
+# the word as a message.
+RECORD_COMMANDS = ("recall", "record")
 
 # Settings (see `settings.py`). The start takes each of agent, model, effort and mode from its flag, else from the
 # settings file, else abc's own default; the screen takes a saved mode, print mode never does.
@@ -77,12 +81,25 @@ TOOLS_HELP = ("{route} only, for this start: {on} gives the session abc's tool s
 TRACING_HELP = ("for this start: {on} keeps abc's own record of what the session uses (counts only, on this PC, once "
                 "`abc migrate --apply` has made its table), {off} records nothing new. In place of the tracing "
                 "setting (default {on})")
+RECORD_HELP = ("for this start: {on} keeps abc's work record of what this conversation works out (on this PC, once "
+               "`abc migrate --apply` has made record.db; models read it with `abc recall`), {off} writes nothing "
+               "new. In place of the record setting (default {on})")
+RECORD_SHARE_HELP = ("for this start: {on} lets the sub-agents of a conversation look its work record up with abc recall "
+                     "(and tells Claude Code's own sub-agents how), {off} tells no sub-agent and gives a sub-agent's "
+                     "abc recall nothing. In place of the record_share setting (default {on})")
+CARRY_ON_HELP = ("start a new session that carries on a conversation of the work record (its id or a session's id, "
+                 "as abc record lists them; with no id, the one last used in this folder), on the agent, model and "
+                 "effort given. Your first message goes with a short handover from the record")
+FRESH_START_HELP = ("Claude Code only, for this start: {on} lets abc start a long conversation's session again, after a "
+                    "gap of an hour or more, from a short handover it writes from the work record; {warm} does so "
+                    "in a long conversation with no gap as well; {off} never does. In place of the fresh_start "
+                    "setting (default {on})")
 
 
 def build_parser() -> argparse.ArgumentParser:
     from agent_bridge import __version__
-    from agent_bridge.chat.settings import (CLAUDE_ALL, CLAUDE_RESULTS, CLAUDE_SWITCHES, CODEX_RESULTS, TOOLS_SWITCH,
-                                            TRACING)
+    from agent_bridge.chat.settings import (CLAUDE_ALL, CLAUDE_RESULTS, CLAUDE_SWITCHES, CODEX_RESULTS, FRESH_START,
+                                            RECORD, RECORD_SHARE, TOOLS_SWITCH, TRACING)
 
     parser = argparse.ArgumentParser(prog="abc", description="Agent Bridge Console: chat with an agent through the agent bridge.",
                                      epilog="To check what abc needs: abc doctor. It writes nothing itself (Codex, "
@@ -115,6 +132,13 @@ def build_parser() -> argparse.ArgumentParser:
                                                    key=flag.removeprefix("--").replace("-", "_")))
     parser.add_argument("--tracing", choices=TRACING, default=None,
                         help=TRACING_HELP.format(on=TRACING[0], off=TRACING[1]))
+    parser.add_argument("--record", choices=RECORD, default=None,
+                        help=RECORD_HELP.format(on=RECORD[0], off=RECORD[1]))
+    parser.add_argument("--fresh-start", choices=FRESH_START, default=None,
+                        help=FRESH_START_HELP.format(on=FRESH_START[0], off=FRESH_START[1], warm=FRESH_START[2]))
+    parser.add_argument("--record-share", choices=RECORD_SHARE, default=None,
+                        help=RECORD_SHARE_HELP.format(on=RECORD_SHARE[0], off=RECORD_SHARE[1]))
+    parser.add_argument("--carry-on", metavar="ID", nargs="?", const="", default=None, help=CARRY_ON_HELP)
     parser.add_argument("--demo", action="store_true", help="play a built-in script instead of a real agent")
     parser.add_argument("-p", "--print", dest="print_mode", action="store_true",
                         help="no screen: send the message (or what is piped in), wait for the run to end, print "
@@ -161,8 +185,31 @@ def _orchestrator_options(name: str) -> dict[str, Any]:
     if name in {"codex", "nvidia", "agy", "claude"}:
         from agent_bridge.config import state_dir_from_env
 
-        return {"bridge_state_dir": state_dir_from_env()}
+        options: dict[str, Any] = {"bridge_state_dir": state_dir_from_env()}
+        if name == "codex":
+            handed = codex_bridge_env(os.environ)
+            if handed:
+                options["bridge_env"] = handed
+        return options
     return {}
+
+
+HANDED_WITH_STATE = ("AGENT_BRIDGE_AGY_BIN", "AGENT_BRIDGE_CODEX_BIN", "AGENT_BRIDGE_CLAUDE_BIN",
+                     "AGENT_BRIDGE_NVIDIA_CODEX_HOME")
+
+
+def codex_bridge_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """What abc hands the bridge server Codex starts when abc itself was given a state folder
+    (`AGENT_BRIDGE_STATE_DIR`): that folder, and where the bridge is to find its CLIs when those are named too.
+    Codex gives its MCP servers only the variables its config names, so without this the bridge would open the
+    usual folder while abc reads the one it was given. With no state folder given, nothing: Codex starts the bridge
+    as its own config says."""
+    state = (environ.get("AGENT_BRIDGE_STATE_DIR") or "").strip()
+    if not state:
+        return {}
+    handed = {"AGENT_BRIDGE_STATE_DIR": state}
+    handed.update({name: environ[name] for name in HANDED_WITH_STATE if (environ.get(name) or "").strip()})
+    return handed
 
 
 def claude_left_out(args: argparse.Namespace, saved: Any) -> frozenset[str]:
@@ -235,6 +282,82 @@ def tracing_on(args: argparse.Namespace, saved: Any) -> bool:
     return (getattr(args, "tracing", None) or saved.tracing or TRACING[0]) == TRACING[0]
 
 
+def record_on(args: argparse.Namespace, saved: Any) -> bool:
+    """Whether abc writes its work record (`record.py`) for this start: `--record`, else the settings file's
+    `record`, else abc's default, on. Off when the file's `record` could not be read (`Settings.record_unknown`): the
+    owner may have turned it off."""
+    from agent_bridge.chat.settings import RECORD
+
+    if getattr(args, "record", None):
+        return args.record == RECORD[0]
+    if getattr(saved, "record_unknown", False):
+        return False
+    return (getattr(saved, "record", None) or RECORD[0]) == RECORD[0]
+
+
+def fresh_start_on(args: argparse.Namespace, saved: Any) -> bool:
+    """Whether abc may start a long Claude Code conversation's session again from a handover (`handover.py`) for
+    this start: `--fresh-start`, else the settings file's `fresh_start`, else abc's default, on."""
+    from agent_bridge.chat.settings import FRESH_START
+
+    return fresh_start_value(args, saved) != FRESH_START[1]
+
+
+def fresh_start_value(args: argparse.Namespace, saved: Any) -> str:
+    """The `fresh_start` value in force for this start, one of `settings.FRESH_START`."""
+    from agent_bridge.chat.settings import FRESH_START
+
+    return getattr(args, "fresh_start", None) or getattr(saved, "fresh_start", None) or FRESH_START[0]
+
+
+RECORD_UNKNOWN = ("The work record is off for this start: its setting in the settings file could not be read. Fix "
+                  "the file, or start with --record on.")
+
+
+def record_share_on(args: argparse.Namespace, saved: Any) -> bool:
+    """Whether the work record is shared with the sub-agents of this start's conversation: `--record-share`, else the
+    settings file's `record_share`, else abc's default, on. Off with the record off, and off when the file's
+    `record_share` could not be read (`Settings.record_share_unknown`: an unknown value, or a file that cannot be
+    read), unless `--record-share on` is given: then nothing goes to sub-agents, no line, no hook, no filing."""
+    from agent_bridge.chat.settings import RECORD_SHARE
+
+    if not record_on(args, saved):
+        return False
+    if getattr(args, "record_share", None):
+        return args.record_share == RECORD_SHARE[0]
+    if getattr(saved, "record_share_unknown", False):
+        return False
+    return (getattr(saved, "record_share", None) or RECORD_SHARE[0]) == RECORD_SHARE[0]
+
+
+def carry_on(args: argparse.Namespace, options: Any, agent: str) -> Any:
+    """The conversation `--carry-on` asks for (`carry.Carry`), or None without the flag. Raises `carry.Refused` with
+    the line to show when it cannot be carried on; then nothing is started."""
+    if getattr(args, "carry_on", None) is None:
+        return None
+    from agent_bridge.chat import carry
+    from agent_bridge.config import state_dir_from_env
+
+    if options.resume or options.continue_last or args.resume is PICK:
+        raise carry.Refused(carry.WITH_RESUME)
+    return carry.resolve(state_dir_from_env(), args.carry_on or None, options.cwd, agent,
+                         record_on=bool(options.record))
+
+
+def record_notice(args: argparse.Namespace, saved: Any) -> str | None:
+    """The line that says the work record is off because its setting could not be read; None when that is not so, or
+    there is no record to write."""
+    if getattr(args, "record", None) or not getattr(saved, "record_unknown", False):
+        return None
+    try:
+        from agent_bridge.chat import record
+        from agent_bridge.config import state_dir_from_env
+
+        return RECORD_UNKNOWN if record.recording(state_dir_from_env()) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def session_options(args: argparse.Namespace, cwd: str | None = None, saved: Any = None) -> Any:
     """The session's options from the flags. With `saved` (the settings file), also what only the file and abc's own
     defaults decide beside the flags: which parts of Claude Code's start are left out, whether big command results
@@ -255,6 +378,10 @@ def session_options(args: argparse.Namespace, cwd: str | None = None, saved: Any
         claude_short_results=claude_short_results(args, saved) if saved is not None else False,
         tools_routes=tools_routes(args, saved) if saved is not None else frozenset(),
         tracing=tracing_on(args, saved) if saved is not None else True,
+        record=record_on(args, saved) if saved is not None else True,
+        fresh_start=fresh_start_on(args, saved),
+        fresh_start_warm=fresh_start_value(args, saved) == "warm",
+        record_share=record_share_on(args, saved) if saved is not None else True,
     )
 
 
@@ -348,6 +475,43 @@ def session_trace(orchestrator: Any, agent: str, options: Any) -> Any:
         return None
 
 
+def session_record(orchestrator: Any, agent: str, options: Any) -> Any:
+    """abc's work record of the session (`record.py`), when it is on (the `record` setting, and `record.db` made by
+    `abc migrate --apply`) and the route is one it covers; None otherwise, and then nothing is written."""
+    if not getattr(options, "record", True):
+        return None
+    try:
+        from agent_bridge.chat import record
+        from agent_bridge.config import state_dir_from_env
+
+        return record.SessionRecord.open(state_dir_from_env(), route=agent, options=options)
+    except Exception:  # noqa: BLE001 - no record is ever a reason not to start
+        return None
+
+
+def record_reach(options: Any, agent: str) -> Any:
+    """The options with abc reachable as `abc` from the agent's own shell, when the work record is on for this
+    route: the two launchers (`record_cli.launchers`) written in the state folder's `bin`, and that folder first on
+    the PATH the agent is started with. Claude Code and Codex only; the options as they were otherwise, or when the
+    launchers cannot be written."""
+    if not getattr(options, "record", True):
+        return options
+    try:
+        from agent_bridge.chat import record, record_cli
+        from agent_bridge.config import state_dir_from_env
+
+        state_dir = state_dir_from_env()
+        if agent not in record.ROUTES or not record.recording(state_dir):
+            return options
+        folder = record_cli.launchers(state_dir)
+        env = record_cli.path_env(options.env, folder)
+        env[record_cli.SHARE_ENV] = "on" if getattr(options, "record_share", True) else "off"
+        return dataclasses.replace(options, env=env, share_note=bool(getattr(options, "record_share", True)),
+                                   recall_unasked=True)
+    except Exception:  # noqa: BLE001
+        return options
+
+
 def trace_off_line(options: Any = None) -> str | None:
     """The /usage line that says why abc's own record is not recording (`trace.off_line`): turned off by the
     `tracing` setting or `--tracing`, else no table."""
@@ -378,6 +542,17 @@ def _screen(orchestrator: Any, options: Any, asks: dict[str, Any], saved: Any, n
     return app
 
 
+def drop_outer_session_ids(environ: Any) -> None:
+    """abc started from inside another agent's shell has that session's id in its environment (`record_cli.SESSION_ENV`).
+    The agent abc starts would hand it on to its own shell, where `abc recall` would read two ids that disagree and
+    answer nothing. They are taken out here, once, for a session abc starts; `abc recall` itself has read them by
+    now. The adapters pass the environment on as it is."""
+    from agent_bridge.chat.record_cli import SESSION_ENV
+
+    for name in [key for key in environ if key.upper() in SESSION_ENV]:
+        del environ[name]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # A relative state folder is made absolute once, here: abc, its tool server and a hook run in the session's
@@ -396,6 +571,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         from agent_bridge.chat.trace import migrate_main
 
         return migrate_main(argv[1:])
+    if argv[:1] and argv[0] in RECORD_COMMANDS:
+        # As doctor: before the Textual check and the parser. `recall` is run by a model in its own shell: written in
+        # UTF-8, as `abc -p` writes, so no character of the record can fail the command.
+        from agent_bridge.chat import record_cli
+
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except Exception:  # noqa: BLE001
+            pass
+        return (record_cli.recall_main if argv[0] == "recall" else record_cli.record_main)(argv[1:])
+    drop_outer_session_ids(os.environ)
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.resume is PICK and args.continue_last:
@@ -423,11 +609,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     agent, unknown = pick_agent(args, saved)
     if unknown:
         notices.append(unknown)
+    record_line = record_notice(args, saved)
+    if record_line:
+        notices.append(record_line)
     for line in notices:
         print(line, file=sys.stderr)
     used = {} if args.demo else saved_start(args, saved, agent, mode=True)  # passed as the flags would be
     failed_note = None if args.demo else saved_agent_line(args, saved, agent)
     options = dataclasses.replace(session_options(args, saved=saved), **used)
+    if not args.demo:
+        options = record_reach(options, agent)
+    try:
+        carried = None if args.demo else carry_on(args, options, agent)
+    except Exception as exc:  # noqa: BLE001 - `carry.Refused`: its line, and nothing is started
+        print(str(exc), file=sys.stderr)
+        return 2
+    if carried is not None:
+        notices.extend(carried.lines())  # on the screen once it is ready
     if args.demo:
         from agent_bridge.chat.demo import demo_orchestrator
 
@@ -444,6 +642,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.demo:
         app.trace = session_trace(orchestrator, agent, options)
         app.trace_off = trace_off_line(options) if app.trace is None else None
+        app.record = session_record(orchestrator, agent, options)
+        _carry_into(app, carried)
     app.run()
     if used and getattr(app, "start_failed", False):
         # The session ended before it was ready, and its start used saved values: one fresh start without them, on a
@@ -466,12 +666,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                       hold_message=picked)
         app.trace = session_trace(orchestrator, agent, options)
         app.trace_off = trace_off_line(options) if app.trace is None else None
+        app.record = session_record(orchestrator, agent, options)
+        _carry_into(app, carried)
         app.run()
     if not args.demo:  # the demo plays a script: there is nothing to reopen
         line = reopen_line(agent, app.session_to_reopen(), default_saved=saved.default_agent is not None)
         if line:
             print(line)
     return app.return_code or 0
+
+
+def _carry_into(app: Any, carried: Any) -> None:
+    """The window carries the conversation on (`carry.py`): its new session goes on in that conversation in the work
+    record, and the first message goes with the handover."""
+    app.carry = carried
+    if carried is not None and app.record is not None:
+        app.record.opening(carried.session)
 
 
 PRINT_USAGE = 'usage: abc -p "MESSAGE", or pipe the message in: abc -p < message.txt'
@@ -513,6 +723,34 @@ def print_main(args: argparse.Namespace) -> int:
         return printmode.EXIT_INTERRUPTED
 
 
+def print_fresh_start(options: Any, agent: str, message: str) -> Any:
+    """The fresh start `abc -p -r ID` (or `-c`) makes on Claude Code (`handover.py`), or None. A record that cannot
+    be read gives none, and one line on stderr says so."""
+    import time
+
+    from agent_bridge.chat import handover, printmode
+
+    try:
+        return handover.print_plan(options, agent, message, now=time.time())
+    except handover.Unreadable:
+        printmode.write_line(sys.stderr, f"abc: {handover.PRINT_NOT_READ}")
+    except Exception:  # noqa: BLE001 - no fresh start is ever a reason not to run
+        pass
+    return None
+
+
+def held_session(orchestrator: Any, session_id: str) -> bool:
+    """Whether the route refuses to reopen `session_id` now (Claude Code's: a bridge job runs in it or has not
+    settled, or the jobs cannot be read). A route with no such refusal holds none."""
+    refusal = getattr(orchestrator, "refusal_to_reopen", None)
+    if refusal is None:
+        return False
+    try:
+        return asyncio.run(refusal(session_id)) is not None
+    except Exception:  # noqa: BLE001 - not known: as held, so the route decides at its start
+        return True
+
+
 def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
     from agent_bridge.chat import printmode
 
@@ -524,7 +762,7 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
         return 2
     saved = load_saved()
     agent, unknown = pick_agent(args, saved)
-    for problem_line in (saved.problem, unknown):
+    for problem_line in (saved.problem, unknown, record_notice(args, saved)):
         if problem_line:
             printmode.write_line(sys.stderr, problem_line)
     # On Claude Code and agy print mode lets the agent act without asking, unless a permission mode is given (owner's
@@ -532,16 +770,46 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
     # mode, and takes the saved model and effort where no flag gives them.
     skip = args.skip_permissions or (args.mode is None and agent in SKIP_BY_DEFAULT)
     used = saved_start(args, saved, agent, mode=False)
-    options = dataclasses.replace(session_options(args, saved=saved), skip_permissions=skip, **used)
-    orchestrator, problem = load_orchestrator(agent)
-    if orchestrator is None:
-        print(problem, file=sys.stderr)
-        return 1
-    trace = session_trace(orchestrator, agent, options)
-    result = asyncio.run(printmode.run_print(orchestrator, options, message,
-                                             output_format=args.output_format or "text", verbose=args.verbose,
-                                             out=sys.stdout, err=sys.stderr, ctrl_c=ctrl_c,
-                                             **({"trace": trace} if trace is not None else {})))
+    options = record_reach(dataclasses.replace(session_options(args, saved=saved), skip_permissions=skip, **used),
+                           agent)
+    try:
+        carried = carry_on(args, options, agent)
+    except Exception as exc:  # noqa: BLE001 - `carry.Refused`: its line, and nothing is started
+        printmode.write_line(sys.stderr, f"abc: {exc}")
+        return 2
+    fresh = None if carried is not None else print_fresh_start(options, agent, message)
+    while True:
+        # With a fresh start (`handover.py`) the session asked for is not reopened: a new one is started, filed under
+        # its conversation in the work record before anything is written, at the old one's model and effort unless
+        # the command line gives them, and given the handover with the message.
+        orchestrator, problem = load_orchestrator(agent)
+        if orchestrator is None:
+            print(problem, file=sys.stderr)
+            return 1
+        if fresh is not None and held_session(orchestrator, fresh.old_session):
+            fresh = None  # a bridge job holds it: the route refuses to reopen it, as it would have
+        run_options = (dataclasses.replace(options, resume=None, continue_last=False,
+                                           model=options.model or fresh.model, effort=options.effort or fresh.effort)
+                       if fresh else options)
+        trace = session_trace(orchestrator, agent, run_options)
+        work_record = session_record(orchestrator, agent, run_options)
+        if fresh is not None:
+            if work_record is None:
+                fresh = None
+                continue
+            work_record.opening(fresh.old_session)  # the new session goes on in the old one's conversation
+        if carried is not None and work_record is not None:
+            work_record.opening(carried.session)  # the new session goes on in the conversation carried on
+        result = asyncio.run(printmode.run_print(orchestrator, run_options, message,
+                                                 output_format=args.output_format or "text", verbose=args.verbose,
+                                                 out=sys.stdout, err=sys.stderr, ctrl_c=ctrl_c,
+                                                 **({"trace": trace} if trace is not None else {}),
+                                                 **({"record": work_record} if work_record is not None else {}),
+                                                 **({"fresh": fresh} if fresh is not None else {}),
+                                                 **({"carry": carried} if carried is not None else {})))
+        if fresh is None or not result.fresh_failed:
+            break
+        fresh = None  # the new session got nothing: the session asked for goes on with the message as typed
     if used and result.start_refused:  # print mode never starts again: it says which saved values the start used
         printmode.write_line(sys.stderr, PRINT_SAVED.format(values=saved_words(used), path=saved.path))
     note = saved_agent_line(args, saved, agent)

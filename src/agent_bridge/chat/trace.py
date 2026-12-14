@@ -20,7 +20,9 @@ The rows, by kind:
   `big_result_kept` (a big result left whole because the command read a file); the same three for Claude Code's
   shell results, whose hook abc answers itself and counts the same way; `tool_inspect` and `tool_recall` (one a call
   to abc's tool server: `requests`, characters `returned`, characters the looks selected (`asked`), characters of the
-  files or the stored result read to answer (`whole`), `failed`, `recalled` (1 when a stored result was read), `ms`).
+  files or the stored result read to answer (`whole`), `failed`, `recalled` (1 when a stored result was read), `ms`);
+  `fresh_start` (one a Claude Code session abc started again from a handover, `handover.py`: the context set aside,
+  in tokens (`context`), and the handover's size in characters (`handover`)).
 - `fold`: how far `results/counts.jsonl` (`counts_jsonl`) and the tool server's `results/tools.jsonl`
   (`tools_jsonl`) have been folded in (`offset`, in bytes), each file on its own.
 
@@ -109,7 +111,7 @@ NAMES: dict[str, tuple[str, ...]] = {
     "usage": ("turn", "after", "call"),
     "limits": ("start", "end"),
     "mechanism": ("small_start", "subagent_adviser", "big_result", "big_result_fetch", "big_result_kept",
-                  "tool_inspect", "tool_recall"),
+                  "tool_inspect", "tool_recall", "fresh_start"),
     "fold": ("counts_jsonl", "tools_jsonl"),
 }
 TOKEN_KEYS = ("new_input", "cached_read", "cache_write", "cache_write_1h", "output", "reasoning")
@@ -122,6 +124,7 @@ KEYS = frozenset({
     "subagents", "instructed", "turns", "wall_s", "resumed", "whole", "sent", "result", "offset",
     "run", "launch", "hooked", "subagent_call_tokens",
     "requests", "returned", "asked", "failed", "recalled", "ms",
+    "context", "handover",
 })
 
 # A model's id as a route reports it (`gpt-6.3-astra`, `claude-haiku-5-5`, `nvidia/nemotron-3-ultra-550b-a55b`,
@@ -365,9 +368,12 @@ def apply_migrations(state_dir: Path) -> list[str]:
 
 def migrate_main(argv: Sequence[str], *, out: Callable[[str], None] = print) -> int:
     """`abc migrate`: lists what is pending and what it does; `--apply` applies it. Only on the state folder of
-    `AGENT_BRIDGE_STATE_DIR` (else `~/.agent-bridge`)."""
+    `AGENT_BRIDGE_STATE_DIR` (else `~/.agent-bridge`). Two steps, each on its own file: the tracing record's table in
+    `bridge.db`, and the work record's own file, `record.db` (`record.py`). With a table of the tracing record's name
+    that abc did not make, nothing is changed, the work record included."""
     import argparse
 
+    from agent_bridge.chat import record
     from agent_bridge.config import state_dir_from_env
 
     parser = argparse.ArgumentParser(prog="abc migrate", description="Changes to abc's database: lists them, and "
@@ -385,26 +391,41 @@ def migrate_main(argv: Sequence[str], *, out: Callable[[str], None] = print) -> 
     if state == "unreadable":
         out(f"Could not read {path}. Nothing was changed.")
         return 1
+    record_path = record.db_path(state_dir)
     pending = pending_migrations(state_dir)
-    if not pending:
-        out(f"Nothing to do: {path} has every change abc makes (tracing is on).")
+    record_pending = record.pending_migrations(state_dir)
+    if not pending and not record_pending:
+        out(f"Nothing to do: {path} has every change abc makes (tracing is on)"
+            + (f", and {record_path} is made (the work record is on)." if record.recording(state_dir) else "."))
         return 0
     if not args.apply:
-        out(f"Pending for {path}:")
-        for step, text in pending:
-            out(f"  {step}: {text}")
+        for where, steps in ((path, pending), (record_path, record_pending)):
+            if steps:
+                out(f"Pending for {where}:")
+                for step, text in steps:
+                    out(f"  {step}: {text}")
         out("Nothing was changed. Run `abc migrate --apply` to apply it.")
         return 0
     made = not path.exists()
+    applied: list[str] = []
+    where = path  # the file being changed, named if it fails
     try:
-        applied = apply_migrations(state_dir)
-    except (sqlite3.Error, OSError, Refused) as exc:
-        out(f"Could not apply the change to {path}: {exc}. Nothing was changed.")
+        applied = apply_migrations(state_dir) if pending else []
+        if made and applied:
+            out(f"Made {path}.")
+        for step in applied:
+            out(f"Applied {step}: tracing is on from the next session.")
+        where = record_path
+        for step in record.apply_migrations(state_dir) if record_pending else []:
+            out(f"Made {record_path}.")
+            out(f"Applied {step}: the work record is on from the next session.")
+    except record.Unsupported as exc:
+        out(f"Could not make {record_path}: {exc}." + (f" ({', '.join(applied)} was applied.)" if applied else ""))
         return 1
-    if made:
-        out(f"Made {path}.")
-    for step in applied:
-        out(f"Applied {step}: tracing is on from the next session.")
+    except (sqlite3.Error, OSError, Refused) as exc:
+        done = f" ({', '.join(applied)} was applied.)" if applied else " Nothing was changed."
+        out(f"Could not apply the change to {where}: {exc}.{done}")
+        return 1
     return 0
 
 
@@ -1146,6 +1167,11 @@ class SessionTrace:
                     self._add("adviser_output", _int(step.get("output_tokens")))
 
     @_guarded
+    def fresh_start(self, context: int, handover: int) -> None:
+        """abc started this session from a handover (`handover.py`): the context set aside and the handover's size."""
+        self._emit("mechanism", "fresh_start", {"context": int(context), "handover": int(handover)})
+
+    @_guarded
     def subagent_instructed(self, agent_id: Any = None) -> None:
         """abc answered its `SubagentStart` hook for the sub-agent `agent_id` (Claude Code's id for it, the
         `task_id` its `task_started` gives): that one was told not to consult the adviser. An answer with no id
@@ -1327,6 +1353,40 @@ def read_rows(state_dir: Path, *, session_ids: Iterable[str] | None = None,
     chosen = set(names) if names is not None else None
     return [row for row in rows if (wanted is None or row.session_id in wanted)
             and (chosen is None or (row.kind, row.name) in chosen)]
+
+
+def session_rows(state_dir: Path, session_ids: Sequence[str], kinds: Sequence[str] = ("session", "usage")
+                 ) -> list[Row] | None:
+    """The rows of the sessions given, of the kinds given, oldest first (by time, then as written), read from the
+    table alone: the hooks' count lines are not read. None when not recording or the table cannot be read. Writes
+    nothing."""
+    ids = [sid for sid in session_ids if safe_id(sid)]
+    try:
+        conn = _open_ro(state_dir)
+        if conn is None:
+            return None
+        try:
+            if _table_state(conn) != "ours":
+                return None
+            if not ids or not kinds:
+                return []
+            got = conn.execute(f"SELECT ts, session_id, route, model, effort, kind, name, counts_json FROM {TABLE} "
+                               f"WHERE session_id IN ({', '.join('?' * len(ids))}) "
+                               f"AND kind IN ({', '.join('?' * len(kinds))}) ORDER BY ts, id",
+                               (*ids, *kinds)).fetchall()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+    rows = []
+    for ts, session, route, model, effort, kind, name, counts in got:
+        try:
+            loaded = json.loads(counts)
+        except ValueError:
+            continue
+        rows.append(Row(kind, name, loaded if isinstance(loaded, dict) else {}, session_id=session, route=route,
+                        model=model, effort=effort, ts=ts))
+    return rows
 
 
 BIG_RESULT_NAMES = {("mechanism", "big_result"), ("mechanism", "big_result_fetch"), ("mechanism", "big_result_kept")}

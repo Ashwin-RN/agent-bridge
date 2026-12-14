@@ -327,6 +327,12 @@ class BridgeTasks:
     def _run_completed(self, task: BridgeTask, item: dict[str, Any]) -> None:
         task.call_open = False
         if task.ended:
+            # Ended by a log found for it, and Codex names another job: the wire is the truth, and the end is said
+            # again with the job it was, so that nothing goes on taking the wrong job for this call's.
+            report = None if _call_failed(item) else _structured(item.get("result"))
+            job_id = _text(report.get("job_id")) if report else None
+            if job_id is not None and job_id != task.job_id and self._learn(task, job_id, wire=True):
+                self._send(task, task.ended)
             return
         result = item.get("result")
         if _call_failed(item):

@@ -114,6 +114,9 @@ class PrintResult:
     code: int
     session_id: str | None = None
     start_refused: bool = field(default=False, compare=False)
+    # A fresh start (`handover.py`) whose new session could not be filed under its conversation: nothing was sent and
+    # nothing printed, and the command line runs the session asked for with the message as typed.
+    fresh_failed: bool = field(default=False, compare=False)
 
 
 def whose(name: str | None, label: str) -> str:
@@ -195,6 +198,9 @@ async def run_print(
     drain: float = DRAIN_SECONDS,
     ctrl_c: CtrlC | None = None,
     trace: Any = None,
+    record: Any = None,
+    fresh: Any = None,
+    carry: Any = None,
 ) -> PrintResult:
     """Run one message through a session with no screen and print its answer. Never raises for what the session
     does; Ctrl+C (the task cancelled, or KeyboardInterrupt) stops the turn, closes the session and gives 130. Given
@@ -203,11 +209,18 @@ async def run_print(
     run = _PrintRun(orchestrator, options, message, output_format=output_format, verbose=verbose, out=out, err=err,
                     settle=settle, drain=drain, ctrl_c=ctrl_c)
     run.trace = trace  # abc's own record (`trace.py`), when tracing is on: it sees every event, and ends at the close
+    run.record = record  # abc's work record (`record.py`), when it is on: the message, every event, and the close
+    run.fresh = fresh  # a fresh start (`handover.Plan`): this new session is given the handover with the message
+    run.carry = carry  # a conversation carried on (`carry.Carry`): this new session is given its handover as well
     return await run.run()
 
 
 class _PrintRun:
     trace: Any = None
+    record: Any = None
+    fresh: Any = None
+    fresh_failed = False
+    carry: Any = None
 
     def __init__(self, orchestrator: Any, options: SessionOptions, message: str, *, output_format: str,
                  verbose: bool, out: TextIO, err: TextIO, settle: float, drain: float,
@@ -304,10 +317,13 @@ class _PrintRun:
             await self._close_to_the_end()
             raise
         # The code is decided: the output goes at once, before a close that may take seconds.
-        self._print_output(code, time.monotonic() - began)
+        if not self.fresh_failed:
+            self._print_output(code, time.monotonic() - began)
         self.decided = True
         await self._close_to_the_end(interrupt=interrupted)
         not_started = self.ended is not None and self.ended.reason == "failed_to_start"
+        if self.fresh_failed:
+            return PrintResult(code, None, fresh_failed=True)
         return PrintResult(code, self._session_to_reopen(), start_refused=not_started or self.refused_setting)
 
     def _session_to_reopen(self) -> str | None:
@@ -410,12 +426,57 @@ class _PrintRun:
                 return await self._run_command(listed.name, argument)
             if listed is not None and not caps.slash_passthrough:
                 return self._fail(f"this session cannot run /{name} from here. Nothing was sent.")
+        sent = text
+        if self.carry is not None and not text.startswith("/"):
+            sent = await self._carry_message(text)
+        elif self.fresh is not None:
+            sent = await self._fresh_message(text)
+            if sent is None:
+                return EXIT_FAILED
         self.sent = True
+        owner = self.record.owner(text) if self.record is not None else None  # before its turn's events can come
         try:
-            await self.orchestrator.send(text)
+            await self.orchestrator.send(sent)
         except OrchestratorError as exc:
+            if self.record is not None:
+                self.record.withdraw(owner)
             return self._fail(str(exc))
         return None
+
+    async def _carry_message(self, text: str) -> str:
+        """The handover and the message of a conversation carried on (`carry.py`), once the new session is filed
+        under the conversation in the work record; when it cannot be, the same, and one more line says so."""
+        from agent_bridge.chat import handover
+        from agent_bridge.chat.carry import NOT_FILED
+
+        carry, ready = self.carry, self.ready
+        session = ready.session_id if ready is not None else None
+        joined = self.record is not None and await asyncio.to_thread(
+            handover.ensure_joined, self.record.state_dir, session, carry.conversation, writer=self.record.writer,
+            route=carry.to_route, model=ready.model if ready is not None else None)
+        for line in carry.lines():
+            self._line(line)
+        if not joined:
+            self._line(NOT_FILED)
+        return carry.message(text)
+
+    async def _fresh_message(self, text: str) -> str | None:
+        """The handover and the message, once the new session is filed under its conversation in the work record,
+        so the model can look it up from its first step; None when it cannot be (`fresh_failed`)."""
+        from agent_bridge.chat import handover
+
+        fresh, ready = self.fresh, self.ready
+        session = ready.session_id if ready is not None else None
+        joined = self.record is not None and await asyncio.to_thread(
+            handover.ensure_joined, self.record.state_dir, session, fresh.conversation, writer=self.record.writer)
+        if not joined:
+            self.fresh_failed = True
+            self._line(handover.PRINT_NOT_FILED)
+            return None
+        if self.trace is not None:
+            self.trace.fresh_start(fresh.set_aside, len(fresh.handover))
+        self._line(fresh.print_line(session))
+        return fresh.message(text)
 
     async def _take_before_send(self) -> int | None:
         """What the session has queued before the message goes is taken first: a session that ended, or a setting
@@ -490,6 +551,8 @@ class _PrintRun:
             async for event in self.orchestrator.events():
                 if self.trace is not None:
                     self.trace.event(event)
+                if self.record is not None:
+                    self.record.event(event)
                 self.queue.put_nowait(event)
         except Exception as exc:  # noqa: BLE001 - reported as the events stopping
             self.pump_error = exc
@@ -752,6 +815,11 @@ class _PrintRun:
         if self.trace is not None:  # after the route is closed and its events read: the record keeps no agent running
             try:  # the session's last rows written, a short bounded wait (`trace.py`)
                 await self.trace.finish()
+            except Exception:  # noqa: BLE001
+                pass
+        if self.record is not None:  # the last turn's entries written, a short bounded wait (`record.py`)
+            try:
+                await self.record.finish()
             except Exception:  # noqa: BLE001
                 pass
 

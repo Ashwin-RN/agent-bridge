@@ -26,7 +26,7 @@ from textual.widget import Widget
 from textual.widgets import Static
 from textual.widgets.markdown import MarkdownFence
 
-from agent_bridge.chat import clipboard, images, mcp_edit, theme
+from agent_bridge.chat import clipboard, handover, images, mcp_edit, theme
 from agent_bridge.chat.activity import ActivityPainter
 from agent_bridge.chat.bottom import (
     ApprovalBox,
@@ -405,6 +405,8 @@ class ChatApp(App[int]):
     # and `trace_off` the /usage line that says why
     trace: Any = None
     trace_off: str | None = None
+    # abc's work record (`record.py`), set by the command line when it is on; None: nothing written
+    record: Any = None
 
     BINDINGS = [
         Binding("escape", "escape", show=False, priority=True),
@@ -511,6 +513,11 @@ class ChatApp(App[int]):
         self._starting = False  # the picker before start settled: the session starts, its SessionReady not yet in
         self._start_settled = False  # a pick or Esc in the picker before start was taken: keys after it are not
         self._sending: asyncio.Event | None = None  # a message on its way to the route (`_send`), set once there
+        self._fresh: handover.Clearing | None = None  # abc's own `/clear` of a fresh start, on its way (`handover.py`)
+        # A conversation carried on (`carry.py`, set by the command line): the first message the agent takes goes with
+        # its handover, once this new session is filed under it in the work record.
+        self.carry: Any = None
+        self._carry_for: str | None = None  # the session the carry-on was made for: the first `SessionReady`'s id
         self._send_after_next = False  # the first message goes once the event behind `SessionReady` is shown
         self.ended = False
         # turn state
@@ -778,6 +785,10 @@ class ChatApp(App[int]):
             own = {key: None for key in ("model", "effort") if self.saved_start.pop(key, None) is not None}
             self.options = dataclasses.replace(self.options, resume=resume, continue_last=False, **own)
             self._reopenable = True
+            if self.record is not None:  # picked before the start: it goes on in that session's work record
+                self.record.opening(resume)
+            if self.trace is not None:  # and its counts go on from its earlier turns (`trace.py`)
+                self.trace.resumed = True
         self.run_worker(self._run_session(), group="session", exit_on_error=False)
 
     async def _run_session(self) -> None:
@@ -791,6 +802,8 @@ class ChatApp(App[int]):
             async for event in self.orchestrator.events():
                 if self.trace is not None:
                     self.trace.event(event)
+                if self.record is not None:
+                    self.record.event(event)
                 if self._quitting:
                     break
                 try:
@@ -805,21 +818,37 @@ class ChatApp(App[int]):
             self._keep_first_message()  # the events ended with it still waiting for its history
 
     async def handle_event(self, event: Any) -> None:
-        if self._before_start and isinstance(event, (SessionReady, SessionEnded)):
-            self._before_start = self._starting = False
-        if self._send_after_next and not isinstance(event, SessionReady):
-            # The event right behind the opening `SessionReady` is its history, or the line in its place (contract
-            # rule 11): the message from the command line goes once it is shown, or once drawing it has failed.
-            self._send_after_next = False
-            try:
-                await self._show_event(event)
-            finally:
-                self._send_first_message()
-            return
-        await self._show_event(event)
-        if isinstance(event, SessionReady):
-            await self._show_start_notices()
-            await self._session_opened(event)
+        clearing = self._fresh
+        if clearing is not None:  # abc's own `/clear` (`_fresh_start`): none of its steps is drawn
+            if isinstance(event, Activity):
+                return
+            if isinstance(event, SessionReady) and event.session_id and event.session_id != clearing.old_session:
+                clearing.new_session = event.session_id
+        if isinstance(event, SessionReady) and self.carry is not None:
+            if self._carry_for is None:
+                self._carry_for = event.session_id
+            elif event.session_id != self._carry_for:
+                self.carry = None  # another session (a switch, a clear): the handover was for the first one only
+        try:
+            if self._before_start and isinstance(event, (SessionReady, SessionEnded)):
+                self._before_start = self._starting = False
+            if self._send_after_next and not isinstance(event, SessionReady):
+                # The event right behind the opening `SessionReady` is its history, or the line in its place
+                # (contract rule 11): the message from the command line goes once it is shown, or once drawing it
+                # has failed.
+                self._send_after_next = False
+                try:
+                    await self._show_event(event)
+                finally:
+                    self._send_first_message()
+                return
+            await self._show_event(event)
+            if isinstance(event, SessionReady):
+                await self._show_start_notices()
+                await self._session_opened(event)
+        finally:
+            if clearing is not None and isinstance(event, (TurnEnded, SessionEnded)):
+                clearing.ended.set()  # the clear's turn has ended and is drawn
 
     async def _show_start_notices(self) -> None:
         """The lines the command line handed over (a settings file that did not read, a start without the saved
@@ -985,7 +1014,9 @@ class ChatApp(App[int]):
         elif event.status == "interrupted":
             await self.add_row(NoticeRow("Interrupted · tell the agent what to do instead"))
         self._turns_ended += 1
-        self.busy = False
+        # The turn of a fresh start's own `/clear` leaves the window busy: the fresh start sends the message next
+        # (`_fresh_start`), and anything typed meanwhile waits behind it.
+        self.busy = self._fresh is not None
         self.turn_id = None
         if not event.taken:
             self._reopenable = self._reopenable_before_turn  # the agent never took it: no conversation came of it
@@ -1097,6 +1128,8 @@ class ChatApp(App[int]):
             return
         self._keep_first_message()  # it is never sent into a session it was not given for
         self._switching = call
+        if call == "open_session" and self.record is not None:  # it goes on in that session's work record
+            self.record.opening(args[0] if args else None)
         if self._sending is not None:
             # A message is on its way to this session (its row is being drawn): it goes first, so it is never sent
             # into the one switched to; the route then refuses the switch while its turn runs.
@@ -1123,6 +1156,8 @@ class ChatApp(App[int]):
         place ahead of anything typed while the refusal's line is drawn (`_send_queued` lets the hold go)."""
         self._switching = None
         self._queue_held = bool(self.queue)
+        if self.record is not None:
+            self.record.opening(None)
 
     async def _list_sessions(self, cursor: str | None) -> None:
         if self.ended:
@@ -1282,12 +1317,16 @@ class ChatApp(App[int]):
             return
         self.steering[message_id] = (number, text)
         self._draw_queue()
+        if self.record is not None:  # kept once the agent has it (`SteerDelivered`)
+            self.record.steer(message_id, text)
         try:
             if carried.attachments:
                 await self.orchestrator.steer(message_id, text, carried.attachments)
             else:
                 await self.orchestrator.steer(message_id, text)
         except Exception as exc:  # noqa: BLE001 - nothing is lost: the message goes back to the prompt
+            if self.record is not None:
+                self.record.steer_dropped(message_id)
             if self.steering.pop(message_id, None) is None:
                 return
             self._draw_queue()
@@ -2027,8 +2066,9 @@ class ChatApp(App[int]):
         self.close_task_view()
         await self._send(text, insert=insert)
 
-    async def _send(self, text: str, *, front: int | None = None, insert: bool | None = None) -> None:
-        sending = self._sending = asyncio.Event()
+    async def _send(self, text: str, *, front: int | None = None, insert: bool | None = None,
+                    sending: asyncio.Event | None = None) -> None:
+        sending = self._sending = sending or asyncio.Event()
         try:
             await self._send_now(text, front, insert)
         finally:
@@ -2047,11 +2087,24 @@ class ChatApp(App[int]):
         self.busy = True
         self.turn_started_at = self.clock()
         self._draw_working()
+        carrying = self.carry is not None and not text.lstrip().startswith("/")
+        if carrying:
+            sent = await self._carry_message(text)  # the conversation carried on: its handover and the message
+        else:
+            sent = await self._fresh_start(text)  # the handover and the message, when the session was started again
+        # the work record (`record.py`) keeps it before its turn's events can come, and takes it back if it is not sent;
+        # the owner's own words only, never a handover
+        owner = self.record.owner(text) if self.record is not None else None
         try:
-            if carried.attachments:
-                await self.orchestrator.send(text, carried.attachments)
-            else:
-                await self.orchestrator.send(text)
+            try:
+                if carried.attachments:
+                    await self.orchestrator.send(sent, carried.attachments)
+                else:
+                    await self.orchestrator.send(sent)
+            except BaseException:
+                if self.record is not None:
+                    self.record.withdraw(owner)
+                raise
         except Busy as exc:
             await row.remove()
             if self.turn_id is not None:
@@ -2071,8 +2124,97 @@ class ChatApp(App[int]):
             self._draw_working()
             await self.show_error(f"Could not send: {exc}")
         else:
+            if carrying:
+                self.carry = None  # given: the next messages go as typed
             if carried.line:
                 await self.add_row(NoticeRow(carried.line))
+
+    async def _fresh_start(self, text: str) -> str:
+        """What goes to the agent for the owner's message: the message as typed, or, when the decision says so
+        (`handover.py`), the handover and the message after the session was started again. The rows on screen stay;
+        one line says what happened, or why it did not happen once it was begun. The model, effort and mode stay."""
+        ready, trace, work_record = self.ready, self.trace, self.record
+        if ready is None or trace is None or work_record is None or text.lstrip().startswith("/"):
+            return text
+        route = ready.orchestrator or getattr(self.orchestrator, "name", None)
+        waiting = bool(self.queue or self.steering or self.approval.is_open or self._switching is not None
+                       or self._mcp_stage is not None or any(row.running for row in self.tasks.values()))
+        try:
+            if route != handover.ROUTE or not getattr(self.options, "fresh_start", True) or waiting:
+                return text
+            # This window's counts and the record of the turn that has just ended, written first (each given the
+            # same bound): the decision reads the one, the handover the other.
+            await asyncio.gather(asyncio.to_thread(trace.writer.flush, handover.JOIN_WAIT_SECONDS),
+                                 asyncio.to_thread(work_record.writer.flush, handover.JOIN_WAIT_SECONDS))
+            plan = await asyncio.to_thread(
+                handover.plan, work_record.state_dir, trace.state_dir, ready.session_id, text, route=route,
+                setting=True, record_on=True, tracing_on=True, in_turn=self.turn_id is not None, waiting=waiting,
+                now=self.wall_clock(), cwd=self.options.cwd,
+                warm=bool(getattr(self.options, "fresh_start_warm", handover.WARM)))
+        except handover.Unreadable:
+            await self.add_row(NoticeRow(handover.NOT_READ))
+            return text
+        except Exception:  # noqa: BLE001 - no fresh start is ever a reason not to send
+            return text
+        if plan is None:
+            return text
+        model, effort, mode = self.model, self.effort, self.mode
+        clearing = self._fresh = handover.Clearing(plan.old_session)
+        try:
+            try:
+                await self.orchestrator.send(handover.CLEAR)
+            except Exception as exc:  # noqa: BLE001 - refused: nothing changed
+                await self.add_row(NoticeRow(handover.NO_CLEAR.format(why=str(exc) or type(exc).__name__)))
+                return text
+            try:
+                await asyncio.wait_for(clearing.ended.wait(), handover.CLEAR_WAIT_SECONDS)
+            except asyncio.TimeoutError:  # the message goes behind the clear's turn, as typed (the route says Busy)
+                await self.add_row(NoticeRow(handover.CLEAR_LATE.format(seconds=round(handover.CLEAR_WAIT_SECONDS))))
+                return text
+            if clearing.new_session is None:
+                await self.add_row(NoticeRow(handover.NO_CLEAR.format(why="Claude Code started no new session")))
+                return text
+            filed = await asyncio.to_thread(handover.ensure_joined, work_record.state_dir, clearing.new_session,
+                                            plan.conversation, writer=work_record.writer, model=self.model)
+            await self._keep_settings(model, effort, mode)
+            trace.fresh_start(plan.set_aside, len(plan.handover))
+            await self.add_row(NoticeRow(plan.notice(filed)))
+            return plan.message(text)
+        finally:
+            self._fresh = None
+            self.busy = True  # the clear's turn ended: the message's own turn is on its way
+            self.turn_started_at = self.clock()
+            self._draw_working()
+
+    async def _carry_message(self, text: str) -> str:
+        """The handover and the message of the conversation carried on (`carry.py`), once this new session is filed
+        under it in the work record; when it cannot be, the same, and one line says so."""
+        from agent_bridge.chat.carry import NOT_FILED
+
+        carry, ready, work_record = self.carry, self.ready, self.record
+        filed = False
+        if ready is not None and work_record is not None:
+            try:
+                filed = await asyncio.to_thread(handover.ensure_joined, work_record.state_dir, ready.session_id,
+                                                carry.conversation, writer=work_record.writer, model=self.model,
+                                                route=carry.to_route)
+            except Exception:  # noqa: BLE001 - not filed: said below
+                filed = False
+        if not filed:
+            await self.add_row(NoticeRow(NOT_FILED))
+        return carry.message(text)
+
+    async def _keep_settings(self, model: str | None, effort: str | None, mode: str | None) -> None:
+        """The model, effort and mode as they were before a fresh start's `/clear`, where the new session's differ;
+        each on its own, so one refused leaves the others put back."""
+        for call, value, now in ((self.orchestrator.set_model, model, self.model),
+                                 (self.orchestrator.set_effort, effort, self.effort),
+                                 (self.orchestrator.set_mode, mode, self.mode)):
+            if value and now != value:
+                try:
+                    await call(value)
+                except Exception:  # noqa: BLE001 - the footer shows what the session has
+                    pass
 
     async def _not_sent(self, text: str, line: str, insert: bool | None = None) -> None:
         """The route refused a message with `Busy` while this screen shows no turn running: the window
@@ -2086,15 +2228,38 @@ class ChatApp(App[int]):
         await self.show_error(line)
 
     async def _send_queued(self) -> None:
-        if not self.queue or self.busy or self.ended or self._switching is not None:
+        if not self.queue or self.busy or self.ended or self._switching is not None or self._fresh is not None:
             self._queue_held = False
             return  # while a switch is on its way the queue waits: it goes back to the prompt box once it is made
         text = self.queue.pop(0)
         front = self._front.pop(0) if self._front else None
         self._draw_queue()
+        # Sent beside the events, never inside their reader: a fresh start (`_fresh_start`) waits for events of its
+        # own. The window is busy from now, so nothing typed meanwhile goes past it, and the message is on its way
+        # from now (`_sending`), so a switch asked for meanwhile waits for it (`_start_switch`).
+        self.busy = True
+        sending = self._sending = asyncio.Event()
+        self.run_worker(self._send_from_queue(text, front, sending), group="submit", exit_on_error=False)
+
+    async def _send_from_queue(self, text: str, front: int | None, sending: asyncio.Event) -> None:
         try:
-            await self._send(text, front=front)
+            if self.ended or self._switching is not None:
+                # The session ended, or a switch was asked for, before it went: it is never sent after the end or
+                # into another session. It stays first in the queue, as an unsent queued message does: at the end
+                # it stays there, and a switch made gives the queue back to the prompt box (`_switched`).
+                self.queue.insert(0, text)
+                if front is not None:
+                    self._front.insert(0, front)
+                self._draw_queue()
+                if not self.ended:
+                    self.busy = self.turn_id is not None
+                    self._draw_working()
+                return
+            await self._send(text, front=front, sending=sending)
         finally:
+            sending.set()
+            if self._sending is sending:
+                self._sending = None
             self._queue_held = False  # its turn runs (or it failed): what is typed now goes as usual
 
     async def show_error(self, text: str) -> None:
@@ -3084,6 +3249,11 @@ class ChatApp(App[int]):
         if self.trace is not None:  # after the route is closed: the record keeps no agent running
             try:  # the session's last rows written, a short bounded wait (`trace.py`)
                 await asyncio.wait_for(self.trace.finish(), timeout=TRACE_FINISH_SECONDS)
+            except Exception:  # noqa: BLE001 - leaving anyway
+                pass
+        if self.record is not None:  # the last turn's entries written, a short bounded wait (`record.py`)
+            try:
+                await asyncio.wait_for(self.record.finish(), timeout=TRACE_FINISH_SECONDS)
             except Exception:  # noqa: BLE001 - leaving anyway
                 pass
 

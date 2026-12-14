@@ -859,6 +859,10 @@ RENAME_LEFT = "Codex did not rename the session: the window moved to another ses
 RENAME_ENDED = "Codex did not rename the session: the session ended first."
 # `--continue` asked Codex for the folder's sessions and had no answer within the bound: as when it finds none.
 CONTINUE_UNANSWERED = "Codex did not list this folder's sessions in time, so this is a new session."
+# With the work record shared, abc adds one line to the developer instructions; Codex's answer about the owner's own
+# could not be read, so nothing was added and the owner's stand as they are.
+INSTRUCTIONS_UNREAD = ("abc could not read your Codex developer instructions, so its line about the work record (abc "
+                       "recall) was not added to them. Yours are unchanged.")
 LIST_UNANSWERED = "Codex did not list the sessions in time. Try again."
 LIST_ENDED = "Codex did not list the sessions: the session ended first."
 # A user's switch of a setting still unanswered, or waiting its turn, when the session ends (contract rule 8).
@@ -1271,6 +1275,9 @@ class CodexOrchestrator:
         # start-up
         self._account: dict[str, Any] | None = None
         self._model_list: dict[str, Any] | None = None
+        # the owner's own `developer_instructions` ("" for none), read when abc adds its standing line; None: unread
+        self._own_instructions: str | None = None
+        self._instructions_read = False
         self._ready = False
         self._held: list[ChatEvent] = []
         self._thread_id: str | None = None
@@ -2742,6 +2749,7 @@ class CodexOrchestrator:
         self._ask_hooks()
         self._call("account/read", {}, self._on_account)
         self._ask_models()
+        self._ask_instructions()
 
     def _ask_hooks(self) -> None:
         """With abc's hook given at launch, `hooks/list` for the session's folder: when the hook is there and Codex
@@ -2779,9 +2787,39 @@ class CodexOrchestrator:
         self._model_list = reply.result if isinstance(reply.result, dict) else {}
         self._after_account_and_models()
 
+    def _ask_instructions(self) -> None:
+        """With the standing line to send (`share_note`), `config/read` for the session's folder, written beside
+        `account/read` and `model/list`. Codex replaces the owner's own `developer_instructions` with any
+        `developerInstructions` a thread is opened with, so abc sends theirs with its line after it
+        (`_developer_instructions`). The start waits for the answer within the bound (`SETUP` in `_holds`): an error,
+        an answer that cannot be read or none in time sends no line (nothing of theirs is replaced), and one line
+        says so once the session is ready. Read once: a change to the file in the window's life is not seen."""
+        if self._options is None or not self._options.share_note:
+            return
+        key = object()
+
+        def known(text: str | None) -> None:
+            if self._instructions_read or self._ended or self._closing:
+                return
+            self._instructions_read = True
+            self._own_instructions = text
+            if text is None:
+                self._after_ready.append(Notice(INSTRUCTIONS_UNREAD))
+            self._after_account_and_models()
+
+        def replied(reply: Reply) -> None:
+            if self._holds.release(SETUP, key):
+                known(_own_instructions(reply.result) if reply.error is None else None)
+
+        self._holds.hold(SETUP, key, lambda: known(None))
+        self._call(CONFIG_READ, {"includeLayers": False, "cwd": self._options.cwd}, replied, on_error=replied,
+                   fail=lambda line: known(None))
+
     def _after_account_and_models(self) -> None:
         if self._account is None or self._model_list is None:
             return
+        if self._options is not None and self._options.share_note and not self._instructions_read:
+            return  # the owner's own developer instructions are not known yet (`_ask_instructions`)
         if self._account.get("account") is None and self._account.get("requiresOpenaiAuth") is True:
             self._fail_start(NOT_LOGGED_IN)
             return
@@ -2809,8 +2847,15 @@ class CodexOrchestrator:
 
     def _bridge_config(self) -> dict[str, Any]:
         """The `config` every `thread/start` and `thread/resume` carries (see `_open_thread`). A route built on this
-        one may hand over the bridge's server whole."""
-        return bridge_config(env=self._bridge_env)
+        one may hand over the bridge's server whole. Whether the work record is shared with sub-agents, as abc gave it
+        to the session (`record_cli.SHARE_ENV`), goes to the bridge's server too, so its jobs read it as given."""
+        from agent_bridge.chat.record_cli import SHARE_ENV
+
+        env = dict(self._bridge_env or {})
+        share = ((self._options.env or {}) if self._options is not None else {}).get(SHARE_ENV)
+        if share:
+            env[SHARE_ENV] = share
+        return bridge_config(env=env)
 
     def _thread_params(self, *, mode: str | None = None, model: str | None = None) -> dict[str, Any]:
         """What `thread/start` and `thread/resume` both carry: the session's folder, the mode's approval policy and
@@ -2822,6 +2867,17 @@ class CodexOrchestrator:
         if model:
             params["model"] = model
         return params
+
+    def _developer_instructions(self) -> str | None:
+        """What a thread is opened with as `developerInstructions`, which Codex puts in place of the owner's own
+        `developer_instructions`: theirs, then abc's standing line (`record_cli.STANDING_LINE`), or the line alone when
+        they have none. None, and nothing is sent, without the line to send or when theirs could not be read."""
+        if self._options is None or not self._options.share_note or self._own_instructions is None:
+            return None
+        from agent_bridge.chat.record_cli import STANDING_LINE
+
+        own = self._own_instructions.rstrip()
+        return f"{own}\n\n{STANDING_LINE}" if own.strip() else STANDING_LINE
 
     def _open_thread(self, method: str, extra: dict[str, Any], thread_id: str | None = None, *,
                      base: dict[str, Any] | None = None, on_started: Callable[[Reply], Any] | None = None,
@@ -2842,6 +2898,9 @@ class CodexOrchestrator:
         reply (`_on_thread_started` by default); `fail` and `alive` are `_call`'s."""
         assert self._options is not None
         plain = {**extra, **(base if base is not None else self._thread_params(model=self._options.model))}
+        instructions = self._developer_instructions()  # the record on and shared: at every start and resume
+        if instructions is not None:
+            plain["developerInstructions"] = instructions
 
         def with_config(bridge: bool, tools: bool) -> dict[str, Any]:
             """The call's params with the bridge's config and abc's tool server (its entry whole), as asked."""
@@ -2865,7 +2924,10 @@ class CodexOrchestrator:
             def refused(reply: Reply) -> None:
                 message = reply.error.message if reply.error is not None else ""
                 drop_tools = tools and self._tools_entry is not None and TOOLS_CONFIG_KEY in message
-                drop_bridge = bridge and self._retry_without_config and BRIDGE_CONFIG_KEY in message
+                # Not with a state folder handed over (`bridge_env`): without the config the bridge Codex starts would
+                # open the usual folder, so the refusal is shown instead.
+                drop_bridge = (bridge and self._retry_without_config and not self._bridge_env
+                               and BRIDGE_CONFIG_KEY in message)
                 if not (drop_tools or drop_bridge):
                     refusal(reply)
                     return
@@ -4453,7 +4515,8 @@ class CodexOrchestrator:
 
 def _hiding_config(log: Callable[[str, Any], None]) -> Callable[[str, Any], None]:
     """The wire log, given copies without the values a change may hold: a `config/read` reply's `result` (every
-    server's entry) and a `config/value/write`'s `params.value` become `WIRE_HIDDEN`, and an error reply to either,
+    server's entry, the owner's developer instructions), a thread opened with `developerInstructions` (the owner's,
+    with abc's line) and a `config/value/write`'s `params.value` become `WIRE_HIDDEN`, and an error reply to either,
     or to the reload that follows a change, keeps its code only. The message itself is never changed. Request ids are matched to their method as they are
     written."""
     asked: dict[Any, str] = {}
@@ -4461,6 +4524,10 @@ def _hiding_config(log: Callable[[str, Any], None]) -> Callable[[str, Any], None
     def logged(direction: str, msg: Any) -> None:
         if isinstance(msg, dict):
             method = msg.get("method")
+            params = msg.get("params")
+            if (direction == "out" and method in ("thread/start", "thread/resume") and isinstance(params, dict)
+                    and "developerInstructions" in params):
+                msg = {**msg, "params": {**params, "developerInstructions": WIRE_HIDDEN}}
             if direction == "out" and method in (CONFIG_READ, CONFIG_WRITE, MCP_RELOAD) and "id" in msg:
                 asked[msg["id"]] = method
                 if method == CONFIG_WRITE and isinstance(msg.get("params"), dict):
@@ -4487,6 +4554,18 @@ def codex_entry(change: McpChange) -> dict[str, Any]:
     if change.env:
         entry["env"] = dict(change.env)
     return entry
+
+
+def _own_instructions(result: Any) -> str | None:
+    """The owner's own `developer_instructions` from a `config/read` reply's effective `config`: "" when none is set,
+    None when the reply cannot be read."""
+    config = result.get("config") if isinstance(result, dict) else None
+    if not isinstance(config, dict):
+        return None
+    text = config.get("developer_instructions")
+    if text is None:
+        return ""
+    return text if isinstance(text, str) else None
 
 
 def _user_layer(result: Any) -> tuple[str | None, str | None, set[str]]:

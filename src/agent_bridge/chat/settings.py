@@ -6,7 +6,7 @@
      "claude_start": {"connectors": true, "workflow": true, "scheduling": true, "findings": true,
                       "subagent-adviser": true, "all": true},
      "codex_results": "short", "claude_results": "short", "claude_tools": "off", "codex_tools": "off",
-     "tracing": "on"}
+     "tracing": "on", "record": "on", "fresh_start": "on", "record_share": "on"}
 
 Every key is optional. Reading never stops abc: a missing file is no settings, said by nobody; a file that cannot be
 read, or is not a JSON object, is left out as a whole, and a known key whose value has the wrong type is left out on
@@ -47,6 +47,21 @@ two above.
 `abc migrate --apply` has made its table; `off` records nothing new (no row, no hook's or tool server's counts line,
 no fold, no limits reading for it) and leaves what was recorded as it is. Given for one start with `--tracing`;
 edited by hand, as the others.
+
+`record` is abc's work record of what each conversation worked out (`record.py`): `on`, the default, writes it once
+`abc migrate --apply` has made `record.db`; `off` writes nothing new and leaves what is there as it is. Given for one
+start with `--record`; edited by hand, as the others.
+
+`fresh_start` is the fresh start on Claude Code (`handover.py`): `on`, the default, lets abc start a long
+conversation's session again from a short handover it writes from the work record when it is taken up after a gap
+of an hour or more; `warm` does that too in a long conversation with no gap, which saves tokens and can lose an
+answer when a message forbids running anything; `off` never does. With the work
+record off there is none whatever this says. Given for one start with `--fresh-start`; edited by hand, as the others.
+
+`record_share` is the work record shared with sub-agents (`record.py`, `record_cli.py`): `on`, the default, lets a
+sub-agent of the conversation look it up with `abc recall` and tells Claude Code's own sub-agents how; `off` tells no
+sub-agent and gives a sub-agent's `abc recall` nothing. With the work record off there is no sharing whatever this
+says. Given for one start with `--record-share`; edited by hand, as the others.
 
 Nothing here imports Textual: the command line, `abc doctor` and `abc -p` read the settings without the screen.
 """
@@ -94,6 +109,11 @@ TOOLS_SWITCH = ("on", "off")
 TOOLS_KEYS = {"claude": "claude_tools", "codex": "codex_tools"}  # the routes that take the server, and their keys
 # abc's own record (`trace.py`): the first is abc's default.
 TRACING = ("on", "off")
+# abc's work record (`record.py`): the first is abc's default.
+RECORD = ("on", "off")
+# The fresh start on Claude Code (`handover.py`): the first is abc's default.
+FRESH_START = ("on", "off", "warm")
+RECORD_SHARE = ("on", "off")
 
 # The modes in which an agent acts without asking and is not held to the project folder: Claude Code's
 # `bypassPermissions` and Codex's `full-access` (NVIDIA's are Codex's). abc never saves one, so it never starts in one
@@ -150,7 +170,15 @@ class Settings:
     claude_tools: str | None = None  # one of `TOOLS_SWITCH`, when the file sets it
     codex_tools: str | None = None  # the same, for Codex
     tracing: str | None = None  # one of `TRACING`, when the file sets it
+    record: str | None = None  # one of `RECORD`, when the file sets it
+    fresh_start: str | None = None  # one of `FRESH_START`, when the file sets it
+    record_share: str | None = None  # one of `RECORD_SHARE`, when the file sets it
     problem: str | None = None
+    # The file could not be read, or its `record` was left out: whether the owner turned the work record off cannot
+    # be known, so it is off for the start (`cli.record_on`).
+    record_unknown: bool = field(default=False, compare=False)
+    # The same for `record_share`: a sub-agent's `abc recall` then gets nothing (`record_cli.shared`).
+    record_share_unknown: bool = field(default=False, compare=False)
 
     def agent(self, name: str) -> dict[str, str]:
         """The saved model, effort and mode of one agent, those that are saved."""
@@ -187,6 +215,9 @@ class Settings:
         self.claude_results, self.claude_tools, self.codex_tools = (values.claude_results, values.claude_tools,
                                                                     values.codex_tools)
         self.tracing = values.tracing
+        self.record = values.record
+        self.fresh_start = values.fresh_start
+        self.record_share = values.record_share
         return None
 
     def _set_memory(self, key: tuple[str, ...], value: str | bool | None) -> None:
@@ -208,7 +239,7 @@ def load_settings(path: Path | None) -> Settings:
         return Settings(None)
     raw, whole = _read_raw(path)
     if whole is not None:
-        return Settings(path, problem=UNREADABLE.format(path=path))
+        return Settings(path, problem=UNREADABLE.format(path=path), record_unknown=True, record_share_unknown=True)
     values, problems = _clean(raw, path)
     values.problem = " ".join(problems) or None
     return values
@@ -274,7 +305,8 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
                 else:
                     bad.append(f"claude_start.{key}")
     for key, allowed in (("codex_results", CODEX_RESULTS), ("claude_results", CLAUDE_RESULTS),
-                         ("claude_tools", TOOLS_SWITCH), ("codex_tools", TOOLS_SWITCH), ("tracing", TRACING)):
+                         ("claude_tools", TOOLS_SWITCH), ("codex_tools", TOOLS_SWITCH), ("tracing", TRACING),
+                         ("record", RECORD), ("fresh_start", FRESH_START), ("record_share", RECORD_SHARE)):
         if key in raw:
             if raw[key] in allowed:
                 setattr(settings, key, raw[key])
@@ -304,6 +336,8 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
             if kept:
                 settings.agents[name] = kept
     problems = [BAD_VALUES.format(path=path, keys=", ".join(bad))] if bad else []
+    settings.record_unknown = "record" in bad
+    settings.record_share_unknown = "record_share" in bad
     return settings, problems + dropped
 
 

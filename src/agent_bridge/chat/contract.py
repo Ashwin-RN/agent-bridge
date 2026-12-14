@@ -296,6 +296,24 @@ class SessionOptions:
     # abc's own record (`trace.py`, the `tracing` setting): off, the hooks abc answers or starts and its tool server
     # write no counts line. On, as here; `cli.py` fills it for abc's own starts.
     tracing: bool = True
+    # abc's work record (`record.py`, the `record` setting): off, nothing new is written. On, as here; `cli.py` fills
+    # it for abc's own starts.
+    record: bool = True
+    # Claude Code only: abc may start a long conversation's session again from a short handover (`handover.py`, the
+    # `fresh_start` setting). On, as here; `cli.py` fills it for abc's own starts.
+    fresh_start: bool = True
+    # The fresh start also in a long conversation whose cache is still warm (`fresh_start` set to `warm`). Off.
+    fresh_start_warm: bool = False
+    # The work record shared with sub-agents (`record.py`, the `record_share` setting): off, no sub-agent is filed
+    # under the conversation and none is told of `abc recall`. On, as here; `cli.py` fills it for abc's own starts.
+    record_share: bool = True
+    # Claude Code only: abc tells each of Claude Code's own sub-agents in a line how to look the work record up
+    # (`claude.SHARE_NOTE`). Off, as here; `cli.record_reach` turns it on when the record is there and shared.
+    share_note: bool = False
+    # Claude Code only: a Bash command that is one `abc recall` lookup and nothing more (`record_cli.plain_recall`)
+    # runs without asking in the modes that ask. Off, as here; `cli.record_reach` turns it on when the record is
+    # there.
+    recall_unasked: bool = False
 
 
 @dataclass(frozen=True)
