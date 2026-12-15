@@ -140,135 +140,135 @@ class Look:
 
 LOOKS: Mapping[str, Look] = MappingProxyType({
     "sakura": Look("Sakura", "Blossom by a river, a clear day", "blossom",
-                 {"BRAND": "#FF8FB8", "BRAND_SHIMMER": "#FFD6E6", "ACCENT": "#86BEE4", "TEXT": "#F4F6FA", "DIM": "#9AA3B5", "SUBTLE": "#3A4050", "USER_BG": "#2B2430", "PROMPT_BORDER": "#6E7888", "SUCCESS": "#8CC45A", "ERROR": "#FF6B8E", "DIFF_ADDED_BG": "#123018", "DIFF_REMOVED_BG": "#3A1420", "DIFF_ADDED_WORD": "#2E6A3A", "DIFF_REMOVED_WORD": "#7A2A40"},
-                 {"BRAND": "#B8245F", "BRAND_SHIMMER": "#D4588A", "ACCENT": "#1F659C", "TEXT": "#1A1D24", "DIM": "#5A6270", "SUBTLE": "#8A93A3", "USER_BG": "#F3E8EE", "PROMPT_BORDER": "#8A93A3", "SUCCESS": "#2A6E2A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#FF8FB8", "BRAND_SHIMMER": "#FFD6E6", "ACCENT": "#86BEE4", "TEXT": "#F4F6FA", "DIM": "#9AA3B5", "SUBTLE": "#3A4050", "USER_BG": "#2B2430", "SUCCESS": "#8CC45A", "ERROR": "#FF6B8E", "DIFF_ADDED_BG": "#123018", "DIFF_REMOVED_BG": "#3A1420", "DIFF_ADDED_WORD": "#2E6A3A", "DIFF_REMOVED_WORD": "#7A2A40"},
+                 {"BRAND": "#B8245F", "BRAND_SHIMMER": "#D4588A", "ACCENT": "#1F659C", "TEXT": "#1A1D24", "DIM": "#5A6270", "SUBTLE": "#8A93A3", "USER_BG": "#F3E8EE", "SUCCESS": "#2A6E2A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  ("#62A8DA", "#86BEE4", "#AED4EE", "#F7A0C0", "#FFD0E2"),
                  ("#2A7CC4", "#62A8DA", "#86BEE4", "#E8709E", "#C42A6E")),
     "mint": Look("Mint lagoon", "Blossom by a river, in teal", "blossom",
-                 {"BRAND": "#3EBCA8", "BRAND_SHIMMER": "#C4F4E4", "ACCENT": "#FF94AE", "TEXT": "#F0F8F8", "DIM": "#92A8AE", "SUBTLE": "#2E4048", "USER_BG": "#18282C", "PROMPT_BORDER": "#5E8088", "SUCCESS": "#8CD47A", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#10301E", "DIFF_REMOVED_BG": "#3A1424", "DIFF_ADDED_WORD": "#2A6A44", "DIFF_REMOVED_WORD": "#7A2A44"},
-                 {"BRAND": "#0E6A70", "BRAND_SHIMMER": "#1A8A86", "ACCENT": "#A8325C", "TEXT": "#14201F", "DIM": "#556866", "SUBTLE": "#7E9496", "USER_BG": "#E6F2F0", "PROMPT_BORDER": "#7E9496", "SUCCESS": "#2A6E2A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#3EBCA8", "BRAND_SHIMMER": "#C4F4E4", "ACCENT": "#FF94AE", "TEXT": "#F0F8F8", "DIM": "#92A8AE", "SUBTLE": "#2E4048", "USER_BG": "#18282C", "SUCCESS": "#8CD47A", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#10301E", "DIFF_REMOVED_BG": "#3A1424", "DIFF_ADDED_WORD": "#2A6A44", "DIFF_REMOVED_WORD": "#7A2A44"},
+                 {"BRAND": "#0E6A70", "BRAND_SHIMMER": "#1A8A86", "ACCENT": "#A8325C", "TEXT": "#14201F", "DIM": "#556866", "SUBTLE": "#7E9496", "USER_BG": "#E6F2F0", "SUCCESS": "#2A6E2A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  ("#1E5E7E", "#2E7E96", "#56A6B4", "#7EDCC4", "#C4F4E4"),
                  ("#1E5E7E", "#2E7E96", "#56A6B4", "#18948E", "#0E6A70")),
     "autumn": Look("Autumn", "Blossom by a river, in autumn", "blossom",
-                 {"BRAND": "#F8A040", "BRAND_SHIMMER": "#FFD070", "ACCENT": "#8AB4E8", "TEXT": "#FAF6F0", "DIM": "#A8A098", "SUBTLE": "#403A36", "USER_BG": "#2E2620", "PROMPT_BORDER": "#857A70", "SUCCESS": "#B4C860", "ERROR": "#FF7A6A", "DIFF_ADDED_BG": "#1E2E10", "DIFF_REMOVED_BG": "#3A1810", "DIFF_ADDED_WORD": "#4A6A20", "DIFF_REMOVED_WORD": "#7A3020"},
-                 {"BRAND": "#A2461A", "BRAND_SHIMMER": "#C2622A", "ACCENT": "#2A5C98", "TEXT": "#211A14", "DIM": "#665B51", "SUBTLE": "#988A7E", "USER_BG": "#F5EEE6", "PROMPT_BORDER": "#988A7E", "SUCCESS": "#4A6E0E", "ERROR": "#B0301C", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#F8A040", "BRAND_SHIMMER": "#FFD070", "ACCENT": "#8AB4E8", "TEXT": "#FAF6F0", "DIM": "#A8A098", "SUBTLE": "#403A36", "USER_BG": "#2E2620", "SUCCESS": "#B4C860", "ERROR": "#FF7A6A", "DIFF_ADDED_BG": "#1E2E10", "DIFF_REMOVED_BG": "#3A1810", "DIFF_ADDED_WORD": "#4A6A20", "DIFF_REMOVED_WORD": "#7A3020"},
+                 {"BRAND": "#A2461A", "BRAND_SHIMMER": "#C2622A", "ACCENT": "#2A5C98", "TEXT": "#211A14", "DIM": "#665B51", "SUBTLE": "#988A7E", "USER_BG": "#F5EEE6", "SUCCESS": "#4A6E0E", "ERROR": "#B0301C", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  ("#5A72A0", "#C0A0A0", "#E8B890", "#F8A040", "#FFD070"),
                  ("#3A5A8A", "#8A8AA8", "#C0A0A0", "#E8702A", "#A2461A")),
     "golden": Look("Golden hour", "A meadow at sunset", "meadow",
-                 {"BRAND": "#FFB45A", "BRAND_SHIMMER": "#FFE9A8", "ACCENT": "#C9A6F0", "TEXT": "#FAF6F0", "DIM": "#A8A098", "SUBTLE": "#403A36", "USER_BG": "#2E2722", "PROMPT_BORDER": "#857A70", "SUCCESS": "#A8C850", "ERROR": "#FF7A6A", "DIFF_ADDED_BG": "#1E2E10", "DIFF_REMOVED_BG": "#3A1810", "DIFF_ADDED_WORD": "#4A6A20", "DIFF_REMOVED_WORD": "#7A3020"},
-                 {"BRAND": "#9A4E08", "BRAND_SHIMMER": "#C27A20", "ACCENT": "#6E40BC", "TEXT": "#211A14", "DIM": "#665B51", "SUBTLE": "#988A7E", "USER_BG": "#F5EEE6", "PROMPT_BORDER": "#988A7E", "SUCCESS": "#4A6E0E", "ERROR": "#B0301C", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#FFB45A", "BRAND_SHIMMER": "#FFE9A8", "ACCENT": "#C9A6F0", "TEXT": "#FAF6F0", "DIM": "#A8A098", "SUBTLE": "#403A36", "USER_BG": "#2E2722", "SUCCESS": "#A8C850", "ERROR": "#FF7A6A", "DIFF_ADDED_BG": "#1E2E10", "DIFF_REMOVED_BG": "#3A1810", "DIFF_ADDED_WORD": "#4A6A20", "DIFF_REMOVED_WORD": "#7A3020"},
+                 {"BRAND": "#9A4E08", "BRAND_SHIMMER": "#C27A20", "ACCENT": "#6E40BC", "TEXT": "#211A14", "DIM": "#665B51", "SUBTLE": "#988A7E", "USER_BG": "#F5EEE6", "SUCCESS": "#4A6E0E", "ERROR": "#B0301C", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  ("#7B5878", "#B0647A", "#DA7A62", "#F0A256", "#FFD07A"),
                  ("#7B5878", "#B0647A", "#DA7A62", "#F0A256", "#9A4E08")),
     "navy": Look("Navy tide", "A meadow at sunset, in navy and coral", "meadow",
-                 {"BRAND": "#FF8FA3", "BRAND_SHIMMER": "#FFD0C0", "ACCENT": "#4FDCEE", "TEXT": "#F0F6FA", "DIM": "#93A3B8", "SUBTLE": "#23344A", "USER_BG": "#142236", "PROMPT_BORDER": "#5A7090", "SUCCESS": "#7FE0C8", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E28", "DIFF_REMOVED_BG": "#3A1424", "DIFF_ADDED_WORD": "#1F6A5A", "DIFF_REMOVED_WORD": "#7A2A44"},
-                 {"BRAND": "#B02E5A", "BRAND_SHIMMER": "#D45A7E", "ACCENT": "#0B6680", "TEXT": "#141C28", "DIM": "#566478", "SUBTLE": "#8290A6", "USER_BG": "#E8EEF6", "PROMPT_BORDER": "#8290A6", "SUCCESS": "#1E6E5A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#FF8FA3", "BRAND_SHIMMER": "#FFD0C0", "ACCENT": "#4FDCEE", "TEXT": "#F0F6FA", "DIM": "#93A3B8", "SUBTLE": "#23344A", "USER_BG": "#142236", "SUCCESS": "#7FE0C8", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E28", "DIFF_REMOVED_BG": "#3A1424", "DIFF_ADDED_WORD": "#1F6A5A", "DIFF_REMOVED_WORD": "#7A2A44"},
+                 {"BRAND": "#B02E5A", "BRAND_SHIMMER": "#D45A7E", "ACCENT": "#0B6680", "TEXT": "#141C28", "DIM": "#566478", "SUBTLE": "#8290A6", "USER_BG": "#E8EEF6", "SUCCESS": "#1E6E5A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  ("#14345E", "#1E4F80", "#2E78A4", "#FF9AA8", "#FFD6C2"),
                  ("#0D2240", "#1E4F80", "#2E78A4", "#FF8FA3", "#B02E5A")),
     "lavender": Look("Lavender dusk", "A meadow at sunset, in lavender", "meadow",
-                 {"BRAND": "#F08AB8", "BRAND_SHIMMER": "#FFD0DC", "ACCENT": "#C88AE0", "TEXT": "#F6F2FA", "DIM": "#A49CB4", "SUBTLE": "#3A3048", "USER_BG": "#2A2236", "PROMPT_BORDER": "#7A6E90", "SUCCESS": "#9AD4A0", "ERROR": "#FF7A9A", "DIFF_ADDED_BG": "#14301E", "DIFF_REMOVED_BG": "#3A1428", "DIFF_ADDED_WORD": "#2E6A40", "DIFF_REMOVED_WORD": "#7A2A4E"},
-                 {"BRAND": "#A42E68", "BRAND_SHIMMER": "#C85A90", "ACCENT": "#6A3BAE", "TEXT": "#1E1828", "DIM": "#605872", "SUBTLE": "#958CA8", "USER_BG": "#F1EAF6", "PROMPT_BORDER": "#958CA8", "SUCCESS": "#2A6E3A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#F08AB8", "BRAND_SHIMMER": "#FFD0DC", "ACCENT": "#C88AE0", "TEXT": "#F6F2FA", "DIM": "#A49CB4", "SUBTLE": "#3A3048", "USER_BG": "#2A2236", "SUCCESS": "#9AD4A0", "ERROR": "#FF7A9A", "DIFF_ADDED_BG": "#14301E", "DIFF_REMOVED_BG": "#3A1428", "DIFF_ADDED_WORD": "#2E6A40", "DIFF_REMOVED_WORD": "#7A2A4E"},
+                 {"BRAND": "#A42E68", "BRAND_SHIMMER": "#C85A90", "ACCENT": "#6A3BAE", "TEXT": "#1E1828", "DIM": "#605872", "SUBTLE": "#958CA8", "USER_BG": "#F1EAF6", "SUCCESS": "#2A6E3A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  ("#48307A", "#6A4294", "#9458A8", "#EE9AB4", "#FFD2C4"),
                  ("#2E2058", "#6A4294", "#9458A8", "#C474B0", "#A42E68")),
     "violet": Look("Violet", "The Milky Way over hills", "night",
-                 {"BRAND": "#A890F0", "BRAND_SHIMMER": "#EAD2FA", "ACCENT": "#7FB0FF", "TEXT": "#F0F0FA", "DIM": "#9A9CB8", "SUBTLE": "#30324A", "USER_BG": "#1E1F36", "PROMPT_BORDER": "#6E7094", "SUCCESS": "#6FD0A0", "ERROR": "#FF7A9A", "DIFF_ADDED_BG": "#102A22", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#20604A", "DIFF_REMOVED_WORD": "#70284E"},
-                 {"BRAND": "#5B3FC4", "BRAND_SHIMMER": "#8C72E8", "ACCENT": "#2A5CBC", "TEXT": "#16162A", "DIM": "#5A5C7C", "SUBTLE": "#8A8CB0", "USER_BG": "#ECEBF8", "PROMPT_BORDER": "#8A8CB0", "SUCCESS": "#1E7050", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#A890F0", "BRAND_SHIMMER": "#EAD2FA", "ACCENT": "#7FB0FF", "TEXT": "#F0F0FA", "DIM": "#9A9CB8", "SUBTLE": "#30324A", "USER_BG": "#1E1F36", "SUCCESS": "#6FD0A0", "ERROR": "#FF7A9A", "DIFF_ADDED_BG": "#102A22", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#20604A", "DIFF_REMOVED_WORD": "#70284E"},
+                 {"BRAND": "#5B3FC4", "BRAND_SHIMMER": "#8C72E8", "ACCENT": "#2A5CBC", "TEXT": "#16162A", "DIM": "#5A5C7C", "SUBTLE": "#8A8CB0", "USER_BG": "#ECEBF8", "SUCCESS": "#1E7050", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  ("#121A56", "#30348C", "#7A52AA", "#C89AEC", "#FFFFFF"),
                  ("#C8C4EC", "#9A80F0", "#7A52AA", "#5B3FC4", "#121A56")),
     "aurora": Look("Aurora", "The Milky Way over hills, in teal", "night",
-                 {"BRAND": "#3CC296", "BRAND_SHIMMER": "#C4F6DC", "ACCENT": "#7EB0FF", "TEXT": "#EEF8F6", "DIM": "#8EAAA6", "SUBTLE": "#24383A", "USER_BG": "#14262A", "PROMPT_BORDER": "#5E8A84", "SUCCESS": "#7EE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
-                 {"BRAND": "#0E6E52", "BRAND_SHIMMER": "#1E9C80", "ACCENT": "#2A5CBC", "TEXT": "#132220", "DIM": "#526866", "SUBTLE": "#7E9896", "USER_BG": "#E6F2EF", "PROMPT_BORDER": "#7E9896", "SUCCESS": "#1E7050", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#3CC296", "BRAND_SHIMMER": "#C4F6DC", "ACCENT": "#7EB0FF", "TEXT": "#EEF8F6", "DIM": "#8EAAA6", "SUBTLE": "#24383A", "USER_BG": "#14262A", "SUCCESS": "#7EE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
+                 {"BRAND": "#0E6E52", "BRAND_SHIMMER": "#1E9C80", "ACCENT": "#2A5CBC", "TEXT": "#132220", "DIM": "#526866", "SUBTLE": "#7E9896", "USER_BG": "#E6F2EF", "SUCCESS": "#1E7050", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  ("#06202E", "#125054", "#1E9C80", "#7EE0B4", "#FFFFFF"),
                  ("#A8DCCB", "#3CC296", "#1E9C80", "#0E6E52", "#06202E")),
     "rose": Look("Rose", "The Milky Way over hills, in rose", "night",
-                 {"BRAND": "#F2A2C0", "BRAND_SHIMMER": "#FFD4E0", "ACCENT": "#A0B4FF", "TEXT": "#FAF0F4", "DIM": "#B09AAA", "SUBTLE": "#3E2A3A", "USER_BG": "#2E1A2A", "PROMPT_BORDER": "#8A6E84", "SUCCESS": "#8CD4A8", "ERROR": "#FF7A8E", "DIFF_ADDED_BG": "#10301E", "DIFF_REMOVED_BG": "#3A1422", "DIFF_ADDED_WORD": "#2A6A44", "DIFF_REMOVED_WORD": "#7A2A40"},
-                 {"BRAND": "#A42E62", "BRAND_SHIMMER": "#C85A8C", "ACCENT": "#4A50C0", "TEXT": "#22141C", "DIM": "#6A5664", "SUBTLE": "#9C8696", "USER_BG": "#F6EAF0", "PROMPT_BORDER": "#9C8696", "SUCCESS": "#2A6E3A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#F2A2C0", "BRAND_SHIMMER": "#FFD4E0", "ACCENT": "#A0B4FF", "TEXT": "#FAF0F4", "DIM": "#B09AAA", "SUBTLE": "#3E2A3A", "USER_BG": "#2E1A2A", "SUCCESS": "#8CD4A8", "ERROR": "#FF7A8E", "DIFF_ADDED_BG": "#10301E", "DIFF_REMOVED_BG": "#3A1422", "DIFF_ADDED_WORD": "#2A6A44", "DIFF_REMOVED_WORD": "#7A2A40"},
+                 {"BRAND": "#A42E62", "BRAND_SHIMMER": "#C85A8C", "ACCENT": "#4A50C0", "TEXT": "#22141C", "DIM": "#6A5664", "SUBTLE": "#9C8696", "USER_BG": "#F6EAF0", "SUCCESS": "#2A6E3A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  ("#2E1036", "#5E1E5A", "#A03C6E", "#F2A2C0", "#FFFFFF"),
                  ("#F2C4D6", "#D878A8", "#A03C6E", "#A42E62", "#2E1036")),
     "lighthouse": Look("Lighthouse", "A lighthouse on a cliff under the Milky Way", "lighthouse",
-                 {"BRAND": "#E8C872", "BRAND_SHIMMER": "#FFF2B8", "ACCENT": "#8AB0B4", "TEXT": "#EEF8F6", "DIM": "#8EAAA6", "SUBTLE": "#24383A", "USER_BG": "#14262A", "PROMPT_BORDER": "#5E8A84", "SUCCESS": "#7EE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
-                 {"BRAND": "#7A5A10", "BRAND_SHIMMER": "#A8821E", "ACCENT": "#2E5058", "TEXT": "#132220", "DIM": "#526866", "SUBTLE": "#7E9896", "USER_BG": "#E6F2EF", "PROMPT_BORDER": "#7E9896", "SUCCESS": "#1E7050", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#E8C872", "BRAND_SHIMMER": "#FFF2B8", "ACCENT": "#8AB0B4", "TEXT": "#EEF8F6", "DIM": "#8EAAA6", "SUBTLE": "#24383A", "USER_BG": "#14262A", "SUCCESS": "#7EE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
+                 {"BRAND": "#7A5A10", "BRAND_SHIMMER": "#A8821E", "ACCENT": "#2E5058", "TEXT": "#132220", "DIM": "#526866", "SUBTLE": "#7E9896", "USER_BG": "#E6F2EF", "SUCCESS": "#1E7050", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  strip_dark=("#24464E", "#36606A", "#58848C", "#8AB0B4", "#C6E0E0"),
                  strip_light=("#8AB0B4", "#58848C", "#36606A", "#24464E", "#142C32"),
                  marks_dark={"a": "#F4F6F0", "b": "#FFF2B8", "c": "#C0584A"},
                  marks_light={"a": "#6A7A80", "b": "#C89A1E", "c": "#94463A"}),
     "fjord": Look("Aurora fjord", "The northern lights over snowy peaks and a lake", "fjord",
-                 {"BRAND": "#2AC67E", "BRAND_SHIMMER": "#9CF6C8", "ACCENT": "#C89AEC", "TEXT": "#F0F6FA", "DIM": "#93A3B8", "SUBTLE": "#23344A", "USER_BG": "#142236", "PROMPT_BORDER": "#5A7090", "SUCCESS": "#7FE0C8", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E28", "DIFF_REMOVED_BG": "#3A1424", "DIFF_ADDED_WORD": "#1F6A5A", "DIFF_REMOVED_WORD": "#7A2A44"},
-                 {"BRAND": "#0F6A4C", "BRAND_SHIMMER": "#19A068", "ACCENT": "#7A3FB0", "TEXT": "#141C28", "DIM": "#566478", "SUBTLE": "#8290A6", "USER_BG": "#E8EEF6", "PROMPT_BORDER": "#8290A6", "SUCCESS": "#1E6E5A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#2AC67E", "BRAND_SHIMMER": "#9CF6C8", "ACCENT": "#C89AEC", "TEXT": "#F0F6FA", "DIM": "#93A3B8", "SUBTLE": "#23344A", "USER_BG": "#142236", "SUCCESS": "#7FE0C8", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E28", "DIFF_REMOVED_BG": "#3A1424", "DIFF_ADDED_WORD": "#1F6A5A", "DIFF_REMOVED_WORD": "#7A2A44"},
+                 {"BRAND": "#0F6A4C", "BRAND_SHIMMER": "#19A068", "ACCENT": "#7A3FB0", "TEXT": "#141C28", "DIM": "#566478", "SUBTLE": "#8290A6", "USER_BG": "#E8EEF6", "SUCCESS": "#1E6E5A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  strip_dark=("#10584A", "#137A58", "#19A068", "#2AC67E", "#9CF6C8"),
                  strip_light=("#9CF6C8", "#52E49C", "#2AC67E", "#137A58", "#0E3E3C"),
                  marks_dark={"a": "#2AC67E", "b": "#9CF6C8", "c": "#DEE8F4"},
                  marks_light={"a": "#137A58", "b": "#2AC67E", "c": "#6A7C94"}),
     "rain": Look("Rain city", "A wet street at night under a neon sign", "rain",
-                 {"BRAND": "#38B4F0", "BRAND_SHIMMER": "#B4F0FF", "ACCENT": "#F2A84C", "TEXT": "#F0F6FA", "DIM": "#93A3B8", "SUBTLE": "#23344A", "USER_BG": "#142236", "PROMPT_BORDER": "#5A7090", "SUCCESS": "#7FE0C8", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E28", "DIFF_REMOVED_BG": "#3A1424", "DIFF_ADDED_WORD": "#1F6A5A", "DIFF_REMOVED_WORD": "#7A2A44"},
-                 {"BRAND": "#1A5890", "BRAND_SHIMMER": "#2A7EB8", "ACCENT": "#8A5008", "TEXT": "#141C28", "DIM": "#566478", "SUBTLE": "#8290A6", "USER_BG": "#E8EEF6", "PROMPT_BORDER": "#8290A6", "SUCCESS": "#1E6E5A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#38B4F0", "BRAND_SHIMMER": "#B4F0FF", "ACCENT": "#F2A84C", "TEXT": "#F0F6FA", "DIM": "#93A3B8", "SUBTLE": "#23344A", "USER_BG": "#142236", "SUCCESS": "#7FE0C8", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E28", "DIFF_REMOVED_BG": "#3A1424", "DIFF_ADDED_WORD": "#1F6A5A", "DIFF_REMOVED_WORD": "#7A2A44"},
+                 {"BRAND": "#1A5890", "BRAND_SHIMMER": "#2A7EB8", "ACCENT": "#8A5008", "TEXT": "#141C28", "DIM": "#566478", "SUBTLE": "#8290A6", "USER_BG": "#E8EEF6", "SUCCESS": "#1E6E5A", "ERROR": "#B8213F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  strip_dark=("#090D17", "#164070", "#2E86C0", "#62C2EA", "#B8F2FF"),
                  strip_light=("#A8F0FF", "#62C2EA", "#38B4F0", "#1E5E96", "#0E2A4C"),
                  marks_dark={"a": "#38B4F0", "b": "#B4F0FF", "c": "#F2A84C"},
                  marks_light={"a": "#1A5890", "b": "#38B4F0", "c": "#C0781C"}),
     "alien": Look("Alien world", "Violet badlands under a spiral galaxy", "alien",
-                 {"BRAND": "#A27ED6", "BRAND_SHIMMER": "#F0B8FF", "ACCENT": "#7FB0FF", "TEXT": "#F0F0FA", "DIM": "#9A9CB8", "SUBTLE": "#30324A", "USER_BG": "#1E1F36", "PROMPT_BORDER": "#6E7094", "SUCCESS": "#6FD0A0", "ERROR": "#FF7A9A", "DIFF_ADDED_BG": "#102A22", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#20604A", "DIFF_REMOVED_WORD": "#70284E"},
-                 {"BRAND": "#8040C0", "BRAND_SHIMMER": "#BC70F0", "ACCENT": "#2A5CBC", "TEXT": "#16162A", "DIM": "#5A5C7C", "SUBTLE": "#8A8CB0", "USER_BG": "#ECEBF8", "PROMPT_BORDER": "#8A8CB0", "SUCCESS": "#1E7050", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#A27ED6", "BRAND_SHIMMER": "#F0B8FF", "ACCENT": "#7FB0FF", "TEXT": "#F0F0FA", "DIM": "#9A9CB8", "SUBTLE": "#30324A", "USER_BG": "#1E1F36", "SUCCESS": "#6FD0A0", "ERROR": "#FF7A9A", "DIFF_ADDED_BG": "#102A22", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#20604A", "DIFF_REMOVED_WORD": "#70284E"},
+                 {"BRAND": "#8040C0", "BRAND_SHIMMER": "#BC70F0", "ACCENT": "#2A5CBC", "TEXT": "#16162A", "DIM": "#5A5C7C", "SUBTLE": "#8A8CB0", "USER_BG": "#ECEBF8", "SUCCESS": "#1E7050", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  strip_dark=("#1E1044", "#482E80", "#8460C0", "#C2A0E8", "#F4E8FF"),
                  strip_light=("#DEC4F6", "#C2A0E8", "#BC70F0", "#8040C0", "#2A1858"),
                  marks_dark={"a": "#A27ED6", "b": "#FFF4FF", "c": "#4A3480"},
                  marks_light={"a": "#8040C0", "b": "#BC70F0", "c": "#2A1858"}),
     "fireflies": Look("Fireflies", "Fireflies over a fern-lit path in a misty wood", "fireflies",
-                 {"BRAND": "#7AA82A", "BRAND_SHIMMER": "#E8F46A", "ACCENT": "#C8B46A", "TEXT": "#F0F6EA", "DIM": "#98A88E", "SUBTLE": "#2A3A26", "USER_BG": "#18261A", "PROMPT_BORDER": "#5E7A50", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
-                 {"BRAND": "#2A5A1E", "BRAND_SHIMMER": "#4A7C22", "ACCENT": "#7A5A10", "TEXT": "#16200F", "DIM": "#56664A", "SUBTLE": "#869A78", "USER_BG": "#EEF4E6", "PROMPT_BORDER": "#869A78", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#7AA82A", "BRAND_SHIMMER": "#E8F46A", "ACCENT": "#C8B46A", "TEXT": "#F0F6EA", "DIM": "#98A88E", "SUBTLE": "#2A3A26", "USER_BG": "#18261A", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
+                 {"BRAND": "#2A5A1E", "BRAND_SHIMMER": "#4A7C22", "ACCENT": "#7A5A10", "TEXT": "#16200F", "DIM": "#56664A", "SUBTLE": "#869A78", "USER_BG": "#EEF4E6", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  strip_dark=("#163C2A", "#2A5A1E", "#7AA82A", "#B4D23A", "#FCFFB8"),
                  strip_light=("#E8F46A", "#B4D23A", "#7AA82A", "#4A7C22", "#163C2A"),
                  marks_dark={"a": "#2A5A1E", "b": "#E8F46A", "c": "#B4D23A"},
                  marks_light={"a": "#2A5A1E", "b": "#8AA81A", "c": "#4A7C22"}),
     "deer": Look("Deer in mist", "A stag in golden morning mist under the trees", "deer",
-                 {"BRAND": "#E0AC34", "BRAND_SHIMMER": "#FFD668", "ACCENT": "#9CC8E8", "TEXT": "#F6F0E4", "DIM": "#A8A08C", "SUBTLE": "#3A3222", "USER_BG": "#241F14", "PROMPT_BORDER": "#7A6A48", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
-                 {"BRAND": "#7A5A14", "BRAND_SHIMMER": "#A8781C", "ACCENT": "#2E5C8A", "TEXT": "#20190C", "DIM": "#635A46", "SUBTLE": "#9A8E72", "USER_BG": "#F6F0E2", "PROMPT_BORDER": "#9A8E72", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#E0AC34", "BRAND_SHIMMER": "#FFD668", "ACCENT": "#9CC8E8", "TEXT": "#F6F0E4", "DIM": "#A8A08C", "SUBTLE": "#3A3222", "USER_BG": "#241F14", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
+                 {"BRAND": "#7A5A14", "BRAND_SHIMMER": "#A8781C", "ACCENT": "#2E5C8A", "TEXT": "#20190C", "DIM": "#635A46", "SUBTLE": "#9A8E72", "USER_BG": "#F6F0E2", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  strip_dark=("#3E3014", "#715626", "#AC863E", "#E0AC34", "#FFF0CC"),
                  strip_light=("#F8E0A4", "#DEB866", "#A8781C", "#715626", "#2A200E"),
                  marks_dark={"a": "#AC863E", "b": "#FFD668", "c": "#715626"},
                  marks_light={"a": "#715626", "b": "#C8901C", "c": "#A8781C"}),
     "cabin-dawn": Look("Snow cabin, dawn", "A log cabin in snowy pines at first light", "cabin",
-                 {"BRAND": "#BCA6C8", "BRAND_SHIMMER": "#FCE6CC", "ACCENT": "#86BEE4", "TEXT": "#F6F4FA", "DIM": "#A6A2B6", "SUBTLE": "#34303E", "USER_BG": "#221F2C", "PROMPT_BORDER": "#76708C", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
-                 {"BRAND": "#5C4E8A", "BRAND_SHIMMER": "#B0506A", "ACCENT": "#1F659C", "TEXT": "#1A1828", "DIM": "#5E5A70", "SUBTLE": "#8E8AA2", "USER_BG": "#F0ECF6", "PROMPT_BORDER": "#8E8AA2", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#BCA6C8", "BRAND_SHIMMER": "#FCE6CC", "ACCENT": "#86BEE4", "TEXT": "#F6F4FA", "DIM": "#A6A2B6", "SUBTLE": "#34303E", "USER_BG": "#221F2C", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
+                 {"BRAND": "#5C4E8A", "BRAND_SHIMMER": "#B0506A", "ACCENT": "#1F659C", "TEXT": "#1A1828", "DIM": "#5E5A70", "SUBTLE": "#8E8AA2", "USER_BG": "#F0ECF6", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  strip_dark=("#7E7EA4", "#A39CC4", "#D4B0C4", "#F4C8B4", "#FFFAF8"),
                  strip_light=("#FCE6CC", "#E8BCBC", "#BCA6C8", "#8C90BC", "#22383C"),
                  marks_dark={"a": "#8A5A3A", "b": "#F4F2FA", "c": "#FCE6CC"},
                  marks_light={"a": "#6A3A2A", "b": "#8C90BC", "c": "#B0506A"},
                  listed=False),
     "cabin-day": Look("Snow cabin, day", "A log cabin in snowy pines on a clear day", "cabin",
-                 {"BRAND": "#6AA8DA", "BRAND_SHIMMER": "#C4DEF2", "ACCENT": "#F2B85A", "TEXT": "#F4F8FC", "DIM": "#9AA8BA", "SUBTLE": "#26364A", "USER_BG": "#16243A", "PROMPT_BORDER": "#5A7090", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
-                 {"BRAND": "#2A64B0", "BRAND_SHIMMER": "#4284C6", "ACCENT": "#8A5008", "TEXT": "#121C28", "DIM": "#566478", "SUBTLE": "#8290A6", "USER_BG": "#E8EEF6", "PROMPT_BORDER": "#8290A6", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#6AA8DA", "BRAND_SHIMMER": "#C4DEF2", "ACCENT": "#F2B85A", "TEXT": "#F4F8FC", "DIM": "#9AA8BA", "SUBTLE": "#26364A", "USER_BG": "#16243A", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
+                 {"BRAND": "#2A64B0", "BRAND_SHIMMER": "#4284C6", "ACCENT": "#8A5008", "TEXT": "#121C28", "DIM": "#566478", "SUBTLE": "#8290A6", "USER_BG": "#E8EEF6", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  strip_dark=("#2A64B0", "#4284C6", "#84BAE2", "#D6E4F4", "#FFFFFF"),
                  strip_light=("#C4DEF2", "#84BAE2", "#4284C6", "#2A64B0", "#122A26"),
                  marks_dark={"a": "#8A5A3A", "b": "#F4F8FC", "c": "#C4DEF2"},
                  marks_light={"a": "#6A3A2A", "b": "#84BAE2", "c": "#2A64B0"},
                  listed=False),
     "cabin-night": Look("Snow cabin, night", "A log cabin in snowy pines under the moon", "cabin",
-                 {"BRAND": "#7C92C0", "BRAND_SHIMMER": "#FFC46A", "ACCENT": "#FFC46A", "TEXT": "#F0F2F8", "DIM": "#98A0B8", "SUBTLE": "#262E44", "USER_BG": "#161C30", "PROMPT_BORDER": "#5A6688", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
-                 {"BRAND": "#2E426C", "BRAND_SHIMMER": "#A8620E", "ACCENT": "#8A5008", "TEXT": "#141828", "DIM": "#565E78", "SUBTLE": "#848CA8", "USER_BG": "#E8ECF6", "PROMPT_BORDER": "#848CA8", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#7C92C0", "BRAND_SHIMMER": "#FFC46A", "ACCENT": "#FFC46A", "TEXT": "#F0F2F8", "DIM": "#98A0B8", "SUBTLE": "#262E44", "USER_BG": "#161C30", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
+                 {"BRAND": "#2E426C", "BRAND_SHIMMER": "#A8620E", "ACCENT": "#8A5008", "TEXT": "#141828", "DIM": "#565E78", "SUBTLE": "#848CA8", "USER_BG": "#E8ECF6", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  strip_dark=("#0B1630", "#2E426C", "#5E76A2", "#8AA0C8", "#FFC46A"),
                  strip_light=("#FFE6A0", "#8AA0C8", "#4A628E", "#2E426C", "#0B1630"),
                  marks_dark={"a": "#5A3A2A", "b": "#C8D4EC", "c": "#FFC46A"},
                  marks_light={"a": "#4A2A1A", "b": "#8AA0C8", "c": "#A8620E"},
                  listed=False),
     "desert-day": Look("Desert, day", "Sculpted dunes under the sun", "desert",
-                 {"BRAND": "#D69238", "BRAND_SHIMMER": "#FCE49E", "ACCENT": "#7FB0E8", "TEXT": "#FAF6EE", "DIM": "#AEA28C", "SUBTLE": "#3A3020", "USER_BG": "#261F14", "PROMPT_BORDER": "#7E6A48", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
-                 {"BRAND": "#94501E", "BRAND_SHIMMER": "#C47A2C", "ACCENT": "#2A5CA0", "TEXT": "#22180C", "DIM": "#665A46", "SUBTLE": "#9C8E72", "USER_BG": "#F8F0E2", "PROMPT_BORDER": "#9C8E72", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#D69238", "BRAND_SHIMMER": "#FCE49E", "ACCENT": "#7FB0E8", "TEXT": "#FAF6EE", "DIM": "#AEA28C", "SUBTLE": "#3A3020", "USER_BG": "#261F14", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
+                 {"BRAND": "#94501E", "BRAND_SHIMMER": "#C47A2C", "ACCENT": "#2A5CA0", "TEXT": "#22180C", "DIM": "#665A46", "SUBTLE": "#9C8E72", "USER_BG": "#F8F0E2", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  strip_dark=("#94501E", "#C47A2C", "#E4A848", "#F6D27A", "#FFF2C8"),
                  strip_light=("#FCE49E", "#EEBE5E", "#D69238", "#AE6424", "#4A88C6"),
                  marks_dark={"a": "#D69238", "b": "#FFF2C8", "c": "#94501E"},
                  marks_light={"a": "#C47A2C", "b": "#D69238", "c": "#94501E"},
                  listed=False),
     "desert-twilight": Look("Desert, twilight", "Dunes under a bright star at dusk", "desert",
-                 {"BRAND": "#C8704E", "BRAND_SHIMMER": "#F8A848", "ACCENT": "#8AA0E0", "TEXT": "#F8F2F0", "DIM": "#AA9CA0", "SUBTLE": "#3A2A2C", "USER_BG": "#26191C", "PROMPT_BORDER": "#7E6066", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
-                 {"BRAND": "#9A5238", "BRAND_SHIMMER": "#C8704E", "ACCENT": "#2C3A90", "TEXT": "#22140F", "DIM": "#68544E", "SUBTLE": "#9E8880", "USER_BG": "#F6EEEA", "PROMPT_BORDER": "#9E8880", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#C8704E", "BRAND_SHIMMER": "#F8A848", "ACCENT": "#8AA0E0", "TEXT": "#F8F2F0", "DIM": "#AA9CA0", "SUBTLE": "#3A2A2C", "USER_BG": "#26191C", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
+                 {"BRAND": "#9A5238", "BRAND_SHIMMER": "#C8704E", "ACCENT": "#2C3A90", "TEXT": "#22140F", "DIM": "#68544E", "SUBTLE": "#9E8880", "USER_BG": "#F6EEEA", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  strip_dark=("#0F1A42", "#433F74", "#824230", "#C8704E", "#F8A848"),
                  strip_light=("#C4D0F4", "#A8B6EC", "#D89466", "#9A5238", "#2C3A70"),
                  marks_dark={"a": "#C8704E", "b": "#F4F2FF", "c": "#824230"},
                  marks_light={"a": "#C8704E", "b": "#2C3A70", "c": "#9A5238"},
                  listed=False),
     "desert-night": Look("Desert, night", "Dunes under the Milky Way and a crescent moon", "desert",
-                 {"BRAND": "#7E90AA", "BRAND_SHIMMER": "#D0DAF8", "ACCENT": "#F4D08A", "TEXT": "#F2F4F8", "DIM": "#98A0B4", "SUBTLE": "#262C3C", "USER_BG": "#161A28", "PROMPT_BORDER": "#5A6480", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
-                 {"BRAND": "#526380", "BRAND_SHIMMER": "#7C8AB8", "ACCENT": "#8A5008", "TEXT": "#141824", "DIM": "#566074", "SUBTLE": "#848EA4", "USER_BG": "#E8ECF4", "PROMPT_BORDER": "#848EA4", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
+                 {"BRAND": "#7E90AA", "BRAND_SHIMMER": "#D0DAF8", "ACCENT": "#F4D08A", "TEXT": "#F2F4F8", "DIM": "#98A0B4", "SUBTLE": "#262C3C", "USER_BG": "#161A28", "SUCCESS": "#7FE0B4", "ERROR": "#FF7A90", "DIFF_ADDED_BG": "#0E2E24", "DIFF_REMOVED_BG": "#36142A", "DIFF_ADDED_WORD": "#1E6A50", "DIFF_REMOVED_WORD": "#70284E"},
+                 {"BRAND": "#526380", "BRAND_SHIMMER": "#7C8AB8", "ACCENT": "#8A5008", "TEXT": "#141824", "DIM": "#566074", "SUBTLE": "#848EA4", "USER_BG": "#E8ECF4", "SUCCESS": "#1E6E4A", "ERROR": "#B8264F", "DIFF_ADDED_BG": "#EAF7EB", "DIFF_REMOVED_BG": "#FCF1F3", "DIFF_ADDED_WORD": "#CFEDD4", "DIFF_REMOVED_WORD": "#FADFE4"},
                  strip_dark=("#0C1430", "#223056", "#46547E", "#7E90AA", "#F4F2E4"),
                  strip_light=("#B8C4EC", "#7E90AA", "#526380", "#28344E", "#0C1430"),
                  marks_dark={"a": "#7E90AA", "b": "#F4F2E4", "c": "#46547E"},
@@ -301,7 +301,10 @@ CYCLES: Mapping[str, Cycle] = MappingProxyType({
 })
 AUTO_HOURS = CYCLES[AUTO].hours
 # The names a look sets besides its own, each from one of them: they are the same colour in every palette.
-LOOK_ALSO = {"METER_FILL": "ACCENT", "SCROLLBAR": "SUBTLE", "BYPASS": "ERROR", "CODE_INLINE": "ACCENT"}
+# The names that follow one of a look's own colours: the prompt's rules and the text cursor take its main colour, so
+# the whole window is in the scene's colours.
+LOOK_ALSO = {"METER_FILL": "ACCENT", "SCROLLBAR": "SUBTLE", "BYPASS": "ERROR", "CODE_INLINE": "ACCENT",
+             "PROMPT_BORDER": "BRAND", "CURSOR": "BRAND"}
 # The working line's glyphs, by family. Each is plain text and one cell wide, as `WORKING_FRAMES` (below).
 FAMILY_FRAMES: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "blossom": ("·", "✿", "❀", "✿"),
@@ -339,6 +342,7 @@ TEXT: str
 DIM: str
 SUBTLE: str
 PROMPT_BORDER: str
+CURSOR: str  # the text cursor's block: the text colour, or a look's main colour
 ACCENT: str
 PLAN: str
 ACCEPT_EDITS: str
@@ -379,7 +383,7 @@ MARK_FRAMES = ("·", "✢", "✶", "✻", "✽")  # with no scene; a scene's fam
 WORKING_FRAMES: tuple[str, ...] = MARK_FRAMES  # the frames in use, set by `use`
 STRIP: tuple[str, ...] = ()  # the working strip's colours of the look in use, none with no look; set by `use`
 POINTER = "❯"
-PLAN_ICON = "⏸"
+PLAN_ICON = "‖"  # not ⏸, which has an emoji form: Windows Terminal draws it in colour, in a box
 FAST_ICON = "⏵⏵"
 MARKER = "※"
 
@@ -445,6 +449,7 @@ def use(name: str) -> bool:
     if found is None:
         return False
     globals().update(found.colours)
+    globals()["CURSOR"] = found.colours["TEXT"]
     over = LOOKS.get(_look) if _look is not None else None
     if over is not None:
         colours = over.light if found.textual == "textual-light" else over.dark
@@ -821,10 +826,10 @@ ApprovalBox > .edit:light .text-area--matching-bracket {{
 (`:ansi`) turns the cell's colours round (reverse) and its light rule gives the colours a block takes unturned: drawn
 turned round, by the bytes abc writes, the block was a pale grey on white (#E7E7E7, 1.24 to 1), and in dark #121212
 on black (1.12 to 1). In both: not turned round, a block of the text colour with the character under it in the
-colour behind a user message */
+colour behind a user message; with a scene's look, the block is its main colour (`CURSOR`) */
 PromptArea .text-area--cursor, ApprovalBox > .edit .text-area--cursor {{
     color: {USER_BG};
-    background: {TEXT};
+    background: {CURSOR};
     text-style: none;
 }}
 ApprovalBox > .edit:light, ApprovalBox > .detail-scroll:light, PromptArea:light {{

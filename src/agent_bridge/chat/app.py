@@ -827,7 +827,7 @@ class ChatApp(App[int]):
             return
         from agent_bridge.chat.scene import SceneView, fits
 
-        if fits(self.transcript.size.width, self.size.height) is None:
+        if not fits(self.transcript.size.width, self.size.height):
             return  # a window too small for it as it opens gets none
 
         try:
@@ -2355,7 +2355,7 @@ class ChatApp(App[int]):
         width = max(1, self.strip.size.width or self.size.width)
         frame, many = self._frame, len(colours)
         bead = (frame * STRIP_BEAD) % (width + 20) - 10
-        parts = []
+        runs: list[list] = []  # [cells, colour]: a run of one colour is written as one piece
         for x in range(width):
             near = abs(bead - x)
             if near < 2:
@@ -2364,8 +2364,12 @@ class ChatApp(App[int]):
                 colour = colours[-2]
             else:
                 colour = colours[int(((x + frame * STRIP_DRIFT) % width) / width * (many - 2))]
-            parts.append(("▀", colour))
-        self.strip.update(Content.assemble(*parts))
+            if runs and runs[-1][1] == colour:
+                runs[-1][0] += 1
+            else:
+                runs.append([1, colour])
+        parts = [("▀" * cells, colour) for cells, colour in runs]
+        self.strip.update(Content.assemble(*parts), layout=False)  # one line, always: no laying out the screen
 
     def _draw_queue(self) -> None:
         """Above the prompt: the messages going into the running turn, marked so, then the queued ones."""

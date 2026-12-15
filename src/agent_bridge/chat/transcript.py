@@ -387,9 +387,9 @@ class WelcomeBox(Static, Row):
         """Draws the picture at another frame; nothing changes with no look in use."""
         if theme.look() is not None and frame != self.frame:
             self.frame = frame
-            self.show(self.facts)
+            self.show(self.facts, layout=False)  # the same size: only this row is drawn again, not the screen laid out
 
-    def show(self, facts: dict[str, str]) -> None:
+    def show(self, facts: dict[str, str], *, layout: bool = True) -> None:
         self.facts = facts
         model, effort = facts.get("model", ""), facts.get("effort", "")
         using = f"{model} with {effort} effort" if model and effort else model
@@ -411,7 +411,7 @@ class WelcomeBox(Static, Row):
             parts.extend(mark)
             parts.append("  ")
             parts.extend(words)
-        self.update(Content.assemble(*parts))
+        self.update(Content.assemble(*parts), layout=layout)
 
     def redraw(self) -> None:
         self.show(self.facts)

@@ -121,17 +121,24 @@ async def test_a_frame_draws_again_only_the_rows_it_changes() -> None:
         assert drawn and set(drawn) <= changed
 
 
-@pytest.mark.parametrize(("size", "shown"), [((110, 40), 96), ((80, 40), 79), ((57, 40), 0), ((110, 31), 0)])
-async def test_a_scene_shows_whole_cut_or_not_at_all_by_the_window(size: tuple[int, int], shown: int) -> None:
+@pytest.mark.parametrize(("size", "shows"), [((300, 40), True), ((110, 40), True), ((80, 40), True), ((57, 40), False),
+                                             ((110, 31), False)])
+async def test_a_scene_fills_the_width_or_is_left_out_by_the_window(size: tuple[int, int], shows: bool) -> None:
     app = _One("violet")
     async with app.run_test(size=size) as pilot:
         await pilot.pause()
         view = app.view
         assert view is not None
-        assert view.size.height == (view.art.height // 2 if shown else 0)
-        if shown:
+        assert view.size.height == (view.art.height // 2 if shows else 0)
+        if shows:
             line = "".join(segment.text for segment in view.render_line(0))
-            assert line.count(scene.HALF) == shown
+            assert line == scene.HALF * view.size.width  # edge to edge, at any width
+
+
+def test_a_scene_wider_than_its_art_runs_the_art_on_past_each_edge() -> None:
+    xs = scene.columns_of(10, 5, 16)
+    assert xs[3:13] == tuple(range(10))  # the art whole, in the middle
+    assert xs[:3] == (2, 1, 0) and xs[13:] == (9, 8, 7)  # turned round at each edge, so it runs on without a seam
 
 
 async def test_a_cut_scene_keeps_its_middle_of_interest() -> None:
@@ -139,9 +146,14 @@ async def test_a_cut_scene_keeps_its_middle_of_interest() -> None:
     async with app.run_test(size=(80, 40)) as pilot:
         await pilot.pause()
         view = app.view
-        assert view is not None and view._cut is not None
-        start, count = view._cut
-        assert abs(start + count // 2 - scene.FOCUS["meadow"]) <= 1  # the focus in the middle of what shows
+        assert view is not None
+        xs = view._columns_now()
+        assert xs is not None and len(xs) == view.size.width
+        focus = scene.FOCUS["meadow"] + (view.art.width - scene.MIDDLE) // 2
+        if view.art.width > len(xs):  # cut: the focus in the middle of what shows
+            assert abs(xs[len(xs) // 2] - focus) <= 1
+        else:  # the art whole, in the middle
+            assert xs[(len(xs) - view.art.width) // 2] == 0
 
 
 async def test_a_stopped_scene_draws_no_more_frames() -> None:
@@ -380,3 +392,21 @@ async def test_every_row_of_a_scene_is_drawn_as_the_window_opens_even_one_no_fra
         assert not app.scene_view.moving
         rows = app.scene_view.art.height // 2
         assert [y for y in range(rows) if scene.HALF not in shown.get(y, "")] == []
+
+
+async def test_the_prompts_rules_and_cursor_take_the_scenes_main_colour(tmp_path, monkeypatch) -> None:
+    from test_chat_app import wait_until
+
+    app, _ = _window(tmp_path, {"scene": "fjord"}, monkeypatch=monkeypatch)
+    async with app.run_test(size=BIG) as pilot:
+        await wait_until(pilot, lambda: app.ready is not None)
+        await pilot.press("x")  # a character under the cursor's block would be the next one: the box ends in a space
+        await pilot.pause()
+        brand = theme.LOOKS["fjord"].dark["BRAND"].lower()
+        strips = app.screen._compositor.render_strips()
+        box = app.query_one("#prompt-box").region
+        rule = [segment for segment in strips[box.y].crop(box.x, box.right) if segment.text.strip()]
+        assert rule and all(segment.style.color.triplet.hex == brand for segment in rule)  # type: ignore[union-attr]
+        x, y = app.prompt.cursor_screen_offset
+        [cell] = [segment for segment in strips[y].crop(x, x + 1) if segment.text]
+        assert cell.style.bgcolor.triplet.hex == brand  # type: ignore[union-attr]

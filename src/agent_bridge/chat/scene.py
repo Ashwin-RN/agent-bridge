@@ -30,10 +30,11 @@ from textual.widget import Widget
 from agent_bridge.chat import theme
 
 FRAME_SECONDS = 0.05  # 20 frames a second: a scene's 192 frames are a 9.6 s loop
-WHOLE_FROM = 97  # the scene's width in cells and one of margin: from this width (the transcript's) it shows whole
-CUT_FROM = 58  # from this width to the one above it shows cut down around its middle of interest (`FOCUS`)
+CUT_FROM = 58  # from this width (the transcript's) a scene shows: whole, or cut around its subject (`FOCUS`)
 ROWS_FROM = 32  # and only in a window this tall: the scene takes 16 rows
-# The column each landscape is cut around: where the sun, the river's bend and the galaxy's core are.
+MIDDLE = 96  # a scene's picture is this wide, in the middle of the art; the art carries it on to each side
+# The column each landscape is cut around, in its middle picture: where the sun, the river's bend, the galaxy's core
+# are.
 FOCUS = {"blossom": 50, "meadow": 46, "night": 52, "lighthouse": 66, "fjord": 52, "rain": 44, "alien": 50, "fireflies": 48, "deer": 62, "cabin": 42,
          "desert": 50}
 HALF = "▀"
@@ -77,15 +78,26 @@ def art(look: str) -> Art:
     return Art(width, height, colours, first, (changes[-1], *changes[:-1]))
 
 
-def fits(columns: int, rows: int) -> tuple[int, int] | None:
-    """The scene's columns to show in a transcript this wide in a window this tall: (first column, how many), or None
-    for no scene. A first column of -1 means cut: `SceneView` puts its look's focus in the middle. One column of margin
-    goes before the scene."""
-    if rows < ROWS_FROM or columns < CUT_FROM:
-        return None
-    if columns >= WHOLE_FROM:
-        return 0, WHOLE_FROM - 1
-    return -1, columns - 1  # cut: `SceneView` works out where from its look's focus
+def fits(columns: int, rows: int) -> bool:
+    """Whether a scene shows in a transcript this wide, in a window this tall."""
+    return rows >= ROWS_FROM and columns >= CUT_FROM
+
+
+def columns_of(width: int, focus: int, columns: int) -> tuple[int, ...]:
+    """The art's column (pixel x) drawn in each of `columns` cells. As wide as the art or narrower: the art cut down
+    around `focus`, at the middle of what shows. Wider: the art whole in the middle and, beyond each of its edges, the
+    art again turned round, so the landscape runs on to the window's edges."""
+    if columns <= width:
+        start = min(max(focus - columns // 2, 0), width - columns)
+        return tuple(range(start, start + columns))
+    left = (columns - width) // 2
+    out = []
+    for cell in range(columns):
+        x = cell - left
+        while not 0 <= x < width:  # turned round at each edge
+            x = -x - 1 if x < 0 else 2 * width - x - 1
+        out.append(x)
+    return tuple(out)
 
 
 class SceneView(Widget):
@@ -110,35 +122,36 @@ class SceneView(Widget):
         self._timer: Timer | None = None
         self._styles: dict[tuple[int, int], Style] = {}
         self._strips: dict[int, Strip] = {}
-        self._cut: tuple[int, int] | None = None
-        self._cut_width = -1  # the width `_cut` was worked out at
+        self._xs: tuple[int, ...] | None = None  # the art's column drawn in each cell, by `columns_of`
+        self._at: dict[int, list[int]] = {}  # and the other way: the cells that draw each column
+        self._xs_width = -1  # the width they were worked out at
         self.on_frame: Callable[[int], None] | None = None  # told each frame, for the header's picture
 
     # --- size ---
 
     def get_content_height(self, container, viewport, width: int) -> int:
-        return self.art.height // 2 if self._cut_for(width) is not None else 0
+        return self.art.height // 2 if self._shows(width) else 0
 
-    def _cut_for(self, width: int) -> tuple[int, int] | None:
+    def _shows(self, width: int) -> bool:
         size = self.app.size if self.is_attached else None
-        found = fits(width, size.height if size is not None else ROWS_FROM)
-        if found is None:
-            return None
-        start, count = found
-        count = min(count, self.art.width)
-        if start < 0:
-            start = min(max(FOCUS[self.family] - count // 2, 0), self.art.width - count)
-        return start, count
+        return fits(width, size.height if size is not None else ROWS_FROM)
 
-    def _cut_now(self) -> tuple[int, int] | None:
-        """The columns shown, worked out again whenever the width differs from the one they were worked out at. Read
-        as each line is drawn, so the first drawing at a width is always whole: a frame draws only the rows it changes,
-        and a row no frame changes would keep forever what an earlier drawing gave it."""
+    def _columns_now(self) -> tuple[int, ...] | None:
+        """The art's column in each cell, worked out again whenever the width differs from the one they were worked
+        out at. Read as each line is drawn, so the first drawing at a width is always whole: a frame draws only the
+        cells it changes, and a cell no frame changes would keep forever what an earlier drawing gave it."""
         width = self.size.width
-        if width != self._cut_width:
-            self._cut_width, self._cut = width, self._cut_for(width)
+        if width != self._xs_width:
+            self._xs_width = width
+            self._xs = None
+            self._at = {}
+            if self._shows(width):
+                focus = FOCUS[self.family] + (self.art.width - MIDDLE) // 2
+                self._xs = columns_of(self.art.width, focus, width)
+                for cell, x in enumerate(self._xs):
+                    self._at.setdefault(x, []).append(cell)
             self._strips.clear()
-        return self._cut
+        return self._xs
 
     def on_resize(self) -> None:
         self.refresh()
@@ -157,20 +170,24 @@ class SceneView(Widget):
             self._timer = None
 
     def step(self) -> None:
-        """The next frame: its changed pixels, and the rows they are in drawn again."""
+        """The next frame: its changed pixels, and only the cells they are in drawn again, so a frame writes to the
+        terminal a few dozen cells, not whole rows."""
         if not self.moving:
             return
         self.frame = (self.frame + 1) % len(self.art.changes)
         self.frames += 1
         width = self.art.width
-        rows: set[int] = set()
+        cells: set[tuple[int, int]] = set()
         for place, value in self.art.changes[self.frame]:
             self.pixels[place] = value
-            rows.add(place // width // 2)
-        if self._cut_now() is not None:
-            for row in rows:
+            cells.add((place // width // 2, place % width))
+        if self._columns_now() is not None:
+            at = self._at
+            shown = [Region(cell, row, 1, 1) for row, x in cells for cell in at.get(x, ())]
+            for row in {row for row, x in cells if x in at}:
                 self._strips.pop(row, None)
-                self.refresh(Region(0, row, self.size.width, 1))
+            if shown:
+                self.refresh(*shown)
         if self.on_frame is not None:
             self.on_frame(self.frames)
 
@@ -184,17 +201,14 @@ class SceneView(Widget):
         return found
 
     def render_line(self, y: int) -> Strip:
-        cut = self._cut_now()
-        if cut is None or y >= self.art.height // 2:
+        xs = self._columns_now()
+        if xs is None or y >= self.art.height // 2:
             return Strip.blank(self.size.width)
         found = self._strips.get(y)
         if found is None:
-            start, count = cut
             width, pixels = self.art.width, self.pixels
             top, bottom = 2 * y * width, (2 * y + 1) * width
-            segments = [Segment(" ")]
-            for x in range(start, start + count):
-                segments.append(Segment(HALF, self._style(pixels[top + x], pixels[bottom + x])))
+            segments = [Segment(HALF, self._style(pixels[top + x], pixels[bottom + x])) for x in xs]
             found = self._strips[y] = Strip(Segment.simplify(segments)).extend_cell_length(self.size.width)
         return found
 

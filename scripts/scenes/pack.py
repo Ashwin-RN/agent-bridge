@@ -57,7 +57,7 @@ def pack(frames: list[list[list[str]]]) -> bytes:
     if len(colours) > 255:
         raise ValueError(f"{len(colours)} colours: at most 255")
     out = bytearray(b"ABCS")
-    out += struct.pack("<BBBHB", 1, land.W, land.H, len(images), len(colours))
+    out += struct.pack("<BBBHB", 1, len(frames[0][0]), len(frames[0]), len(images), len(colours))
     for colour in colours:
         out += bytes.fromhex(colour[1:])
     out += images[0]

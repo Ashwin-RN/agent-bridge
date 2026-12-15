@@ -412,8 +412,8 @@ Scenes (`chat/scene.py`, `theme.LOOKS`, `theme.CYCLES`). A look is a palette lai
 puts the look's dark or light colours over the theme's, with `LOOK_ALSO` for the names that follow them, and sets
 `WORKING_FRAMES` and `STRIP`); `use_look(key)` changes it. A scene is drawn once by `scripts/scenes/` (`land.py` and the
 scene modules beside it, `MODULES` in `pack.py`, packed by `pack.py` into `chat/scene_data/<key>.bin`: the first frame, then the pixels each
-frame changes). `scene.art` reads one, `SceneView` plays it from its own 50 ms timer and draws again only the rows a
-frame changes; `fits` gives the columns it shows by the transcript's width and the window's height. The app reads the
+frame changes). `scene.art` reads one, `SceneView` plays it from its own 50 ms timer and draws again only the cells a
+frame changes; `fits` says whether it shows, by the transcript's width and the window's height, and `columns_of` which of the art's columns each cell draws: cut around `FOCUS` when the art is wider than the window, else whole in the middle and turned round past each edge. The app reads the
 saved `scene` at mount (`_start_look`: a scene of the time of day, `theme.CYCLES`, takes its look by `scene_hour` and `cycle_look`; a look not `listed` is reached only that way; else a look, or none), mounts the view before the
 header after the first refresh (`_open_scene`, only on a truecolor console), and stops it for good (`end_scene`) on a
 key (`on_event`), a busy turn, history and `/clear`. `WelcomeBox` draws the look's picture (`scene.avatar_lines`) in

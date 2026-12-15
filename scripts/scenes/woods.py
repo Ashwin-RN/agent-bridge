@@ -1,5 +1,8 @@
 """Two woodland scenes for abc's opening, drawn with the tools of `land.py`: a log cabin in the snow at dawn, by day
 and by night, and fireflies over a stone path in a forest at dusk. Same size, frames and form as the scenes there.
+
+Each picture is drawn in its own coordinates, x 0 to 95, and sits in the middle of the wide strip (`X0`); the sides,
+x -72 to -1 and 96 to 167 in those coordinates, carry the scene on, calmer and with little that moves.
 """
 
 from __future__ import annotations
@@ -10,7 +13,37 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from land import FRAMES, H, W, cloud_field, fbm, h, layer, ramp, vnoise
+from land import FRAMES, H, W, fbm, h, ramp, vnoise
+
+MW = 96                       # the picture itself
+X0 = (W - MW) // 2            # where it sits in the strip
+L0, L1 = -X0, W - X0          # the strip's ends, in the picture's coordinates
+
+
+class _Row(list):
+    """A row of the strip indexed in the picture's coordinates; a write outside the strip is dropped."""
+
+    def __getitem__(self, x: int) -> str | None:  # type: ignore[override]
+        if not L0 <= x < L1:
+            raise IndexError(x)
+        return list.__getitem__(self, x + X0)
+
+    def __setitem__(self, x: int, value: str | None) -> None:  # type: ignore[override]
+        if L0 <= x < L1:
+            list.__setitem__(self, x + X0, value)
+
+
+def layer() -> list[_Row]:
+    return [_Row([None] * W) for _ in range(H)]
+
+
+def flat(img: list[_Row]) -> list[list[str | None]]:
+    return [list(row) for row in img]
+
+
+def side_dist(x: int) -> int:
+    """How far a column lies out in a side, 0 inside the picture."""
+    return -x if x < 0 else x - (MW - 1) if x >= MW else 0
 
 
 # --- shared: a snow-laden spruce --------------------------------------------------------------------------
@@ -28,7 +61,7 @@ def spruce(img: list[list[str | None]], cx: float, top: int, base: int, hw: floa
             d = (y - yt) / th
             w = wb * d ** 0.8
             for x in range(round(cx + jx - w - 0.3), round(cx + jx + w + 0.3) + 1):
-                if not 0 <= x < W:
+                if not L0 <= x < L1:
                     continue
                 u = (x - cx - jx) / max(wb, 0.6)
                 ridge = yt + abs(u) ** 1.15 * th * 0.92
@@ -46,7 +79,7 @@ def spruce(img: list[list[str | None]], cx: float, top: int, base: int, hw: floa
                 else:
                     col = c["mid"] if (u < -0.25 and r < 0.55) else c["dark"]
                 img[y][x] = col
-    if 0 <= top < H and 0 <= round(cx) < W:
+    if 0 <= top < H and L0 <= round(cx) < L1:
         img[top][round(cx)] = c["snow1"]
 
 
@@ -61,7 +94,7 @@ def edge_spruce(img: list[list[str | None]], cx: float, top: int, base: int, hw:
             d = (y - yt) / th
             w = wb * d ** 0.75
             for x in range(round(cx - w), round(cx + w) + 1):
-                if not 0 <= x < W:
+                if not L0 <= x < L1:
                     continue
                 u = (x - cx) / max(wb, 0.6)
                 below = y - (yt + abs(u) * th * 0.8)
@@ -80,7 +113,7 @@ def cabin(p: dict) -> dict:
     hz = 20
     stars: list[tuple[int, int, str]] = []
     for y in range(H):
-        for x in range(W):
+        for x in range(L0, L1):
             back[y][x] = ramp(p["sky"], y / p["skyh"], x, y)
             if p.get("stars") and y < 16 and h(x, y, 201) > 0.968:
                 tier = h(x, y, 202)
@@ -91,7 +124,7 @@ def cabin(p: dict) -> dict:
     if moon:
         mx, my = moon
         for y in range(H):
-            for x in range(W):
+            for x in range(L0, L1):
                 d = math.hypot(x - mx, (y - my) * 1.0)
                 if d < 2.4:
                     back[y][x] = p["moonc"][0] if math.hypot(x - mx + 0.7, y - my + 0.7) < 2.0 else p["moonc"][1]
@@ -100,7 +133,10 @@ def cabin(p: dict) -> dict:
 
     # mountains: a range of peaks, lit on the left faces, shaded on the right, fading into the haze below
     peaks = ((6, 9, 0.7), (19, 7, 0.6), (34, 4, 0.62), (47, 9, 0.6), (57, 7, 0.7), (66, 4, 0.6), (78, 8, 0.6),
-             (90, 6, 0.6))
+             (90, 6, 0.6),
+             # the range going on behind the sides, a little lower
+             (-66, 8, 0.6), (-52, 6, 0.62), (-38, 9, 0.6), (-24, 7, 0.6), (-11, 10, 0.65),
+             (106, 10, 0.65), (119, 7, 0.6), (133, 9, 0.6), (147, 6, 0.62), (161, 8, 0.6))
 
     def ridge(x: int) -> tuple[float, int]:
         best, k = 99.0, 0
@@ -110,7 +146,7 @@ def cabin(p: dict) -> dict:
                 best, k = v, i
         return best + 1.4 * (fbm(x * 0.3, 0.5, 211) - 0.5), k
 
-    for x in range(W):
+    for x in range(L0, L1):
         top, k = ridge(x)
         px = peaks[k][0]
         for y in range(int(top), hz + 1):
@@ -139,7 +175,7 @@ def cabin(p: dict) -> dict:
             d = y - top
             w = d * 0.3 + 0.2 + (0.5 if d % 2 else 0) * min(1, d / 3)
             for xx in range(round(x - w), round(x + w) + 1):
-                if 0 <= xx < W:
+                if L0 <= xx < L1:
                     lit = xx < x and h(xx, y, 223) < 0.4
                     if lit:
                         col = p["far"][3] if d % 2 else p["far"][2]
@@ -148,7 +184,25 @@ def cabin(p: dict) -> dict:
                     front[y][xx] = col
         x += 1.8 + h(i, 1, 221) * 2.4
         i += 1
-    for x in range(W):
+    for start, stop, seed in ((L0 + 1, -4, 225), (MW + 3, L1, 226)):   # and the same line along the sides
+        x, i = float(start), 0
+        while x < stop:
+            tall = 4 + int(h(i, 0, seed) * 5)
+            top = hz + 1 - tall
+            for y in range(top, hz + 2):
+                d = y - top
+                w = d * 0.3 + 0.2 + (0.5 if d % 2 else 0) * min(1, d / 3)
+                for xx in range(round(x - w), round(x + w) + 1):
+                    if L0 <= xx < L1 and (xx < 0 or xx >= MW):
+                        lit = xx < x and h(xx, y, 223) < 0.4
+                        if lit:
+                            col = p["far"][3] if d % 2 else p["far"][2]
+                        else:
+                            col = p["far"][1] if xx <= x and h(xx, y, 224) < 0.4 else p["far"][0]
+                        front[y][xx] = col
+            x += 1.8 + h(i, 1, seed) * 2.4
+            i += 1
+    for x in range(L0, L1):
         for y in range(hz, hz + 2):
             if front[y][x] is None or front[y][x] in p["mlit"] + p["mshade"] + [p["mrock"], p["mrim"]]:
                 front[y][x] = p["far"][0]
@@ -167,7 +221,7 @@ def cabin(p: dict) -> dict:
         t = (y - base) / (H - 1 - base)
         return door + 0.5 + (40 - door) * t ** 1.2 + 4 * math.sin(t * math.pi), 1.5 + 3.6 * t
 
-    for x in range(W):
+    for x in range(L0, L1):
         sl = gy0 + round(0.6 * math.sin(x * 0.09 + 1))
         for y in range(sl, H):
             t = (y - sl) / (H - sl)
@@ -272,7 +326,7 @@ def cabin(p: dict) -> dict:
         # warm light from the windows pools on the snow in front, a smooth dithered fall-off
         pool = p["pool"]
         for y in range(base - 1, H):
-            for x in range(W):
+            for x in range(L0, L1):
                 g = 0.0
                 for wx, wy in wins:
                     d = math.hypot((x - wx - 1.5) / 7.5, (y - base) / 3.2)
@@ -282,6 +336,21 @@ def cabin(p: dict) -> dict:
         for x in range(door - 2, door + 4):    # a faint warm rim on the snow by the door
             if (x + base) % 2 or door <= x <= door + 1:
                 front[base][x] = p["rim"]
+
+    # the sides: a calm, darker spruce wood, a row of middling trees and a few tall ones framing the strip's ends
+    calm = {"dark": p["etree"], "snow0": p["ssnow"][0], "snow1": p["ssnow"][1], "snow2": p["ssnow"][2]}
+    rows = []
+    for start, stop, seed in ((L0 - 2, -9, 301), (MW + 9, L1 + 2, 302)):
+        x, i = float(start), 0
+        while x < stop:
+            tall = 8 + int(h(i, 0, seed) * 6)
+            rows.append((x, 25 - int(h(i, 2, seed) * 2) - tall, 25 - int(h(i, 2, seed) * 2), 2.2 + tall * 0.12))
+            x += 5 + h(i, 1, seed) * 4
+            i += 1
+    for tx, top, b, hw in rows:
+        edge_spruce(front, tx, top, b, hw, calm, 4.0)
+    for tx, top, b, hw in ((-46, 5, 30, 6.0), (-70, -3, 31, 7.5), (142, 4, 30, 6.0), (166, -4, 31, 7.5)):
+        edge_spruce(front, tx, top, b, hw, calm, 6.0)
 
     # near spruces: the edges framed by big dark trees of a few broad tiers, two smaller ones by the cabin
     near = {"dark": p["tree"][0], "mid": p["tree"][1], "snow0": p["tsnow"][0], "snow1": p["tsnow"][1],
@@ -296,22 +365,38 @@ def cabin(p: dict) -> dict:
         edge_spruce(front, tx, top, b, hw, edge, step)
 
 
-    clouds = cloud_field(271, 1, 12, 0.32, p["cloud_thr"]) if p.get("clouds") else None
+    clouds = None
+    if p.get("clouds"):                       # a field that repeats every 48 px: the drift of 96 a loop closes
+        clouds = [[0.0] * W for _ in range(H)]
+        for y in range(1, 12):
+            band = math.sin(math.pi * (y - 1) / 11)
+            for x in range(W):
+                clouds[y][x] = fbm(x * 3 / 48, y * 0.32, 271, 3, 3) * (0.55 + 0.45 * band) - p["cloud_thr"]
 
     def shade(d: list[list[float]], x: int, y: int) -> str | None:
-        if d[y][x] <= 0:
+        thin = side_dist(x - X0) * 0.03        # the clouds thin out over the sides, so few edges move there
+        if d[y][x] <= thin:
             return None
-        if d[y - 1][x] <= 0:
+        if d[y - 1][x] <= thin:
             return p["clouds"][2]
-        if y + 1 < H and d[y + 1][x] <= 0:
+        if y + 1 < H and d[y + 1][x] <= thin:
             return p["clouds"][0]
         return p["clouds"][1]
 
-    flakes = [(h(i, 0, 281) * W, h(i, 1, 281) * H, 1 + int(h(i, 2, 281) * 3), h(i, 3, 281)) for i in range(54)]
+    flakes = [(h(i, 0, 281) * MW, h(i, 1, 281) * H, 1 + int(h(i, 2, 281) * 3), h(i, 3, 281)) for i in range(54)]
+    # a few slow flakes on the sides, so the snow goes on without much to draw
+    for i in range(8):
+        sx = h(i, 0, 282) * X0
+        flakes.append((sx - X0 if i % 2 else MW + sx, h(i, 1, 282) * H, 1 + int(h(i, 2, 282) * 2), h(i, 3, 282)))
     smoke = p["smoke"]
 
-    def extra(f: int, put) -> None:
+    def extra(f: int, wide_put) -> None:
+        def put(x: int, y: int, c: str, sky_only: bool) -> None:
+            wide_put(x + X0, y, c, sky_only)
+
         for i, (x, y, col) in enumerate(stars):
+            if side_dist(x) and i % 3:            # on the sides only one star in three twinkles
+                continue
             if (f // 4 + i * 5) % 16 == 0:
                 put(x, y, p["star"][2], True)
             elif (f // 4 + i * 5) % 16 == 8 and col != p["star"][0]:
@@ -339,10 +424,12 @@ def cabin(p: dict) -> dict:
         # falling snow, three speeds, swaying
         for i, (x0, y0, sp, ph) in enumerate(flakes):
             y = (y0 + f * sp * H / FRAMES) % H
-            x = (x0 + 1.4 * math.sin(2 * math.pi * (f / 64 + ph))) % W
-            put(round(x) % W, int(y), p["flake"][0] if sp == 1 else p["flake"][1], False)
+            x = x0 + 1.4 * math.sin(2 * math.pi * (f / 64 + ph))
+            if 0 <= x0 < MW:
+                x %= MW
+            put(round(x) % MW if 0 <= x0 < MW else round(x), int(y), p["flake"][0] if sp == 1 else p["flake"][1], False)
 
-    return {"back": back, "front": front, "clouds": clouds, "shade": shade, "extra": extra}
+    return {"back": flat(back), "front": flat(front), "clouds": clouds, "shade": shade, "extra": extra}
 
 
 # --- scene 2: fireflies ----------------------------------------------------------------------------------
@@ -356,7 +443,7 @@ def fireflies(p: dict) -> dict:
         return 0.4 + 0.6 * max(0.0, 1 - d) ** 1.3 + 0.14 * (fbm(x * 0.08, y * 0.12, 301) - 0.5) - 0.014 * max(0, 12 - y)
 
     for y in range(H):
-        for x in range(W):
+        for x in range(L0, L1):
             back[y][x] = ramp(p["mist"], mist(x, y), x, y)
 
     # trunks, far to near: the far ones pale shapes in the mist, the near ones dark, thick, mossy on the left
@@ -366,7 +453,7 @@ def fireflies(p: dict) -> dict:
             cx = x0 + lean * (foot - y)
             wv = wid + max(0, y - foot + 3) * 0.5 * min(1.0, wid / 2)
             for x in range(round(cx - wv / 2), round(cx + wv / 2)):
-                if not 0 <= x < W:
+                if not L0 <= x < L1:
                     continue
                 u = (x + 0.5 - (cx - wv / 2)) / wv
                 if fade is not None:
@@ -386,16 +473,30 @@ def fireflies(p: dict) -> dict:
     for x0, wid, foot in ((2, 4, 31), (12, 3, 27), (22, 2, 24), (69, 3, 26), (77, 5, 31), (92, 4, 31)):
         trunk(x0, wid, foot, None, 350 + rnd)
         rnd += 1
+    # the sides: the same wood going on, mostly far trunks in the mist, a few nearer, two dark ones
+    for k, (start, stop) in enumerate(((L0 + 2, -2), (MW + 2, L1 - 1))):
+        x0, i = float(start), 0
+        while x0 < stop:
+            trunk(x0, 1, vy + 1, 0.16, 360 + i + 40 * k)
+            x0 += 3.5 + h(i, k, 361) * 3
+            i += 1
+    for x0, wid in ((-64, 2), (-41, 2.5), (-13, 2), (110, 2), (131, 2.5), (156, 2)):
+        trunk(x0, wid, vy + 3, 0.34, 370 + rnd)
+        rnd += 1
+    for x0, wid, foot in ((-30, 3, 29), (-58, 4, 31), (126, 3, 29), (153, 4, 31)):
+        trunk(x0, wid, foot, None, 380 + rnd)
+        rnd += 1
     # canopy: leaves across the top, darker where the trunks are near, a few lit by the glow below
     for y in range(9):
-        for x in range(W):
+        for x in range(L0, L1):
             v = fbm(x * 0.16, y * 0.32, 361) - y * 0.07 - 0.2 * max(0.0, 1 - abs(x - vx) / 18)
+            v += 0.006 * max(0, side_dist(x) - 30)          # thicker towards the strip's far corners
             if v > 0.45:
                 front[y][x] = p["leaf"][0] if v > 0.56 else p["leaf"][1] if h(x, y, 362) < 0.65 else p["leaf"][2]
 
     # ground: undergrowth both sides; ferns and moss glowing yellow-green in a band across the middle
     for y in range(vy - 5, H):
-        for x in range(W):
+        for x in range(L0, L1):
             bush = fbm(x * 0.14, y * 0.3, 371)
             top = vy - 0.5 - 4.5 * bush * min(1.0, abs(x - vx) / 10)
             if y < top:
@@ -424,7 +525,7 @@ def fireflies(p: dict) -> dict:
 
     for y in range(vy + 1, H):
         pc, hw = path(y)
-        for x in range(W):
+        for x in range(L0, L1):
             u = (x - pc) / hw
             edge = 1 + 0.4 * (fbm(x * 0.35, y * 0.35, 381) - 0.5)
             if abs(u) > edge or (y < vy + 3 and h(x, y, 380) < 0.5):
@@ -446,8 +547,9 @@ def fireflies(p: dict) -> dict:
             front[y][x] = col
     # near leaves, dark and soft, in the lower corners
     for y in range(17, H):
-        for x in range(W):
-            side = min(x, W - 1 - x)
+        for x in range(L0, L1):
+            d = side_dist(x)
+            side = min(x, MW - 1 - x) if not d else 0.6 * min(d, 25) - 1.1 * max(0, d - 45)
             v = fbm(x * 0.14, y * 0.28, 391) + (y - 17) * 0.028 - side * 0.02
             if v > 0.56:
                 front[y][x] = p["near"][0] if v > 0.68 else p["near"][1] if h(x, y, 392) < 0.7 else p["near"][2]
@@ -459,14 +561,23 @@ def fireflies(p: dict) -> dict:
             x0 = gx + math.tan((h(i, 0, 401) - 0.5) * 2.4) * 12
             y0 = gy - 1 + (h(i, 1, 401) - 0.5) * 7
         else:
-            x0 = h(i, 0, 401) * W
+            x0 = h(i, 0, 401) * MW
             y0 = 1 + h(i, 1, 401) * (H - 3)
         per = (48, 64, 96)[int(h(i, 2, 401) * 3)]
         on = int(per * (0.3 + 0.35 * h(i, 3, 401)))
         big = i >= 64 and y0 > 12 and h(i, 4, 401) < 0.45
         flies.append((x0, y0, per, on, int(h(i, 5, 401) * per), h(i, 6, 401), h(i, 7, 401), big))
+    for i in range(16):                       # a few on the sides, small, mostly low over the ferns
+        sx = h(i, 0, 402) * (X0 - 6)
+        x0 = -6 - sx if i % 2 else MW + 5 + sx
+        y0 = 11 + h(i, 1, 402) * 12
+        per = (64, 96)[int(h(i, 2, 402) * 2)]
+        flies.append((x0, y0, per, int(per * 0.3), int(h(i, 5, 402) * per), h(i, 6, 402), h(i, 7, 402), False))
 
-    def extra(f: int, put) -> None:
+    def extra(f: int, wide_put) -> None:
+        def put(x: int, y: int, c: str, sky_only: bool) -> None:
+            wide_put(x + X0, y, c, sky_only)
+
         for x0, y0, per, on, off, a, b, big in flies:
             q = (f + off) % per
             if q >= on:
@@ -484,14 +595,14 @@ def fireflies(p: dict) -> dict:
             else:
                 put(x, y, p["fly"][2], False)
 
-    return {"back": back, "front": front, "clouds": None, "shade": None, "extra": extra}
+    return {"back": flat(back), "front": flat(front), "clouds": None, "shade": None, "extra": extra}
 
 
 # --- palettes ---------------------------------------------------------------------------------------------
 CABIN = {
     "Dawn": dict(
         skyh=13, sky=["#8C90BC", "#A39CC4", "#BCA6C8", "#D4B0C4", "#E8BCBC", "#F4C8B4", "#FAD8BC", "#FCE6CC"],
-        clouds=["#9C90B4", "#B6A2C0", "#E8C2C4"], cloud_thr=0.5,
+        clouds=["#9C90B4", "#B6A2C0", "#E8C2C4"], cloud_thr=0.54,
         mlit=["#C8C0D8", "#E4DAE6", "#FAF0F0"], mshade=["#9A9CC2", "#B0B2D4", "#C8C8E2"], mrock="#7E7EA4",
         mrim="#FFF6F2", far=["#243440", "#344652", "#8E96BA", "#BCC0DA"],
         snow=["#8E94C2", "#A8ACD2", "#C2C2E0", "#DAD6EA", "#EDE6F0", "#F8F0F4", "#FFFAF8"],
@@ -500,7 +611,7 @@ CABIN = {
         frame="#7A6450", window=["#8A86A8", "#5E5A7C", "#8A86A8"], door="#2A201A", chim=["#5A5060", "#6E6474"],
         tree=["#14242A", "#22383C"], tsnow=["#9294BC", "#D6D4E8", "#FFF8F6"],
         rlit="#FFE8DC", track=["#7478A8", "#8A8EBE", "#A4A6CE"],
-        etree="#0C161C", esnow=["#8A8CB4", "#CECCE2", "#F4EEF2"],
+        etree="#0C161C", esnow=["#8A8CB4", "#CECCE2", "#F4EEF2"], ssnow=["#7A7CA4", "#B0B0CC", "#D2D0E4"],
         smoke=["#ECE4F0", "#D8D0E4", "#C4BED8"], flake=["#E0DCEC", "#FFFFFF"]),
     "Day": dict(
         skyh=15, sky=["#2A64B0", "#3474BC", "#4284C6", "#5496D0", "#6AA8DA", "#84BAE2", "#A2CCEA", "#C4DEF2"],
@@ -513,7 +624,7 @@ CABIN = {
         frame="#8E6E50", window=["#A8C4E0", "#5A78A4", "#A8C4E0"], door="#30221A", chim=["#5E5A60", "#767278"],
         tree=["#122A26", "#1E4036"], tsnow=["#82A0CC", "#D6E4F4", "#FFFFFF"],
         rlit="#FFFFFF", track=["#5E80B4", "#7494C6", "#8CA8D6"],
-        etree="#0A1A18", esnow=["#7898C4", "#CCDCF0", "#F4F8FC"],
+        etree="#0A1A18", esnow=["#7898C4", "#CCDCF0", "#F4F8FC"], ssnow=["#6886B2", "#AEC0DC", "#D2DEEE"],
         smoke=["#A8B0BC", "#9AA2B0", "#8C94A4"], flake=["#DCE8F6", "#FFFFFF"]),
     "Night": dict(
         skyh=18, sky=["#040818", "#070E24", "#0B1630", "#10203E", "#162A4C", "#1E365C", "#28446C", "#34527A"],
@@ -527,7 +638,7 @@ CABIN = {
         frame="#4A3424", window=["#FFC46A", "#FFE6A0", "#F09A40"], door="#100C0E", chim=["#1A1A26", "#242432"],
         tree=["#03070C", "#08121A"], tsnow=["#1C2848", "#4A5E8C", "#7C92C0"],
         rlit="#A8B8DC", track=["#121C3C", "#18264A", "#202E56"],
-        etree="#020408", esnow=["#0E1630", "#26365E", "#4C6294"],
+        etree="#020408", esnow=["#0E1630", "#26365E", "#4C6294"], ssnow=["#0A1028", "#1E2C50", "#38486E"],
         smoke=["#8A9AC0", "#6A7AA4", "#4E5E88"], flake=["#5A6E9A", "#A8B8DC"],
         lit_window=True, rim="#8A7478",
         pool=["#3A507C", "#4A5480", "#5E5C80", "#76667E", "#90727A", "#AC8078", "#C89276", "#E0A878"]),

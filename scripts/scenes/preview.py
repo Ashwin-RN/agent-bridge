@@ -19,11 +19,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 import land
 from PIL import Image
 
-SCALE = 6
+SCALE = 4
 
 
 def picture(img: list[list[str]], scale: int = SCALE) -> Image.Image:
-    out = Image.new("RGB", (land.W * scale, land.H * scale))
+    out = Image.new("RGB", (len(img[0]) * scale, len(img) * scale))
     for y, row in enumerate(img):
         for x, colour in enumerate(row):
             rgb = tuple(int(colour[i:i + 2], 16) for i in (1, 3, 5))
@@ -49,11 +49,12 @@ def main() -> None:
         for name, palette in palettes.items():
             frames = land.frames_of(make(palette))
             shots = [picture(frames[n % len(frames)]) for n in wanted]
-            sheet = Image.new("RGB", (sum(s.width for s in shots) + 8 * (len(shots) - 1), shots[0].height), "white")
-            x = 0
+            # one above the other: a wide scene's frames side by side would be too wide to look at
+            sheet = Image.new("RGB", (shots[0].width, sum(s.height for s in shots) + 8 * (len(shots) - 1)), "white")
+            y = 0
             for shot in shots:
-                sheet.paste(shot, (x, 0))
-                x += shot.width + 8
+                sheet.paste(shot, (0, y))
+                y += shot.height + 8
             stem = f"{title}-{name}".replace(" ", "_").lower()
             sheet.save(out / f"{stem}.png")
             print(out / f"{stem}.png")

@@ -537,7 +537,7 @@ Pick one with `/config`, row `Theme`. Enter on a theme saves it and puts it on a
 ### Scenes
 
 A new window opens on a small moving landscape, drawn in pixels in the terminal's own text, above the header. Each scene
-also brings its own colours for the screen, over the dark or light theme, its small picture in the header in place of
+also brings its own colours for the screen, over the dark or light theme, the prompt's rules and the cursor in its main colour, its small picture in the header in place of
 abc's mark, its glyphs on the working line, and a strip of its colours that runs along the prompt's top edge while abc
 works.
 
@@ -551,9 +551,12 @@ works.
   the next start, as a theme's do. A saved scene abc does not have gets one line, and `Auto` is used.
 - **When it plays.** The scene moves until the first key, the first message, a turn, `/clear` or a reopened
   conversation, and then stays as a still picture that scrolls up with the conversation. It costs nothing at start: it
-  is read after the window's first frame is up, and each frame draws again only the rows that change.
-- **When there is none.** A window narrower than 58 columns or shorter than 32 rows as it opens gets no scene; from 58
-  to 96 columns the scene is cut down around its middle. A terminal without 24-bit colour gets no scene. The header's
+  is read after the window's first frame is up, and each frame draws again only the cells that change.
+- **How wide.** The scene runs the window's full width. Each is 240 columns: the picture in the middle and the
+  landscape carried on to each side. A narrower window shows it cut around its subject; a wider one shows it whole
+  in the middle and carries it on, turned round, to the edges.
+- **When there is none.** A window narrower than 58 columns or shorter than 32 rows as it opens gets no scene. A
+  terminal without 24-bit colour gets no scene. The header's
   picture and the colours are there in all of these.
 - **The working strip.** `/config`, row `Working strip`, turns it off; it is on by default. With the scene `Off` there
   is no strip.

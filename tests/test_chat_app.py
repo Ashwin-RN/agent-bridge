@@ -360,14 +360,14 @@ async def test_7_shift_tab_and_alt_m_cycle_modes() -> None:
     async with app.run_test(size=SIZE) as pilot:
         await started(pilot, app)
         box = app.query_one("#prompt-box")
-        assert plain(app.footer_left) == "⏸ manual mode on · ? for shortcuts"
+        assert plain(app.footer_left) == f"{theme.PLAN_ICON} manual mode on · ? for shortcuts"
         await pilot.press("shift+tab")
         await wait_until(pilot, lambda: app.mode == "accept_edits")
         assert plain(app.footer_left) == "⏵⏵ accept edits on (shift+tab to cycle)"
         assert box.has_class("mode-accept")
         await pilot.press("alt+m")
         await wait_until(pilot, lambda: app.mode == "plan")
-        assert plain(app.footer_left) == "⏸ plan mode on (shift+tab to cycle)"
+        assert plain(app.footer_left) == f"{theme.PLAN_ICON} plan mode on (shift+tab to cycle)"
         assert box.has_class("mode-plan") and not box.has_class("mode-accept")
         assert "plan mode on" in screen_text(app)
         await pilot.press("shift+tab")
@@ -376,7 +376,7 @@ async def test_7_shift_tab_and_alt_m_cycle_modes() -> None:
         assert box.has_class("mode-bypass")
         await pilot.press("alt+m")
         await wait_until(pilot, lambda: app.mode == "default")
-        assert plain(app.footer_left) == "⏸ manual mode on · ? for shortcuts"
+        assert plain(app.footer_left) == f"{theme.PLAN_ICON} manual mode on · ? for shortcuts"
         assert [c.args[0] for c in orch.called("set_mode")] == ["accept_edits", "plan", "bypass", "default"]
 
 

@@ -1,6 +1,7 @@
 """The pixel-art landscapes of abc's opening scenes (`chat/scene.py`), drawn as pixels; `pack.py` stores them.
 
-Each scene is 96 x 32 pixels: 96 terminal columns by 16 rows, two pixels a cell (upper half block, fg = top, bg =
+Each scene is W x 32 pixels (240 wide: a 96-wide picture at x 72 to 167, the land carried on to each side): W terminal
+columns by 16 rows, two pixels a cell (upper half block, fg = top, bg =
 bottom). Colours come from short ramps, blended with a 4 x 4 ordered dither, the 8-bit way. A scene is a static back
 (sky, sun), a drifting cloud field, a static front (land, trees, water) and a few moving things drawn each frame.
 192 frames at 50 ms: a 9.6 s loop at 20 frames a second. Needs no packages.
@@ -10,7 +11,7 @@ from __future__ import annotations
 
 import math
 
-W, H, FRAMES = 96, 32, 192
+W, H, FRAMES = 240, 32, 192  # the middle 96 (x 72 to 167) is the picture; the sides carry it on
 BAYER = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]
 
 
@@ -61,19 +62,37 @@ def layer() -> list[list[str | None]]:
 
 
 def cloud_field(seed: int, y0: int, y1: int, scale_y: float, thr: float) -> list[list[float]]:
-    """Cloud density, periodic across the width so the drift loops: lattice period 6 over 96 pixels."""
+    """Cloud density, periodic across the width so the drift loops: one lattice cell every 16 pixels (6 over 96, 15
+    over 240), whatever the width."""
+    cells = W // 16
     f = [[0.0] * W for _ in range(H)]
     for y in range(y0, y1):
         band = math.sin(math.pi * (y - y0) / (y1 - y0))
         for x in range(W):
-            f[y][x] = fbm(x * 6 / W, y * scale_y, seed, 3, 6) * (0.55 + 0.45 * band) - thr
+            f[y][x] = fbm(x * cells / W, y * scale_y, seed, 3, cells) * (0.55 + 0.45 * band) - thr
     return f
+
+
+# --- placing the 96-pixel picture in the wide scene ------------------------------------------------------------
+X0 = (W - 96) // 2  # the picture's left edge; a multiple of 4, so the dither falls as it did at 96 wide
+TAU = 2 * math.pi
+
+
+def outside(u: float, ease: float = 24) -> float:
+    """0 inside the picture (u 0 to 95), rising smoothly to 1 over `ease` pixels out on either side."""
+    s = min(1.0, max(0.0, -u, u - 95) / ease)
+    return s * s * (3 - 2 * s)
+
+
+def rolled(field: list[list[float]]) -> list[list[float]]:
+    """A cloud field moved so that its column 0 sits at the picture's left edge, as it did at 96 wide."""
+    return [[row[(x - X0) % W] for x in range(W)] for row in field]
 
 
 # --- scene 1: meadow at sunset -------------------------------------------------------------------------
 def meadow(p: dict) -> dict:
     hz = 20
-    sun = (30, 15.5)
+    sun = (X0 + 30, 15.5)
     back, front = layer(), layer()
     for y in range(H):
         for x in range(W):
@@ -83,104 +102,127 @@ def meadow(p: dict) -> dict:
             back[y][x] = ramp(p["sky"], v, x, y)
             if d < 3.0:
                 back[y][x] = p["sun"] if d < 2.2 else p["sunglow"]
-    # distant treeline, left, lit at the top near the sun
-    for x in range(0, 58):
-        top = hz - 0.5 - 2.6 * fbm(x * 0.18, 3, 11) * (1 - x / 70)
+    # far hills on the sides, in the haze of the sky, behind the treeline
+    for x in range(W):
+        u = x - X0
+        out = outside(u, 30)
+        if out:
+            top = hz - out * (1.5 + 4.5 * fbm(u * 0.025, 4, 13))
+            for y in range(int(top), hz + 1):
+                front[y][x] = p["sky"][3] if y > top + 1.5 or h(u, y, 14) < 0.5 else p["sky"][2]
+    # distant treeline, left, lit at the top near the sun; on the right it rises again past the big trees
+    for x in range(W):
+        u = x - X0
+        if u < 58:
+            top = hz - 0.5 - 2.6 * fbm(u * 0.18, 3, 11) * min(1.3, 1 - u / 70)
+        elif u > 95:
+            top = hz + 0.5 - outside(u, 16) * (1.0 + 2.2 * fbm(u * 0.18, 3, 11))
+        else:
+            continue
         for y in range(int(top), hz + 1):
             near = max(0.0, 1 - abs(x - sun[0]) / 14)
-            far = p["haze2"] if fbm(x * 0.3, y * 0.6, 12) > 0.55 else p["haze"]
-            front[y][x] = p["rim"] if (y == int(top) and near > 0.2 and h(x, y, 3) < near) else far
+            far = p["haze2"] if fbm(u * 0.3, y * 0.6, 12) > 0.55 else p["haze"]
+            front[y][x] = p["rim"] if (y == int(top) and near > 0.2 and h(u, y, 3) < near) else far
+
     # big trees, right: a pine and broad crowns
-    def crown(x: int, y: int) -> bool:
+    def crown(u: int, y: int) -> bool:
         for cx, cy, rx, ry, s in ((61, 14, 4, 3, 5), (84, 6, 7, 5, 3), (93, 10, 5, 6, 4), (78, 13, 4, 3, 6)):
-            if ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 < 1 + 0.7 * (fbm(x * 0.35, y * 0.35, s) - 0.5):
+            if ((u - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 < 1 + 0.7 * (fbm(u * 0.35, y * 0.35, s) - 0.5):
                 return True
         for top, cx, k in ((1, 70, 0.36), (8, 56, 0.3)):
             if top <= y < hz - 1:
                 tier = ((y - top) % 4) / 3
-                if abs(x - cx) <= (y - top) * k * (0.55 + 0.45 * tier) + 0.5:
+                if abs(u - cx) <= (y - top) * k * (0.55 + 0.45 * tier) + 0.5:
                     return True
         return False
 
     for y in range(H):
-        for x in range(54, W):
-            if y < hz + 1 and crown(x, y):
-                if not crown(x - 1, y) or not crown(x, y - 1):
+        for u in range(54, 112):
+            x = X0 + u
+            if y < hz + 1 and crown(u, y):
+                if not crown(u - 1, y) or not crown(u, y - 1):
                     front[y][x] = p["rim"]
-                elif not crown(x - 2, y):
+                elif not crown(u - 2, y):
                     front[y][x] = p["rim2"]
                 else:
-                    front[y][x] = p["tree2"] if fbm(x * 0.4, y * 0.4, 21) > 0.58 else p["tree"]
+                    front[y][x] = p["tree2"] if fbm(u * 0.4, y * 0.4, 21) > 0.58 else p["tree"]
     for tx in (56, 61, 70, 78, 84, 93):
         for y in range(10, hz + 1):
-            if front[y][tx] is None or front[y][tx] in (p["tree"], p["tree2"]):
-                front[y][tx] = p["tree"]
+            if front[y][X0 + tx] is None or front[y][X0 + tx] in (p["tree"], p["tree2"]):
+                front[y][X0 + tx] = p["tree"]
     # grass
     for x in range(W):
-        gy = hz + round(0.8 * math.sin(x * 0.07))
+        u = x - X0
+        gy = hz + round(0.8 * math.sin(u * 0.07))
         for y in range(gy, H):
             t = (y - gy) / (H - gy)
             sunlit = max(0.0, 1 - abs(x - sun[0]) / 26) * max(0.0, 1 - t * 1.8)
-            v = t * 1.05 - 0.55 * sunlit + (h(x, y, 5) - 0.5) * 0.28
+            v = t * 1.05 - 0.55 * sunlit + (h(u, y, 5) - 0.5) * 0.28
             front[y][x] = ramp(p["grass"], v, x, y)
-    # fence in perspective, from the middle out to the right
-    def rail_y(x: float) -> tuple[float, float, float]:
-        g = hz + 0.6 + (x - 40) * 0.1
-        ph = 1.2 + (x - 40) * 0.1
+
+    # fence in perspective, from the middle out to the right, ending at a post just past the picture
+    def rail_y(u: float) -> tuple[float, float, float]:
+        g = hz + 0.6 + (u - 40) * 0.1
+        ph = 1.2 + (u - 40) * 0.1
         return g, g - ph * 0.95, g - ph * 0.5
 
-    for x in range(40, W):
-        g, top, mid = rail_y(x)
+    for u in range(40, 100):
+        g, top, mid = rail_y(u)
         for ry in (top, mid):
-            front[int(ry)][x] = p["fence"]
-    x = 40.0
-    while x < W:
-        g, top, _ = rail_y(x)
-        wide = 2 if x > 72 else 1
-        for xx in range(int(x), min(W, int(x) + wide)):
+            front[int(ry)][X0 + u] = p["fence"]
+    u = 40.0
+    while u < 100:
+        g, top, _ = rail_y(u)
+        wide = 2 if u > 72 else 1
+        for uu in range(int(u), int(u) + wide):
             for y in range(int(top) - 1, int(g) + 1):
-                front[y][xx] = p["fence"]
-            front[int(top) - 1][xx] = p["fencelit"]
-        x += 2.6 + (x - 40) * 0.22
-    clouds = cloud_field(17, 1, 15, 0.22, 0.52)
+                front[y][X0 + uu] = p["fence"]
+            front[int(top) - 1][X0 + uu] = p["fencelit"]
+        u += 2.6 + (u - 40) * 0.22
+    clouds = rolled(cloud_field(17, 1, 15, 0.22, 0.52))
+    thin = [0.15 * outside(x - X0, 20) for x in range(W)]  # fewer clouds on the sides
 
     def shade(d: list[list[float]], x: int, y: int) -> str | None:
-        if d[y][x] <= 0:
+        k = thin[x]
+        if d[y][x] <= k:
             return None
-        below = y + 1 < H and d[y + 1][x] <= 0
-        above = d[y - 1][x] <= 0
+        below = y + 1 < H and d[y + 1][x] <= k
+        above = d[y - 1][x] <= k
         near = max(0.0, 1 - math.hypot(x - sun[0], y - sun[1]) / 48)
         if below:
             return p["cloudrim"] if near > 0.45 else p["cloudlit"] if near > 0.12 else p["cloudmid"]
         if above:
             return p["cloudmid"]
-        return p["cloud"] if d[y][x] > 0.06 else p["cloudmid"]
+        return p["cloud"] if d[y][x] > 0.06 + k else p["cloudmid"]
+
+    blades = [u for u in range(-X0, W - X0, 2) if h(u, 1, 41) > 0.45 + 0.4 * outside(u, 16)]
+    motes = [(i, 0, 96) for i in range(12)] + [(12, -X0, X0 - 20), (13, 116, X0 - 20)]  # two out on the sides
 
     def extra(f: int, put) -> None:
         # rays, flickering
         for k in range(7):
             a = math.pi * (1.12 + k * 0.127)
-            n = 3 + ((f // 4 + k * 3) % 5)
+            n = (3, 4, 5, 6, 7, 5)[(f // 4 + k * 3) % 6]
             for r in range(5, 5 + n, 2):
                 put(round(sun[0] + math.cos(a) * r * 1.2), round(sun[1] + math.sin(a) * r), p["sunglow"], True)
-        # three birds crossing
-        for i, (oy, off) in enumerate(((7, 0), (9, 5), (8, 10))):
-            bx = W + 6 + off - (f * (W + 24)) // FRAMES
+        # three birds, out from behind the big trees and away off the left edge
+        for i, (oy, start) in enumerate(((7, 80), (9, 85), (8, 90))):
+            bx = X0 + start - (f * (start + X0 + 4)) // FRAMES
             up = (f // 3 + i) % 2
             put(bx, oy + up, p["bird"], True)
             put(bx + 1, oy + 1 - up, p["bird"], True)
             put(bx + 2, oy + up, p["bird"], True)
         # blades swaying in the foreground, and pollen drifting
-        for x in range(0, W, 2):
-            if h(x, 1, 41) > 0.45:
-                lean = round(math.sin(2 * math.pi * (f / 48 + x * 0.05)) * 0.9)
-                tall = 2 + int(h(x, 2, 41) * 3)
-                for k in range(tall):
-                    put(x + (lean if k == tall - 1 else 0), H - 1 - k, p["blade"] if k < tall - 1 else p["bladetip"], False)
-        for i in range(12):
-            px = (h(i, 0, 51) * W + f * 0.3) % W
-            py = 22 + h(i, 1, 51) * 7 + math.sin(f / 10 + i) * 1.2
-            if (f // 4 + i) % 6:
+        for u in blades:
+            lean = round(math.sin(TAU * (f / 48 + u * 0.05)) * 0.9 * (1 - outside(u, 12)))
+            tall = 2 + int(h(u, 2, 41) * 3)
+            for k in range(tall):
+                put(X0 + u + (lean if k == tall - 1 else 0), H - 1 - k, p["blade"] if k < tall - 1 else p["bladetip"], False)
+        for i, left, span in motes:
+            age, life = (f + i * 13) % 96, ((f + i * 13) // 96) % 2
+            px = X0 + left + h(i, 2 * life, 51) * span + age * 0.3
+            py = 22 + h(i, 2 * life + 1, 51) * 7 + math.sin(TAU * f / 48 + i) * 1.2
+            if 4 <= age < 92 and (f // 4 + i) % 6:
                 put(round(px), round(py), p["pollen"], False)
 
     return {"back": back, "front": front, "clouds": clouds, "shade": shade, "extra": extra}
@@ -192,48 +234,67 @@ def night(p: dict) -> dict:
     ax, ay, bx, by = 14, 33, 86, -3
     lx, ly = bx - ax, by - ay
     ln = math.hypot(lx, ly)
-    stars: list[tuple[int, int, str]] = []
+
+    def across(u: int, y: int) -> float:
+        """Signed distance from the band's middle line: straight across the picture, then over in an arch, turning
+        within 18 pixels, whose far leg comes down the right of the sky at a gentle slope."""
+        if u <= 95:
+            return ((u - ax) * ly - (y - ay) * lx) / ln
+        q, turn, bend = u - 95, 18, 0.75
+        if q <= turn:
+            z = q / turn
+            mid, slope = -7.5 - 0.5 * q + bend * turn * (z ** 3 - z ** 4 / 2), -0.5 + bend * z * z * (3 - 2 * z)
+        else:
+            mid, slope = -7.5 - 0.5 * turn + bend * turn / 2 + (bend - 0.5) * (q - turn), bend - 0.5
+        return -(y - mid) / math.hypot(1, slope)
+
     for y in range(H):
         for x in range(W):
-            glow = max(0.0, 1 - math.hypot((x - 48) * 0.5, (y - 31) * 1.4) / 18) ** 1.5
+            u = x - X0
+            glow = max(0.0, 1 - math.hypot((u - 48) * 0.5, (y - 31) * 1.4) / 18) ** 1.5
             v = 0.85 * (y / 30) ** 1.6 + 0.5 * glow
             c = ramp(p["sky"], v, x, y)
-            d = ((x - ax) * ly - (y - ay) * lx) / ln
-            b = math.exp(-((d / 6.5) ** 2)) * (0.45 + 0.75 * fbm(x * 0.14, y * 0.14, 61, 4))
-            b -= 0.42 * math.exp(-(((d - 1.2) / 1.6) ** 2)) * fbm(x * 0.25, y * 0.25, 62)
+            d = across(u, y)
+            b = math.exp(-((d / 6.5) ** 2)) * (0.45 + 0.75 * fbm(u * 0.14, y * 0.14, 61, 4))
+            b -= 0.42 * math.exp(-(((d - 1.2) / 1.6) ** 2)) * fbm(u * 0.25, y * 0.25, 62)
+            b *= 1 - 0.4 * outside(u, 40)  # the far leg of the arch, fainter
             if b > 0.22:
                 c = ramp(p["band"], (b - 0.22) / 0.75, x, y)
             back[y][x] = c
             chance = 0.972 - 0.04 * math.exp(-((d / 7) ** 2))
-            if h(x, y, 63) > chance:
-                tier = h(x, y, 64)
-                col = p["star"][0] if tier > 0.7 else p["star"][1] if tier > 0.35 else p["star"][2]
-                back[y][x] = col
-                stars.append((x, y, col))
+            if h(u, y, 63) > chance:
+                tier = h(u, y, 64)
+                back[y][x] = p["star"][0] if tier > 0.7 else p["star"][1] if tier > 0.35 else p["star"][2]
+    # hills, rising a little higher out on the sides
     for x in range(W):
-        top = 28 + 2.4 * fbm(x * 0.05, 9, 71) - 1.2 * math.exp(-(((x - 70) / 9) ** 2))
+        u = x - X0
+        top = 28 + 2.4 * fbm(u * 0.05, 9, 71) - 1.2 * math.exp(-(((u - 70) / 9) ** 2))
+        top -= outside(u, 30) * (1.0 + 4.0 * fbm(u * 0.022, 5, 73))
         for y in range(int(top), H):
             front[y][x] = p["ground"]
-        if h(x, 0, 72) < 0.5:
+        if h(u, 0, 72) < 0.5:
             front[int(top)][x] = p["groundrim"]
     # a lone pine on the hill
     for y in range(18, 29):
         half = (y - 18) * 0.38 + 0.3 - 0.9 * (((y - 18) % 3) / 3)
-        for x in range(round(80 - half), round(80 + half) + 1):
+        for x in range(round(X0 + 80 - half), round(X0 + 80 + half) + 1):
             front[y][x] = p["ground"]
-    bright = [(22, 5), (58, 4), (40, 15), (88, 12), (8, 20)]
+    # stars that twinkle: only those in the open sky, fewer out on the sides
+    stars = [(x, y, 12 if outside(x - X0, 8) < 0.5 else 32) for y in range(H) for x in range(W)
+             if front[y][x] is None and back[y][x] in p["star"]]
+    bright = [(X0 + u, y) for u, y in ((22, 5), (58, 4), (40, 15), (88, 12), (8, 20))]
 
     def extra(f: int, put) -> None:
-        for i, (x, y, col) in enumerate(stars):
-            if (f // 3 + i * 7) % 11 == 0:
-                put(x, y, p["star"][2], False)
+        for i, (x, y, every) in enumerate(stars):
+            if (f // 2 + i * 7) % every == 0:
+                put(x, y, p["star"][2], True)
         for i, (x, y) in enumerate(bright):
-            hot = (f // 4 + i) % 5 != 0
-            put(x, y, p["star"][0], False)
+            hot = (f // 4 + i) % 6 != 0
+            put(x, y, p["star"][0], True)
             if hot:
                 for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                    put(x + dx, y + dy, p["star"][1], False)
-        for start, sx, sy in ((50, 84, 2), (140, 46, 1)):
+                    put(x + dx, y + dy, p["star"][1], True)
+        for start, sx, sy in ((50, X0 + 84, 2), (140, X0 + 46, 1)):
             t = f - start
             if 0 <= t < 16:
                 for k, col in enumerate(p["trail"]):
@@ -252,31 +313,45 @@ def blossom(p: dict) -> dict:
         for x in range(W):
             back[y][x] = ramp(p["sky"], (y / hz) ** 1.1, x, y)
     trees = ((4, 8, 8, 6, 1), (18, 11, 5, 4, 2), (29, 12, 4, 3, 3), (40, 13, 3, 2.5, 7), (64, 12, 4, 3, 4),
-             (76, 10, 6, 4.5, 5), (91, 7, 9, 6.5, 6))
+             (76, 10, 6, 4.5, 5), (91, 7, 9, 6.5, 6),
+             # smaller ones along the far bank on the sides, thinning out away from the picture
+             (-15, 12, 4, 3, 8), (-27, 13.5, 2.5, 2, 9), (-52, 12.5, 3.5, 2.6, 10),
+             (111, 12.5, 3.5, 2.6, 11), (122, 13.5, 2.5, 2, 12), (149, 13, 3, 2.3, 13))
 
-    def crown(x: int, y: int) -> tuple[float, float] | None:
+    def crown(u: int, y: int) -> tuple[float, float] | None:
         for cx, cy, rx, ry, s in trees:
-            q = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2
-            if q < 1 + 1.0 * (fbm(x * 0.4, y * 0.4, s) - 0.5):
-                return (y - (cy - ry)) / (2 * ry), (x - cx) / rx
+            q = ((u - cx) / rx) ** 2 + ((y - cy) / ry) ** 2
+            if q < 1 + 1.0 * (fbm(u * 0.4, y * 0.4, s) - 0.5):
+                return (y - (cy - ry)) / (2 * ry), (u - cx) / rx
         return None
 
+    # far hills on the sides, in the haze of the sky
+    for x in range(W):
+        u = x - X0
+        out = outside(u, 28)
+        if out:
+            far = hz - 1 - out * (2 + 5 * fbm(u * 0.03, 2, 87))
+            near = hz - 1 - out * (1 + 3 * fbm(u * 0.05, 6, 88))
+            for y in range(int(far), hz):
+                front[y][x] = p["sky"][2] if y >= near else p["sky"][3]
     # far bank, then trunks, then crowns
     for x in range(W):
         for y in range(hz - 1, hz + 1):
             front[y][x] = p["bank"]
     for cx, cy, rx, ry, s in trees:
         for y in range(int(cy + ry * 0.4), hz):
-            front[y][cx] = p["trunk"]
+            front[y][X0 + cx] = p["trunk"]
             if y > hz - 3:
-                front[y][cx - 1] = p["trunk"]
+                front[y][X0 + cx - 1] = p["trunk"]
     for y in range(hz):
         for x in range(W):
-            c = crown(x, y)
+            u = x - X0
+            c = crown(u, y)
             if c:
                 down, side = c
-                v = 0.95 - 0.55 * down - 0.2 * side + 0.35 * (fbm(x * 0.5, y * 0.5, 81) - 0.5)
+                v = 0.95 - 0.55 * down - 0.2 * side + 0.35 * (fbm(u * 0.5, y * 0.5, 81) - 0.5)
                 front[y][x] = ramp(p["bloom"], v, x, y)
+
     # river and banks
     def river(y: int) -> tuple[float, float]:
         t = (y - hz) / (H - 1 - hz)
@@ -287,9 +362,10 @@ def blossom(p: dict) -> dict:
         cx, hw = river(y)
         t = (y - hz) / (H - 1 - hz)
         for x in range(W):
-            if abs(x - cx) <= hw:
+            u = x - X0
+            if abs(u - cx) <= hw:
                 sy = 2 * hz - y
-                sx = min(W - 1, max(0, x + (1 if y % 2 else -1) * (1 if h(x // 3, y, 91) > 0.5 else 0)))
+                sx = min(W - 1, max(0, x + (1 if y % 2 else -1) * (1 if h(u // 3, y, 91) > 0.5 else 0)))
                 src = picture[sy][sx] if sy >= 0 else p["sky"][0]
                 if src in p["bloom"]:
                     c = p["bloom"][max(0, p["bloom"].index(src) - 1)]
@@ -299,39 +375,49 @@ def blossom(p: dict) -> dict:
                     c = p["water"][0]
                 front[y][x] = c
             else:
-                edge = abs(abs(x - cx) - hw) < 1.2
-                v = 0.25 + 0.6 * t + (h(x, y, 92) - 0.5) * 0.35
+                edge = abs(abs(u - cx) - hw) < 1.2
+                v = 0.25 + 0.6 * t + (h(u, y, 92) - 0.5) * 0.35
                 c = p["bankedge"] if edge else ramp(p["grass"], v, x, y)
-                far = abs(x - cx) - hw
-                patch = fbm(x * 0.12, y * 0.3, 97) > 0.56
-                dense = (0.55 if patch else 0.03) * (0.4 + 0.6 * t) * min(1.0, far / 6)
-                if not edge and h(x, y, 93) < dense:
-                    c = p["flowers"][int(h(x, y, 94) * len(p["flowers"]))]
+                far = abs(u - cx) - hw
+                patch = fbm(u * 0.12, y * 0.3, 97) > 0.56
+                dense = (0.55 if patch else 0.03) * (0.4 + 0.6 * t) * min(1.0, far / 6) * (1 - 0.45 * outside(u, 30))
+                if not edge and h(u, y, 93) < dense:
+                    c = p["flowers"][int(h(u, y, 94) * len(p["flowers"]))]
                 front[y][x] = c
-    clouds = cloud_field(101, 1, 11, 0.3, 0.55)
+    clouds = rolled(cloud_field(101, 1, 11, 0.3, 0.55))
+    thin = [0.16 * outside(x - X0, 20) for x in range(W)]  # fewer clouds on the sides
 
     def shade(d: list[list[float]], x: int, y: int) -> str | None:
-        if d[y][x] <= 0:
+        k = thin[x]
+        if d[y][x] <= k:
             return None
-        if d[y - 1][x] <= 0:
+        if d[y - 1][x] <= k:
             return p["cloudlit"]
-        if y + 1 < H and d[y + 1][x] <= 0:
+        if y + 1 < H and d[y + 1][x] <= k:
             return p["cloudshadow"]
         return p["cloud"]
 
+    # ripples run down the river, each row a whole number of its widths a loop, about half a pixel a frame
+    ripples = []
+    for i in range(20):
+        y = hz + 2 + (i * 5) % (H - hz - 2)
+        cx, hw = river(y)
+        span = 2 * hw + 1
+        ripples.append((y, cx, hw, span, max(1, round(96 / span)), h(i, 0, 95)))
+    # petals fall across the scene, one pass a loop, out of sight above and below; fewer out on the sides
+    petals = [(X0 - 10 + h(i, 0, 96) * 190, h(i, 1, 96)) for i in range(12)]
+    petals += [(h(i, 0, 96) * (W + 86), h(i, 1, 96)) for i in range(12, 18)]
+
     def extra(f: int, put) -> None:
-        for i in range(26):
-            y = hz + 2 + (i * 5) % (H - hz - 2)
-            cx, hw = river(y)
-            x = round(cx - hw + ((h(i, 0, 95) * 2 * hw + f * 0.5) % (2 * hw + 1)))
-            if abs(x - cx) <= hw - 1:
-                put(x, y, p["ripple"], False)
-                put(x + 1, y, p["ripple"], False)
-        for i in range(12):
-            x = (h(i, 0, 96) * W - f * 0.45) % W
-            y = (h(i, 1, 96) * H + f * 0.22) % H
-            x += math.sin(f / 9 + i) * 1.5
-            put(round(x) % W, round(y), p["petal"][i % 2], False)
+        for y, cx, hw, span, laps, off in ripples:
+            u = round(cx - hw + (off * 2 * hw + f * laps * span / FRAMES) % span)
+            if abs(u - cx) <= hw - 1:
+                put(X0 + u, y, p["ripple"], False)
+                put(X0 + u + 1, y, p["ripple"], False)
+        for i, (x0, off) in enumerate(petals):
+            q = (f / FRAMES + off) % 1
+            x = x0 - q * 86 + math.sin(TAU * f / 64 + i) * 1.5
+            put(round(x), round(-5 + q * 42), p["petal"][i % 2], False)
 
     return {"back": back, "front": front, "clouds": clouds, "shade": shade, "extra": extra}
 
@@ -408,11 +494,27 @@ SCENES = [("Meadow at sunset", meadow, MEADOW), ("Milky Way", night, NIGHT), ("B
 
 def frames_of(s: dict) -> list[list[list[str]]]:
     out = []
+    clouds = s["clouds"]
+    # The clouds drift half a pixel a frame, FRAMES // 2 pixels a loop, odd rows a frame after even ones so that only
+    # half the rows step at a time. When the drift is not a whole number of widths the field seen at the end of the
+    # loop is fed in from the start, density for density, so the last frame runs into the first: same speed and size
+    # as at 96 wide, no jump and no repeat across the width.
+    lag = FRAMES // 2
+    blend = bool(clouds) and lag % W != 0
+    mean = [sum(row) / W for row in clouds] if clouds else []
+
+    def drifted(y: int, f: int) -> list[float]:
+        row, shift = clouds[y], (f + (y & 1)) // 2
+        if not blend:
+            return [row[(x + shift) % W] for x in range(W)]
+        t = math.pi / 2 * shift / lag
+        ca, cb, m = math.cos(t), math.sin(t), mean[y]
+        return [m + (row[(x + shift) % W] - m) * ca + (row[(x + shift - lag) % W] - m) * cb for x in range(W)]
+
     for f in range(FRAMES):
         img = [row[:] for row in s["back"]]
-        if s["clouds"]:
-            shift = f // 2
-            d = [[s["clouds"][y][(x + shift) % W] for x in range(W)] for y in range(H)]
+        if clouds:
+            d = [drifted(y, f) for y in range(H)]
             for y in range(1, H):
                 for x in range(W):
                     c = s["shade"](d, x, y)

@@ -44,3 +44,12 @@ async def test_the_working_lines_frames_are_plain_and_at_least_three() -> None:
         await wait_until(pilot, lambda: seen.add(plain(app.working)[0]) or len(seen) >= len(set(theme.WORKING_FRAMES)))
     assert len(seen) >= 3
     assert not _named({c for c in seen if ord(c) in emoji})
+
+
+async def test_the_footers_mode_mark_is_plain() -> None:
+    app, _ = make(clock=FakeClock())
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        mark = plain(app.footer_left).split()[0]
+    assert mark == theme.PLAN_ICON
+    assert not _named({c for c in mark if ord(c) in _emoji()})
