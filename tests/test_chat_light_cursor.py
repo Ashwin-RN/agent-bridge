@@ -159,7 +159,9 @@ DARK_CURSOR = Style(color="#373737", bgcolor="#ffffff")
 @pytest.mark.parametrize(("where", "vim_on", "normal"), [
     ("prompt box", False, False), ("prompt box", True, False), ("prompt box", True, True),
     ("approval's text box", False, False), ("approval's text box", True, False)])
-async def test_in_dark_the_cursors_cell_is_as_it_was(tmp_path: Path, where: str, vim_on: bool, normal: bool) -> None:
+async def test_in_dark_the_cursors_cell_is_as_it_was(tmp_path: Path, where: str, vim_on: bool, normal: bool,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(theme, "DEFAULT_SCENE", theme.OFF)  # abc's own mark, glyphs and colours: no scene
     app = _app(tmp_path, "dark", vim_on)
     async with app.run_test(size=SIZE) as pilot:
         found = await cells(pilot, app, where, normal=normal)

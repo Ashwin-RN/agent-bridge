@@ -168,6 +168,24 @@ def leaders(state_dir: Path, pool_of: Any, agents: Collection[str]) -> dict[str,
     return out
 
 
+def ranked(found: Iterable[Candidate], agents: Iterable[str], pools: Mapping[str, Mapping[str, Any]], *,
+           pool_of: Any, kind: str = "build", size: str = "normal",
+           now: datetime | None = None) -> list[tuple[str, Picked | None]]:
+    """The agents (abc's names, `AGENTS`) in the order `pick` would give them a job of this kind: the one whose model
+    it picks first, then the one it picks with that one gone, and so on. Those it picks none of (no model listed and
+    scored, or every plan all but used up) come after, in the order given, with None."""
+    found, left, out = list(found), list(agents), []
+    while left:
+        backends = {AGENTS.get(agent, agent) for agent in left}
+        chosen = pick([c for c in found if c.backend in backends], kind, size, pools, pool_of=pool_of, now=now)
+        if chosen is None:
+            break
+        agent = next(agent for agent in left if AGENTS.get(agent, agent) == chosen.backend)
+        out.append((agent, chosen))
+        left.remove(agent)
+    return out + [(agent, None) for agent in left]
+
+
 def spoken(label: str, effort: str | None) -> str:
     return " ".join(part for part in (model_names.short_name(label), effort) if part)
 

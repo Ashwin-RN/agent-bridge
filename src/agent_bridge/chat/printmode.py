@@ -28,6 +28,7 @@ says while it closes changes neither.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import signal
@@ -119,6 +120,11 @@ class PrintResult:
     # A fresh start (`handover.py`) whose new session could not be filed under its conversation: nothing was sent and
     # nothing printed, and the command line runs the session asked for with the message as typed.
     fresh_failed: bool = field(default=False, compare=False)
+    # The session never started (`failed_to_start` before the message went), with its error when one was given; and,
+    # with `hold_unstarted`, the output such a run would have printed, held back: abc may start another agent instead.
+    not_started: bool = field(default=False, compare=False)
+    start_error: str | None = field(default=None, compare=False)
+    held_output: str = field(default="", compare=False)
 
 
 def whose(name: str | None, label: str) -> str:
@@ -203,6 +209,7 @@ async def run_print(
     record: Any = None,
     fresh: Any = None,
     carry: Any = None,
+    hold_unstarted: bool = False,
 ) -> PrintResult:
     """Run one message through a session with no screen and print its answer. Never raises for what the session
     does; Ctrl+C (the task cancelled, or KeyboardInterrupt) stops the turn, closes the session and gives 130. Given
@@ -214,6 +221,7 @@ async def run_print(
     run.record = record  # abc's work record (`record.py`), when it is on: the message, every event, and the close
     run.fresh = fresh  # a fresh start (`handover.Plan`): this new session is given the handover with the message
     run.carry = carry  # a conversation carried on (`carry.Carry`): this new session is given its handover as well
+    run.hold_unstarted = hold_unstarted  # a session that never starts prints nothing on stdout: it is held
     return await run.run()
 
 
@@ -223,6 +231,7 @@ class _PrintRun:
     fresh: Any = None
     fresh_failed = False
     carry: Any = None
+    hold_unstarted = False
     lines_free = False  # under --carry-on the record's lines wait for the carry-on's first line (`_record_lines`)
 
     def __init__(self, orchestrator: Any, options: SessionOptions, message: str, *, output_format: str,
@@ -320,14 +329,26 @@ class _PrintRun:
             await self._close_to_the_end()
             raise
         # The code is decided: the output goes at once, before a close that may take seconds.
+        not_started = self.ended is not None and self.ended.reason == "failed_to_start"
+        unstarted = not_started and not self.sent
+        held = ""
         if not self.fresh_failed:
-            self._print_output(code, time.monotonic() - began)
+            if self.hold_unstarted and unstarted:
+                out, self.out = self.out, io.StringIO()
+                try:
+                    self._print_output(code, time.monotonic() - began)
+                    held = self.out.getvalue()
+                finally:
+                    self.out = out
+            else:
+                self._print_output(code, time.monotonic() - began)
         self.decided = True
         await self._close_to_the_end(interrupt=interrupted)
-        not_started = self.ended is not None and self.ended.reason == "failed_to_start"
         if self.fresh_failed:
             return PrintResult(code, None, fresh_failed=True)
-        return PrintResult(code, self._session_to_reopen(), start_refused=not_started or self.refused_setting)
+        return PrintResult(code, self._session_to_reopen(), start_refused=not_started or self.refused_setting,
+                           not_started=unstarted, start_error=self.ended.error if unstarted and self.ended else None,
+                           held_output=held)
 
     def _session_to_reopen(self) -> str | None:
         """The session for the reopen line, as the screen offers it: one with a conversation, a turn the agent took

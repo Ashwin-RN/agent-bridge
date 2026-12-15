@@ -46,6 +46,19 @@ SAVED_AGENT = ("abc started {agent} because it is the default agent saved in {pa
                "another agent for one start; /config changes the default.")
 PRINT_SAVED = ("abc: this start used the saved {values} from {path}. Give --model or --effort to start with others, "
                "or change the saved ones with /config on the screen.")
+# A start that fails. The user chose the agent: abc goes back to them (`OTHER_AGENTS` on the terminal, the model picker
+# in the window). Nobody chose: abc starts the next best agent (`fallback_order`) and says so in one line.
+OTHER_AGENTS = "abc also has {names}: --orchestrator NAME starts one of them."
+NOT_STARTED = "{agent} did not start"
+FALLBACK = "{failed}. abc started {agent} instead, {why}.{held}{extra} {pick}"
+PICK_IN_WINDOW = "/model picks another."
+PICK_IN_PRINT = "--orchestrator NAME picks another."
+FALLBACK_RANKED = "the next best agent by the public scores and what is left of each plan"
+FALLBACK_LISTED = "the next agent abc has (no plan list or public score ranks the others yet)"
+FALLBACK_HELD = " Your message is in the prompt box, not sent."
+PRINT_OWN_MODE = (" {agent} runs in its own default mode, workspace (it asks nothing, and its work is held to the "
+                  "project folder), where {before} would have acted without asking.")
+NONE_STARTED = "abc: no agent started."
 
 
 # `-r` with no id: open the session picker. Never a session id.
@@ -459,6 +472,94 @@ def saved_words(used: dict[str, str]) -> str:
     return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
 
 
+def agent_chosen(args: argparse.Namespace, saved: Any) -> bool:
+    """Whether the user chose the agent of this start, so that a start that fails goes back to them: named with
+    `--orchestrator` (a pick in the model picker starts the next window that way too), or the default agent saved in
+    the settings file. A start tied to one agent counts as chosen as well: a session to reopen (`-r`, `-c`), a
+    conversation carried on (`--carry-on`), and a model, effort or mode typed, which are that agent's. Otherwise the
+    agent is abc's own default, and a start that fails goes on to the next best agent."""
+    return (args.orchestrator is not None or saved.default_agent in ORCHESTRATORS or args.resume is not None
+            or bool(args.continue_last) or getattr(args, "carry_on", None) is not None
+            or any(getattr(args, key, None) is not None for key in ("model", "effort", "mode")))
+
+
+def other_agents_line(agent: str) -> str | None:
+    """The line that names the agents abc has besides `agent`, and how to start one; None when it has no other."""
+    names = [name for name in ORCHESTRATORS if name != agent]
+    if not names:
+        return None
+    return OTHER_AGENTS.format(names=names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1])
+
+
+def plan_pools(state_dir: Any) -> dict[str, Any]:
+    """The plans' last quota readings the bridge kept (`quota_cache` in `bridge.db`), as the quota view's entries by
+    pool. Read only, with no side file made (`trace._open_ro`); empty when there are none or they cannot be read."""
+    import json
+
+    from agent_bridge.chat import trace
+    from agent_bridge.quota import build_quota_view
+
+    readings: dict[str, Any] = {}
+    try:
+        conn = trace._open_ro(state_dir)
+        if conn is None:
+            return {}
+        try:
+            for backend, raw in conn.execute("SELECT backend, payload_json FROM quota_cache"):
+                payload = json.loads(raw) if raw else None
+                if isinstance(payload, dict):
+                    readings[str(backend)] = payload
+        finally:
+            conn.close()
+        return {entry["pool"]: entry for entry in build_quota_view(readings)["pools"]}
+    except Exception:  # noqa: BLE001 - a reading only weighs the order
+        return {}
+
+
+def fallback_order(tried: Sequence[str]) -> list[tuple[str, str]]:
+    """The agents to start in turn when abc's default agent did not start and nobody chose it: each with why, ranked as
+    the bridge ranks models for a job (`pick.ranked`: a build job of normal size, by the public scores and what is left
+    of each plan); those it ranks none of after, in `ORCHESTRATORS` order. An agent set up to bill by use
+    (`paid.refusal`) is never started unasked. Any other failure here gives `ORCHESTRATORS` order."""
+    others = [name for name in ORCHESTRATORS if name not in tried]
+    try:
+        from agent_bridge import paid, pick
+        from agent_bridge.config import Settings, classify_quota_pool
+
+        settings = Settings.from_env()
+    except Exception:  # noqa: BLE001 - never a reason not to try the others
+        return [(name, FALLBACK_LISTED) for name in others]
+    try:
+        others = [name for name in others if paid.refusal(pick.AGENTS.get(name, name), settings) is None]
+    except Exception:  # noqa: BLE001 - not known: not started unasked
+        return []
+    try:
+        order = pick.ranked(pick.candidates(settings.state_dir), others, plan_pools(settings.state_dir),
+                            pool_of=classify_quota_pool)
+    except Exception:  # noqa: BLE001
+        return [(name, FALLBACK_LISTED) for name in others]
+    return [(name, FALLBACK_RANKED if chosen is not None else FALLBACK_LISTED) for name, chosen in order]
+
+
+def failed_words(failed: Sequence[tuple[str, str | None]]) -> str:
+    """The agents that did not start, each with its error when one was given: "claude did not start: not signed in"."""
+    return "; ".join(NOT_STARTED.format(agent=name) + (f": {error.strip().rstrip('.')}" if error and error.strip()
+                                                       else "") for name, error in failed)
+
+
+def fallback_notice(failed: Sequence[tuple[str, str | None]], agent: str, why: str, *, held: bool = False,
+                    extra: str = "", pick: str = PICK_IN_WINDOW) -> str:
+    """The one line a start on the next best agent opens with: which agents did not start and why, which one abc
+    started instead and why, what else the start changed (`extra`), and how to pick another."""
+    return FALLBACK.format(failed=failed_words(failed), agent=agent, why=why, held=FALLBACK_HELD if held else "",
+                           extra=extra, pick=pick)
+
+
+def _problem_words(problem: str | None) -> str | None:
+    """A load problem as a reason in a line of its own: without its `abc: `."""
+    return problem.removeprefix("abc: ") if problem else problem
+
+
 def saved_agent_line(args: argparse.Namespace, saved: Any, agent: str) -> str | None:
     """The line for a start that fails when the agent came from the settings file. abc does not start another
     agent in its place: the user chose this one, and another may run on another account."""
@@ -539,9 +640,11 @@ def trace_off_line(options: Any = None) -> str | None:
 
 
 def _screen(orchestrator: Any, options: Any, asks: dict[str, Any], saved: Any, notices: list[str],
-            used: dict[str, str], *, failed_note: str | None = None, hold_message: bool = False) -> Any:
+            used: dict[str, str], *, failed_note: str | None = None, hold_message: bool = False,
+            chosen: bool = True) -> Any:
     """The screen, with the settings handed to it. They go on as attributes after it is made, not as arguments:
-    the screen takes them either way, and a stand-in for it in a test takes only the start-up asks."""
+    the screen takes them either way, and a stand-in for it in a test takes only the start-up asks. `chosen`: the
+    user chose the agent, so a start that fails opens the model picker; else the screen leaves for the next agent."""
     from agent_bridge.chat.app import ChatApp
 
     app = ChatApp(orchestrator, options, **asks)
@@ -551,6 +654,8 @@ def _screen(orchestrator: Any, options: Any, asks: dict[str, Any], saved: Any, n
     app.saved_start = dict(used)
     app.failed_start_note = failed_note
     app.hold_first_message = hold_message
+    app.pick_on_failed_start = chosen
+    app.leave_on_failed_start = not chosen
     return app
 
 
@@ -626,9 +731,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         notices.append(record_line)
     for line in notices:
         print(line, file=sys.stderr)
-    code, app = _window(args, saved, agent, notices)
+    chosen = args.demo or agent_chosen(args, saved)
+    code, app, failure = _window(args, saved, agent, notices, chosen=chosen)
     last: tuple[str, str] | None = None  # the session last left that can be reopened
-    while app is not None:
+    failed: list[tuple[str, str | None]] = []  # nobody chose: the agents that did not start, and why
+    order: list[tuple[str, str]] | None = None
+    while True:
+        if failure is not None:
+            # Nobody chose the agent and it did not start: the next best one, until one starts or none is left.
+            failed.append((agent, failure))
+            if order is None:
+                order = fallback_order([agent])
+            tried = {name for name, _ in failed}
+            following = next(((name, why) for name, why in order if name not in tried), None)
+            if following is None:
+                print(NONE_STARTED, file=sys.stderr)
+                for one in failed:
+                    print(f"abc: {failed_words([one])}.", file=sys.stderr)
+                return 1
+            agent, why = following
+            # A message given on the command line was for the agent asked for: it waits in the prompt box, unsent.
+            held = args.message is not None and bool(args.message.strip())
+            code, app, failure = _window(args, saved, agent, [*notices, fallback_notice(failed, agent, why, held=held)],
+                                         chosen=False, hold_message=held)
+            continue
+        if app is None:
+            break
         left = None if args.demo else app.session_to_reopen()
         if left:
             last = (agent, left)
@@ -642,7 +770,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = argparse.Namespace(**{**vars(args), "orchestrator": agent, "model": move.model, "effort": move.effort,
                                      "switched": True, "mode": _mode_after(move, saved), "skip_permissions": False, "resume": None, "continue_last": False,
                                      "message": move.draft.strip() or None, "carry_on": move.session})
-        code, app = _window(args, saved, agent, [], hold_message=True)
+        code, app, failure = _window(args, saved, agent, [], chosen=True, hold_message=True)
     if last is not None:  # none on the demo, which plays a script: there is nothing to reopen
         line = reopen_line(*last, default_saved=saved.default_agent is not None)
         if line:
@@ -660,10 +788,13 @@ def _mode_after(move: Any, saved: Any) -> str | None:
     return ASK_MODE.get(move.agent)
 
 
-def _window(args: argparse.Namespace, saved: Any, agent: str, notices: list[str], *,
-            hold_message: bool = False) -> tuple[int, Any]:
-    """One window on `agent`, from its start to its end: abc's exit code, and the screen that ran last, or None when
-    none was started. `hold_message` leaves the message in the prompt box, unsent."""
+def _window(args: argparse.Namespace, saved: Any, agent: str, notices: list[str], *, chosen: bool = True,
+            hold_message: bool = False) -> tuple[int, Any, str | None]:
+    """One window on `agent`, from its start to its end: abc's exit code, the screen that ran last (None when none was
+    started), and, when the user did not choose the agent (`chosen` False) and it did not start, why ("" when no reason
+    was given; else None): the command line then starts the next best agent. A chosen agent that does not start goes
+    back to the user: its window opens the model picker, and one whose CLI cannot be loaded names the other agents.
+    `hold_message` leaves the message in the prompt box, unsent."""
     used = {} if args.demo else saved_start(args, saved, agent, mode=True)  # passed as the flags would be
     failed_note = None if args.demo else saved_agent_line(args, saved, agent)
     options = dataclasses.replace(session_options(args, saved=saved), **used)
@@ -673,7 +804,7 @@ def _window(args: argparse.Namespace, saved: Any, agent: str, notices: list[str]
         carried = None if args.demo else carry_on(args, options, agent)
     except Exception as exc:  # noqa: BLE001 - `carry.Refused`: its line, and nothing is started
         print(str(exc), file=sys.stderr)
-        return 2, None
+        return 2, None, None
     carried_lines = carried.lines() if carried is not None else []  # on the screen once it is ready
     if args.demo:
         from agent_bridge.chat.demo import demo_orchestrator
@@ -682,13 +813,17 @@ def _window(args: argparse.Namespace, saved: Any, agent: str, notices: list[str]
     else:
         orchestrator, problem = load_orchestrator(agent)
         if orchestrator is None:
+            if not chosen:
+                return 1, None, _problem_words(problem) or ""
             print(problem, file=sys.stderr)
             if failed_note:
                 print(failed_note, file=sys.stderr)
-            return 1, None
+            if others := other_agents_line(agent):
+                print(others, file=sys.stderr)
+            return 1, None, None
 
     app = _screen(orchestrator, options, start_asks(args), saved, [*notices, *carried_lines], used,
-                  failed_note=failed_note, hold_message=hold_message)
+                  failed_note=failed_note, hold_message=hold_message, chosen=chosen or args.demo)
     if not args.demo:
         app.trace = session_trace(orchestrator, agent, options)
         app.trace_off = trace_off_line(options) if app.trace is None else None
@@ -701,8 +836,12 @@ def _window(args: argparse.Namespace, saved: Any, agent: str, notices: list[str]
         # fresh screen. Flags stay as they were given, and a message given goes to that screen.
         orchestrator, problem = load_orchestrator(agent)
         if orchestrator is None:
+            if not chosen:
+                return 1, None, _problem_words(problem) or ""
             print(problem, file=sys.stderr)
-            return 1, None
+            if others := other_agents_line(agent):
+                print(others, file=sys.stderr)
+            return 1, None, None
         options = dataclasses.replace(getattr(app, "options", options), model=args.model, effort=args.effort,
                                       mode=args.mode)
         asks = start_asks(args)
@@ -717,14 +856,16 @@ def _window(args: argparse.Namespace, saved: Any, agent: str, notices: list[str]
             carried_lines = carried.lines()
         # A message given with `-r` is never sent into a session the user has only picked: it stays in the box.
         app = _screen(orchestrator, options, asks, saved, [*notices, *carried_lines, retry], {},
-                      failed_note=failed_note, hold_message=picked or hold_message)
+                      failed_note=failed_note, hold_message=picked or hold_message, chosen=chosen)
         app.trace = session_trace(orchestrator, agent, options)
         app.trace_off = trace_off_line(options) if app.trace is None else None
         app.record = session_record(orchestrator, agent, options)
         _carry_into(app, carried)
         app.refresher = refresher(saved)
         app.run()
-    return app.return_code or 0, app
+    if not chosen and getattr(app, "start_failed", False):
+        return 1, app, getattr(app, "start_error", None) or ""
+    return app.return_code or 0, app, None
 
 
 def refresher(saved: Any) -> Any:
@@ -848,6 +989,43 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
     # decision); Codex and NVIDIA start in their own default. It keys on the flag only: print mode never takes a saved
     # mode, and takes the saved model and effort where no flag gives them.
     skip = args.skip_permissions or (args.mode is None and agent in SKIP_BY_DEFAULT)
+    chosen = agent_chosen(args, saved)
+    first = agent
+    code, failure, held = _print_agent(args, saved, agent, message, ctrl_c, skip=skip, chosen=chosen)
+    failed: list[tuple[str, str | None]] = []
+    order: list[tuple[str, str]] | None = None
+    while failure is not None:
+        # Nobody chose the agent and its session did not start: nothing was sent, and the next best agent gets the
+        # message, until one starts or none is left.
+        failed.append((agent, failure))
+        if order is None:
+            order = fallback_order([agent])
+        tried = {name for name, _ in failed}
+        following = next(((name, why) for name, why in order if name not in tried), None)
+        if following is None:
+            if held:
+                sys.stdout.write(held)  # the last run's own output (with --output-format json, its one object)
+                sys.stdout.flush()
+            printmode.write_line(sys.stderr, NONE_STARTED)
+            return code or 1
+        agent, why = following
+        # The fallback never asks less than the agent the user would have had: it acts without asking only where that
+        # one would have, and the line says when it runs in its own, narrower default.
+        own = args.skip_permissions or agent in SKIP_BY_DEFAULT
+        agent_skip = skip and own
+        extra = PRINT_OWN_MODE.format(agent=agent, before=first) if skip and not own else ""
+        printmode.write_line(sys.stderr, "abc: " + fallback_notice(failed, agent, why, extra=extra, pick=PICK_IN_PRINT))
+        code, failure, held = _print_agent(args, saved, agent, message, ctrl_c, skip=agent_skip, chosen=False)
+    return code
+
+
+def _print_agent(args: argparse.Namespace, saved: Any, agent: str, message: str, ctrl_c: Any, *, skip: bool,
+                 chosen: bool) -> tuple[int, str | None, str]:
+    """One print-mode run on `agent`: its exit code; when the user did not choose the agent (`chosen` False) and its
+    session did not start, why ("" with no reason given; else None), and the output it held back meanwhile (abc may
+    start another agent instead). A chosen agent that does not start names the other agents abc has."""
+    from agent_bridge.chat import printmode
+
     used = saved_start(args, saved, agent, mode=False)
     options = record_reach(dataclasses.replace(session_options(args, saved=saved), skip_permissions=skip, **used),
                            agent)
@@ -855,7 +1033,7 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
         carried = carry_on(args, options, agent)
     except Exception as exc:  # noqa: BLE001 - `carry.Refused`: its line, and nothing is started
         printmode.write_line(sys.stderr, f"abc: {exc}")
-        return 2
+        return 2, None, ""
     fresh = None if carried is not None else print_fresh_start(options, agent, message)
     while True:
         # With a fresh start (`handover.py`) the session asked for is not reopened: a new one is started, filed under
@@ -863,8 +1041,13 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
         # the command line gives them, and given the handover with the message.
         orchestrator, problem = load_orchestrator(agent)
         if orchestrator is None:
+            if not chosen:
+                printmode.write_line(sys.stderr, problem or "")
+                return 1, _problem_words(problem) or "", ""
             print(problem, file=sys.stderr)
-            return 1
+            if others := other_agents_line(agent):
+                printmode.write_line(sys.stderr, others)
+            return 1, None, ""
         if fresh is not None and held_session(orchestrator, fresh.old_session):
             fresh = None  # a bridge job holds it: the route refuses to reopen it, as it would have
         run_options = (dataclasses.replace(options, resume=None, continue_last=False,
@@ -889,7 +1072,8 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
                                                  **({"trace": trace} if trace is not None else {}),
                                                  **({"record": work_record} if work_record is not None else {}),
                                                  **({"fresh": fresh} if fresh is not None else {}),
-                                                 **({"carry": carried} if carried is not None else {})))
+                                                 **({"carry": carried} if carried is not None else {}),
+                                                 **({} if chosen else {"hold_unstarted": True})))
         if fresh is None or not result.fresh_failed:
             break
         fresh = None  # the new session got nothing: the session asked for goes on with the message as typed
@@ -898,10 +1082,15 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
     note = saved_agent_line(args, saved, agent)
     if note and result.start_refused:
         printmode.write_line(sys.stderr, note)
+    if getattr(result, "not_started", False):
+        if not chosen:
+            return result.code, result.start_error or "", result.held_output
+        if others := other_agents_line(agent):
+            printmode.write_line(sys.stderr, others)
     line = reopen_line(agent, result.session_id, default_saved=saved.default_agent is not None)
     if line:
         printmode.write_line(sys.stderr, line)
-    return result.code
+    return result.code, None, ""
 
 
 if __name__ == "__main__":

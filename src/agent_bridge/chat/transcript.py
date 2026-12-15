@@ -374,12 +374,20 @@ class Row:
 
 
 class WelcomeBox(Static, Row):
-    """The header at the top of a conversation: abc's mark, and beside it the version, the model and the folder."""
+    """The header at the top of a conversation: abc's mark, and beside it the version, the model and the folder. With a
+    scene's look in use (`theme.look`) the mark is the look's small moving picture (`scene.avatar_lines`), at `frame`."""
 
     def __init__(self) -> None:
         super().__init__(classes="row")
         self.styles.margin = (0, 0, 0, 0)
         self.facts: dict[str, str] = {}
+        self.frame = 0
+
+    def step(self, frame: int) -> None:
+        """Draws the picture at another frame; nothing changes with no look in use."""
+        if theme.look() is not None and frame != self.frame:
+            self.frame = frame
+            self.show(self.facts)
 
     def show(self, facts: dict[str, str]) -> None:
         self.facts = facts
@@ -391,9 +399,17 @@ class WelcomeBox(Static, Row):
             [(facts.get("folder", ""), theme.DIM)],
         )
         parts: list[tuple[str, str] | str] = []
-        for index, (mark, words) in enumerate(zip(theme.MARK, beside, strict=True)):
+        look = theme.look()
+        if look is None:
+            marks: list[list[tuple[str, str]]] = [[(f"{mark}", theme.BRAND)] for mark in theme.MARK]
+        else:
+            from agent_bridge.chat import scene
+
+            marks = scene.avatar_lines(theme.LOOKS[look].family, self.frame)
+        for index, (mark, words) in enumerate(zip(marks, beside, strict=True)):
             parts.append(("\n" if index else "") + " ")
-            parts.append((f"{mark}  ", theme.BRAND))
+            parts.extend(mark)
+            parts.append("  ")
             parts.extend(words)
         self.update(Content.assemble(*parts))
 

@@ -109,7 +109,9 @@ WHITE = "#FFFFFF"
 @pytest.fixture(autouse=True)
 def _default_theme(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(theme, "DEFAULT_SCENE", theme.OFF)
     yield
+    theme.use_look(None)
     theme.use(theme.DEFAULT_THEME)
 
 
@@ -399,8 +401,8 @@ async def test_the_theme_row_saves_the_theme_and_puts_it_on_at_once(tmp_path: Pa
         await pilot.press(*"/config", "enter")
         await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == CONFIG)
         labels = [item.label for item in app.choice.items]
-        assert labels[-2:] == ["Vim mode: off", "Theme: not saved"]  # the last row
-        await pilot.press(str(len(labels)))
+        assert labels[-4:] == ["Vim mode: off", "Theme: not saved", "Scene: not saved", "Working strip: not saved"]
+        await pilot.press(str(labels.index("Theme: not saved") + 1))
         await wait_until(pilot, lambda: app.choice.purpose == CONFIG_ROW + THEME_ROW)
         assert [item.label for item in app.choice.items] == [NO_SAVED_LABEL, "Dark", "Light"]
         await pilot.press("down", "down")  # onto Light: moving puts nothing on
@@ -415,7 +417,7 @@ async def test_the_theme_row_saves_the_theme_and_puts_it_on_at_once(tmp_path: Pa
         assert _notices(app) == ["Saved: the light theme. It is on now."]
         colours = drawn(app.choice)  # the list drawn again in the new palette
         assert LIGHT["ACCENT"] in colours and not colours & palette("dark")
-        await pilot.press(str(len(labels)))
+        await pilot.press(str(labels.index("Theme: not saved") + 1))
         await wait_until(pilot, lambda: app.choice.purpose == CONFIG_ROW + THEME_ROW)
         await pilot.press("1")  # No saved default: the default theme, at once
         await wait_until(pilot, lambda: len(_notices(app)) == 2)
@@ -588,7 +590,8 @@ async def _pick_theme(pilot, app: ChatApp, number: str) -> None:
     """/config, its Theme row, and the choice of that number (1 No saved default, 2 Dark, 3 Light)."""
     await pilot.press(*"/config", "enter")
     await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == CONFIG)
-    await pilot.press(str(len(app.choice.items)))
+    labels = [item.label for item in app.choice.items]
+    await pilot.press(str(next(n for n, label in enumerate(labels, 1) if label.startswith("Theme: "))))
     await wait_until(pilot, lambda: app.choice.purpose == CONFIG_ROW + THEME_ROW)
     await pilot.press(number)
     await wait_until(pilot, lambda: app.choice.purpose == CONFIG)

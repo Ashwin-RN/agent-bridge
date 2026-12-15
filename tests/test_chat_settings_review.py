@@ -205,7 +205,8 @@ def test_a_saved_default_agent_that_does_not_load_is_named_on_the_terminal(
     assert capsys.readouterr().err.splitlines() == [
         "codex is not set up",
         f"abc started codex because it is the default agent saved in {screens}. --orchestrator NAME starts another "
-        "agent for one start; /config changes the default."]
+        "agent for one start; /config changes the default.",
+        cli.other_agents_line("codex")]
 
 
 class _NoStart(ScriptedOrchestrator):
@@ -229,9 +230,9 @@ def test_print_mode_names_a_saved_default_agent_that_does_not_start(
     monkeypatch.setattr(cli, "load_orchestrator", lambda name: (_NoStart(ready()), None))
     monkeypatch.setattr(sys, "stdin", _Stdin())
     assert cli.main(["-p", "hello"]) == 1
-    assert capsys.readouterr().err.splitlines()[-1] == (
+    assert capsys.readouterr().err.splitlines()[-2:] == [
         f"abc started codex because it is the default agent saved in {path}. --orchestrator NAME starts another "
-        "agent for one start; /config changes the default.")
+        "agent for one start; /config changes the default.", cli.other_agents_line("codex")]
 
 
 # --- the screen -------------------------------------------------------------------------------------------------

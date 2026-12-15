@@ -40,7 +40,9 @@ STATES = ("progress", "finished", "failed")
 @pytest.fixture(autouse=True)
 def _default_theme(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(theme, "DEFAULT_SCENE", theme.OFF)
     yield
+    theme.use_look(None)
     theme.use(theme.DEFAULT_THEME)
 
 

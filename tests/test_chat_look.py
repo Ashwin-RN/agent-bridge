@@ -96,7 +96,9 @@ async def test_an_edit_ask_with_only_the_old_and_new_text_still_marks_them() -> 
         assert "- a = 1" in shown and "+ a = 2" in shown
 
 
-async def test_a_short_conversation_starts_at_the_top_and_the_prompt_is_at_the_bottom() -> None:
+async def test_a_short_conversation_starts_at_the_top_and_the_prompt_is_at_the_bottom(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(theme, "DEFAULT_SCENE", theme.OFF)  # abc's own mark, glyphs and colours: no scene
     app, orch = make()
     async with app.run_test(size=SIZE) as pilot:
         await started(pilot, app)

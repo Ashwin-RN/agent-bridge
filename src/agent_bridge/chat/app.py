@@ -18,6 +18,7 @@ from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
+from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -140,6 +141,7 @@ Commands
   /mcp add [--env KEY=VALUE]... [--header "Key: Value"]... [--scope WORD] NAME COMMAND [ARGS...], or NAME URL
   /mcp remove [--scope WORD] NAME: change the agent's own MCP servers; abc shows what will happen and asks first"""
 
+PICK_ANOTHER = "Select another agent and model"  # the picker's title after a start the user chose has failed
 # The model picker's columns, in order (`model_grid.py`), and why a model of another agent cannot be picked now.
 COLUMNS = {**ROUTE_NAMES, "nvidia": "Open models"}
 NO_MOVE_TURN = "A turn is running: wait for it, or stop it, then pick another agent"
@@ -279,6 +281,23 @@ REMOVED_VIM = "Removed the saved vim mode, so it is off. It is off now."
 # The theme row: the themes of `theme.THEMES`, saved by name and put on in this window at once. Nothing saved is the
 # default theme. A saved name abc has no theme of is said once at start, and the default is used.
 THEME_ROW = "theme"
+# The scene row: the looks of `theme.LOOKS`, `auto` (by the hour the window opens) and `off`, saved by key. Its colours
+# go on in this window at once; the moving scene itself only opens a window. Nothing saved is `theme.DEFAULT_SCENE`.
+SCENE_ROW = "scene"
+SHIMMER_STEP = 1.4  # the working word's bright spot, letters a tick
+STRIP_BEAD = 3  # the strip's bead, columns a tick
+STRIP_DRIFT = 0.6  # the strip's band, columns a tick
+SAVED_SCENE = "Saved: the {value} scene. Its colours are on now; the scene plays as the next window opens."
+SAVED_SCENE_LATER = ("Saved: the scene is {value} from the next start. The conversation on screen is long, so this window "
+                     "keeps its colours.")
+REMOVED_SCENE = "Removed the saved scene, so it is {value}. Its colours are on now."
+UNKNOWN_SCENE = "The saved scene {name} is not one abc has, so this window uses {value}. /config picks one."
+OFF_LABEL = "Off"
+OFF_DESCRIPTION = "abc's mark and colours, with no scene"
+# The strip row: a moving band of the scene's colours on the prompt's top edge while abc works, on unless turned off.
+STRIP_ROW = "strip"
+SAVED_STRIP = "Saved: the working strip is {value}. That holds now."
+REMOVED_STRIP = "Removed the saved working strip, so it is on. That holds now."
 SAVED_THEME = "Saved: the {value} theme. It is on now."
 REMOVED_THEME = "Removed the saved theme, so it is the {value} one. It is on now."
 UNKNOWN_THEME = "The saved theme {name} is not one abc has, so this window uses the {value} theme. /config picks one."
@@ -368,6 +387,11 @@ def _record_tell(work_record: Any, session_id: str | None) -> Any:
         return tell_for(session_id)
     except Exception:  # noqa: BLE001 - a line not shown is never a reason to stop the carry-on
         return None
+
+
+def scene_hour() -> int:
+    """The hour of the day now, 0 to 23, on this computer's clock: what `auto` takes its scene's look by."""
+    return datetime.now().hour
 
 
 def session_label(info: SessionInfo) -> str:
@@ -524,6 +548,12 @@ class ChatApp(App[int]):
         # session that does not start when its agent came from the settings file.
         self.hold_first_message = False
         self.failed_start_note: str | None = None
+        # What a start that fails before its session is ready does next, from the command line: with
+        # `leave_on_failed_start` (nobody chose the agent) the screen goes at once, `start_failed` set, and the command
+        # line starts the next best agent; with `pick_on_failed_start` (the user chose it) the failure is shown and the
+        # model picker opens on the other agents, so the user picks where to go.
+        self.leave_on_failed_start = False
+        self.pick_on_failed_start = False
         self._asked: set[str] = set()  # of model, effort and mode: those the user asked for in this window
         self._saved_said: set[str] = set()  # those whose line about the settings file has been shown
         self._turns_ended = 0
@@ -532,6 +562,9 @@ class ChatApp(App[int]):
         self.options = options
         self.clock = clock
         self.tick = tick
+        self.scene_view: Any = None  # the opening scene (`scene.SceneView`), once it is up
+        self.scene_over = False  # the scene has stopped for good, or never started
+        self.unknown_scene: str | None = None  # a saved scene abc has no look of, said once
         self.history = History(default_history_path() if history_path == "default" else history_path)  # type: ignore[arg-type]
         self._history_pos: int | None = None
         self._history_draft = ""
@@ -698,6 +731,8 @@ class ChatApp(App[int]):
         self.footer_left = Static(classes="left")
         self.footer_right = Static(classes="right")
         self.task_list = Vertical(id="tasks")
+        self.strip = Static(id="prompt-strip")
+        self.prompt_box: Horizontal | None = None  # the prompt's frame, set as the window is built
         yield self.transcript
         yield self.sub_head
         yield self.sub_view
@@ -708,7 +743,8 @@ class ChatApp(App[int]):
             yield self.menu
             yield self.approval
             yield self.choice
-            with Horizontal(id="prompt-box"):
+            yield self.strip
+            with Horizontal(id="prompt-box") as self.prompt_box:
                 yield Static(Content(f"{theme.POINTER} "), classes="caret")
                 yield self.prompt
             with Horizontal(id="footer"):
@@ -723,6 +759,10 @@ class ChatApp(App[int]):
         self.welcome.show(self._welcome_facts())
         if unknown is not None:
             await self.add_row(NoticeRow(UNKNOWN_THEME.format(name=unknown, value=theme.DEFAULT_THEME)))
+        if self.unknown_scene is not None:
+            await self.add_row(NoticeRow(UNKNOWN_SCENE.format(name=self.unknown_scene, value=theme.DEFAULT_SCENE)))
+        if theme.look() is not None:
+            self.call_after_refresh(lambda: self.run_worker(self._open_scene(), group="scene", exit_on_error=False))
         self.transcript.anchor()
         self.prompt.focus()
         self.prompt.set_vim(bool(self.settings is not None and self.settings.vim))
@@ -753,12 +793,72 @@ class ChatApp(App[int]):
     # --- the theme (see theme.py) ---
 
     def _start_theme(self) -> str | None:
-        """Puts the saved theme on as the window starts, the default with nothing saved or no settings at all. Returns
-        a saved name abc has no theme of, which is not used, for the screen to say so."""
+        """Puts the saved theme on as the window starts, the default with nothing saved or no settings at all, with the
+        saved scene's look over it (`_start_look`). Returns a saved name abc has no theme of, which is not used, for
+        the screen to say so."""
         saved = self.settings.theme if self.settings is not None else None
         known = saved if saved in theme.THEMES else None
+        theme.use_look(self._start_look())
         self.apply_theme(known or theme.DEFAULT_THEME)
         return saved if known is None else None
+
+    def _start_look(self) -> str | None:
+        """The look of the saved scene (`settings.scene`), the default's with nothing saved: `auto` takes the one of the
+        hour now, as each scene that follows the time of day does (`theme.cycle_look`), `off` none. A saved value abc does not have is kept in `unknown_scene`, for one
+        line, and the default is used."""
+        saved = self.settings.scene if self.settings is not None else None
+        value = saved or theme.DEFAULT_SCENE
+        if value not in theme.LOOKS and value not in theme.CYCLES and value != theme.OFF:
+            self.unknown_scene, value = value, theme.DEFAULT_SCENE
+        if value == theme.OFF:
+            return None
+        return theme.cycle_look(value, scene_hour()) if value in theme.CYCLES else value
+
+    # --- the opening scene (see scene.py) ---
+
+    async def _open_scene(self) -> None:
+        """Puts the look's scene above the header, once the window's first frame is up, and starts it. Not when the
+        scene is over before then (a key, a message, a reopened conversation), on a terminal without 24-bit colour, or
+        when its file cannot be read."""
+        look = theme.look()
+        if look is None or self.scene_over or self.scene_view is not None or getattr(self, "welcome", None) is None:
+            return
+        if self.console.color_system != "truecolor":
+            return
+        from agent_bridge.chat.scene import SceneView, fits
+
+        if fits(self.transcript.size.width, self.size.height) is None:
+            return  # a window too small for it as it opens gets none
+
+        try:
+            view = SceneView(look)
+        except (OSError, ValueError):
+            return  # a scene is never a reason for the window to fail
+        parent = self.welcome.parent
+        if parent is None or self.scene_over:
+            return
+        view.on_frame = self._scene_frame
+        self.scene_view = view
+        await parent.mount(view, before=self.welcome)
+        self.transcript.row_count += 1
+
+    def _scene_frame(self, frames: int) -> None:
+        welcome = getattr(self, "welcome", None)
+        if welcome is not None:
+            welcome.step(frames)
+
+    def end_scene(self) -> None:
+        """The scene stops for good and stays as it is: the first key, a message, a turn, a reopened conversation."""
+        if self.scene_over:
+            return
+        self.scene_over = True
+        if self.scene_view is not None:
+            self.scene_view.stop()
+
+    async def on_event(self, event: events.Event) -> None:
+        if isinstance(event, events.Key) and not self.scene_over:
+            self.end_scene()
+        await super().on_event(event)
 
     def apply_theme(self, name: str) -> bool:
         """Puts the theme `name` on at once: the module's colours (`theme.use`), abc's stylesheet in place of the one
@@ -1293,6 +1393,7 @@ class ChatApp(App[int]):
             self._switching = None
 
     async def _clear_rows(self) -> None:
+        self.end_scene()
         await self.transcript.clear_rows(keep=None)
         self.items.clear()
         self.welcome = WelcomeBox()
@@ -1404,9 +1505,11 @@ class ChatApp(App[int]):
 
     async def _ev_session_ended(self, event: SessionEnded) -> None:
         self.ended = True
-        if event.reason == "failed_to_start" and self.ready is None and self.saved_start:
+        if event.reason == "failed_to_start" and self.ready is None and (
+                self.saved_start or self.leave_on_failed_start):
             # Its start used saved values, and the session never was ready: the screen goes at once, and the command
             # line starts one fresh screen without them (a value the agent refuses must not keep abc from starting).
+            # Without saved values, when nobody chose the agent: the command line starts the next best one.
             self.start_failed, self.start_error = True, event.error
             self.run_worker(self.action_quit(), group="calls", exit_on_error=False)
             return
@@ -1440,6 +1543,8 @@ class ChatApp(App[int]):
             await self.add_row(NoticeRow(text))
         else:
             await self.add_row(ErrorRow(text))
+        if event.reason == "failed_to_start" and self.ready is None and self.pick_on_failed_start:
+            self.action_model_picker(title=PICK_ANOTHER)  # a pick ends the window and the command line starts it
 
     # --- steering: messages sent into the running turn ---
 
@@ -1569,6 +1674,7 @@ class ChatApp(App[int]):
         into an old row. A step a past turn left open is closed as a live turn's would be."""
         self.history_shown = True
         self._reopenable = True
+        self.end_scene()
         painter = ActivityPainter(cwd=self._cwd, expanded=lambda: self.expanded)
         painter.transcript = self.transcript
         painter.begin_batch()
@@ -2214,14 +2320,52 @@ class ChatApp(App[int]):
 
     def _draw_working(self) -> None:
         self.working.set_class(self.busy, "on")
+        self._draw_strip()
         if not self.busy:
             return
+        self.end_scene()
         if self.guess:
             self._guessed("")  # a turn runs: the guess was for before it
         elapsed = max(0, int(self.clock() - self.turn_started_at))
         glyph = theme.WORKING_FRAMES[self._frame % len(theme.WORKING_FRAMES)]
-        self.working.update(Content.assemble((f"{glyph} ", theme.BRAND), f"{self._working_words()[0]}… ",
+        word = f"{self._working_words()[0]}…"
+        if theme.look() is None:
+            words: list[tuple[str, str] | str] = [f"{word} "]
+        else:
+            # the word in the look's colour, with a bright spot passing over it (`SHIMMER_STEP` letters a tick)
+            at = (self._frame * SHIMMER_STEP) % (len(word) + 8) - 4
+            words = [(c, theme.BRAND_SHIMMER if abs(n - at) < 1.5 else theme.BRAND) for n, c in enumerate(word)]
+            words.append(" ")
+        self.working.update(Content.assemble((f"{glyph} ", theme.BRAND), *words,
                                              (WORKING_HINT.format(elapsed=elapsed, esc=self.esc_keys()), theme.DIM)))
+        welcome = getattr(self, "welcome", None)
+        if welcome is not None:
+            welcome.step(self._frame)  # the header's picture moves while abc works
+
+    def _draw_strip(self) -> None:
+        """The prompt's top edge while abc works, with a look in use and the strip not turned off: a band of the
+        look's colours (`theme.STRIP`) drifting along, and a bright bead running across it. Otherwise the plain rule."""
+        colours = theme.STRIP
+        on = self.busy and bool(colours) and not (self.settings is not None and self.settings.strip == "off")
+        self.strip.set_class(on, "on")
+        if self.prompt_box is not None:  # held, not looked up: a tick can come as the window closes
+            self.prompt_box.set_class(on, "stripped")
+        if not on:
+            return
+        width = max(1, self.strip.size.width or self.size.width)
+        frame, many = self._frame, len(colours)
+        bead = (frame * STRIP_BEAD) % (width + 20) - 10
+        parts = []
+        for x in range(width):
+            near = abs(bead - x)
+            if near < 2:
+                colour = colours[-1]
+            elif near < 5:
+                colour = colours[-2]
+            else:
+                colour = colours[int(((x + frame * STRIP_DRIFT) % width) / width * (many - 2))]
+            parts.append(("▀", colour))
+        self.strip.update(Content.assemble(*parts))
 
     def _draw_queue(self) -> None:
         """Above the prompt: the messages going into the running turn, marked so, then the queued ones."""
@@ -2796,6 +2940,7 @@ class ChatApp(App[int]):
                 await self._list_sessions(None)
             return True
         if name == "clear":
+            self.end_scene()
             await self.transcript.clear_rows(keep=None)
             self.items.clear()
             self.welcome = WelcomeBox()
@@ -3274,7 +3419,7 @@ class ChatApp(App[int]):
                 return choice.efforts
         return self.capabilities.efforts
 
-    def action_model_picker(self) -> None:
+    def action_model_picker(self, title: str = "Select model") -> None:
         caps = self.capabilities
         others = self._other_columns()
         if not caps.models and not others:
@@ -3289,7 +3434,8 @@ class ChatApp(App[int]):
         order = list(COLUMNS)
         columns = sorted([here, *others], key=lambda c: order.index(c.agent) if c.agent in order else -1)
         items = [ChoiceItem(m.id, m.label, m.description) for m in caps.models]
-        self._open_choice("model", "Select model", items, self.model, caps.switch_model, "", model_grid.Grid(columns))
+        self._open_choice("model", title, items, self.model, caps.switch_model, "",
+                          model_grid.Grid(columns, title=title))
 
     def _agent_name(self) -> str:
         return (self.ready.orchestrator if self.ready else "") or getattr(self.orchestrator, "name", "")
@@ -3441,9 +3587,17 @@ class ChatApp(App[int]):
         theme_row = ConfigRow(THEME_ROW, "Theme", ("theme",),
                               choices([(name, one.label, one.description) for name, one in theme.THEMES.items()]),
                               SAVED_THEME, REMOVED_THEME)
+        scene_row = ConfigRow(SCENE_ROW, "Scene", ("scene",),
+                              choices([*((key, cycle.label, cycle.description) for key, cycle in theme.CYCLES.items()),
+                                       *((key, look.label, look.description) for key, look in theme.LOOKS.items()
+                                         if look.listed),
+                                       (theme.OFF, OFF_LABEL, OFF_DESCRIPTION)]), SAVED_SCENE, REMOVED_SCENE)
+        strip_row = ConfigRow(STRIP_ROW, "Working strip", ("strip",),
+                              choices([("on", "On", "A moving band of the scene's colours on the prompt while abc works"),
+                                       ("off", "Off", "")]), SAVED_STRIP, REMOVED_STRIP)
         agent = self._config_agent()
         if agent is None or self.settings is None:
-            return [*rows, vim_row, theme_row]
+            return [*rows, vim_row, theme_row, scene_row, strip_row]
         caps = self.capabilities
         saved_model = self.settings.agent(agent).get("model")
         efforts = self._efforts_of(saved_model)  # of the saved model, when the session lists it
@@ -3461,6 +3615,8 @@ class ChatApp(App[int]):
             *([guess_row] if agent == "claude" else [nvidia_guess_row] if agent in own_guess.ROUTES else []),
             vim_row,
             theme_row,
+            scene_row,
+            strip_row,
         ]
         return rows
 
@@ -3552,6 +3708,14 @@ class ChatApp(App[int]):
             self.guesser = None  # nothing more goes to NVIDIA from this window
             self._guessed("")
         later = False  # the theme is for the next start only: the window holds too many widgets to restyle at once
+        scene_later = False  # as for the theme: too many widgets to restyle at once, so from the next start
+        if row.id == SCENE_ROW and not problem:
+            scene_later = self._restyle_cost() > THEME_SWITCH_MOST_WIDGETS
+            if not scene_later:
+                theme.use_look(self._start_look())  # the saved value now, as a new window would take it
+                self.apply_theme(theme.current())
+        if row.id == STRIP_ROW:
+            self._draw_strip()
         if row.id == THEME_ROW:
             name = value or theme.DEFAULT_THEME
             later = name != theme.current() and self._restyle_cost() > THEME_SWITCH_MOST_WIDGETS
@@ -3568,7 +3732,16 @@ class ChatApp(App[int]):
         line = row.removed_line if value is None else row.saved_line
         if later:
             line = REMOVED_THEME_LATER if value is None else SAVED_THEME_LATER
-        shown = (value or theme.DEFAULT_THEME) if row.id == THEME_ROW else self._config_value_text(row, value)
+        if scene_later:
+            line = SAVED_SCENE_LATER
+        if row.id == THEME_ROW:
+            shown = value or theme.DEFAULT_THEME
+        elif row.id == SCENE_ROW:
+            shown = self._config_value_text(row, value or theme.DEFAULT_SCENE)
+        elif row.id == STRIP_ROW:
+            shown = value or "on"
+        else:
+            shown = self._config_value_text(row, value)
         await self.add_row(NoticeRow(line.format(agent=agent, value=shown)))
         if stale:
             await self.add_row(NoticeRow(STALE_EFFORT.format(effort=stale, model=self._config_value_text(row, value))))

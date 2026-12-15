@@ -19,6 +19,7 @@ from textual import events
 from textual.selection import Selection
 
 from agent_bridge import __version__
+from agent_bridge.chat import theme
 from agent_bridge.chat.app import ChatApp
 from agent_bridge.chat.contract import (
     Activity,
@@ -234,7 +235,8 @@ async def test_2_tool_rows_compact_expand_diff_thinking_nested_and_closed() -> N
 # --- 3. working line -----------------------------------------------------------------------------
 
 
-async def test_3_working_line_glyph_seconds_and_hint() -> None:
+async def test_3_working_line_glyph_seconds_and_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(theme, "DEFAULT_SCENE", theme.OFF)  # abc's own mark, glyphs and colours: no scene
     clock = FakeClock()
     app, orch = make(clock=clock)
     async with app.run_test(size=SIZE) as pilot:

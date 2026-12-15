@@ -115,8 +115,10 @@ def _cut(text: str, width: int) -> str:
 class Grid:
     """The columns, what is selected in each, and their drawing. `pick` gives what Enter chose."""
 
-    def __init__(self, columns: Sequence[Column], clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, columns: Sequence[Column], clock: Callable[[], float] = time.monotonic, *,
+                 title: str = "Select model") -> None:
         self.columns = list(columns)
+        self.title = title
         self.col = next((i for i, column in enumerate(self.columns) if column.here), 0)
         self._clock = clock
         self._typed, self._typed_at = "", 0.0
@@ -212,7 +214,7 @@ class Grid:
 
     def draw(self, width: int) -> Content:
         wide = width >= NARROW
-        parts: list[Any] = [("Select model", "bold"), "\n\n"]
+        parts: list[Any] = [(self.title, "bold"), "\n\n"]
         each = (width - GAP * (len(self.columns) - 1)) // len(self.columns) if wide else width
         if wide:
             drawn = [self._column(i, each) for i in range(len(self.columns))]

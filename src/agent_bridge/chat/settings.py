@@ -2,11 +2,11 @@
 
     {"default_agent": "codex",
      "agents": {"codex": {"model": "...", "effort": "...", "mode": "..."}},
-     "theme": "dark", "vim": false,
+     "theme": "dark", "scene": "auto", "vim": false,
      "claude_start": {"connectors": true, "workflow": true, "scheduling": true, "findings": true,
                       "subagent-adviser": true, "all": true},
      "codex_results": "short", "claude_results": "short", "claude_tools": "off", "codex_tools": "off",
-     "tracing": "on", "record": "on", "fresh_start": "on", "record_share": "on", "guess": "on",
+     "tracing": "on", "record": "on", "fresh_start": "on", "record_share": "on", "guess": "on", "strip": "on",
      "guess_nvidia": "off", "updates": "ask", "jobs": {"edit": "codex gpt-6.1-terra medium"}}
 
 Every key is optional. Reading never stops abc: a missing file is no settings, said by nobody; a file that cannot be
@@ -23,7 +23,7 @@ it was. A file that could not be read as a whole is kept as `config.json.bad` fi
 
 A permission mode that asks nothing is never saved (`NEVER_SAVED_MODES`): `save` refuses one, and one found in the
 file is left out when it is read, in any case and punctuation; a saved mode with anything but plain id characters
-in it is a value of the wrong type. `theme` and `vim` are kept here for the parts of abc that use them.
+in it is a value of the wrong type. `theme`, `scene` and `vim` are kept here for the parts of abc that use them.
 
 `claude_start` turns back on the parts of Claude Code's start that abc leaves out by default (the small start, see
 `claude.py`): each of `CLAUDE_SWITCHES` set to true is put back, and `all` true starts Claude Code as it starts by
@@ -128,6 +128,8 @@ RECORD = ("on", "off")
 FRESH_START = ("on", "off", "warm")
 RECORD_SHARE = ("on", "off")
 GUESS = ("on", "off")
+# The moving strip of the scene's colours on the prompt's edge while abc works: the first is abc's default.
+STRIP = ("on", "off")
 UPDATES = ("ask", "always", "off")
 GUESS_NVIDIA = ("off", "on")  # the first is abc's default: nothing goes to NVIDIA unasked
 
@@ -179,6 +181,7 @@ class Settings:
     default_agent: str | None = None
     agents: dict[str, dict[str, str]] = field(default_factory=dict)
     theme: str | None = None
+    scene: str | None = None  # the opening scene's look (`theme.LOOKS`), `auto` or `off`, when the file sets it
     vim: bool | None = None
     claude_start: dict[str, bool] = field(default_factory=dict)  # the known switches of `claude_start` that are set
     codex_results: str | None = None  # one of `CODEX_RESULTS`, when the file sets it
@@ -190,6 +193,7 @@ class Settings:
     fresh_start: str | None = None  # one of `FRESH_START`, when the file sets it
     record_share: str | None = None  # one of `RECORD_SHARE`, when the file sets it
     guess: str | None = None  # one of `GUESS`, when the file sets it
+    strip: str | None = None  # one of `STRIP`, when the file sets it
     guess_nvidia: str | None = None  # one of `GUESS_NVIDIA`, when the file sets it
     updates: str | None = None  # one of `UPDATES`, when the file sets it
     jobs: dict[str, str] = field(default_factory=dict)  # kind of job: backend, model and level, in one line
@@ -205,7 +209,7 @@ class Settings:
         return dict(self.agents.get(name, {}))
 
     def save(self, key: tuple[str, ...], value: str | bool | None) -> str | None:
-        """Saves one setting, or removes it when `value` is None: `("default_agent",)`, `("theme",)`, `("vim",)` or
+        """Saves one setting, or removes it when `value` is None: `("default_agent",)`, `("theme",)`, `("scene",)`, `("vim",)` or
         `("agents", NAME, "model" | "effort" | "mode")`. Only that key of the file changes. None when it was written;
         else the line saying the setting holds for this window only (it holds here all the same). Raises ValueError
         for a key it does not know, a value of the wrong type, or a mode that asks nothing."""
@@ -231,6 +235,7 @@ class Settings:
         values, _ = _clean(raw, self.path)
         self.default_agent, self.agents, self.theme, self.vim = (values.default_agent, values.agents, values.theme,
                                                                  values.vim)
+        self.scene = values.scene
         self.claude_start, self.codex_results = values.claude_start, values.codex_results
         self.claude_results, self.claude_tools, self.codex_tools = (values.claude_results, values.claude_tools,
                                                                     values.codex_tools)
@@ -239,6 +244,7 @@ class Settings:
         self.fresh_start = values.fresh_start
         self.record_share = values.record_share
         self.guess = values.guess
+        self.strip = values.strip
         self.guess_nvidia = values.guess_nvidia
         self.updates = values.updates
         self.jobs = values.jobs
@@ -315,6 +321,11 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
             settings.theme = raw["theme"]
         else:
             bad.append("theme")
+    if "scene" in raw:
+        if isinstance(raw["scene"], str):
+            settings.scene = raw["scene"]
+        else:
+            bad.append("scene")
     if "vim" in raw:
         if isinstance(raw["vim"], bool):
             settings.vim = raw["vim"]
@@ -333,7 +344,7 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
     for key, allowed in (("codex_results", CODEX_RESULTS), ("claude_results", CLAUDE_RESULTS),
                          ("claude_tools", TOOLS_SWITCH), ("codex_tools", TOOLS_SWITCH), ("tracing", TRACING),
                          ("record", RECORD), ("fresh_start", FRESH_START), ("record_share", RECORD_SHARE),
-                         ("guess", GUESS), ("guess_nvidia", GUESS_NVIDIA),
+                         ("guess", GUESS), ("strip", STRIP), ("guess_nvidia", GUESS_NVIDIA),
                          ("updates", UPDATES)):
         if key in raw:
             if raw[key] in allowed:
@@ -378,12 +389,14 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
 
 
 def _check(key: tuple[str, ...], value: str | bool | None) -> None:
-    if key in (("default_agent",), ("theme",)):
+    if key in (("default_agent",), ("theme",), ("scene",)):
         ok = value is None or (_text(value) if key[0] == "default_agent" else isinstance(value, str))
     elif key == ("vim",):
         ok = value is None or isinstance(value, bool)
     elif key == ("guess",):
         ok = value is None or value in GUESS
+    elif key == ("strip",):
+        ok = value is None or value in STRIP
     elif key == ("updates",):
         ok = value is None or value in UPDATES
     elif key == ("guess_nvidia",):
