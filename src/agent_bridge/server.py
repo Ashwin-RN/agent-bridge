@@ -24,7 +24,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from agent_bridge import host_limits
+from agent_bridge import host_limits, model_names
 from agent_bridge.backends.base import BackendAdapter, unhealthy_payload
 from agent_bridge.backends.registry import get_adapter, get_adapter_optional
 from agent_bridge.config import EffortLevel, Settings
@@ -54,12 +54,11 @@ starts one job and returns at once; `jobs` collects replies, or lists jobs; `can
 `backends` checks the CLIs. Default mode is read_only. `completed` only means a job ended: read \
 its `response`.
 
-- Models by `backend`: Gemini's Hydrogen, Neon and Carbon on `neon`; Astra, Sol and Luna on `codex`; Nemotron on \
-`nvidia`. Claude Code starts Opus, Sonnet and Haiku with its own Agent tool; everything else with `run`. Give each \
+- Models by `backend`: {models}. Claude Code starts Claude models with its own Agent tool, all others with `run`. Give each \
 job a short `label` naming its task. To the user, name the model, not this server.
-- Fan out by calling `run` once per job, in parallel, routed by the `order` of `usage(quota=True)`.
+- Fan out by calling `run` once per job, in parallel. Give `kind` and `size`: the bridge picks a model with quota left.
 - Collect a job with the call in its receipt's `next`: `jobs(job_ids=[...], wait_seconds=...)`. A \
-long reply comes in pages; call again with the `next_offset` it gives. `response_file=True` keeps a \
+long reply comes in pages: call again with its `next_offset`. `response_file=True` keeps a \
 long reply out of the conversation.
 - `resume_from` takes a job_id or session_id and inherits cwd, worktree, model, effort and \
 parent_run. Pass `cwd` on new jobs only.
@@ -69,6 +68,10 @@ parent_run. Pass `cwd` on new jobs only.
 - A job the bridge started cannot start bridge jobs: there `run` is refused with `nested_bridge`.
 """.strip()
 
+INSTRUCTIONS_MOST = 1_600  # characters, whatever the plans list
+INSTRUCTIONS_TEMPLATE, SERVER_INSTRUCTIONS = SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS.replace(
+    "{models}", model_names.FALLBACK)
+
 NESTED_INSTRUCTIONS = """
 agent-bridge is running inside one of its own jobs: you are a subagent that another session started \
 through the bridge. `run` is refused here with `nested_bridge`: do the work yourself and put the \
@@ -76,10 +79,11 @@ answer in your reply. `jobs`, `cancel`, `usage` and `backends` still work.
 """.strip()
 
 RUN_DESCRIPTION = (
-    "Start ONE subagent job and return a receipt at once; collect its reply with `jobs`. For several "
+    "Start ONE subagent job and return a receipt at once; collect its reply with `jobs`. Give `kind` "
+    "and `size`, and no backend or model unless the user named one: the bridge picks. For several "
     "jobs, call `run` once per job, in parallel. `wait_seconds` (max 300) waits that long first: a job "
     "that ends in time is returned in full, one still running gets a receipt. `review` makes it a "
-    "read-only code review by this backend (`prompt` is then optional and added to the focus). "
+    "read-only code review by this backend (`prompt` is then optional). "
     "`resume_from` continues a session and inherits its cwd, worktree, model, effort and parent_run."
 )
 JOBS_DESCRIPTION = (
@@ -322,6 +326,8 @@ def create_server(
     job_manager = manager or JobManager(cfg)
     nest = nesting if nesting is not None else _detect_nesting(job_manager)
     job_manager.nesting = nest
+    models_now = model_names.names(  # as abc last read them: fixed for this server's life
+        cfg.state_dir, INSTRUCTIONS_MOST - len(INSTRUCTIONS_TEMPLATE) + len("{models}"))
     host_lookup: asyncio.Task[tuple[Host | None, int | None, str | None]] | None = None
 
     async def _host_details(ctx: Context) -> tuple[Host | None, int | None, str | None]:
@@ -442,7 +448,7 @@ def create_server(
             "NVIDIA-hosted subagents from any MCP host, with shared SQLite state, dynamic models, "
             "and usage/quota visibility."
         ),
-        instructions=NESTED_INSTRUCTIONS if nest.nested else SERVER_INSTRUCTIONS,
+        instructions=NESTED_INSTRUCTIONS if nest.nested else INSTRUCTIONS_TEMPLATE.replace("{models}", models_now),
         lifespan=lifespan,
         extensions=[job_tasks],
     )
@@ -450,7 +456,8 @@ def create_server(
     # Not marked read-only: a job may edit, and a review on `agy` is read-only by its prompt, not a sandbox.
     @mcp.tool(
         name="run",
-        description=RUN_DESCRIPTION,
+        # Codex keeps only the start of the instructions, so the models are named here too.
+        description=f"{RUN_DESCRIPTION} Models: {models_now}.",
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True),
     )
     @_reported
@@ -458,20 +465,20 @@ def create_server(
         ctx: Context,
         backend: Annotated[
             str | None,
-            Field(description="codex (Astra, Sol, Luna), neon (agy: Neon, Hydrogen, Carbon), agy-claude, agy-opus, agy-gpt, claude or nvidia. "
-                  "May be left out with resume_from."),
+            Field(description="codex, neon (agy), agy-claude, agy-opus, agy-gpt, claude or nvidia. "
+                  "Not needed with kind or resume_from."),
         ] = None,
         prompt: str = "",
         cwd: str | None = None,
         mode: Literal["read_only", "edit"] = "read_only",
         model: Annotated[
             str | None,
-            Field(description="Model id or shortcut (neon: neon-high, hydrogen-medium, flash; claude: "
-                  "sonnet, opus, haiku, fable). Default: the backend's."),
+            Field(description="Only when the user named one, or you need that one: a name or id (agy takes "
+                  "a level too: neon-high)."),
         ] = None,
         effort: EffortLevel | None = None,
         timeout_seconds: Annotated[int | None, Field(description="The job's own deadline.")] = None,
-        wait_seconds: Annotated[int, Field(description="Wait up to this long before answering (max 300).")] = 0,
+        wait_seconds: Annotated[int, Field(description="Max 300.")] = 0,
         response_file: ResponseFile = False,
         resume_from: Annotated[str | None, Field(description="A prior job_id or session_id.")] = None,
         worktree: Annotated[bool, Field(description="codex/claude/nvidia edit jobs: own Git worktree.")] = False,
@@ -487,7 +494,9 @@ def create_server(
         allow_cross_pool_fallback: Annotated[
             bool, Field(description="Let agy fall back to its other quota pool.")
         ] = False,
-        fast: Annotated[bool, Field(description="Use Codex's faster tier at about twice the quota.")] = False,
+        fast: Annotated[bool, Field(description="Codex's faster tier, about twice the quota.")] = False,
+        kind: Literal["look-up", "read", "edit", "writing", "build", "review", "hard"] | None = None,
+        size: Literal["small", "normal", "large"] = "normal",
     ) -> dict[str, Any]:
         _refuse_if_nested("run")
         fields: dict[str, Any] = {"prompt": prompt, "label": label}
@@ -511,8 +520,12 @@ def create_server(
             confirm_prior_job_id=confirm_prior_job_id,
             allow_cross_pool_fallback=allow_cross_pool_fallback,
             fast=fast,
+            kind=kind,
+            size=size,
             **fields,
         )
+        if req.pick and "why" in req.pick:
+            job_manager.freshen_quota()
         # A host that shows the call as a task row collects the job through the task, never by waiting.
         as_task = TASK_CALL.get()
         wait, wait_note = (0, None) if as_task else await _effective_wait(ctx, wait_seconds)

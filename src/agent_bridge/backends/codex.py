@@ -107,15 +107,16 @@ def read_codex_local_defaults() -> dict[str, str | None]:
 
 
 def codex_family_model(asked: str) -> str:
-    """A model asked for by its family's name alone ("luna") as the id Codex lists for it, the newest first, from the
-    list Codex keeps of its models; anything else, or a family not listed, as asked."""
-    family = asked.strip().lower()
-    if not family.isalpha():
+    """A model asked for by its family's name ("luna"), or that and a version ("Astra 6.3"), as the id Codex lists for
+    it, the newest first, from the list Codex keeps of its models; anything else, or one not listed, as asked."""
+    words = re.fullmatch(r"([a-z]+)(?: (\d+(?:\.\d+)*))?", asked.strip().lower())
+    if words is None:
         return asked
+    family, version = words[1], tuple(int(part) for part in words[2].split(".")) if words[2] else None
     try:
         listed = json.loads((user_codex_home() / "models_cache.json").read_text(encoding="utf-8"))["models"]
         found = [(parsed[1], entry["slug"]) for entry in listed if entry.get("visibility") == "list"
-                 and (parsed := parse_codex_model_family_version(entry["slug"])) and family in parsed[0].split("-")[1:]]
+                 and (parsed := parse_codex_model_family_version(entry["slug"])) and family in parsed[0].split("-")[1:] and version in (None, parsed[1])]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return asked
     return max(found)[1] if found else asked
@@ -367,6 +368,12 @@ def _describe_codex_event(event: dict[str, Any]) -> str | None:
     if etype == "turn.completed":
         return "turn completed"
     return None
+
+
+# Said once to a new read-only job. Codex tells its model only that the sandbox is read-only, and GPT-6 Luna took that to
+# mean it cannot read: 4 of 12 small look-ups given up without a try, none of 12 with this line (2026-12-15).
+CAN_READ = ("\n\n(This session is read-only: files can be read and commands that only read can be run. "
+            "Only changes are blocked.)")
 
 
 def build_codex_args(
@@ -1395,7 +1402,8 @@ class CodexAdapter(BackendAdapter):
         argv, use_stdin = build_codex_args(
             request, base=cmd, effective_model=model, effective_effort=effort,
         )
-        return CommandSpec(argv=argv, stdin_text=request.prompt if use_stdin else None)
+        prompt = request.prompt + (CAN_READ if request.mode == "read_only" and not request.session_id else "")
+        return CommandSpec(argv=argv, stdin_text=prompt if use_stdin else None)
 
     def parse_stream(
         self,

@@ -1,0 +1,28 @@
+{
+  "source": "LMArena leaderboard dataset, agent table (huggingface.co/datasets/lmarena-ai/leaderboard-dataset)",
+  "credit": "LMArena, CC BY 4.0",
+  "published": "2026-12-12",
+  "note": "score: the table's overall score; cost: median list price of one task in US dollars, which only orders the models (a subscription is not billed by it). level max is kept as published; the bridge asks for xhigh there.",
+  "models": [
+    {"model": "Claude Fable 5.2", "level": "max", "score": 0.329, "cost": 10.99},
+    {"model": "Claude Opus 5.5", "level": "max", "score": 0.260, "cost": 7.93},
+    {"model": "Claude Opus 5.5", "level": "high", "score": 0.181, "cost": 2.38},
+    {"model": "Claude Sonnet 5.5", "level": "max", "score": 0.175, "cost": 4.91},
+    {"model": "Claude Sonnet 5.5", "level": "high", "score": 0.111, "cost": 1.01},
+    {"model": "Claude Haiku 5.5", "level": "high", "score": -0.004, "cost": 0.15},
+    {"model": "GPT-6.3 Astra", "level": "max", "score": 0.284, "cost": 4.00},
+    {"model": "GPT-6.2 Astra", "level": "max", "score": 0.130, "cost": 3.60},
+    {"model": "GPT-6.2 Sol", "level": "max", "score": 0.067, "cost": 1.06},
+    {"model": "GPT-6.1 Sol", "level": "max", "score": 0.135, "cost": 1.16},
+    {"model": "GPT-6.1 Sol", "level": "medium", "score": 0.095, "cost": 0.45},
+    {"model": "GPT-6.1 Terra", "level": "max", "score": 0.135, "cost": 0.97},
+    {"model": "GPT-6.1 Terra", "level": "medium", "score": 0.057, "cost": 0.18},
+    {"model": "GPT-6 Luna", "level": "max", "score": -0.006, "cost": 0.10},
+    {"model": "GPT-6 Luna", "level": "medium", "score": -0.044, "cost": 0.03},
+    {"model": "GPT-6 Luna", "level": "low", "score": -0.092, "cost": 0.01},
+    {"model": "Gemini 4 Neon", "level": "xhigh", "score": 0.217, "cost": 2.56},
+    {"model": "Gemini 4 Carbon", "level": "high", "score": 0.207, "cost": 2.23},
+    {"model": "Gemini 4 Hydrogen", "level": "xhigh", "score": 0.165, "cost": 1.52},
+    {"model": "Nemotron 3 Ultra", "level": "high", "score": -0.232, "cost": 0}
+  ]
+}

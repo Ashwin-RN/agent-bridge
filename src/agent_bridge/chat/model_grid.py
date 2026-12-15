@@ -1,8 +1,8 @@
 """The model picker's columns: every agent's models side by side, one column an agent, drawn in `ChoiceBox`.
 
 The names come from the agents. The window's own column is what its session lists; another agent's is what that agent
-listed when abc last had a session with it (`remember`, `remembered`: `<state_dir>/chat/models.json`, names only), and
-no CLI is started to fill a column. A column with nothing remembered has one row, the agent's own default model.
+listed when abc last had a session with it or last asked it (`remember`, `refreshed`, `remembered`:
+`<state_dir>/chat/models.json`, names only; `fresh.py` asks), and opening the picker starts no CLI. A column with nothing remembered has one row, the agent's own default model.
 
 In a column (`arrange`) the default comes first, then the agent's order, with Claude's families strongest first. A
 model the agent itself calls legacy or of a previous generation, or of which the list holds a newer version of the same
@@ -28,6 +28,7 @@ from textual.content import Content
 
 from agent_bridge.chat import clicks, theme
 from agent_bridge.chat.contract import ModelChoice
+from agent_bridge.model_names import family, load, models_path
 
 NARROW = 110
 GAP = 2
@@ -40,7 +41,6 @@ ASK_MODE = {"claude": "default", "agy": "default", "codex": "ask", "nvidia": "as
 FAMILIES = ("fable", "opus", "sonnet", "haiku")  # strongest first; a family not named here keeps the agent's order
 OWN_DEFAULT = ModelChoice("", "Its default model", "This agent's other models show here once abc has had a session with it")
 _OLDER = re.compile(r"previous generation|\blegacy\b|\bdeprecated\b", re.IGNORECASE)
-_VERSION = re.compile(r"\d+(?:\.\d+)*")
 
 
 @dataclass(frozen=True)
@@ -79,9 +79,7 @@ class Column:
 
 
 def _family(model: ModelChoice) -> tuple[str, tuple[int, ...]]:
-    found = _VERSION.search(model.label)
-    words = re.sub(r"[\W_]+", " ", _VERSION.sub(" ", model.label)).strip().lower()
-    return words, tuple(int(part) for part in found[0].split(".")) if found else ()
+    return family(model.label)
 
 
 def arrange(models: Sequence[ModelChoice], default: str | None) -> tuple[list[ModelChoice], list[ModelChoice]]:
@@ -299,16 +297,22 @@ class Grid:
 # --- what each agent last listed ------------------------------------------------------------------
 
 
-def _path(state_dir: Path) -> Path:
-    return Path(state_dir) / "chat" / "models.json"
-
-
-def _load(state_dir: Path) -> dict[str, Any]:
+def write_json(path: Path, value: Any) -> None:
+    """Puts the file in place whole. One that cannot be written is let go."""
+    temp = None
     try:
-        saved = json.loads(_path(state_dir).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return saved if isinstance(saved, dict) else {}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False) as out:
+            temp = out.name
+            json.dump(value, out, ensure_ascii=False)
+        os.replace(temp, path)
+    except OSError:
+        if temp is not None:
+            Path(temp).unlink(missing_ok=True)
+
+
+def _entry(saved: dict[str, Any], agent: str) -> dict[str, Any]:
+    return saved[agent] if isinstance(saved.get(agent), dict) else {}
 
 
 def remember(state_dir: Path, agent: str, models: Sequence[ModelChoice], efforts: Sequence[str],
@@ -318,23 +322,39 @@ def remember(state_dir: Path, agent: str, models: Sequence[ModelChoice], efforts
     written is let go: the column then shows less, and nothing else depends on it."""
     if not models:
         return
-    saved = _load(state_dir)
-    before = saved.get(agent) if isinstance(saved.get(agent), dict) else {}
-    entry = {"models": [asdict(m) for m in models], "efforts": list(efforts), "model": model, "effort": effort,
-             "plan": plan, "plan_at": (time.time() if now is None else now) if plan else None}
-    if not plan:
-        entry.update(plan=before.get("plan") or "", plan_at=before.get("plan_at"))
-    path = _path(state_dir)
-    temp = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False) as out:
-            temp = out.name
-            json.dump({**saved, agent: entry}, out, ensure_ascii=False)
-        os.replace(temp, path)
-    except OSError:
-        if temp is not None:
-            Path(temp).unlink(missing_ok=True)
+    saved = load(state_dir)
+    entry = {**_entry(saved, agent), "models": [asdict(m) for m in models], "efforts": list(efforts), "model": model,
+             "effort": effort}
+    if plan:
+        entry.update(plan=plan, plan_at=time.time() if now is None else now)
+    write_json(models_path(state_dir), {**saved, agent: entry})
+
+
+def listed_at(state_dir: Path, agent: str) -> float:
+    """When `agent` was last asked for its list beside a session (`fresh.py`); 0 for never."""
+    at = _entry(load(state_dir), agent).get("listed_at")
+    return float(at) if isinstance(at, (int, float)) else 0.0
+
+
+def refreshed(state_dir: Path, agent: str, models: Sequence[ModelChoice], efforts: Sequence[str] = (), *,
+              plan: str = "", now: float | None = None) -> tuple[list[str], list[str]]:
+    """Keeps a list read beside the sessions: the model and level last used stay. Gives the names that are new and
+    those that went since the last such list; none at the first. Told by name, as Claude Code's ids ("opus") stay the
+    same when the model behind them changes."""
+    now = time.time() if now is None else now
+    saved = load(state_dir)
+    entry = dict(_entry(saved, agent))
+    labels = list(dict.fromkeys(m.label for m in models))
+    before = entry.get("listed")
+    entry.update(models=[asdict(m) for m in models], listed=labels, listed_at=now)
+    if efforts:
+        entry["efforts"] = list(efforts)
+    if plan:
+        entry.update(plan=plan, plan_at=now)
+    write_json(models_path(state_dir), {**saved, agent: entry})
+    if not isinstance(before, list):
+        return [], []
+    return [label for label in labels if label not in before], [str(old) for old in before if old not in labels]
 
 
 def _plan(entry: dict[str, Any], now: float) -> str:
@@ -348,8 +368,7 @@ def _plan(entry: dict[str, Any], now: float) -> str:
 
 def remembered(state_dir: Path, agent: str, title: str, *, now: float | None = None, **facts: Any) -> Column:
     """The column of an agent the window is not on."""
-    entry = _load(state_dir).get(agent)
-    entry = entry if isinstance(entry, dict) else {}
+    entry = _entry(load(state_dir), agent)
     models = []
     for raw in entry.get("models") or ():
         if isinstance(raw, dict) and isinstance(raw.get("id"), str) and isinstance(raw.get("label"), str):

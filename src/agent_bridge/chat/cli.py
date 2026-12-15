@@ -385,6 +385,8 @@ def session_options(args: argparse.Namespace, cwd: str | None = None, saved: Any
         fresh_start_warm=fresh_start_value(args, saved) == "warm",
         record_share=record_share_on(args, saved) if saved is not None else True,
         guess=saved is not None and not getattr(args, "print_mode", False) and getattr(saved, "guess", None) != "off",
+        guess_nvidia=(saved is not None and not getattr(args, "print_mode", False)
+                      and getattr(saved, "guess_nvidia", None) == "on"),
     )
 
 
@@ -632,6 +634,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             last = (agent, left)
         move = getattr(app, "move_to", None)
         if move is None:
+            install_updates(app)
             break
         # A model of another agent was picked (`model_grid.Move`): the same start, on that agent, with that model.
         # What the first start was told to do (a message, a session to reopen, a permission mode) is not done again.
@@ -691,6 +694,7 @@ def _window(args: argparse.Namespace, saved: Any, agent: str, notices: list[str]
         app.trace_off = trace_off_line(options) if app.trace is None else None
         app.record = session_record(orchestrator, agent, options)
         _carry_into(app, carried)
+        app.refresher = refresher(saved)
     app.run()
     if used and getattr(app, "start_failed", False):
         # The session ended before it was ready, and its start used saved values: one fresh start without them, on a
@@ -718,8 +722,32 @@ def _window(args: argparse.Namespace, saved: Any, agent: str, notices: list[str]
         app.trace_off = trace_off_line(options) if app.trace is None else None
         app.record = session_record(orchestrator, agent, options)
         _carry_into(app, carried)
+        app.refresher = refresher(saved)
         app.run()
     return app.return_code or 0, app
+
+
+def refresher(saved: Any) -> Any:
+    """What keeps the model lists and the CLIs' versions known beside a window (`fresh.py`); None when the bridge's
+    settings cannot be read."""
+    from agent_bridge.chat import fresh
+    from agent_bridge.config import Settings
+
+    try:
+        settings = Settings.from_env()
+    except Exception:  # noqa: BLE001 - never a reason not to open a window
+        return None
+    return fresh.Refresher(settings.state_dir, settings, tuple(ORCHESTRATORS),
+                           check_versions=getattr(saved, "updates", None) != "off")
+
+
+def install_updates(app: Any) -> None:
+    """The newer CLIs asked for with `/update`, or all with `updates` set to `always`, once the window is gone."""
+    wanted = app.updates_to_install() if hasattr(app, "updates_to_install") else ()
+    if wanted:
+        from agent_bridge.chat import updates
+
+        updates.install(wanted, app.refresher.settings)
 
 
 def _carry_into(app: Any, carried: Any) -> None:

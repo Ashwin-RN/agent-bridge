@@ -250,6 +250,64 @@ def claude_quota_from_rate_limit(
     }
 
 
+CLAUDE_USAGE_SOURCE = "claude_usage"
+CLAUDE_USAGE_NOTE = (
+    "Read from Claude Code itself, with no message sent. Claude jobs draw on the same plan limits as your own "
+    "Claude Code and claude.ai use."
+)
+
+
+async def read_claude_plan(
+    cmd: list[str], *, env: dict[str, str] | None = None, timeout_seconds: float = 12.0
+) -> dict[str, Any]:
+    """What Claude Code says of itself with no message sent: `models`, its list of them, and `usage`, its reply on
+    the plan's limits. A part it did not answer is left out."""
+    from agent_bridge.one_shot import ask
+
+    def request(name: str, **body: Any) -> dict[str, Any]:
+        return {"type": "control_request", "request_id": name, "request": body}
+
+    def answered(obj: dict[str, Any]) -> str | None:
+        reply = obj.get("response") if obj.get("type") == "control_response" else None
+        return reply.get("request_id") if isinstance(reply, dict) else None
+
+    found = await ask(
+        [*cmd, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+         "--strict-mcp-config", "--no-session-persistence"],
+        [request("models", subtype="initialize"), request("usage", subtype="get_usage", skip_behaviors=True)],
+        answered, 2, env=env, timeout_seconds=timeout_seconds)
+    out: dict[str, Any] = {}
+    for name, obj in found.items():
+        body = obj["response"].get("response")
+        if obj["response"].get("subtype") == "success" and isinstance(body, dict):
+            out[name] = body
+    if "models" in out:
+        out["models"] = [m for m in out["models"].get("models") or [] if isinstance(m, dict)]
+    return out
+
+
+def claude_quota_from_usage(body: Any, *, fetched_at: str | None = None) -> dict[str, Any] | None:
+    """A quota reading from Claude Code's reply on the plan's limits, read as the chat window reads it. A week scoped
+    to one model is a window of its own, with the model's name. None when it holds no window."""
+    from agent_bridge.chat.claude import claude_limits
+    from agent_bridge.quota import _iso_now
+
+    windows = []
+    for limit in claude_limits(body):
+        used = round(min(100.0, max(0.0, limit.used_percent or 0.0)), 1)
+        window = {"id": limit.name, "window": _CLAUDE_WINDOW_LABELS.get(limit.name, limit.name), "used_percent": used,
+                  "remaining_percent": round(100.0 - used, 1), "reset_time": limit.resets_at}
+        if limit.name not in _CLAUDE_WINDOW_LABELS and limit.label:
+            window["label"] = limit.label
+        windows.append(window)
+    if not windows:
+        return None
+    return {"backend": "claude", "pool": "claude", "status": "ok", "source": CLAUDE_USAGE_SOURCE,
+            "fetched_at": fetched_at or _iso_now(),
+            "rate_limit_reached": any(w["remaining_percent"] <= 0 for w in windows if "label" not in w),
+            "windows": windows, "note": CLAUDE_USAGE_NOTE}
+
+
 def merge_claude_quota(
     previous: dict[str, Any] | None,
     new: dict[str, Any],
@@ -1203,9 +1261,25 @@ class ClaudeAdapter(BackendAdapter):
     ) -> dict[str, Any] | None:
         from agent_bridge.quota import enrich_quota_reading, without_passed_windows
 
-        _ = (runner, ttl_seconds, save_to_cache)
-        # Claude Code has no command that prints the plan limits. The reading is whatever the
-        # Claude jobs' output carried, however old, each window until its own reset passes.
+        fresh = await db_call(store.get_cached_quota, self.name, ttl_seconds)
+        if isinstance(fresh, dict) and fresh.get("source") == CLAUDE_USAGE_SOURCE:
+            fresh = without_passed_windows(fresh)
+            if fresh is not None:
+                return enrich_quota_reading(fresh)
+        try:
+            from agent_bridge.runners import probe_env
+
+            plan = await read_claude_plan(
+                runner.resolve_command(), env=probe_env(getattr(runner, "_settings", None)))
+            reading = claude_quota_from_usage(plan.get("usage"))
+        except Exception as exc:  # no Claude Code here, or one that does not answer: what its jobs reported
+            logger.debug("Claude Code's plan limits were not read: %s", type(exc).__name__)
+            reading = None
+        if reading is not None:
+            if save_to_cache:
+                await db_call(store.set_cached_quota, self.name, reading)
+            return enrich_quota_reading(reading)
+        # What the Claude jobs' output carried, however old, each window until its own reset passes.
         last = without_passed_windows(
             await db_call(store.get_cached_quota, self.name, float("inf"))
         )

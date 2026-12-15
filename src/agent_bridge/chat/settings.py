@@ -6,7 +6,8 @@
      "claude_start": {"connectors": true, "workflow": true, "scheduling": true, "findings": true,
                       "subagent-adviser": true, "all": true},
      "codex_results": "short", "claude_results": "short", "claude_tools": "off", "codex_tools": "off",
-     "tracing": "on", "record": "on", "fresh_start": "on", "record_share": "on", "guess": "on"}
+     "tracing": "on", "record": "on", "fresh_start": "on", "record_share": "on", "guess": "on",
+     "guess_nvidia": "off", "updates": "ask"}
 
 Every key is optional. Reading never stops abc: a missing file is no settings, said by nobody; a file that cannot be
 read, or is not a JSON object, is left out as a whole, and a known key whose value has the wrong type is left out on
@@ -60,6 +61,11 @@ record off there is none whatever this says. Given for one start with `--fresh-s
 
 `guess` is the next message guessed after each reply and shown dim in the empty prompt, on Claude Code (its own
 `--prompt-suggestions`, a small extra request of the same plan): `on`, the default, or `off`. `/config` saves it.
+`guess_nvidia` is the same on Codex, agy and NVIDIA, made by abc with a call to a free model of NVIDIA's that sends it
+the owner's last message and the end of the reply (`guess.py`): `off`, the default, or `on`. `/config` saves it.
+
+`updates` is the check for newer versions of Claude Code and Codex (`fresh.py`): `ask`, the default, says so and waits
+for `/update`; `always` installs them when a window closes; `off` does not look. `/update` saves it.
 
 `record_share` is the work record shared with sub-agents (`record.py`, `record_cli.py`): `on`, the default, lets a
 sub-agent of the conversation look it up with `abc recall` and tells Claude Code's own sub-agents how; `off` tells no
@@ -118,6 +124,8 @@ RECORD = ("on", "off")
 FRESH_START = ("on", "off", "warm")
 RECORD_SHARE = ("on", "off")
 GUESS = ("on", "off")
+UPDATES = ("ask", "always", "off")
+GUESS_NVIDIA = ("off", "on")  # the first is abc's default: nothing goes to NVIDIA unasked
 
 # The modes in which an agent acts without asking and is not held to the project folder: Claude Code's
 # `bypassPermissions` and Codex's `full-access` (NVIDIA's are Codex's). abc never saves one, so it never starts in one
@@ -178,6 +186,8 @@ class Settings:
     fresh_start: str | None = None  # one of `FRESH_START`, when the file sets it
     record_share: str | None = None  # one of `RECORD_SHARE`, when the file sets it
     guess: str | None = None  # one of `GUESS`, when the file sets it
+    guess_nvidia: str | None = None  # one of `GUESS_NVIDIA`, when the file sets it
+    updates: str | None = None  # one of `UPDATES`, when the file sets it
     problem: str | None = None
     # The file could not be read, or its `record` was left out: whether the owner turned the work record off cannot
     # be known, so it is off for the start (`cli.record_on`).
@@ -224,6 +234,8 @@ class Settings:
         self.fresh_start = values.fresh_start
         self.record_share = values.record_share
         self.guess = values.guess
+        self.guess_nvidia = values.guess_nvidia
+        self.updates = values.updates
         return None
 
     def _set_memory(self, key: tuple[str, ...], value: str | bool | None) -> None:
@@ -313,7 +325,8 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
     for key, allowed in (("codex_results", CODEX_RESULTS), ("claude_results", CLAUDE_RESULTS),
                          ("claude_tools", TOOLS_SWITCH), ("codex_tools", TOOLS_SWITCH), ("tracing", TRACING),
                          ("record", RECORD), ("fresh_start", FRESH_START), ("record_share", RECORD_SHARE),
-                         ("guess", GUESS)):
+                         ("guess", GUESS), ("guess_nvidia", GUESS_NVIDIA),
+                         ("updates", UPDATES)):
         if key in raw:
             if raw[key] in allowed:
                 setattr(settings, key, raw[key])
@@ -355,6 +368,10 @@ def _check(key: tuple[str, ...], value: str | bool | None) -> None:
         ok = value is None or isinstance(value, bool)
     elif key == ("guess",):
         ok = value is None or value in GUESS
+    elif key == ("updates",):
+        ok = value is None or value in UPDATES
+    elif key == ("guess_nvidia",):
+        ok = value is None or value in GUESS_NVIDIA
     elif len(key) == 3 and key[0] == "agents" and _text(key[1]) and key[2] in AGENT_KEYS:
         ok = value is None or _text(value)
         if ok and value is not None and key[2] == "mode":

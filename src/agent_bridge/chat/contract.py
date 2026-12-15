@@ -311,6 +311,9 @@ class SessionOptions:
     # Whether the route is to guess the owner's next message after each turn (`MessageGuess`). Off, as here;
     # `cli.py` turns it on for a window, not for print mode.
     guess: bool = False
+    # Codex, agy and NVIDIA only: abc guesses the next message itself, with a call to a model of NVIDIA's (`guess.py`,
+    # the `guess_nvidia` setting). Off, as here; `cli.py` turns it on for a window when the setting is `on`.
+    guess_nvidia: bool = False
     # The work record shared with sub-agents (`record.py`, the `record_share` setting): off, no sub-agent is filed
     # under the conversation and none is told of `abc recall`. On, as here; `cli.py` fills it for abc's own starts.
     record_share: bool = True

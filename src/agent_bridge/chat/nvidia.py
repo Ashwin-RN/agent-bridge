@@ -399,6 +399,13 @@ def chat_model_ids(entries: Sequence[dict[str, Any]]) -> list[str]:
     return ids
 
 
+def endpoint_models(model: str, listed: Sequence[str], effort: str | None) -> tuple[ModelChoice, ...]:
+    """The configured model, then the endpoint's others."""
+    return (ModelChoice(id=model, label=model, description=MODEL_DESCRIPTION, efforts=EFFORTS, default_effort=effort),
+            *(ModelChoice(id=other, label=other, description=LISTED_DESCRIPTION, efforts=EFFORTS,
+                          default_effort=effort) for other in listed if other != model))
+
+
 class NvidiaOrchestrator(CodexOrchestrator):
     """`Orchestrator` for NVIDIA's hosted model over `codex app-server --stdio`. See the module docstring.
 
@@ -517,10 +524,7 @@ class NvidiaOrchestrator(CodexOrchestrator):
     def _offered_models(self, model_list: dict[str, Any]) -> tuple[ModelChoice, ...]:
         """The configured model, then the endpoint's own that may chat (`_listed`), with the same efforts."""
         model = self._nvidia_model or resolve_nvidia_model(self._nvidia_settings, None)
-        return (ModelChoice(id=model, label=model, description=MODEL_DESCRIPTION, efforts=EFFORTS,
-                            default_effort=self._nvidia_effort),
-                *(ModelChoice(id=other, label=other, description=LISTED_DESCRIPTION, efforts=EFFORTS,
-                              default_effort=self._nvidia_effort) for other in self._listed if other != model))
+        return endpoint_models(model, self._listed, self._nvidia_effort)
 
     def _now_ready(self, history: Any = None) -> None:
         super()._now_ready(history)

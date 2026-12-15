@@ -148,7 +148,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -2037,16 +2037,7 @@ class ClaudeOrchestrator:
 
     def _capabilities(self) -> Capabilities:
         facts = self._facts
-        models = tuple(
-            ModelChoice(
-                id=str(m["value"]),
-                label=str(m.get("displayName") or m["value"]),
-                description=str(m.get("description") or ""),
-                efforts=tuple(str(e) for e in m.get("supportedEffortLevels") or () if str(e) in EFFORT_SETTING_LEVELS)
-                if m.get("supportsEffort") else (),
-            )
-            for m in facts.models
-        )
+        models = claude_models(facts.models)
         allowed = {"default", "acceptEdits", "plan"}
         if any(m.get("supportsAutoMode") for m in facts.models):
             allowed.add("auto")
@@ -2132,6 +2123,20 @@ class ClaudeOrchestrator:
 
 
 # --- helpers ------------------------------------------------------------------------------------
+
+
+def claude_models(raw: Iterable[dict[str, Any]]) -> tuple[ModelChoice, ...]:
+    """The models of an `initialize` reply's list."""
+    return tuple(
+        ModelChoice(
+            id=str(m["value"]),
+            label=str(m.get("displayName") or m["value"]),
+            description=str(m.get("description") or ""),
+            efforts=tuple(str(e) for e in m.get("supportedEffortLevels") or () if str(e) in EFFORT_SETTING_LEVELS)
+            if m.get("supportsEffort") else (),
+        )
+        for m in raw if m.get("value")
+    )
 
 
 def claude_limits(body: Any) -> tuple[RateLimit, ...]:

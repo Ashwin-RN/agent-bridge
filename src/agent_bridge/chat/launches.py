@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from agent_bridge.chat.contract import ApprovalRequested
+from agent_bridge.model_homes import HOMES
 
 RUN = re.compile(r"(?:mcp__agent-bridge__|agent-bridge\.)run")
 RESULT = re.compile(r'MCP tool "agent-bridge/run" started server-side task')
@@ -37,6 +38,8 @@ def company(backend: str | None) -> str:
 def who(backend: str | None, model: str | None, ran_on: str | None = None) -> str:
     """ "Codex · Astra"; the company alone when no model is named. A job moved to another model says both."""
     asked, runs = model_words(model), model_words(ran_on)
+    if not (backend or "").strip() and runs:  # the bridge picked the model: its family says whose it is
+        backend = next((home for home, families in HOMES.items() if set(families) & set(runs.lower().split())), None)
     moved = f"{runs} (asked for {asked})" if asked and runs and runs != asked else ""
     return " · ".join(part for part in (company(backend), moved or asked or runs) if part)
 
@@ -68,10 +71,11 @@ def read(tool_input: Any) -> Launch | None:
     if len(task) > TASK_CHARS:
         task = task[:TASK_CHARS - 1].rstrip() + "…"
     resumed = "goes on with an earlier one" if given.get("resume_from") else ""
-    said = {"backend", "model", "mode", "cwd", "prompt", "label", "wait_seconds", "response_file", "parent_run"}
+    said = {"backend", "model", "mode", "cwd", "prompt", "label", "wait_seconds", "response_file", "parent_run", "kind", "size"}
     more = tuple(f"{key.replace('_', ' ')}: {value}" for key, value in tool_input.items()
                  if key not in said and value not in (None, False, "", [], {}))
-    return Launch(task, who(given.get("backend"), given.get("model")) or resumed,
+    return Launch(task, who(given.get("backend"), given.get("model")) or resumed or (
+        "abc picks the model" if given.get("kind") else ""),
                   given.get("mode", "").lower() not in ("", "read_only"), given.get("cwd", ""),
                   given.get("prompt", ""), more)
 
@@ -89,7 +93,7 @@ def step_words(tool: str, tool_input: Any) -> tuple[str, str, str] | None:
 
 
 _READS_ONLY = {"backend", "model", "prompt", "label", "mode", "effort", "cwd", "review", "fast", "wait_seconds",
-               "timeout_seconds", "response_file", "parent_run"}
+               "timeout_seconds", "response_file", "parent_run", "kind", "size"}
 
 
 def unasked(request: ApprovalRequested, folder: str) -> str | None:

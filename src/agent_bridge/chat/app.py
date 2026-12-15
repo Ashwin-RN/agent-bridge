@@ -39,7 +39,8 @@ from agent_bridge.chat.bottom import (
     TaskRow,
 )
 from agent_bridge.chat import carry as carrying_on
-from agent_bridge.chat import launches, model_grid, prompt_keys
+from agent_bridge.chat import guess as own_guess
+from agent_bridge.chat import fresh, launches, model_grid, prompt_keys
 from agent_bridge.chat.carry import ROUTE_NAMES
 from agent_bridge.chat.contract import (
     Activity,
@@ -114,6 +115,7 @@ APP_COMMANDS: tuple[MenuItem, ...] = (
     MenuItem("mcp", "The session's MCP servers and their states"),
     MenuItem("config", "abc's settings: the default agent, and the model, effort and mode it starts with"),
     MenuItem("usage", "Context, limits and the last turn's tokens, with the limits read now"),
+    MenuItem("update", "Install newer versions of Claude Code and Codex when this window closes"),
     MenuItem("fast", "The agent's faster tier, where it offers one: on or off for this session"),
 )
 
@@ -253,6 +255,17 @@ VIM_ROW = "vim"
 VIM_ON, VIM_OFF = "on", "off"
 SAVED_GUESS = "Saved: the next-message guess is {value} from the next start."
 REMOVED_GUESS = "Removed the saved choice. The next message is guessed, as at first, from the next start."
+GUESS_NVIDIA_ROW = "guess_nvidia"
+GUESS_NVIDIA_ON = "Sends your last message and the end of each reply to a free NVIDIA model"
+SAVED_GUESS_NVIDIA = "Saved: the next-message guess by NVIDIA is {value}. Off holds at once, on from the next start."
+REMOVED_GUESS_NVIDIA = "Removed the saved choice. The next message is not guessed, as at first. That holds at once."
+UPDATE_QUEUED = "{names}: installed when you close this window."
+UPDATE_NONE = "Claude Code and Codex are up to date, as far as abc has seen. Antigravity updates itself."
+UPDATE_OFF = "abc is not looking for newer versions. /update ask turns that on again."
+UPDATE_WORDS = "/update installs what is new. /update always does it unasked, /update ask says so first, /update off never looks."
+UPDATE_SAVED = {"ask": "Saved: abc says when Claude Code or Codex has a newer version.",
+                "always": "Saved: newer versions of Claude Code and Codex are installed when a window closes.",
+                "off": "Saved: abc does not look for newer versions."}
 SAVED_VIM = "Saved: vim mode is {value}. It is {value} now."
 REMOVED_VIM = "Removed the saved vim mode, so it is off. It is off now."
 # The theme row: the themes of `theme.THEMES`, saved by name and put on in this window at once. Nothing saved is the
@@ -520,7 +533,13 @@ class ChatApp(App[int]):
         self._shell: Any = None  # the worker of a `!` command that is running
         self._panel: Widget | None = None  # the last panel of a command of abc's own (`_add_panel`)
         self._shell_hint = False  # the box starts with "!": the footer says what that does
+        # asks the agents for their models and newer versions beside the session (`fresh.py`); `cli.py` gives it
+        self.refresher: Any = None
+        self._refreshing: Any = None
+        self.update_wanted: tuple[Any, ...] = ()  # what `/update` asked for: `cli.py` installs it after the window
         self.guess = ""  # the next message as the agent guesses it
+        # Codex, agy and NVIDIA: abc's own guess (`guess.py`), when `SessionOptions.guess_nvidia` is on; else None
+        self.guesser: own_guess.Guesser | None = own_guess.Guesser.for_window(orchestrator, options)
         self._shell_notes: list[str] = []  # what `!` commands gave since the last message: it goes with the next one
         self._cleared_at: float | None = None  # when Esc was pressed on a text: a second one soon after clears it
         # session facts
@@ -873,6 +892,7 @@ class ChatApp(App[int]):
                 if self.record is not None:
                     self.record.event(event)
                     await self._record_lines()
+                asked = self._guess_event(event)
                 if self._quitting:
                     break
                 try:
@@ -880,6 +900,8 @@ class ChatApp(App[int]):
                 except Exception as exc:  # noqa: BLE001
                     self.event_errors += 1
                     await self.show_error(f"Could not show an event ({type(event).__name__}): {exc}")
+                if asked is not None:
+                    self._ask_guess(asked)
         except Exception as exc:  # noqa: BLE001
             await self.show_error(f"The session's events stopped: {exc}")
         self._before_start = self._starting = False  # events that stopped with no SessionReady: nothing to wait for
@@ -932,9 +954,39 @@ class ChatApp(App[int]):
             if clearing is not None and isinstance(event, (TurnEnded, SessionEnded)):
                 clearing.ended.set()  # the clear's turn has ended and is drawn
 
+    async def _refresh_line(self, text: str) -> None:
+        await self.add_row(NoticeRow(text))
+
+    def _updates(self) -> str:
+        return (self.settings.updates if self.settings is not None else None) or "ask"
+
+    def updates_to_install(self) -> tuple[Any, ...]:
+        """What `cli.py` installs once the window has closed."""
+        found = self.refresher.outdated if self.refresher is not None else ()
+        return tuple(found) if self._updates() == "always" else self.update_wanted
+
+    def _update_command(self, word: str) -> str:
+        """`/update`: the newer versions found are installed when the window closes; with a word, that from now on."""
+        from agent_bridge.chat.settings import UPDATES
+
+        if word:
+            if word not in UPDATES:
+                return UPDATE_WORDS
+            problem = self.settings.save(("updates",), word) if self.settings is not None else None
+            self.refresher.check_versions = word != "off"
+            return UPDATE_SAVED[word] + (f" {problem}" if problem else "")
+        if not self.refresher.outdated:
+            return UPDATE_OFF if self._updates() == "off" else UPDATE_NONE
+        self.update_wanted = tuple(self.refresher.outdated)
+        return UPDATE_QUEUED.format(names=" and ".join(f"{fresh.TOOLS[o.agent]} {o.latest}" for o in self.update_wanted))
+
     async def _show_start_notices(self) -> None:
         """The lines the command line handed over (a settings file that did not read, a start without the saved
         values), once: at the first `SessionReady`, or at the session's end when it never was ready."""
+        if self.refresher is not None and self._refreshing is None:
+            self._refreshing = self.run_worker(
+                self.refresher.run(self._refresh_line, self._agent_name, lambda: self._updates() == "always"),
+                group="refresh", exit_on_error=False)
         notices, self.start_notices = self.start_notices, ()
         for text in notices:
             await self.add_row(NoticeRow(text))
@@ -1433,6 +1485,8 @@ class ChatApp(App[int]):
         self._draw_queue()
         if self.record is not None:  # kept once the agent has it (`SteerDelivered`)
             self.record.steer(message_id, text)
+        if self.guesser is not None:
+            self.guesser.steer(message_id, text)
         sent, notes = self._with_notes(text)
         self._steer_notes[message_id], self._shell_notes[:notes] = self._shell_notes[:notes], []
         send = self.orchestrator.send_now if now else self.orchestrator.steer
@@ -1445,6 +1499,8 @@ class ChatApp(App[int]):
             self._shell_notes[:0] = self._steer_notes.pop(message_id, [])
             if self.record is not None:
                 self.record.steer_dropped(message_id)
+            if self.guesser is not None:
+                self.guesser.steer_dropped(message_id)
             if self.steering.pop(message_id, None) is None:
                 return
             self._draw_queue()
@@ -2278,6 +2334,7 @@ class ChatApp(App[int]):
         # the work record (`record.py`) keeps it before its turn's events can come, and takes it back if it is not sent;
         # the owner's own words only, never a handover
         owner = self.record.owner(text) if self.record is not None else None
+        guessed = self.guesser.owner(text) if self.guesser is not None else None  # the same for abc's own guess
         try:
             try:
                 if carried.attachments:
@@ -2287,6 +2344,8 @@ class ChatApp(App[int]):
             except BaseException:
                 if self.record is not None:
                     self.record.withdraw(owner)
+                if self.guesser is not None:
+                    self.guesser.withdraw(guessed)
                 raise
         except Busy as exc:
             await row.remove()
@@ -2661,6 +2720,9 @@ class ChatApp(App[int]):
             return True
         if name == "usage":
             await self._show_usage()
+            return True
+        if name == "update" and self.refresher is not None:
+            await self.add_row(NoticeRow(self._update_command(arg.strip().lower())))
             return True
         if name == "fast" and (self.capabilities.fast is not None or self.fast
                                or not any(c.name.lower() == "fast" for c in self.agent_commands)):
@@ -3215,11 +3277,7 @@ class ChatApp(App[int]):
 
     def _plan_words(self) -> str:
         """The plan window with the least left, in the few words a column has."""
-        known = [limit for limit in self.limits.values() if limit.used_percent is not None]
-        if not known:
-            return ""
-        least = max(known, key=lambda limit: limit.used_percent or 0)
-        return f"{(least.label or least.name).replace('_', ' ')} {max(0, 100 - (least.used_percent or 0)):.0f}% left"
+        return fresh.plan_words(tuple(self.limits.values()))
 
     def _remember_models(self) -> None:
         agent = self._agent_name()
@@ -3335,6 +3393,9 @@ class ChatApp(App[int]):
         guess_row = ConfigRow("guess", "Next-message guess", ("guess",),
                               choices([("on", "On", "A small extra request of your Claude plan after each reply"),
                                        ("off", "Off", "")]), SAVED_GUESS, REMOVED_GUESS)
+        nvidia_guess_row = ConfigRow(GUESS_NVIDIA_ROW, "Next-message guess by NVIDIA", (GUESS_NVIDIA_ROW,),
+                                     choices([("off", "Off", ""), ("on", "On", GUESS_NVIDIA_ON)]), SAVED_GUESS_NVIDIA,
+                                     REMOVED_GUESS_NVIDIA)
         theme_row = ConfigRow(THEME_ROW, "Theme", ("theme",),
                               choices([(name, one.label, one.description) for name, one in theme.THEMES.items()]),
                               SAVED_THEME, REMOVED_THEME)
@@ -3355,7 +3416,7 @@ class ChatApp(App[int]):
             ConfigRow("mode", "Permission mode", ("agents", agent, "mode"),
                       choices([(m.id, m.label, m.description) for m in caps.modes if m.id not in unattended]),
                       SAVED_MODE, REMOVED_MODE),
-            *([guess_row] if agent == "claude" else []),
+            *([guess_row] if agent == "claude" else [nvidia_guess_row] if agent in own_guess.ROUTES else []),
             vim_row,
             theme_row,
         ]
@@ -3445,6 +3506,9 @@ class ChatApp(App[int]):
             problem = str(exc)
         if row.id == VIM_ROW:
             self.prompt.set_vim(value == VIM_ON)
+        if row.id == GUESS_NVIDIA_ROW and value != "on" and self.guesser is not None:
+            self.guesser = None  # nothing more goes to NVIDIA from this window
+            self._guessed("")
         later = False  # the theme is for the next start only: the window holds too many widgets to restyle at once
         if row.id == THEME_ROW:
             name = value or theme.DEFAULT_THEME
@@ -3565,6 +3629,35 @@ class ChatApp(App[int]):
         self.guess = text
         if self._search is None:
             self.prompt.placeholder = f"{text}  (→ or tab to use it)" if text else PROMPT_HINT
+
+    def _guess_event(self, event: Any) -> own_guess.Asked | None:
+        """abc's own guess fed an event: what to ask after a turn that may be guessed after. A guess shown is taken back
+        when a sub-agent's later work taints the turn it was made after."""
+        guesser = self.guesser
+        if guesser is None:
+            return None
+        try:
+            before = guesser.generation
+            asked = guesser.event(event)
+            if guesser.generation != before and self.guess:
+                self._guessed("")
+            return asked
+        except Exception:  # noqa: BLE001 - a guess that fails is never a reason to stop the events
+            return None
+
+    def _ask_guess(self, asked: own_guess.Asked) -> None:
+        """Asks for abc's own guess, once the turn's end is drawn and its queue sent: not while a turn runs, something
+        waits or the owner is typing."""
+        if self.guesser is None or self.busy or self.queue or self.prompt.text or self._search is not None:
+            return
+        try:
+            self.guesser.start(asked, self._own_guessed)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _own_guessed(self, text: str) -> None:
+        if self.guesser is not None and not (self.busy or self.queue or self.prompt.text or self._search is not None):
+            self._guessed(text)
 
     def take_guess(self) -> bool:
         if not self.guess or self.prompt.text or self._search is not None:

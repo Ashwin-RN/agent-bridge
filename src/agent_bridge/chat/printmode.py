@@ -86,6 +86,7 @@ SCREEN_COMMANDS: dict[str, str | None] = {
     "clear": None,
     "config": None,
     "usage": None,
+    "update": None,
     "fast": None,
 }
 

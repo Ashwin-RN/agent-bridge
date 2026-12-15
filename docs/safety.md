@@ -124,8 +124,11 @@ An image pasted into abc's prompt (see [Chat app](install.md#chat-app)) is held 
 
 - **`!command` runs with your own rights.** It is your command, so no agent's permission mode or sandbox applies to it. Its output goes to the agent, and so to the agent's provider, with your next message: do not use it for a command that prints a password or a key. The command itself is kept in the prompt history.
 - **`chat/models.json`** in the state folder keeps the names of the models each agent offered and the limits last read, for the model picker. It holds no conversation and no key.
+- **The check for newer versions.** Once a day, while a window is open, abc asks npm's registry (`registry.npmjs.org`) for the latest version of Claude Code and of Codex, and keeps the answer in `chat/versions.json`. The request says nothing about you or the PC beyond the address any web request shows. `/update off` stops it. Nothing is installed unless you type `/update` or have set `/update always`.
+- **Nothing that bills by use.** Where Codex is signed in with an API key, or the `nvidia` backend is set to a host other than NVIDIA's own or this network's, a bridge job there is refused before it starts. You allow it by adding `"paid": ["codex"]` (or `"nvidia"`) to `chat/config.json` in the state folder; no tool argument does. Claude Code jobs are kept off API keys unless you set `AGENT_BRIDGE_CLAUDE_AUTH=inherit`, which is your yes for them.
 - **`stops/`** in the state folder holds an empty request for each bridge job you stop from abc on Antigravity. The bridge running the job takes it within half a second. Any program that can write to the state folder can ask for a stop the same way.
 - **Switching to another agent** sends that agent's provider the handover of the conversation, as `--carry-on` does, and one line says so the first time.
+- **The next-message guess by NVIDIA** (Codex, agy and NVIDIA windows, off unless you turn it on in `/config`) sends NVIDIA your last message and the end of each reply, scrubbed of what looks like a key and cut short, with your NVIDIA key; nothing goes after a turn that the work record would cut to your own message (one that read a secrets file or used a connector, and on agy also one that used any tool but a read, an edit or a command), and nothing of it is logged or stored.
 
 ## abc's work record
 

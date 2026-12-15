@@ -58,12 +58,12 @@ Pool `priority` values:
 | `stale` | A window's reset time has passed. Left out of `order` |
 | `unknown` | Could not be read, or no reading yet. Left out of `order` |
 
-The `claude` pool is different. Claude Code has no command that prints the plan limits, so the bridge keeps what the Claude jobs it ran reported:
+The `claude` pool is read from Claude Code itself: the bridge starts it, asks for the limits and stops it, about two seconds, with no message sent and nothing of the plan used. A week that counts for one model alone is listed apart, under `one_model_weeks`. Where Claude Code does not answer, the bridge falls back on what the Claude jobs it ran reported:
 
 - Before any Claude job has run, or once every window of that reading has reset, `five_hour` and `weekly` are `null`, `priority` is `"unknown"`, and `note` reads `"no reading: no Claude job has reported one"`. It appears in `unread` without marking the `summary` as a read failure.
 - Each window is kept until its own reset passes; an expired 5h window is dropped while a current weekly window stays. A Claude job can report only a subset of windows (see [verification log](verification-log.md#claude-quota-window-reporting)). An unlisted window was not reported and is not known to be empty or full.
 - The reading does not see your own Claude use since that job.
-- `claude` is never listed in `order` and never marked `use_before_reset`: that allowance is shared with your own Claude Code and claude.ai sessions, so a job uses it only when it names `backend="claude"`.
+- `claude` is never listed in `order` and never marked `use_before_reset`: that allowance is shared with your own Claude Code and claude.ai sessions, so a job uses it when it names `backend="claude"`, or when the bridge picks the model and the other plans are dearer even with this one counted half as dear again.
 
 The `nvidia` pool always has `null` windows and `priority: "unknown"`. It appears in `unread` with the reason `rate-limited free tier (no quota read-out)`. That reason does not count as a failed reading in `summary`. Job counts and reported tokens still appear in usage totals.
 

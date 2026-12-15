@@ -64,6 +64,7 @@ class RunRequest:
     prior_model: str | None = None
     resume_notice: str | None = None
     fast: bool = False
+    pick: dict[str, Any] | None = None  # the kind and size of the job and, when the bridge picked the model, why
 
 
 @dataclass(slots=True)
@@ -150,6 +151,7 @@ class JobRecord:
     model_source: Literal["observed", "requested", "default"] | None = None
     response_chars: int | None = None
     fast: bool = False
+    pick: dict[str, Any] | None = None  # as in the request; kept in `provider_metrics` once the job has ended
 
     @property
     def is_terminal(self) -> bool:
@@ -164,6 +166,12 @@ class JobRecord:
         """The model name to show, or None when the bridge only knows the CLI's default."""
         model = self.model or self.requested_model
         return None if not model or model == f"{self.backend}-default" else model
+
+    def picked(self) -> str | None:
+        """Why the bridge gave the job to this model, when the caller named none."""
+        pick = self.pick or (self.provider_metrics or {}).get("pick")
+        why = pick.get("why") if isinstance(pick, dict) else None
+        return why if isinstance(why, str) else None
 
     def pool(self) -> QuotaPool:
         return self.quota_pool or classify_quota_pool(self.backend, self.model or self.requested_model)
@@ -225,6 +233,8 @@ class JobRecord:
         }
         if (model := self.model_value()) is not None:
             out["model"] = model
+        if why := self.picked():
+            out["picked"] = why
         out["timeout_seconds"] = timeout_seconds
         out["next"] = next_call
         return out
@@ -252,6 +262,8 @@ class JobRecord:
             out["requested_model"] = self.requested_model
         if self.effort:
             out["effort"] = self.effort
+        if why := self.picked():
+            out["picked"] = why
         out["quota_pool"] = self.pool()
         out["mode"] = self.mode
         for key in ("session_id", "parent_run", "model_notice", "worktree_path", "worktree_branch"):

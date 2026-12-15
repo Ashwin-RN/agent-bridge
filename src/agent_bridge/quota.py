@@ -697,6 +697,9 @@ def build_quota_view(quota: dict[str, Any], *, now: float | None = None) -> dict
         w5_state = vw_5h["state"] if vw_5h else None
         wk_state = vw_wk["state"] if vw_wk else None
         shared = spec.shared_with_own_use
+        # A week the plan counts for one model alone (Claude's "Week, Fable"): beside the plan's own, never in it.
+        scoped = [{"label": w["label"], "left_percent": _as_number(w.get("remaining_percent")),
+                   "reset_time": w.get("reset_time")} for w in enriched_wins if w.get("label")]
 
         if has_stale:
             priority = "stale"
@@ -764,6 +767,7 @@ def build_quota_view(quota: dict[str, Any], *, now: float | None = None) -> dict
                 "weekly": vw_wk,
                 "priority": priority,
                 "note": note,
+                **({"one_model_weeks": scoped} if scoped else {}),
             }
         )
         wk_secs_raw = win_wk.get("resets_in_seconds") if win_wk else None

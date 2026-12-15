@@ -7,6 +7,10 @@ description: Use before you delegate work to a subagent through the agent-bridge
 
 The tools are those of the MCP server named `agent-bridge`. Its own instructions say what each tool does; this adds the choices they leave to you.
 
+## Let the bridge pick
+
+Give `run` a `kind` (look-up, read, edit, writing, build, review, hard) and a `size` (small, normal, large), and no `backend` or `model`: the bridge takes the cheapest model good enough, with the plans' quota weighed in, and the receipt's `picked` says why. Name a model when the user did, or when you know something the bridge cannot. The tables below are for that.
+
 ## Pool
 
 `order` in `usage(quota=True)` lists quota pools, not backends:

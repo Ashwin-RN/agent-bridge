@@ -2978,6 +2978,27 @@ def _model_choices(config: list[dict[str, Any]], available: list[dict[str, Any]]
     return tuple(choices), flat
 
 
+_LEVEL_LABEL = re.compile(r"^(.*\S) \((Minimal|Low|Medium|High|XHigh|Max)\)$")
+
+
+def listed_models(entries: Sequence[dict[str, str]]) -> tuple[ModelChoice, ...]:
+    """The models of `agy models`, which lists one line a level, as the session lists them: one a model, with its
+    levels."""
+    found: dict[str, tuple[str, list[str]]] = {}
+    for entry in entries:
+        value, label = entry["id"], entry["label"]
+        match = _LEVEL_LABEL.match(label)
+        if match and value.endswith("-" + match[2].lower()):
+            value, label = value[: -len(match[2]) - 1], match[1]
+            found.setdefault(value, (label, []))[1].append(match[2].lower())
+        else:
+            found.setdefault(value, (label, []))
+    order = ("minimal", "low", "medium", "high", "xhigh", "max")
+    return tuple(ModelChoice(value, label, _orchestrator_description(label) if _is_orchestrator(value) else "",
+                             efforts=tuple(sorted(levels, key=order.index)))
+                 for value, (label, levels) in found.items())
+
+
 def _option_values(config: list[dict[str, Any]], option_id: str) -> list[dict[str, Any]]:
     option = next((o for o in config if o.get("id") == option_id), None)
     return _list(option.get("options")) if option is not None else []

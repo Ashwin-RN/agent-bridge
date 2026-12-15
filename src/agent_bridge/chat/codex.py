@@ -2845,9 +2845,7 @@ class CodexOrchestrator:
     def _offered_models(self, model_list: dict[str, Any]) -> tuple[ModelChoice, ...]:
         """The models `SessionReady` offers: those of the `model/list` reply that are not hidden. A route built on
         this one may offer others."""
-        data = model_list.get("data")
-        return tuple(_model_choice(m) for m in data if isinstance(m, dict) and m.get("id") and not m.get(
-            "hidden")) if isinstance(data, list) else ()
+        return offered_models(model_list)
 
     def _bridge_config(self) -> dict[str, Any]:
         """The `config` every `thread/start` and `thread/resume` carries (see `_open_thread`). A route built on this
@@ -4743,6 +4741,13 @@ def _mcp_output(item: dict[str, Any]) -> str | None:
         if texts:
             return "\n".join(texts)
     return None
+
+
+def offered_models(model_list: Any) -> tuple[ModelChoice, ...]:
+    """The models of a `model/list` reply that are not hidden."""
+    data = model_list.get("data") if isinstance(model_list, dict) else None
+    return tuple(_model_choice(m) for m in data if isinstance(m, dict) and m.get("id") and not m.get(
+        "hidden")) if isinstance(data, list) else ()
 
 
 def _model_choice(raw: dict[str, Any]) -> ModelChoice:

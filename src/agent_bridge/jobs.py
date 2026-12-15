@@ -17,7 +17,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from agent_bridge import file_changes, stop_requests, stream_log
+from agent_bridge import file_changes, model_names, paid, stop_requests, stream_log
+from agent_bridge import pick as picking
 from agent_bridge.backends.base import BackendAdapter
 from agent_bridge.backends.registry import BackendRegistry, get_default_registry
 from agent_bridge.config import (
@@ -40,6 +41,7 @@ from agent_bridge.process_control import (
     ProcessTracker,
     is_pid_alive,
 )
+from agent_bridge.quota import build_quota_view
 from agent_bridge.runners import ModelSource, prepare_job_worktree
 from agent_bridge.storage import (
     BridgeStore,
@@ -152,6 +154,10 @@ def _resume_model(backend: str, requested_model: str | None, model: str | None) 
     return model if model != placeholder else None
 
 
+REST_SECONDS = 3600.0  # how long no job is given unasked to a plan that just refused one for its limits
+QUOTA_ASKED_EVERY = 600.0  # seconds between two readings of the plans for the picks
+
+
 class JobManager:
     """Manages sync and background subagent jobs backed by shared SQLite state."""
 
@@ -230,6 +236,9 @@ class JobManager:
         self._owned_tasks: set[asyncio.Task[Any]] = set()
         # The one task stopping each job, shared by every caller of `cancel()`.
         self._stopping: dict[str, asyncio.Task[JobRecord]] = {}
+        self._resting: dict[str, float] = {}  # pools that refused a job for its limits, and until when none is picked
+        self._quota_asked = -QUOTA_ASKED_EVERY
+        self._quota_task: asyncio.Task[None] | None = None
         # Looks for stop requests left by another window (`stop_requests.py`) while a job runs here.
         self._stop_watch: asyncio.Task[None] | None = None
 
@@ -420,9 +429,23 @@ class JobManager:
         confirm_prior_job_id: str | None = None,
         allow_cross_pool_fallback: bool = False,
         fast: bool = False,
+        kind: str | None = None,
+        size: str | None = None,
     ) -> RunRequest:
         if not prompt.strip() and review_scope is None:
             raise ValueError("Prompt must be non-empty.")
+
+        size = size or "normal"
+        if (kind is not None and kind not in picking.KINDS) or size not in picking.SIZES:
+            raise ValueError(f"kind is one of {', '.join(picking.KINDS)}; size one of {', '.join(picking.SIZES)}.")
+        job_pick: dict[str, Any] | None = {"kind": kind, "size": size} if kind else None
+        if kind and not (model and model.strip()) and not (resume_from and resume_from.strip()):
+            chosen = self._pick(kind, size, backend, worktree=worktree, extra_dirs=bool(extra_dirs), fast=fast)
+            if chosen is not None:
+                backend, model, effort = chosen.backend, chosen.model, effort or chosen.effort
+                job_pick = {"kind": kind, "size": size, "why": chosen.why}
+            elif not (backend and backend.strip()):
+                raise ValueError("No model could be picked: no plan on this PC has one to spare. Name a backend.")
 
         resolved_session_id: str | None = None
         resume_from_job_id: str | None = None
@@ -497,6 +520,9 @@ class JobManager:
             raise ValueError(f"backend is required ({available}).")
 
         adapter = self.registry.get(resolved_backend)
+        refused = paid.refusal(resolved_backend, self.settings)
+        if refused:
+            raise ValueError(refused)
         wrong = misplaced(resolved_backend, model)
         if wrong:
             raise ValueError(wrong)
@@ -627,7 +653,10 @@ class JobManager:
             raise ValueError(adapter.extra_dirs_on_resume_error())
 
         # Inherit prior model intent & parent_run on resume unless caller explicitly overrode them.
-        requested_model = hinted_model if hinted_model is not None else inferred_model
+        requested_model = inferred_model
+        if hinted_model is not None:
+            agent = next((a for a, b in picking.AGENTS.items() if b == resolved_backend), resolved_backend)
+            requested_model = model_names.listed_id(self.settings.state_dir, agent, hinted_model)
         resolved_parent_run = (
             parent_run.strip()
             if parent_run and parent_run.strip()
@@ -677,7 +706,55 @@ class JobManager:
             prior_model=prior_model_label,
             resume_notice=resume_notice,
             fast=fast,
+            pick=job_pick,
         )
+
+    def _pick(self, kind: str, size: str, backend: str | None, *, worktree: bool, extra_dirs: bool,
+              fast: bool) -> picking.Picked | None:
+        """The model for a job whose caller named none (`pick.py`), on `backend` alone when one is named."""
+        only = "codex" if fast else None
+        if backend and backend.strip():
+            only, hint = self.registry.resolve_backend_and_model_hint(backend, None)
+            if hint:  # `agy-opus` and the like name a model
+                return None
+
+        def usable(name: str) -> bool:
+            adapter = self.registry.get(name)
+            can = adapter.capabilities
+            if (worktree and not can.worktree) or (extra_dirs and not can.extra_dirs) or (
+                    paid.refusal(name, self.settings)):
+                return False
+            try:
+                return bool(adapter.resolve_command(self.settings))
+            except Exception:  # noqa: BLE001 - not on this PC
+                return False
+
+        names = [name for name in picking.AGENTS.values() if only in (None, name)]
+        able = {name for name in names if usable(name)}
+        readings = {}
+        for name in able:
+            try:
+                reading = self.store.get_cached_quota(name, float("inf"))
+            except Exception:  # noqa: BLE001 - a reading only weighs the choice
+                reading = None
+            if reading:
+                readings[name] = reading
+        pools = {entry["pool"]: entry for entry in build_quota_view(readings)["pools"]}
+        now = time.monotonic()
+        return picking.pick((c for c in picking.candidates(self.settings.state_dir) if c.backend in able), kind, size,
+                            pools, pool_of=classify_quota_pool, resting=[p for p, t in self._resting.items() if t > now])
+
+    def freshen_quota(self) -> None:
+        """Reads the plans again beside the job just started, for the next pick: no job waits for it."""
+        if time.monotonic() - self._quota_asked < QUOTA_ASKED_EVERY:
+            return
+        self._quota_asked = time.monotonic()
+
+        async def read() -> None:
+            with contextlib.suppress(Exception):
+                await self.get_quota([a.name for a in self.registry.adapters() if a.quota_pools])
+
+        self._quota_task = asyncio.create_task(read(), name="quota-for-picks")
 
     async def prepare_request_async(self, **kwargs: Any) -> RunRequest:
         return await self._db(self.prepare_request, **kwargs)
@@ -707,6 +784,7 @@ class JobManager:
             model_source="requested" if request.model else None,
             effort=request.effort,
             fast=request.fast,
+            pick=request.pick,
             prompt_preview=_preview(preview_source),
             label=request.label,
             parent_run=request.parent_run,
@@ -1055,6 +1133,10 @@ class JobManager:
         # Mark finalizing immediately so `cancel()` and `shutdown()` wait for this commit instead of cancelling it!
         record.last_activity_at = record.finished_at
         record.response_chars = len(record.response)
+        if record.pick is not None:  # here, where every end of a job passes: each sets its own metrics before
+            record.provider_metrics = {**(record.provider_metrics or {}), "pick": record.pick}
+        if record.failure_reason in ("quota_exceeded", "rate_limit"):
+            self._resting[record.pool()] = time.monotonic() + REST_SECONDS
         self._finalizing_records[record.job_id] = record
         stalled = asyncio.Event()  # set once a write has failed with something other than a lock
 
@@ -2536,6 +2618,9 @@ class JobManager:
         return {name: reading for name, reading in pairs if reading is not None}
 
     async def shutdown(self, *, flush_timeout: float = 20.0) -> None:
+        if self._quota_task is not None and not self._quota_task.done():
+            self._quota_task.cancel()
+            await asyncio.gather(self._quota_task, return_exceptions=True)
         # 1. Cancel ONLY active jobs that have NOT already reached terminal finalization.
         non_finalizing = [
             jid for jid in list(self._tasks.keys()) if jid not in self._finalizing_records
