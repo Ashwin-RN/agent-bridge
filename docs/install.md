@@ -538,7 +538,7 @@ Pick one with `/config`, row `Theme`. Enter on a theme saves it and puts it on a
 
 A new window opens on a small moving landscape, drawn in pixels in the terminal's own text, above the header. Each scene
 also brings its own colours for the screen, over the dark or light theme, the prompt's rules and the cursor in its main colour, its small picture in the header in place of
-abc's mark, its glyphs on the working line, and a strip of its colours that runs along the prompt's top edge while abc
+abc's mark, its glyphs on the working line, and, if turned on, a strip of its colours along the prompt's top edge while abc
 works.
 
 - **Picking one.** `/config`, row `Scene`. `Auto`, the default, follows the time of day as the window opens: blossom by
@@ -558,7 +558,7 @@ works.
 - **When there is none.** A window narrower than 58 columns or shorter than 32 rows as it opens gets no scene. A
   terminal without 24-bit colour gets no scene. The header's
   picture and the colours are there in all of these.
-- **The working strip.** `/config`, row `Working strip`, turns it off; it is on by default. With the scene `Off` there
+- **The working strip.** `/config`, row `Working strip`, turns it on; it is off by default, since it ticks while abc works and costs speed. With the scene `Off` there
   is no strip.
 
 ### Print mode

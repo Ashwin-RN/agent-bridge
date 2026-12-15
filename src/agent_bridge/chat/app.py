@@ -297,7 +297,7 @@ OFF_DESCRIPTION = "abc's mark and colours, with no scene"
 # The strip row: a moving band of the scene's colours on the prompt's top edge while abc works, on unless turned off.
 STRIP_ROW = "strip"
 SAVED_STRIP = "Saved: the working strip is {value}. That holds now."
-REMOVED_STRIP = "Removed the saved working strip, so it is on. That holds now."
+REMOVED_STRIP = "Removed the saved working strip, so it is off. That holds now."
 SAVED_THEME = "Saved: the {value} theme. It is on now."
 REMOVED_THEME = "Removed the saved theme, so it is the {value} one. It is on now."
 UNKNOWN_THEME = "The saved theme {name} is not one abc has, so this window uses the {value} theme. /config picks one."
@@ -2346,7 +2346,7 @@ class ChatApp(App[int]):
         """The prompt's top edge while abc works, with a look in use and the strip not turned off: a band of the
         look's colours (`theme.STRIP`) drifting along, and a bright bead running across it. Otherwise the plain rule."""
         colours = theme.STRIP
-        on = self.busy and bool(colours) and not (self.settings is not None and self.settings.strip == "off")
+        on = self.busy and bool(colours) and self.settings is not None and self.settings.strip == "on"
         self.strip.set_class(on, "on")
         if self.prompt_box is not None:  # held, not looked up: a tick can come as the window closes
             self.prompt_box.set_class(on, "stripped")
@@ -3597,8 +3597,9 @@ class ChatApp(App[int]):
                                          if look.listed),
                                        (theme.OFF, OFF_LABEL, OFF_DESCRIPTION)]), SAVED_SCENE, REMOVED_SCENE)
         strip_row = ConfigRow(STRIP_ROW, "Working strip", ("strip",),
-                              choices([("on", "On", "A moving band of the scene's colours on the prompt while abc works"),
-                                       ("off", "Off", "")]), SAVED_STRIP, REMOVED_STRIP)
+                              choices([("off", "Off", ""),
+                                       ("on", "On", "A moving band of the scene's colours on the prompt while abc works")]),
+                              SAVED_STRIP, REMOVED_STRIP)
         agent = self._config_agent()
         if agent is None or self.settings is None:
             return [*rows, vim_row, theme_row, scene_row, strip_row]

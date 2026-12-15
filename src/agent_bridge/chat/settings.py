@@ -129,7 +129,7 @@ FRESH_START = ("on", "off", "warm")
 RECORD_SHARE = ("on", "off")
 GUESS = ("on", "off")
 # The moving strip of the scene's colours on the prompt's edge while abc works: the first is abc's default.
-STRIP = ("on", "off")
+STRIP = ("off", "on")  # off by default since 2026-12-15: it ticks while abc works, and costs latency
 UPDATES = ("ask", "always", "off")
 GUESS_NVIDIA = ("off", "on")  # the first is abc's default: nothing goes to NVIDIA unasked
 

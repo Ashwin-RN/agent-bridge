@@ -250,3 +250,10 @@ Claude Code 2.1.347, Codex 0.177.4, agy 1.5.30.
 - **Full suite at ac888ca:** 4,822 passed, 40 skipped, 2 failed, both in `test_chat_fresh.py` and both from a guard added to that run, which emptied the list of CLIs they look up; without it the file passes. Other checks ran beside it.
 - **After that run:** the public scores, `/jobs` and the fixes of a review were tested with the files of the parts they touch, not with the full suite.
 - **Not checked:** a real `/update`, a job picked for Claude Code or agy run to its end, and the picks over days of real use.
+
+## Scenes (2026-12-15, Windows 11, branch `look`, c4cfcbc and a2c77bc)
+
+- **In a real terminal, through the capture rig:** every scene at 120 columns as it opens, one cut at 72 columns, the first key stopping it; after a2c77bc the scenes at 72, 180, 240 and 300 columns, edge to edge, with the prompt's rules and the cursor in the scene's main colour. First frame in 1.4 to 3.2 seconds.
+- **Speed against main (raw timing, one start, one turn):** first frame 1.9 s (main 5.3 s with a cold cache); a key while the scene plays 22 ms (main 8 ms), after it 5 ms; a key while streaming 11 ms with the scene off, 84 ms with Auto (one sample); output while streaming 105 KB/s off, 249 KB/s with Auto. The owner's first real chat on it was laggy; see known limits.
+- **Tests:** the test files of the parts changed, 386 passed with two failures there at c4cfcbc too: `test_the_dark_palette_is_todays_look_byte_for_byte` fails after any test that opened a window (the scene's colours stay set), and `test_6b_escape_interrupts_a_started_turn_and_closes_its_steps` failed in about one run in three on both commits. The full suite was not run on either.
+- **Since a2c77bc:** the working strip is off by default.

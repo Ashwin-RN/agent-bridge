@@ -307,7 +307,7 @@ async def test_a_window_too_small_as_it_opens_gets_no_scene(tmp_path, monkeypatc
 async def test_a_turn_stops_the_scene_and_draws_the_strip_while_it_runs(tmp_path, monkeypatch) -> None:  # noqa: ANN001
     from agent_bridge.chat.contract import TurnStarted
 
-    app, orch = _window(tmp_path, monkeypatch=monkeypatch)
+    app, orch = _window(tmp_path, {"strip": "on"}, monkeypatch=monkeypatch)
     async with app.run_test(size=BIG) as pilot:
         await _scene_up(pilot, app)
         orch.push(TurnStarted("t1"))
@@ -410,3 +410,14 @@ async def test_the_prompts_rules_and_cursor_take_the_scenes_main_colour(tmp_path
         x, y = app.prompt.cursor_screen_offset
         [cell] = [segment for segment in strips[y].crop(x, x + 1) if segment.text]
         assert cell.style.bgcolor.triplet.hex == brand  # type: ignore[union-attr]
+
+
+async def test_with_nothing_saved_there_is_no_strip_while_abc_works(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    app, orch = _window(tmp_path, monkeypatch=monkeypatch)
+    async with app.run_test(size=BIG) as pilot:
+        await _scene_up(pilot, app)
+        app.busy = True
+        app._draw_working()
+        await pilot.pause()
+        assert app.scene_over is not None and not app.strip.has_class("on")
+        assert not app.query_one("#prompt-box").has_class("stripped")
