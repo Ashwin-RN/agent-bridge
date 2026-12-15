@@ -611,6 +611,7 @@ Commands that work with every agent:
 | `/mcp` | The session's MCP servers and the state of each, or one line when there are none. |
 | `/fast` | The agent's own faster tier, on or off for this session, where the agent offers one (see below). |
 | `/update` | Installs the newer Claude Code or Codex abc found, once this window has closed. `/update always` does it unasked from then on, `/update ask` goes back to saying so first, `/update off` stops looking. Antigravity updates itself. |
+| `/jobs` | Which model each kind of sub-agent job goes to. `/jobs edit terra` gives a kind a model of your choice (`/jobs edit terra medium` with a level), `/jobs edit auto` gives it back to abc. |
 | `/model`, `/effort`, `/mode` | A picker, or the value given after the command. |
 | `/tasks` | Puts the keyboard on the sub-agent rows (see below). |
 | `/clear`, `/help`, `/exit` | Clears the screen (with Claude Code, its conversation too; with Codex, starts a fresh session, see below), lists the shortcuts and commands, leaves abc. |

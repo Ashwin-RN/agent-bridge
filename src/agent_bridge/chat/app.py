@@ -116,6 +116,7 @@ APP_COMMANDS: tuple[MenuItem, ...] = (
     MenuItem("config", "abc's settings: the default agent, and the model, effort and mode it starts with"),
     MenuItem("usage", "Context, limits and the last turn's tokens, with the limits read now"),
     MenuItem("update", "Install newer versions of Claude Code and Codex when this window closes"),
+    MenuItem("jobs", "Which model each kind of sub-agent job goes to, and giving one another: /jobs edit terra"),
     MenuItem("fast", "The agent's faster tier, where it offers one: on or off for this session"),
 )
 
@@ -259,6 +260,13 @@ GUESS_NVIDIA_ROW = "guess_nvidia"
 GUESS_NVIDIA_ON = "Sends your last message and the end of each reply to a free NVIDIA model"
 SAVED_GUESS_NVIDIA = "Saved: the next-message guess by NVIDIA is {value}. Off holds at once, on from the next start."
 REMOVED_GUESS_NVIDIA = "Removed the saved choice. The next message is not guessed, as at first. That holds at once."
+JOBS_HEAD = "Sub-agent jobs go to the cheapest model good enough. A plan that is running low passes its jobs on."
+JOBS_FOOT = "/jobs edit terra gives a kind another model, /jobs edit auto gives it back. Scores: LMArena, CC BY 4.0."
+JOBS_WORDS = "/jobs KIND MODEL, or /jobs KIND auto. The kinds: {kinds}."
+JOBS_AUTO = "Saved: abc picks the model for {kind} jobs again."
+JOBS_FIXED = "Saved: {kind} jobs go to {model}."
+JOBS_UNKNOWN = "None of your plans lists a model {model} at that level. Nothing is changed."
+JOBS_NONE = "abc has no model to pick from yet: it reads your plans a few seconds after a window opens."
 UPDATE_QUEUED = "{names}: installed when you close this window."
 UPDATE_NONE = "Claude Code and Codex are up to date, as far as abc has seen. Antigravity updates itself."
 UPDATE_OFF = "abc is not looking for newer versions. /update ask turns that on again."
@@ -979,6 +987,37 @@ class ChatApp(App[int]):
             return UPDATE_OFF if self._updates() == "off" else UPDATE_NONE
         self.update_wanted = tuple(self.refresher.outdated)
         return UPDATE_QUEUED.format(names=" and ".join(f"{fresh.TOOLS[o.agent]} {o.latest}" for o in self.update_wanted))
+
+    def _jobs_command(self, words: str) -> str:
+        """`/jobs`: where each kind of job goes; `/jobs KIND MODEL` gives a kind a model, `/jobs KIND auto` gives it
+        back to abc."""
+        from agent_bridge import pick
+        from agent_bridge.config import classify_quota_pool
+
+        state_dir = self.refresher.state_dir
+        if words:
+            kind, _, model = words.partition(" ")
+            if kind not in pick.KINDS or not model.strip():
+                return JOBS_WORDS.format(kinds=", ".join(pick.KINDS))
+            if model.strip() == "auto":
+                value, said = None, JOBS_AUTO.format(kind=kind)
+            else:
+                found = pick.find(state_dir, model)
+                if found is None:
+                    return JOBS_UNKNOWN.format(model=model.strip())
+                backend, model_id, label, level = found
+                value = " ".join(part for part in (backend, model_id, level) if part)
+                said = JOBS_FIXED.format(kind=kind, model=pick.spoken(label, level))
+            problem = self.settings.save(("jobs", kind), value) if self.settings is not None else None
+            return f"{said} {problem}" if problem else said
+        abc, rows = pick.leaders(state_dir, classify_quota_pool, self.refresher.agents), []
+        for kind in pick.KINDS:
+            own = pick.fixed(state_dir, kind)
+            if own is not None:
+                rows.append(f"{kind:<9} {' '.join(part for part in own[1:] if part)} · your choice")
+            elif kind in abc:
+                rows.append(f"{kind:<9} {pick.spoken(abc[kind].label, abc[kind].effort)}")
+        return "\n".join([JOBS_HEAD, *rows, JOBS_FOOT]) if rows else JOBS_NONE
 
     async def _show_start_notices(self) -> None:
         """The lines the command line handed over (a settings file that did not read, a start without the saved
@@ -2723,6 +2762,9 @@ class ChatApp(App[int]):
             return True
         if name == "update" and self.refresher is not None:
             await self.add_row(NoticeRow(self._update_command(arg.strip().lower())))
+            return True
+        if name == "jobs" and self.refresher is not None:
+            await self.add_row(NoticeRow(await asyncio.to_thread(self._jobs_command, arg.strip().lower())))
             return True
         if name == "fast" and (self.capabilities.fast is not None or self.fast
                                or not any(c.name.lower() == "fast" for c in self.agent_commands)):

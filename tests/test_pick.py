@@ -199,6 +199,6 @@ async def test_a_read_only_codex_job_is_told_that_it_can_read(world: Any) -> Non
         request = ask(manager, folder, backend="codex", prompt="count the files", **given)
         return codex.build_command(request, cmd=["codex"]).stdin_text or ""
 
-    assert sent().startswith("count the files\n") and "can be read" in sent()
+    assert sent(model="gpt-6-luna").startswith("count the files\n") and "can be read" in sent(model="gpt-6-luna")
     assert sent(mode="edit") == "count the files"
     await manager.shutdown()

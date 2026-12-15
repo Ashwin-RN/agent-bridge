@@ -80,6 +80,11 @@ def probe_env(
         names.append(DEFAULT_NVIDIA_KEY_ENV)
     for name in names:
         strip_env_var(env, name)
+    if settings is not None and settings.claude_auth != "inherit":  # as Claude jobs: the plan answers, never an API key
+        from agent_bridge.backends.claude import CLAUDE_API_CREDENTIAL_ENV
+
+        for name in CLAUDE_API_CREDENTIAL_ENV:
+            strip_env_var(env, name)
     # agy starts its own updater with every command, as a child that ends with it: a probe of a few seconds cut the
     # download off, and no other start tries again for 15 minutes. Its longer sessions and jobs still update it.
     env[AGY_NO_UPDATE] = "true"

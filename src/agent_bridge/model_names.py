@@ -48,7 +48,7 @@ def family(label: str) -> tuple[str, tuple[int, ...]]:
     return words, tuple(int(part) for part in found[0].split(".")) if found else ()
 
 
-def _short(label: str) -> str:
+def short_name(label: str) -> str:
     """"GPT-6.3-Astra" as "Astra 6.3", and "nvidia/nemotron-3-ultra-550b-a55b" as "Nemotron 3"."""
     if "/" in label:
         label = label.rsplit("/", 1)[1]
@@ -80,7 +80,7 @@ def listed_id(state_dir: Path, agent: str, asked: str) -> str:
     want = asked.strip().lower()
     for m in raw or ():
         if isinstance(m, dict) and isinstance(m.get("id"), str) and isinstance(m.get("label"), str) and (
-                want in (m["label"].lower(), _short(m["label"]).lower())):
+                want in (m["label"].lower(), short_name(m["label"]).lower())):
             return m["id"]
     return asked
 
@@ -97,7 +97,7 @@ def names(state_dir: Path, most: int = NAMES_MOST) -> str:
             labels = [label for label in labels if not label.lower().startswith("claude")]
         if agent == "nvidia":
             labels = labels[:1]
-        short = list(dict.fromkeys(_short(label) for label in current(labels)))[:LISTED_MOST]
+        short = list(dict.fromkeys(short_name(label) for label in current(labels)))[:LISTED_MOST]
         parts.append((backend, short or list(KNOWN[agent])))
 
     def text() -> str:

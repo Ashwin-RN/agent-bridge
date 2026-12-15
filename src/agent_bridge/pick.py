@@ -2,9 +2,9 @@
 plan is left. Code only: no model is asked, nothing is fetched, and a missing reading never holds a job up.
 
 The caller says the kind of job and its size (`KINDS`, `SIZES`). What there is to pick from is what each plan listed
-last (`model_names`); how good and how dear each is comes from a public table kept beside this file
-(`agent_scores.json`, LMArena, CC BY 4.0), by family, so a new version starts in the place of the one before it. A model
-the table does not know is not picked by itself. The plans' state is the last quota reading kept, whatever its age:
+last (`model_names`); how good and how dear each is comes from a public table (`scores.py`: LMArena, CC BY 4.0), by
+family, so a new version starts in the place of the one before it. A model the table does not know is not picked by
+itself. A kind of job the owner gave a model of their own choice (`/jobs`, `jobs` in abc's settings file) goes there. The plans' state is the last quota reading kept, whatever its age:
 a window whose reset has passed counts for nothing.
 
 A model the caller named always wins and never comes here. Nothing here can reach a paid service: the candidates are
@@ -16,14 +16,14 @@ import json
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import cache
 from pathlib import Path
 from typing import Any
 
-from agent_bridge import model_names
+from agent_bridge import model_names, scores
 
 # The least score a job of normal size asks for, on the table's scale (2026-12-12: 0.33 the best, 0 the middle).
 KINDS = {"look-up": -0.10, "read": -0.05, "edit": 0.05, "writing": 0.09, "build": 0.12, "review": 0.16, "hard": 0.20}
+CODE_KINDS = frozenset({"edit", "build", "review"})  # judged by the score for code, where there is one
 SIZES = {"small": -0.04, "normal": 0.0, "large": 0.05}
 AGENTS = {"codex": "codex", "agy": "neon", "claude": "claude", "nvidia": "nvidia"}  # the lists' names, and backends
 WEEK_HOURS = 168.0
@@ -43,6 +43,10 @@ class Candidate:
     effort: str
     score: float
     cost: float
+    code: float | None = None
+
+    def good(self, kind: str) -> float:
+        return self.code if self.code is not None and kind in CODE_KINDS else self.score
 
 
 @dataclass(frozen=True)
@@ -53,32 +57,29 @@ class Picked:
     why: str
 
 
-@cache
-def _table() -> tuple[tuple[str, tuple[int, ...], str, float, float], ...]:
-    raw = json.loads(Path(__file__).with_name("agent_scores.json").read_text(encoding="utf-8"))
-    return tuple((*_key(row["model"]), row["level"], float(row["score"]), float(row["cost"])) for row in raw["models"])
-
-
 def _key(label: str) -> tuple[str, tuple[int, ...]]:
     words, version = model_names.family(label.rsplit("/", 1)[-1])
     return " ".join(w for w in words.split() if w not in model_names.BRANDS), version
 
 
-def scored(label: str) -> list[tuple[str, float, float]]:
-    """The table's (level, score, cost) rows for a model: its own version's, else the nearest version's before it,
+def scored(label: str, table: Iterable[scores.Row]) -> list[scores.Row]:
+    """The table's rows for a model: its own version's, else the nearest version's before it,
     else the oldest after it."""
     words, version = _key(label)
-    rows = [row for row in _table() if row[0] == words]
+    rows = [(found[1], row) for row in table if (found := _key(row.model))[0] == words]
     if not rows:
         return []
-    versions = sorted({row[1] for row in rows})
+    versions = sorted({v for v, _ in rows})
     nearest = max((v for v in versions if not version or v <= version), default=versions[0])
-    return [(level, score, cost) for _, v, level, score, cost in rows if v == nearest]
+    own = [row for v, row in rows if v == nearest]
+    exact = any(row.level == "xhigh" for row in own)  # `max` stands in for it only where it is not there
+    return [row for row in own if not (exact and row.level == "max")]
 
 
 def candidates(state_dir: Path) -> list[Candidate]:
     """Every scored model and level the plans list, the newest of each family only."""
     saved, found = model_names.load(state_dir), []
+    table = scores.table(state_dir)[1]
     for agent, backend in AGENTS.items():
         entry = saved.get(agent)
         raw = entry.get("models") if isinstance(entry, dict) else None
@@ -90,11 +91,11 @@ def candidates(state_dir: Path) -> list[Candidate]:
         for model, label, levels in listed:
             if label not in newest or NAMED_ONLY & set(_key(label)[0].split()):
                 continue
-            for level, score, cost in scored(label):
-                effort = "xhigh" if level == "max" else level
-                if levels and effort not in levels and level not in levels:
+            for row in scored(label, table):
+                effort = "xhigh" if row.level == "max" else row.level
+                if levels and effort not in levels and row.level not in levels:
                     continue
-                found.append(Candidate(backend, model, label, effort, score, cost))
+                found.append(Candidate(backend, model, label, effort, row.score, row.cost, row.code))
     return found
 
 
@@ -142,10 +143,62 @@ def pick(found: Iterable[Candidate], kind: str, size: str, pools: Mapping[str, M
             weighed.append((one, pool, one.cost * by))
     if not weighed:
         return None
-    enough = [w for w in weighed if w[0].score >= bar]
-    best = min(enough, key=lambda w: (w[2], -w[0].score)) if enough else max(weighed, key=lambda w: (w[0].score, -w[2]))
+    enough = [w for w in weighed if w[0].good(kind) >= bar]
+    best = min(enough, key=lambda w: (w[2], -w[0].good(kind))) if enough else max(
+        weighed, key=lambda w: (w[0].good(kind), -w[2]))
     one, pool, _ = best
     left, _ = _left((pools.get(pool) or {}).get("weekly"), now)
     job = " ".join([*([size] if size != "normal" else []), "hard job" if kind == "hard" else kind])
     why = f"{job}: " + ("cheapest that is good enough" if enough else "the best there is now")
     return Picked(one.backend, one.model, one.effort, why + (f", {left:.0f}% of its week left" if left is not None else ""))
+
+
+def leaders(state_dir: Path, pool_of: Any, agents: Collection[str]) -> dict[str, Candidate]:
+    """What each kind of job of normal size goes to with every plan even: the choice itself, without today's quota."""
+    if not model_names.load(state_dir):  # no plan read yet: nothing to say of it
+        return {}
+    names = {AGENTS[agent] for agent in agents if agent in AGENTS}
+    found = [c for c in candidates(state_dir) if c.backend in names]
+    out = {}
+    for kind in KINDS:
+        chosen = pick(found, kind, "normal", {}, pool_of=pool_of)
+        if chosen is not None:
+            out[kind] = next(c for c in found if (c.backend, c.model, c.effort) == (chosen.backend, chosen.model,
+                                                                                    chosen.effort))
+    return out
+
+
+def spoken(label: str, effort: str | None) -> str:
+    return " ".join(part for part in (model_names.short_name(label), effort) if part)
+
+
+def find(state_dir: Path, words: str) -> tuple[str, str, str, str | None] | None:
+    """(backend, id, label, level) of a model the owner types for a kind of job ("terra", "Astra 6.3 high"): the newest
+    of the family when no version is given. None when no plan lists it."""
+    parts = words.lower().split()
+    level = parts.pop() if len(parts) > 1 and parts[-1] in scores.LEVELS else None
+    want, saved = " ".join(parts), model_names.load(state_dir)
+    for agent, backend in AGENTS.items():
+        entry = saved.get(agent)
+        raw = entry.get("models") if isinstance(entry, dict) else None
+        listed = [m for m in raw or () if isinstance(m, dict) and isinstance(m.get("id"), str)
+                  and isinstance(m.get("label"), str)]
+        hits = [m for m in listed if want in (m["id"].lower(), m["label"].lower(), model_names.short_name(m["label"]).lower(),
+                                              _key(m["label"])[0])]
+        if hits:
+            best = max(hits, key=lambda m: _key(m["label"])[1])
+            levels = best.get("efforts") or ()
+            if level and levels and level not in levels:
+                return None
+            return backend, best["id"], best["label"], "xhigh" if level == "max" else level
+    return None
+
+
+def fixed(state_dir: Path, kind: str) -> tuple[str, str, str | None] | None:
+    """(backend, model, level) the owner gave this kind of job, from abc's settings file."""
+    try:
+        raw = json.loads((Path(state_dir) / "chat" / "config.json").read_text(encoding="utf-8"))["jobs"][kind]
+        backend, model, *level = raw.split()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return (backend, model, level[0] if level else None) if backend in AGENTS.values() else None

@@ -730,6 +730,7 @@ def _window(args: argparse.Namespace, saved: Any, agent: str, notices: list[str]
 def refresher(saved: Any) -> Any:
     """What keeps the model lists and the CLIs' versions known beside a window (`fresh.py`); None when the bridge's
     settings cannot be read."""
+    from agent_bridge import scores
     from agent_bridge.chat import fresh
     from agent_bridge.config import Settings
 
@@ -738,7 +739,7 @@ def refresher(saved: Any) -> Any:
     except Exception:  # noqa: BLE001 - never a reason not to open a window
         return None
     return fresh.Refresher(settings.state_dir, settings, tuple(ORCHESTRATORS),
-                           check_versions=getattr(saved, "updates", None) != "off")
+                           check_versions=getattr(saved, "updates", None) != "off", scores_from=scores.fetch)
 
 
 def install_updates(app: Any) -> None:

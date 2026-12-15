@@ -370,10 +370,16 @@ def _describe_codex_event(event: dict[str, Any]) -> str | None:
     return None
 
 
-# Said once to a new read-only job. Codex tells its model only that the sandbox is read-only, and GPT-6 Luna took that to
-# mean it cannot read: 4 of 12 small look-ups given up without a try, none of 12 with this line (2026-12-15).
+# Said once to a new read-only job on Luna; GPT-6.1 Terra read the file 6 times of 6 without it. Codex tells its model only that the sandbox is read-only, and GPT-6 Luna took that to
+# mean it cannot read: 4 of 12 small look-ups given up without a try, 1 of 24 with this line (2026-12-15).
 CAN_READ = ("\n\n(This session is read-only: files can be read and commands that only read can be run. "
             "Only changes are blocked.)")
+
+
+def job_prompt(request: RunRequest, model: str | None) -> str:
+    """What a Codex job is given to read: its prompt as it is, and for a new read-only one on Luna that it can read."""
+    told = request.mode == "read_only" and not request.session_id and "luna" in (model or "").lower()
+    return request.prompt + (CAN_READ if told else "")
 
 
 def build_codex_args(
@@ -832,7 +838,7 @@ async def run_codex_turn(
             provider_invoked=False,
         )
 
-    prompt_bytes = request.prompt.encode("utf-8") if use_stdin_prompt else None
+    prompt_bytes = job_prompt(request, effective_model).encode("utf-8") if use_stdin_prompt else None
     stdout_lines: list[str] = []
     stderr_chunks: list[bytes] = []
     slog = stream_log.current()
@@ -1402,8 +1408,7 @@ class CodexAdapter(BackendAdapter):
         argv, use_stdin = build_codex_args(
             request, base=cmd, effective_model=model, effective_effort=effort,
         )
-        prompt = request.prompt + (CAN_READ if request.mode == "read_only" and not request.session_id else "")
-        return CommandSpec(argv=argv, stdin_text=prompt if use_stdin else None)
+        return CommandSpec(argv=argv, stdin_text=job_prompt(request, model or request.model) if use_stdin else None)
 
     def parse_stream(
         self,

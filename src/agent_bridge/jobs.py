@@ -442,10 +442,14 @@ class JobManager:
         if kind and not (model and model.strip()) and not (resume_from and resume_from.strip()):
             chosen = self._pick(kind, size, backend, worktree=worktree, extra_dirs=bool(extra_dirs), fast=fast)
             if chosen is not None:
-                backend, model, effort = chosen.backend, chosen.model, effort or chosen.effort
+                backend, model, effort = chosen.backend, chosen.model, effort or chosen.effort or None
                 job_pick = {"kind": kind, "size": size, "why": chosen.why}
             elif not (backend and backend.strip()):
                 raise ValueError("No model could be picked: no plan on this PC has one to spare. Name a backend.")
+        elif kind and model and not (backend and backend.strip()) and not (resume_from and resume_from.strip()):
+            named = picking.find(self.settings.state_dir, model)  # a model named alone: whose it is, the lists say
+            if named is not None:
+                backend, model, effort = named[0], named[1], effort or named[3]
 
         resolved_session_id: str | None = None
         resume_from_job_id: str | None = None
@@ -729,6 +733,9 @@ class JobManager:
             except Exception:  # noqa: BLE001 - not on this PC
                 return False
 
+        own = picking.fixed(self.settings.state_dir, kind)
+        if own is not None and only in (None, own[0]) and usable(own[0]):
+            return picking.Picked(own[0], own[1], own[2] or "", f"{kind} jobs go there by your own choice (/jobs)")
         names = [name for name in picking.AGENTS.values() if only in (None, name)]
         able = {name for name in names if usable(name)}
         readings = {}
@@ -741,8 +748,11 @@ class JobManager:
                 readings[name] = reading
         pools = {entry["pool"]: entry for entry in build_quota_view(readings)["pools"]}
         now = time.monotonic()
-        return picking.pick((c for c in picking.candidates(self.settings.state_dir) if c.backend in able), kind, size,
-                            pools, pool_of=classify_quota_pool, resting=[p for p, t in self._resting.items() if t > now])
+        found = [c for c in picking.candidates(self.settings.state_dir) if c.backend in able]
+        resting = [pool for pool, until in self._resting.items() if until > now]
+        # with every plan resting the job is tried all the same: a limit may have been lifted since
+        return picking.pick(found, kind, size, pools, pool_of=classify_quota_pool, resting=resting) or picking.pick(
+            found, kind, size, pools, pool_of=classify_quota_pool)
 
     def freshen_quota(self) -> None:
         """Reads the plans again beside the job just started, for the next pick: no job waits for it."""
@@ -1135,7 +1145,7 @@ class JobManager:
         record.response_chars = len(record.response)
         if record.pick is not None:  # here, where every end of a job passes: each sets its own metrics before
             record.provider_metrics = {**(record.provider_metrics or {}), "pick": record.pick}
-        if record.failure_reason in ("quota_exceeded", "rate_limit"):
+        if record.failure_reason == "quota_exceeded":
             self._resting[record.pool()] = time.monotonic() + REST_SECONDS
         self._finalizing_records[record.job_id] = record
         stalled = asyncio.Event()  # set once a write has failed with something other than a lock

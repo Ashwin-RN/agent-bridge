@@ -7,7 +7,7 @@
                       "subagent-adviser": true, "all": true},
      "codex_results": "short", "claude_results": "short", "claude_tools": "off", "codex_tools": "off",
      "tracing": "on", "record": "on", "fresh_start": "on", "record_share": "on", "guess": "on",
-     "guess_nvidia": "off", "updates": "ask"}
+     "guess_nvidia": "off", "updates": "ask", "jobs": {"edit": "codex gpt-6.1-terra medium"}}
 
 Every key is optional. Reading never stops abc: a missing file is no settings, said by nobody; a file that cannot be
 read, or is not a JSON object, is left out as a whole, and a known key whose value has the wrong type is left out on
@@ -65,7 +65,11 @@ record off there is none whatever this says. Given for one start with `--fresh-s
 the owner's last message and the end of the reply (`guess.py`): `off`, the default, or `on`. `/config` saves it.
 
 `updates` is the check for newer versions of Claude Code and Codex (`fresh.py`): `ask`, the default, says so and waits
-for `/update`; `always` installs them when a window closes; `off` does not look. `/update` saves it.
+for `/update`; `always` installs them when a window closes; `off` does not look, nor for newer public scores
+(`scores.py`). `/update` saves it.
+
+`jobs` is the model the owner gave a kind of job themselves, over the bridge's own pick (`pick.py`): the bridge reads it
+as a job starts. `/jobs` saves it.
 
 `record_share` is the work record shared with sub-agents (`record.py`, `record_cli.py`): `on`, the default, lets a
 sub-agent of the conversation look it up with `abc recall` and tells Claude Code's own sub-agents how; `off` tells no
@@ -188,6 +192,7 @@ class Settings:
     guess: str | None = None  # one of `GUESS`, when the file sets it
     guess_nvidia: str | None = None  # one of `GUESS_NVIDIA`, when the file sets it
     updates: str | None = None  # one of `UPDATES`, when the file sets it
+    jobs: dict[str, str] = field(default_factory=dict)  # kind of job: backend, model and level, in one line
     problem: str | None = None
     # The file could not be read, or its `record` was left out: whether the owner turned the work record off cannot
     # be known, so it is off for the start (`cli.record_on`).
@@ -236,10 +241,13 @@ class Settings:
         self.guess = values.guess
         self.guess_nvidia = values.guess_nvidia
         self.updates = values.updates
+        self.jobs = values.jobs
         return None
 
     def _set_memory(self, key: tuple[str, ...], value: str | bool | None) -> None:
-        if key[0] == "agents":
+        if key[0] == "jobs":
+            self.jobs = {**{k: v for k, v in self.jobs.items() if k != key[1]}, **({key[1]: str(value)} if value else {})}
+        elif key[0] == "agents":
             entry = self.agents.setdefault(key[1], {})
             if value is None:
                 entry.pop(key[2], None)
@@ -332,6 +340,14 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
                 setattr(settings, key, raw[key])
             else:
                 bad.append(key)
+    jobs = raw.get("jobs")
+    if "jobs" in raw and not isinstance(jobs, dict):
+        bad.append("jobs")
+    for kind, value in (jobs.items() if isinstance(jobs, dict) else ()):
+        if _text(value):
+            settings.jobs[kind] = value
+        else:
+            bad.append(f"jobs.{kind}")
     agents = raw.get("agents")
     if "agents" in raw and not isinstance(agents, dict):
         bad.append("agents")
@@ -372,6 +388,8 @@ def _check(key: tuple[str, ...], value: str | bool | None) -> None:
         ok = value is None or value in UPDATES
     elif key == ("guess_nvidia",):
         ok = value is None or value in GUESS_NVIDIA
+    elif len(key) == 2 and key[0] == "jobs" and _text(key[1]):
+        ok = value is None or _text(value)
     elif len(key) == 3 and key[0] == "agents" and _text(key[1]) and key[2] in AGENT_KEYS:
         ok = value is None or _text(value)
         if ok and value is not None and key[2] == "mode":
@@ -389,6 +407,15 @@ def _check(key: tuple[str, ...], value: str | bool | None) -> None:
 def _patch(raw: dict[str, Any], key: tuple[str, ...], value: str | bool | None) -> None:
     """Sets or removes one key of the file's object, leaving every other key as it is. An agent's entry left empty
     goes, and so does `agents` left empty."""
+    if key[0] == "jobs":
+        jobs = raw.get("jobs")
+        jobs = {k: v for k, v in (jobs if isinstance(jobs, dict) else {}).items() if k != key[1]}
+        if value is not None:
+            jobs[key[1]] = value
+        raw["jobs"] = jobs
+        if not jobs:
+            raw.pop("jobs")
+        return
     if key[0] != "agents":
         if value is None:
             raw.pop(key[0], None)

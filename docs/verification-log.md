@@ -238,3 +238,15 @@ Real CLIs in a temp state folder, abc started by a script that sends keys and re
 - **The guess.** Claude Code's guess was shown after each of two turns, and Right put it in the prompt; it was not sent.
 
 Full suite alone: 4,765 passed, 40 skipped, 4 failed in 49 minutes. One failure was a fault (the waiting message's hint hid the permission mode), fixed. Three were landed tests that hold the word `finished` of an ended row, now `✓ done`, edited on the owner's yes. The guess was added after that run. The full suite was not run again, on the owner's word: the tests of the parts changed since were, 262 passed.
+
+## Model lists, the pick by kind of job and the public scores (2026-12-15, Windows 11)
+
+Claude Code 2.1.347, Codex 0.177.4, agy 1.5.30.
+
+- **Lists and limits, read live with no message sent:** Claude Code 14 models in 2.6 s, Codex 9 in 1.8 s, agy 8 in 8.5 s, NVIDIA 19 in 0.3 s. The two short starts of Claude Code and Codex started no MCP server and left the real state folder alone. No real update of a CLI was run.
+- **The pick, in real windows:** asked for a small look-up with no model named, a Claude Code window (Haiku) and a Codex window (GPT-6 Luna) each started a job the bridge gave to GPT-6 Luna at low. The Codex window needed its bridge pointed at this code: Codex starts the registered checkout.
+- **"Read-only" taken for "cannot read":** GPT-6 Luna gave up 4 of 12 small look-ups without trying to read the file (2 of 6 at low, 2 of 6 at medium). With one sentence saying that it can read, 1 of 24 at low; GPT-6.1 Terra at medium, without it, 0 of 6. Commit ac888ca said the sentence was sent, but real jobs did not get it; it is sent since the change after it, to Luna only.
+- **The public scores:** read live in a window; 45 models and levels, 13 with a score of their own for code. Against the shipped table one choice moved: reviews from Gemini 4 Hydrogen to Gemini 4 Carbon.
+- **Full suite at ac888ca:** 4,822 passed, 40 skipped, 2 failed, both in `test_chat_fresh.py` and both from a guard added to that run, which emptied the list of CLIs they look up; without it the file passes. Other checks ran beside it.
+- **After that run:** the public scores, `/jobs` and the fixes of a review were tested with the files of the parts they touch, not with the full suite.
+- **Not checked:** a real `/update`, a job picked for Claude Code or agy run to its end, and the picks over days of real use.

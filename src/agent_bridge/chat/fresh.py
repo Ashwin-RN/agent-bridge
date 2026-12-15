@@ -24,8 +24,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent_bridge import pick, scores
 from agent_bridge.chat import model_grid
 from agent_bridge.chat.contract import ModelChoice, RateLimit
+from agent_bridge.config import classify_quota_pool
 
 FIRST_AFTER = 3.0
 EVERY = 4 * 3600.0
@@ -37,6 +39,7 @@ TOOLS = {"claude": "Claude Code", "codex": "Codex"}
 PACKAGES = {"claude": "@anthropic-ai/claude-code", "codex": "@openai/codex"}
 TAGS_URL = "https://registry.npmjs.org/-/package/{package}/dist-tags"
 TAGS_MAX_BYTES = 2 * 1024 * 1024
+MOVED = "Jobs of this kind now go to {new} (it was {old}): {kinds}. /jobs shows them and changes it back."
 NEW = "New on your {agent} plan: {names}"
 GONE = "No longer on your {agent} plan: {names}"
 HERE = "A new window has {it} in its list."
@@ -181,13 +184,15 @@ class Refresher:
                  read: Callable[[str, Any], Awaitable[Listed | None]] = read,
                  installed: Callable[[str, Any], Awaitable[str | None]] = installed,
                  latest: Callable[[str], str | None] = latest, first_after: float = FIRST_AFTER,
-                 every: float = EVERY, clock: Callable[[], float] = time.time) -> None:
+                 every: float = EVERY, clock: Callable[[], float] = time.time,
+                 scores_from: Callable[[str], list[dict[str, Any]]] | None = None) -> None:
         self.state_dir, self.settings, self.agents = Path(state_dir), settings, tuple(agents)
         self.check_versions = check_versions
         self._read, self._installed, self._latest = read, installed, latest
         self.first_after, self.every, self.clock = first_after, every, clock
         self.outdated: tuple[Outdated, ...] = ()
         self._said: set[Outdated] = set()
+        self._scores = scores_from  # None: the public scores held are not read again
 
     async def run(self, say: Callable[[str], Awaitable[None]], own: Callable[[], str],
                   always: Callable[[], bool] = lambda: False) -> None:
@@ -198,8 +203,34 @@ class Refresher:
             await asyncio.sleep(self.every)
 
     async def once(self, own: str = "", always: bool = False) -> list[str]:
-        lists, versions = await asyncio.gather(self._lists(own), self._versions(always), return_exceptions=True)
-        return [*(lists if isinstance(lists, list) else ()), *(versions if isinstance(versions, list) else ())]
+        lists, versions, _ = await asyncio.gather(self._lists(own), self._versions(always), self._new_scores(),
+                                                  return_exceptions=True)
+        return [*(lists if isinstance(lists, list) else ()), *self._moved(),
+                *(versions if isinstance(versions, list) else ())]
+
+    async def _new_scores(self) -> None:
+        if self.check_versions and self._scores is not None:
+            await asyncio.to_thread(scores.refresh, self.state_dir, now=self.clock(), get=self._scores)
+
+    def _moved(self) -> list[str]:
+        """The kinds of job whose model changed since the last look, with a newer list or newer scores; none at the
+        first look. Kept beside the lists, so a second window does not say it again."""
+        path = self.state_dir / "chat" / "picks.json"
+        try:
+            before = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            before = None
+        now = {kind: pick.spoken(c.label, c.effort)
+               for kind, c in pick.leaders(self.state_dir, classify_quota_pool, self.agents).items()}
+        if now and now != before:
+            model_grid.write_json(path, now)
+        if not isinstance(before, dict):
+            return []
+        by_change: dict[tuple[str, str], list[str]] = {}
+        for kind, name in now.items():
+            if before.get(kind) not in (None, name) and not pick.fixed(self.state_dir, kind):
+                by_change.setdefault((name, str(before[kind])), []).append(kind)
+        return [MOVED.format(kinds=", ".join(kinds), new=new, old=old) for (new, old), kinds in by_change.items()]
 
     async def _lists(self, own: str) -> list[str]:
         now = self.clock()

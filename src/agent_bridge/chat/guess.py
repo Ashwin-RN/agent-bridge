@@ -88,13 +88,15 @@ def ask(base_url: str, key: str, message: str, reply: str, *, timeout: float = W
 
 
 def endpoint() -> tuple[str, str] | None:
-    """NVIDIA's base URL and the key, read now as the bridge reads them; None when there is no key."""
+    """NVIDIA's base URL and the key, read now as the bridge reads them; None when there is no key, or the
+    host bills by use and the owner has not allowed it."""
     try:
+        from agent_bridge import paid
         from agent_bridge.backends.nvidia import lookup_nvidia_key
         from agent_bridge.config import Settings
 
         settings = Settings.from_env()
-        key = lookup_nvidia_key(settings)
+        key = lookup_nvidia_key(settings) if paid.refusal("nvidia", settings) is None else None
     except Exception:  # noqa: BLE001
         return None
     return (settings.nvidia_base_url, key) if key else None

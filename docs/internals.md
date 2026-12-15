@@ -521,7 +521,7 @@ The test suite uses stand-ins for the CLIs, a throwaway state folder, and spends
 | `chat/record.py`, `chat/record_cli.py` | abc's work record (`record.db`), and `abc recall` and `abc record` |
 | `chat/model_grid.py` | The model picker's columns, the remembered models (`chat/models.json`) and the switch to another agent (`Move`, carried out by the loop in `chat/cli.py`) |
 | `chat/fresh.py`, `chat/updates.py`, `model_names.py`, `one_shot.py` | What keeps abc current: a window's `Refresher` (lists, plan words, newer CLIs), the install after the window has closed, the names `run` and the server's instructions give the lead agent, and one short talk with a CLI that speaks JSON lines |
-| `pick.py`, `agent_scores.json`, `paid.py` | The model for a job whose caller gave its `kind` and no model: the cheapest good enough, weighed by what is left of each plan; the public scores it starts from (LMArena, CC BY 4.0); and the refusal of a backend that bills by use |
+| `pick.py`, `scores.py`, `agent_scores.json`, `paid.py` | The model for a job whose caller gave its `kind` and no model: the cheapest good enough, weighed by what is left of each plan; the public scores it goes by (LMArena, CC BY 4.0), shipped and then read again daily by a window, with a score of their own for code; and the refusal of a backend that bills by use |
 | `chat/clicks.py` | What a click on a drawn row stands for |
 | `chat/launches.py` | The words for a sub-agent started through the bridge: the same as for the agent's own |
 | `model_homes.py` | Which backend runs which family of models; a job sent to the wrong one is refused with the right one |
