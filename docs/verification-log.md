@@ -227,3 +227,14 @@ No real CLI was run for this part: every check is a stand-in or a recording in a
 - 24 new tests in three files, each fix's seen failing first; two of the review fixes were also broken on purpose and seen failing.
 - Full suite alone on this code, before this entry and the last wording in known limits were written: 4,640 passed, 40 skipped, 1 failed, in 48 minutes. The failure is `test_a_stopped_run_opened_late_shows_what_it_left_open_closed` in `tests/test_chat_subagent_events.py`, a screen test of a Codex sub-agent's window that this part does not touch and that has failed now and then before on landed code; its file passed three times in a row straight after. It was not edited.
 - Not run: real agy with a real quota refusal, a real clear slower than 30 seconds on Claude Code, a real storage fault, `files_changed` on a large repository (it adds two Git calls before a read-only agy job and one after), and an agy session with the bridge registered under another name.
+
+## abc's look, sub-agents and keys (2026-12-15, Windows 11)
+
+Real CLIs in a temp state folder, abc started by a script that sends keys and reads the screen; Claude Code 2.1.347.
+
+- **Sub-agents of other companies.** Claude Code as the lead started Gemini Hydrogen, GPT Luna and Claude Sonnet jobs at once with the same words as its own. Luna ran as `gpt-6-luna` and Nemotron as `nvidia/nemotron-3-ultra-550b-a55b` once family names were resolved; before that "luna" ran on another GPT model and "nemotron" failed at NVIDIA. A Nemotron job that writes a file was not shown to work.
+- **A read-only job starts without asking.** Haiku started a Luna job: no question was put, the job answered, its row opened.
+- **Send now.** With a command of 40 seconds running, a message sent with the bytes of Ctrl+Enter was answered after 2.0 seconds. A press on a real keyboard was not checked.
+- **The guess.** Claude Code's guess was shown after each of two turns, and Right put it in the prompt; it was not sent.
+
+Full suite alone: 4,765 passed, 40 skipped, 4 failed in 49 minutes. One failure was a fault (the waiting message's hint hid the permission mode), fixed. Three were landed tests that hold the word `finished` of an ended row, now `✓ done`, edited on the owner's yes. The guess was added after that run. The full suite was not run again, on the owner's word: the tests of the parts changed since were, 262 passed.

@@ -82,8 +82,8 @@ TODAYS_DARK = {
     "ERROR": "#FF6B80",
     "WARNING": "#FFC107",
     "BYPASS": "#FF6B80",
-    "DIFF_ADDED_BG": "#225C2B",
-    "DIFF_REMOVED_BG": "#7A2936",
+    "DIFF_ADDED_BG": "#022800",
+    "DIFF_REMOVED_BG": "#3D0100",
     "DIFF_ADDED_WORD": "#38A660",
     "DIFF_REMOVED_WORD": "#B3596B",
     "USER_BG": "#373737",
@@ -94,7 +94,7 @@ TODAYS_DARK = {
     "TASK_COLOURS": ("#6A9BCC", "#16A34A", "#CA8A04", "#827DBD", "#D97757", "#C46686", "#0891B2", "#EF4444"),
 }
 # The colours Textual drew by itself in the dark look, named in the palette with the value it drew.
-TEXTUALS_DARK = {"CODE": "#D2D2D2", "CODE_INLINE": "#F2BA6D", "FOREGROUND": "#E0E0E0", "LINK": "#DDDDDD",
+TEXTUALS_DARK = {"CODE": "#D2D2D2", "CODE_INLINE": "#B1B9F9", "FOREGROUND": "#E0E0E0", "LINK": "#DDDDDD",
                  "LIST_MARK": "#57A5E2"}
 
 # Light: what each colour is read against, and the least contrast it needs (WCAG's ratio): text 4.5:1 on white, marks
@@ -217,7 +217,7 @@ def test_use_builds_the_mode_colours_and_the_stylesheet_again() -> None:
     assert theme.TEXTUAL_THEME == "textual-light"
     assert theme.CSS != dark_css
     for name, value in light.items():
-        if isinstance(value, str) and name in ("TEXT", "DIM", "BRAND", "USER_BG", "CODE", "FOREGROUND"):
+        if isinstance(value, str) and name in ("TEXT", "DIM", "USER_BG", "CODE", "FOREGROUND"):
             assert value in theme.CSS, name
     assert not any(value in theme.CSS for value in palette("dark"))
     theme.use("dark")
@@ -274,7 +274,7 @@ PARTS = {
     "usage panel": ("TEXT",),
     "sub-agent answer": (TASK, "TEXT"),
     "footer and mode line": ("PLAN", "DIM"),
-    "prompt box": ("PLAN", "FOREGROUND"),
+    "prompt box": ("PROMPT_BORDER", "FOREGROUND"),
     "task row": (TASK, "TEXT", "DIM"),
     "working line": ("BRAND", "DIM"),
     "queue": ("DIM",),

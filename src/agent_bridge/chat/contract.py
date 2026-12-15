@@ -25,7 +25,7 @@ Rules every orchestrator keeps:
 3. `Activity` and `ApprovalRequested` arrive only inside a turn. A repeated `SessionReady`,
    `ApprovalClosed`, `TaskUpdated`, `TaskActivity`, `TaskAnswer`, `UsageUpdated`, `StateChanged`,
    `CommandsChanged`, `CallFailed`, `SteerDelivered`, `SteerReturned`, `Notice` and `SessionList` may
-   arrive at any time. So may `McpChangeReady` and `McpChanged` (rule 16).
+   arrive at any time. So may `McpChangeReady` and `McpChanged` (rule 16), and `MessageGuess`.
 4. Streamed text: `Activity` events of kind `message_delta` (and `thinking_delta`) carry the next
    piece of text for one `item_id`; the `message` (or `thinking`) event with the same `item_id`
    carries the whole text and replaces what the pieces built. A route that does not stream sends
@@ -67,7 +67,10 @@ Rules every orchestrator keeps:
    into when that turn ends first, and always before `SessionEnded`. A route that cannot steer
    raises `Unsupported`. `steer()` with no turn running, or with a turn running that takes no
    messages (a compaction a command started, rule 12), does not raise: the message comes back as
-   `SteerReturned(reason="no_turn")` and can go as the next message.
+   `SteerReturned(reason="no_turn")` and can go as the next message. `send_now(message_id, text)`, offered
+   with `Capabilities.send_now`, is for a route whose plain message waits for the turn to end: the message
+   goes into the running turn at once, ends in the same two events, and a command that holds the turn up
+   goes on in the background. The turn stays one turn.
 11. A reopened session (`SessionOptions.resume` or `continue_last`). `SessionHistory` carries its
    earlier conversation, for display only: the past turns, oldest first, each an ordered list of
    entries in which a `UserMessage` may stand anywhere among the steps (a message sent into a running
@@ -245,6 +248,7 @@ class Capabilities:
     background_tasks: bool = False  # TaskUpdated events arrive
     stop_task: bool = False
     steer: bool = False  # steer() sends a message into the running turn (rule 10)
+    send_now: bool = False  # send_now() does, on a route where a plain message waits for the turn's end (rule 10)
     run_command: bool = False  # run_command() runs the commands listed in slash_commands (rule 12)
     sessions: bool = False  # new_session(), list_sessions() and open_session() work (rule 13)
     # ids in `modes` in which the agent acts without asking for anything and is not held to the project folder. abc
@@ -304,6 +308,9 @@ class SessionOptions:
     fresh_start: bool = True
     # The fresh start also in a long conversation whose cache is still warm (`fresh_start` set to `warm`). Off.
     fresh_start_warm: bool = False
+    # Whether the route is to guess the owner's next message after each turn (`MessageGuess`). Off, as here;
+    # `cli.py` turns it on for a window, not for print mode.
+    guess: bool = False
     # The work record shared with sub-agents (`record.py`, the `record_share` setting): off, no sub-agent is filed
     # under the conversation and none is told of `abc recall`. On, as here; `cli.py` fills it for abc's own starts.
     record_share: bool = True
@@ -368,12 +375,20 @@ class Activity:
     event: StreamEvent
 
 
+# The plan approval's words, the same on every route.
+PLAN_HEADING = "Ready to code?"
+PLAN_QUESTION = "Would you like to proceed?"
+PLAN_YES = "Yes, go ahead with this plan"
+PLAN_NO = "No, keep planning"
+
+
 @dataclass(frozen=True)
 class ApprovalOption:
     id: str
     label: str
     kind: Literal["allow_once", "allow_always", "deny", "other"] = "other"
     description: str = ""
+    wording: str = ""  # the whole answer in plain words, shown in the dialog in place of label and description
 
 
 @dataclass(frozen=True)
@@ -412,6 +427,13 @@ class ApprovalRequested:
     can_add_message: bool = False  # answer() accepts message (said to the agent with a refusal)
     item_id: str | None = None  # the tool call this is about, when the route ties them
     parent_id: str | None = None
+    # How the dialog says it, each optional: the heading (else `title`), what it is about on a dim line under that,
+    # the question over the answers, and kind "edit": the change as a unified diff at the file's own line numbers,
+    # shown in place of `detail` (which a diff in `detail` itself also gets).
+    heading: str = ""
+    about: str = ""
+    question: str = ""
+    diff: str | None = None
 
 
 @dataclass(frozen=True)
@@ -653,6 +675,14 @@ class SessionEnded:
     error: str | None = None
 
 
+@dataclass(frozen=True)
+class MessageGuess:
+    """What the agent thinks the owner will write next, sent some time after a `TurnEnded` with
+    `SessionOptions.guess`. Only shown: nothing is sent until the owner takes it and presses Enter."""
+
+    text: str
+
+
 ChatEvent = (
     SessionReady
     | TurnStarted
@@ -668,6 +698,7 @@ ChatEvent = (
     | CallFailed
     | SteerDelivered
     | SteerReturned
+    | MessageGuess
     | SessionHistory
     | Notice
     | SessionList
@@ -694,6 +725,13 @@ class Unsupported(OrchestratorError):
 
 
 # --- The orchestrator -----------------------------------------------------------------------------
+
+
+class SendsNow(Protocol):
+    """What an orchestrator has beside `Orchestrator` when it offers `Capabilities.send_now`."""
+
+    async def send_now(self, message_id: str, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
+        """`steer()` with what holds the turn up moved to the background (rule 10)."""
 
 
 @runtime_checkable

@@ -18,6 +18,7 @@ from rich.console import Console
 from textual import events
 from textual.selection import Selection
 
+from agent_bridge import __version__
 from agent_bridge.chat.app import ChatApp
 from agent_bridge.chat.contract import (
     Activity,
@@ -357,7 +358,7 @@ async def test_7_shift_tab_and_alt_m_cycle_modes() -> None:
     async with app.run_test(size=SIZE) as pilot:
         await started(pilot, app)
         box = app.query_one("#prompt-box")
-        assert plain(app.footer_left) == "? for shortcuts"
+        assert plain(app.footer_left) == "⏸ manual mode on · ? for shortcuts"
         await pilot.press("shift+tab")
         await wait_until(pilot, lambda: app.mode == "accept_edits")
         assert plain(app.footer_left) == "⏵⏵ accept edits on (shift+tab to cycle)"
@@ -373,7 +374,7 @@ async def test_7_shift_tab_and_alt_m_cycle_modes() -> None:
         assert box.has_class("mode-bypass")
         await pilot.press("alt+m")
         await wait_until(pilot, lambda: app.mode == "default")
-        assert plain(app.footer_left) == "? for shortcuts"
+        assert plain(app.footer_left) == "⏸ manual mode on · ? for shortcuts"
         assert [c.args[0] for c in orch.called("set_mode")] == ["accept_edits", "plan", "bypass", "default"]
 
 
@@ -597,7 +598,7 @@ async def test_12_background_task_rows() -> None:
         clock.now += 7
         orch.push(TaskUpdated("j1", "progress", detail="reading a.py"))
         await wait_until(pilot, lambda: "reading a.py" in plain(app.tasks["j1"]))
-        assert plain(app.tasks["j1"]) == "● Review the diff · codex · 7s · running · reading a.py"
+        assert plain(app.tasks["j1"]) == "● Review the diff · Codex · 7s · running · reading a.py"
         clock.now += 3
         orch.push(TaskUpdated("j2", "failed", detail="no match"))
         await wait_until(pilot, lambda: "failed" in plain(app.tasks["j2"]))
@@ -605,7 +606,7 @@ async def test_12_background_task_rows() -> None:
         clock.now += 50
         await wait_until(pilot, lambda: "60s" in plain(app.tasks["j1"]))  # running rows keep counting
         assert "10s" in plain(app.tasks["j2"])  # an ended row stops
-        assert "Review the diff · codex · 60s · running" in screen_text(app)
+        assert "Review the diff · Codex · 60s · running" in screen_text(app)
         app.tasks["j1"].focus()
         await pilot.pause()
         assert app.focused is app.tasks["j1"]
@@ -723,7 +724,7 @@ async def test_1b_scrollback_reaches_the_oldest_rows_of_a_long_transcript() -> N
         scroller.scroll_home(animate=False)
         await wait_until(pilot, lambda: "Read(file0.py)" in screen_text(app))
         shown = screen_text(app)
-        assert "Welcome to abc" in shown and "out 0.4" in shown  # the oldest rows, expanded
+        assert f"abc v{__version__}" in shown and "out 0.4" in shown  # the oldest rows, expanded
         middle = scroller.blocks[len(scroller.blocks) // 2]
         scroller.scroll_to(y=middle.virtual_region.y, animate=False)
         name = f"file{scroller.blocks.index(middle) * BLOCK_SIZE}.py"

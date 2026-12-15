@@ -106,6 +106,21 @@ def read_codex_local_defaults() -> dict[str, str | None]:
     return out
 
 
+def codex_family_model(asked: str) -> str:
+    """A model asked for by its family's name alone ("luna") as the id Codex lists for it, the newest first, from the
+    list Codex keeps of its models; anything else, or a family not listed, as asked."""
+    family = asked.strip().lower()
+    if not family.isalpha():
+        return asked
+    try:
+        listed = json.loads((user_codex_home() / "models_cache.json").read_text(encoding="utf-8"))["models"]
+        found = [(parsed[1], entry["slug"]) for entry in listed if entry.get("visibility") == "list"
+                 and (parsed := parse_codex_model_family_version(entry["slug"])) and family in parsed[0].split("-")[1:]]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return asked
+    return max(found)[1] if found else asked
+
+
 def parse_codex_model_family_version(model_id: str | None) -> tuple[str, tuple[int, ...]] | None:
     """Extract `(family_key, version_tuple)` from Codex model IDs like `gpt-6.2-sol` -> `('gpt-sol', (6, 2))`."""
     if not model_id or not model_id.strip():
@@ -1140,7 +1155,7 @@ class CodexRunner:
         if raw.lower() in {"default", "latest", "auto"}:
             return None
         if raw:
-            return raw
+            return codex_family_model(raw)
 
         configured = self._settings.default_codex_model
         if not configured:

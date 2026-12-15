@@ -15,13 +15,19 @@ import gc
 import json
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from markdown_it import MarkdownIt
+from markdown_it.rules_core import StateCore
+from pygments.token import Token
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.segment import Segment
 from rich.style import Style
+from rich.syntax import Syntax, SyntaxTheme
+from rich.text import Text
+from textual import events
 from textual.containers import Vertical, VerticalScroll
 from textual.content import Content, Span
 from textual.timer import Timer
@@ -29,13 +35,14 @@ from textual.widget import Widget
 from textual.widgets import Markdown, Static
 from textual.widgets.markdown import MarkdownFence
 
-from agent_bridge.chat import theme
+from agent_bridge.chat import clicks, launches, theme
 
 BLOCK_SIZE = 25
 TEXTUAL_TEXT = "$text"  # the style Textual's highlighter gives a code block's text (`CodeFence`)
 CUT_LINES = 1  # result lines shown under a step while collapsed
 EXPANDED_LINE_CAP = 400  # never build a row taller than this, even expanded
 DIFF_CUT = 12  # diff lines shown while collapsed
+HIGHLIGHT_LINES, HIGHLIGHT_CHARS = 400, 60_000  # a longer diff is drawn without its language's colours
 LIVE_LINES = 5  # newest lines of a running command's output shown while collapsed
 LIVE_TAIL_CHARS = 8192  # the most of a running command's output a row keeps: its end, never the whole
 LIVE_REDRAW_SECONDS = 0.1  # a running command's output is redrawn at most once in this long
@@ -86,6 +93,9 @@ def short_args(value: dict[str, Any] | str | None, cwd: str | None = None, limit
         return _one_line(value, limit)
     if not isinstance(value, dict):
         return _one_line(str(value), limit)
+    asked = value.get("questions")
+    if isinstance(asked, list) and asked and all(isinstance(q, dict) for q in asked):  # a question tool's call
+        return _one_line(", ".join(str(q.get("header") or q.get("question") or "") for q in asked), limit)
     for key in _ARG_KEYS:
         item = value.get(key)
         if isinstance(item, str) and item.strip():
@@ -94,13 +104,43 @@ def short_args(value: dict[str, Any] | str | None, cwd: str | None = None, limit
             return _one_line(item, limit)
     for item in value.values():
         if isinstance(item, str) and item.strip():
-            return _one_line(item, limit)
+            return _one_line(short_path(item, cwd), limit)
     if not value:
         return ""
     try:
         return _one_line(json.dumps(value, ensure_ascii=False), limit)
     except (TypeError, ValueError):
         return ""
+
+
+def tool_title(name: str) -> str:
+    """A tool's name as it is shown: an agent's plain `read_file` as "Read file"; an MCP tool, `mcp__server__tool` on
+    Claude Code and `server.tool` on the others, as "server - tool (MCP)"; any other name as it is."""
+    mcp = re.fullmatch(r"mcp__(.+?)__(.+)|([\w-]+)\.([\w-]+)", name)
+    if mcp:
+        return f"{mcp[1] or mcp[3]} - {mcp[2] or mcp[4]} (MCP)"
+    return name.replace("_", " ").capitalize() if re.fullmatch(r"[a-z]+(?:_[a-z]+)+", name) else name
+
+
+def bridge_words(name: str, output: str) -> list[str] | None:
+    """What a call of the bridge's `run`, `jobs` or `cancel` gave, in words: each job with its state, and its reply or
+    its error under it. None for any other tool, or a result that does not read as one."""
+    if not re.fullmatch(r"(?:mcp__agent-bridge__|agent-bridge\.)(?:run|jobs|cancel)", name):
+        return None
+    try:
+        report = json.loads(output)
+    except ValueError:
+        return None
+    jobs = report.get("jobs", [report]) if isinstance(report, dict) else None
+    if not isinstance(jobs, list) or not jobs or not all(isinstance(j, dict) and j.get("job_id") for j in jobs):
+        return None
+    lines = []
+    for job in jobs:
+        facts = (job.get("label"), job["job_id"], job.get("model"), job.get("status"))
+        lines.append(" · ".join(str(fact) for fact in facts if fact))
+        said = job.get("response") or job.get("error")
+        lines += str(said).strip().splitlines() if said else []
+    return lines
 
 
 def plural(count: int, word: str) -> str:
@@ -185,11 +225,12 @@ def parse_unified_diff(text: str) -> list[DiffLine] | None:
     return lines if seen else None
 
 
-def diff_strings(old: str, new: str, start: int = 1) -> list[DiffLine]:
-    """A line diff of two snippets, numbered from `start` (the snippet's first line in the file)."""
+def diff_strings(old: str, new: str, start: int | None = 1) -> list[DiffLine]:
+    """A line diff of two snippets, numbered from `start` (the snippet's first line in the file); None: not known, so
+    the lines carry no number."""
     a, b = old.splitlines(), new.splitlines()
     out: list[DiffLine] = []
-    old_no = new_no = start
+    old_no = new_no = start or 0
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b, autojunk=False).get_opcodes():
         if tag == "equal":
             for line in a[i1:i2]:
@@ -203,18 +244,18 @@ def diff_strings(old: str, new: str, start: int = 1) -> list[DiffLine]:
         for line in b[j1:j2]:
             out.append(DiffLine("+", new_no, line))
             new_no += 1
-    return out
+    return out if start is not None else [DiffLine(line.sign, None, line.text) for line in out]
 
 
-def _first_line_number(listing: str | None, first_new_line: str) -> int:
-    """Where the edited snippet starts, read from a `cat -n` style listing in the tool's output."""
+def _first_line_number(listing: str | None, first_new_line: str) -> int | None:
+    """Where the edited snippet starts, read from a `cat -n` style listing in the tool's output; None: not said."""
     if not listing or not first_new_line.strip():
-        return 1
+        return None
     for raw in listing.splitlines():
         match = _CAT_N.match(raw)
         if match and match.group(2).rstrip() == first_new_line.rstrip():
             return int(match.group(1))
-    return 1
+    return None
 
 
 def diff_for_edit(call_input: dict[str, Any] | str | None, text: str | None) -> list[DiffLine] | None:
@@ -252,12 +293,43 @@ def diff_for_edit(call_input: dict[str, Any] | str | None, text: str | None) -> 
     return None
 
 
-class DiffRender:
-    """Diff lines on full-width coloured backgrounds, with line numbers."""
+# The palette's colour for each kind of code in a diff, the first that fits; code of no kind here is in TEXT.
+_CODE_COLOURS = ((Token.Comment, "DIM"), (Token.Keyword, "SHELL"), (Token.Operator, "SHELL"),
+                 (Token.Literal.String, "WARNING"), (Token.Literal.Number, "ACCEPT_EDITS"),
+                 (Token.Name.Function, "SUCCESS"), (Token.Name.Class, "SUCCESS"), (Token.Name.Decorator, "SUCCESS"),
+                 (Token.Name.Builtin, "LIST_MARK"), (Token.Name.Tag, "SHELL"), (Token.Name.Attribute, "SUCCESS"))
 
-    def __init__(self, lines: list[DiffLine], hidden: int = 0) -> None:
+
+class DiffCode(SyntaxTheme):
+    """A diff's code in the colours of the theme in use, on whatever background its line has."""
+
+    def get_style_for_token(self, token_type: Any) -> Style:
+        name = next((name for kind, name in _CODE_COLOURS if token_type in kind), "TEXT")
+        return Style(color=getattr(theme, name))
+
+    def get_background_style(self) -> Style:
+        return Style()
+
+
+class DiffRender:
+    """Diff lines on full-width coloured backgrounds, with line numbers, the code in its language's colours when
+    `path` names one."""
+
+    def __init__(self, lines: list[DiffLine], hidden: int = 0, *, path: str = "") -> None:
         self.lines = lines
         self.hidden = hidden
+        self.path = path
+        self._code: list[Text] | None = None
+
+    def _coloured(self) -> list[Text] | None:
+        """The lines' code highlighted as one text; None for a file of no known language or too much to colour."""
+        if self._code is None and self.path and len(self.lines) <= HIGHLIGHT_LINES:
+            source = "\n".join(line.text.expandtabs(4) for line in self.lines)
+            lexer = Syntax.guess_lexer(self.path, source)
+            if lexer not in ("default", "text") and len(source) <= HIGHLIGHT_CHARS:
+                found = Syntax(source, lexer, theme=DiffCode()).highlight(source)
+                self._code = list(found.split("\n", allow_blank=True))
+        return self._code
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         width = max(10, options.max_width)
@@ -266,13 +338,19 @@ class DiffRender:
         added = Style(bgcolor=theme.DIFF_ADDED_BG, color=theme.TEXT)
         removed = Style(bgcolor=theme.DIFF_REMOVED_BG, color=theme.TEXT)
         context = Style(color=theme.DIM)
-        for line in self.lines:
+        coloured = self._coloured()
+        for index, line in enumerate(self.lines):
             number = "" if line.number is None else str(line.number)
-            body = f"{number:>{digits}} {line.sign} {line.text.expandtabs(4)}"
-            style = added if line.sign == "+" else removed if line.sign == "-" else context
-            if len(body) > width:
-                body = body[: width - 1] + "…"
-            yield Segment(body.ljust(width) if line.sign != " " else body, style)
+            style, mark = {"+": (added, theme.SUCCESS), "-": (removed, theme.ERROR)}.get(line.sign, (context, theme.DIM))
+            body = Text().append(f"{number:>{digits}} {line.sign} ", Style(color=mark))
+            if coloured is not None and index < len(coloured):
+                body.append_text(coloured[index])
+            else:
+                body.append(line.text.expandtabs(4))
+            body.truncate(width, overflow="ellipsis", pad=line.sign != " ")
+            body.no_wrap, body.end = True, ""
+            for segment in body.render(console):
+                yield Segment(segment.text, style + segment.style if segment.style else style)
             yield Segment.line()
         if self.hidden:
             yield Segment(f"… +{plural(self.hidden, 'line')} (ctrl+o to expand)", context)
@@ -296,6 +374,8 @@ class Row:
 
 
 class WelcomeBox(Static, Row):
+    """The header at the top of a conversation: abc's mark, and beside it the version, the model and the folder."""
+
     def __init__(self) -> None:
         super().__init__(classes="row")
         self.styles.margin = (0, 0, 0, 0)
@@ -303,12 +383,18 @@ class WelcomeBox(Static, Row):
 
     def show(self, facts: dict[str, str]) -> None:
         self.facts = facts
-        parts: list[tuple[str, str] | str] = [(f"{theme.THINKING} ", theme.BRAND), ("Welcome to abc", "bold"), "\n\n"]
-        parts.append(("  /help for help · shift+tab to change mode", theme.DIM))
-        for key, value in facts.items():
-            if value:
-                parts.append("\n")
-                parts.append((f"  {key}: {value}", theme.DIM))
+        model, effort = facts.get("model", ""), facts.get("effort", "")
+        using = f"{model} with {effort} effort" if model and effort else model
+        beside: tuple[list[tuple[str, str]], ...] = (
+            [("abc", "bold"), (f" v{facts.get('version', '')}", theme.DIM)],
+            [(" · ".join(part for part in (using, facts.get("agent", "")) if part), theme.DIM)],
+            [(facts.get("folder", ""), theme.DIM)],
+        )
+        parts: list[tuple[str, str] | str] = []
+        for index, (mark, words) in enumerate(zip(theme.MARK, beside, strict=True)):
+            parts.append(("\n" if index else "") + " ")
+            parts.append((f"{mark}  ", theme.BRAND))
+            parts.extend(words)
         self.update(Content.assemble(*parts))
 
     def redraw(self) -> None:
@@ -446,10 +532,41 @@ class CodeFence(MarkdownFence):
         return Content(content.plain, spans)
 
 
+def _name_file_links(state: StateCore) -> None:
+    """A link to a file on this computer (agy writes them) becomes its text, in the colour of code. It is no link: a
+    click would hand a path of the model's choosing to the system to open, a program included."""
+    for block in state.tokens:
+        kept: list[Any] = []
+        in_file = False
+        for token in block.children or ():
+            if token.type == "link_open" and str(token.attrGet("href") or "").lower().startswith("file:"):
+                in_file = True
+            elif token.type == "link_close" and in_file:
+                in_file = False
+            else:
+                if in_file and token.type == "text":
+                    token.type, token.tag = "code_inline", "code"
+                kept.append(token)
+        if block.children:
+            block.children = kept
+
+
+def _parser() -> MarkdownIt:
+    """Textual's own parser, which leaves a `file:` link as it was typed, with those links named instead."""
+    parser = MarkdownIt("gfm-like")
+    usual = parser.validateLink
+    parser.validateLink = lambda url: url.strip().lower().startswith("file:") or usual(url)  # type: ignore[method-assign]
+    parser.core.ruler.push("name_file_links", _name_file_links)
+    return parser
+
+
 class ChatMarkdown(Markdown):
-    """Textual's Markdown with abc's code block. Every Markdown abc shows is one."""
+    """Textual's Markdown with abc's code block and its own showing of file links. Every Markdown abc shows is one."""
 
     BLOCKS = {**Markdown.BLOCKS, "fence": CodeFence, "code_block": CodeFence}
+
+    def __init__(self, markdown: str | None = None) -> None:
+        super().__init__(markdown, parser_factory=_parser)
 
 
 class AssistantRow(Widget, Row):
@@ -492,6 +609,9 @@ class AssistantRow(Widget, Row):
             await stream.stop()
 
 
+IN_BACKGROUND = "Running in the background (ctrl+t or a click on its row opens it)"
+
+
 class StepRow(Vertical, Row):
     """A tool call or a command, with its result under it; an edit with its diff."""
 
@@ -532,6 +652,12 @@ class StepRow(Vertical, Row):
 
     # --- state changes ---
 
+    def on_click(self, event: events.Click) -> None:
+        """A click shows all of this step, or its first lines again; Ctrl+O does it for every step."""
+        if clicks.plain(self, event):
+            event.stop()
+            self.set_expanded(not self.expanded)
+
     def add_output(self, text: str) -> None:
         """More of a running command's output. Pieces do not follow lines, so they are joined first, and
         only the end of the joined text is kept. A burst of pieces costs one redraw, after it."""
@@ -568,7 +694,8 @@ class StepRow(Vertical, Row):
             verb, done = ("Create", "Created")
         elif kind in ("delete", "remove", "deleted"):
             verb, done = ("Delete", "Deleted")
-        elif isinstance(self.call_input, dict) and "content" in self.call_input and "old_string" not in self.call_input:
+        elif isinstance(self.call_input, dict) and "content" in self.call_input and "old_string" not in self.call_input \
+                and parse_unified_diff(text or "") is None:  # with a patch, the file was there before
             verb, done = ("Write", "Wrote")
         self.tool_name, self.args = verb, shown
         self.diff = diff_for_edit(self.call_input, text)
@@ -617,7 +744,10 @@ class StepRow(Vertical, Row):
         text = (self.output or "").rstrip("\n")
         if not text.strip():
             return ["(No content)"]
-        return text.splitlines()
+        if launches.is_launch(self.tool_name) and launches.RESULT.match(text) and not self.expanded:
+            return [IN_BACKGROUND]
+        words = None if self.expanded else bridge_words(self.tool_name, text)
+        return words or text.splitlines()
 
     def live_shown(self) -> list[str]:
         """The newest lines of a running or stopped command's output that the row shows; none before any
@@ -627,10 +757,10 @@ class StepRow(Vertical, Row):
         return live_lines(self.live)[-(EXPANDED_LINE_CAP if self.expanded else LIVE_LINES):]
 
     def _draw(self) -> None:
-        args = f"({self.args})" if self.args else ""
-        self.head.update(
-            Content.assemble((f"{theme.BULLET} ", self.bullet_colour()), (self.tool_name, "bold"), args)
-        )
+        name, args, agent = launches.step_words(self.tool_name, self.call_input) or (
+            tool_title(self.tool_name), self.args, "")
+        self.head.update(Content.assemble((f"{theme.BULLET} ", self.bullet_colour()), (name, "bold"),
+                                          f"({args})" if args else "", (f"  {agent}", theme.DIM) if agent else ""))
         lines = self.result_lines()
         colour = theme.ERROR if self.state == "error" else theme.DIM
         live = self.live_shown()
@@ -650,8 +780,65 @@ class StepRow(Vertical, Row):
         self.result.update(Content.assemble(*parts))
         if self.diff:
             limit = EXPANDED_LINE_CAP if self.expanded else DIFF_CUT
-            self.diff_view.update(DiffRender(self.diff[:limit], max(0, len(self.diff) - limit)))
+            self.diff_view.update(DiffRender(self.diff[:limit], max(0, len(self.diff) - limit), path=self.args))
             self.diff_view.display = True
+
+
+class FoldRow(Static, Row):
+    """One dim line for finished reads, searches and commands that came one after another: "Read 2 files, ran 1 shell
+    command". Ctrl+O shows the steps in its place. Steps and line are hidden by the class `folded` (no height), not by
+    `display`, which the transcript sets on every row of a block as it freezes and thaws it."""
+
+    LOOKUPS = "lookup"  # the agent finding its own tools: nothing the owner asked for, so the line does not name it
+    KINDS = {"read": ("read", "file"), "search": ("searched for", "pattern"), "list": ("listed", "folder"),
+             "command": ("ran", "shell command")}
+    TOOLS = {"Read": "read", "read_file": "read", "view_file": "read", "Grep": "search", "Glob": "search",
+             "grep_search": "search", "find_by_name": "search", "list_dir": "list", "Bash": "command",
+             "PowerShell": "command", "Shell": "command", "shell": "command", "run_command": "command",
+             "ToolSearch": LOOKUPS}
+
+    @classmethod
+    def kind_of(cls, step: StepRow) -> str | None:
+        return cls.TOOLS.get(step.tool_name)
+
+    def __init__(self, steps: Sequence[StepRow], *, expanded: bool) -> None:
+        super().__init__(classes="row")
+        self.steps = list(steps)
+        counts = {kind: 0 for kind in (*self.KINDS, self.LOOKUPS)}
+        files = set()
+        for step in self.steps:
+            kind = self.kind_of(step) or "command"
+            if kind == "read":
+                files.add(step.args)
+            counts[kind] += 1
+        counts["read"] = len(files)  # a file read in parts is one file
+        del counts[self.LOOKUPS]
+        words = ", ".join(f"{self.KINDS[kind][0]} {plural(count, self.KINDS[kind][1])}"
+                          for kind, count in counts.items() if count)
+        self.text = words[:1].upper() + words[1:]
+        self.opened = False  # by a click on it: its steps show under it
+        self.redraw()
+        self.set_expanded(expanded)
+
+    def redraw(self) -> None:
+        self.update(Content.styled(f"  {self.text} ({'click to fold' if self.opened else 'ctrl+o to expand'})", theme.DIM))
+
+    def on_click(self, event: events.Click) -> None:
+        """A click shows this line's steps under it, and hides them again."""
+        if clicks.plain(self, event):
+            event.stop()
+            self.opened = not self.opened
+            self.redraw()
+            for step in self.steps:
+                step.set_class(not self.opened, "folded")
+
+    def set_expanded(self, expanded: bool) -> None:
+        if self.opened:
+            self.opened = False
+            self.redraw()
+        self.set_class(expanded or not self.text, "folded")
+        for step in self.steps:
+            step.set_class(not expanded, "folded")
 
 
 def warm_markdown() -> None:
@@ -720,7 +907,9 @@ class TranscriptBlock(Vertical):
 
 
 class Transcript(VerticalScroll):
-    """Follows the newest text until the user scrolls up; Ctrl+End follows again."""
+    """Follows the newest text until the user scrolls up; Ctrl+End follows again. A conversation shorter than the
+    window starts at its top: a view that follows is scrolled so that its content ends at the bottom edge, short
+    content too, so an empty `floor`, as tall as the window and on a layer of its own, is under the rows."""
 
     can_focus = False
 
@@ -733,6 +922,9 @@ class Transcript(VerticalScroll):
         # the view and how far into it the view starts. Held until the view is scrolled by anything else.
         self._held: tuple[TranscriptBlock, float] | None = None
         self._held_y = 0.0
+
+    def compose(self) -> Iterable[Widget]:
+        yield Static(classes="floor")
 
     # --- following ---
 

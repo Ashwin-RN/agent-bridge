@@ -141,6 +141,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import collections
+import difflib
 import json
 import math
 import os
@@ -149,11 +150,15 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from agent_bridge.chat import big_results, mcp_edit, tools_policy
 from agent_bridge.chat.contract import (
+    PLAN_HEADING,
+    PLAN_NO,
+    PLAN_QUESTION,
+    PLAN_YES,
     Activity,
     ApprovalClosed,
     ApprovalOption,
@@ -170,6 +175,7 @@ from agent_bridge.chat.contract import (
     McpChanged,
     McpChangeReady,
     McpServer,
+    MessageGuess,
     ModelChoice,
     Notice,
     OrchestratorError,
@@ -182,12 +188,15 @@ from agent_bridge.chat.contract import (
     SessionReady,
     SlashCommand,
     StateChanged,
+    SteerDelivered,
+    SteerReturned,
     TaskUpdated,
     TurnEnded,
     TurnStarted,
     Unsupported,
     UsageUpdated,
 )
+from agent_bridge.chat.images import elsewhere
 from agent_bridge.chat.settings import CLAUDE_SUBAGENT_ADVISER
 from agent_bridge.nesting import CLAUDE_SESSION_ENV, ENV_PARENT_JOB, ENV_PARENT_OWNER
 from agent_bridge.status_text import line_model
@@ -334,6 +343,8 @@ _CALL_OF_REQUEST = {
 _COMMAND_TOOLS = {"Bash", "PowerShell"}
 _QUESTION_TOOL = "AskUserQuestion"
 _EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+EDIT_PREVIEW_BYTES = 1_000_000  # a larger file is not read to show an edit of it
+EDIT_PREVIEW_SECONDS = 5.0  # a read of the file for an edit's ask that takes longer: the ask opens without it
 _BRIDGE_RUN_TOOL = re.compile(r"^mcp__agent[-_]bridge__run$")
 _BRIDGE_JOB_STARTED = re.compile(r"server-side task ([A-Za-z0-9_.-]+?)\.?(?:\s|$)")
 _BRIDGE_JOB_FIELD = re.compile(r'"job_id"\s*:\s*"([^"]+)"')
@@ -510,6 +521,8 @@ def build_args(options: SessionOptions, *, session_id: str | None = None, tools_
         args += ["--permission-mode", _MODE_FLAG.get(options.mode, options.mode)]
     if options.skip_permissions:
         args.append("--dangerously-skip-permissions")
+    if options.guess:
+        args += ["--prompt-suggestions", "true"]
     if options.resume:
         args += ["--resume", options.resume]
     elif options.continue_last:
@@ -631,6 +644,8 @@ class ClaudeOrchestrator:
         self._started = False
         self._closing = False
         self._ended = False
+        self._sent_now: dict[str, str] = {}  # sent into the turn, not taken up yet: Claude Code's id for it, and ours
+        self._cut_short = False  # Claude Code has ended its turn for them and is about to take them up
 
         self._turn_id: str | None = None
         self._turn_count = 0
@@ -643,6 +658,10 @@ class ClaudeOrchestrator:
         # switch's outcome, and the value goes out on its own only once no switch to it waits any more (`_release`)
         self._held_state: dict[str, str] = {}
         self._approvals: dict[str, _Approval] = {}
+        # asks held while the file of an edit is read for its preview, off the loop: each opens in the order they came,
+        # and one closed meanwhile (a cancel, an interrupt, the turn's end) never opens (`_open_later`)
+        self._unshown: set[str] = set()
+        self._opening: asyncio.Task[None] | None = None  # the last ask held: the next waits for it
         self._hook_ids: frozenset[str] = frozenset()  # the callback ids abc registered in this session's `initialize`
         self._tool_parent: dict[str, str | None] = {}
         self._bridge_runs: dict[str, dict[str, str | None]] = {}
@@ -943,6 +962,30 @@ class ClaudeOrchestrator:
     async def steer(self, message_id: str, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
         raise Unsupported("Claude Code cannot take a message into a running turn here; it is queued instead.")
 
+    async def send_now(self, message_id: str, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
+        """What Ctrl+Enter does in Claude Code's own window: running commands and sub-agents go on in the background
+        and Claude reads the message next. Claude Code ends its turn with a `result` and takes up every message that
+        waits, together, in a turn of its own, whose `init` line is the sign of it. Here the two are one turn
+        (`_on_result`)."""
+        self._require_running()
+        if self._turn_id is None:
+            self._emit(SteerReturned(message_id, "no_turn"))
+            return
+        if self._interrupting:
+            self._emit(SteerReturned(message_id, "stopped"))
+            return
+        content: list[dict[str, Any]] = [_image_block(a) for a in attachments]
+        content.append({"type": "text", "text": text})
+        sent = str(uuid.uuid4())
+        self._sent_now[sent] = message_id
+        try:
+            await self._control({"subtype": "background_tasks"})
+            await self._write({"type": "user", "uuid": sent, "priority": "now",
+                               "message": {"role": "user", "content": content}})
+        except OrchestratorError:
+            if self._sent_now.pop(sent, None) is not None:
+                raise
+
     async def interrupt(self) -> None:
         if self._turn_id is None or self._proc is None or self._ended:
             return
@@ -952,6 +995,8 @@ class ClaudeOrchestrator:
                 "behavior": "deny", "message": "The user interrupted the turn.", "interrupt": True,
             })
         self._close_approvals("cancelled")
+        for sent in list(self._sent_now):  # not taken up yet: it goes back to the user, not into a turn after the stop
+            await self._control({"subtype": "cancel_async_message", "message_uuid": sent})
         await self._control({"subtype": "interrupt"})
         turn = self._turn_id
         if self._interrupt_watch is None or self._interrupt_watch.done():
@@ -1392,11 +1437,19 @@ class ClaudeOrchestrator:
         elif etype == "control_cancel_request":
             request_id = str(obj.get("request_id") or "")
             if self._approvals.pop(request_id, None) is not None:
-                self._emit(ApprovalClosed(request_id, "cancelled"))
+                self._closed(request_id, "cancelled")
         elif etype == "system":
+            if self._cut_short and obj.get("subtype") == "init":
+                self._cut_short, taken, self._sent_now = False, self._sent_now, {}
+                for message_id in taken.values():
+                    self._emit(SteerDelivered(message_id))
             self._on_system(obj)
         elif etype == "rate_limit_event":
             self._on_rate_limit(obj)
+        elif etype == "prompt_suggestion":
+            guess = " ".join((_str(obj.get("suggestion")) or "").split())
+            if guess and self._turn_id is None:  # one that comes once the next turn runs is of no use
+                self._emit(MessageGuess(guess))
         elif etype == "result":
             self._on_result(obj)
         elif etype in {"assistant", "stream_event"} or (etype == "user" and _has_tool_result(obj)):
@@ -1428,6 +1481,8 @@ class ClaudeOrchestrator:
             if not pending.value.done():
                 pending.value.set_result(body if resp.get("subtype") == "success" else None)
             return
+        if pending.subtype in ("background_tasks", "cancel_async_message"):
+            return  # steps on the way of `send_now` and `interrupt`: the message's own event says what came of it
         if pending.subtype == LIMITS_REQUEST["subtype"]:
             self._limits_settled()
         if pending.subtype == MCP_STATUS:
@@ -1485,7 +1540,16 @@ class ClaudeOrchestrator:
                 return
             approval, event = self._approval(request_id, req)
             self._approvals[request_id] = approval
-            self._emit(event)
+            if _edit_target(req) is None and (self._opening is None or self._opening.done()):
+                self._emit(event)
+                return
+            # The ask of an edit opens once its file was read for the preview, off the loop; an ask that comes while
+            # one is held waits for it. Registered now, so that an interrupt answers it meanwhile.
+            self._unshown.add(request_id)
+            task = asyncio.create_task(self._open_later(request_id, approval, req, self._opening))
+            self._opening = task
+            self._hook_work.add(task)
+            task.add_done_callback(self._hook_work.discard)
             return
         hook_id = req.get("callback_id")
         if sub == "hook_callback" and hook_id == RESULTS_HOOK and hook_id in self._hook_ids:
@@ -1570,12 +1634,42 @@ class ClaudeOrchestrator:
         tool_input = req.get("input")
         return isinstance(tool_input, dict) and plain_recall(tool_input.get("command"))
 
-    def _approval(self, request_id: str, req: dict[str, Any]) -> tuple[_Approval, ApprovalRequested]:
+    async def _open_later(self, request_id: str, approval: _Approval, req: dict[str, Any],
+                          before: asyncio.Task[None] | None) -> None:
+        """Opens a held ask: an edit's once its file was read for the preview, in a worker thread and for at most
+        `EDIT_PREVIEW_SECONDS` (`_edit_preview`, which looks at no file on another machine or a device), and each once
+        the one held before it opened. One closed meanwhile never opens."""
+        diff: str | None = None
+        target = _edit_target(req)
+        if target is not None:
+            cwd = self._options.cwd if self._options else None
+            try:
+                diff = await asyncio.wait_for(asyncio.to_thread(_edit_preview, *target, cwd), EDIT_PREVIEW_SECONDS)
+            except Exception:  # noqa: BLE001 - a slow or failed read: the ask opens with what the tool was given
+                diff = None
+        if before is not None:
+            await asyncio.wait({before})
+        if request_id not in self._unshown:
+            return  # closed while it was held
+        self._unshown.discard(request_id)
+        if self._approvals.get(request_id) is approval:
+            self._emit(self._approval(request_id, req, diff)[1])
+
+    def _closed(self, request_id: str, reason: str) -> None:
+        """An ask taken away, said to the screen; one still held (`_open_later`) never opens after it. The screen closes
+        nothing for an ask it was never shown."""
+        self._unshown.discard(request_id)
+        self._emit(ApprovalClosed(request_id, reason))  # type: ignore[arg-type]
+
+    def _approval(self, request_id: str, req: dict[str, Any],
+                  diff: str | None = None) -> tuple[_Approval, ApprovalRequested]:
+        """The ask of a `can_use_tool` request; an edit's with `diff`, the preview `_edit_preview` made of it."""
         tool = str(req.get("tool_name") or "")
         display = str(req.get("display_name") or tool)
         tool_input = req.get("input") if isinstance(req.get("input"), dict) else {}
         suggestions = req.get("permission_suggestions") if isinstance(req.get("permission_suggestions"), list) else []
         description = _str(req.get("description"))
+        heading = about = question = ""
         questions: tuple[Question, ...] = ()
         if tool == _QUESTION_TOOL:
             questions = _questions(tool_input)
@@ -1583,13 +1677,20 @@ class ClaudeOrchestrator:
             kind, title, detail = "question", "The agent has a question", None
         elif tool == "ExitPlanMode":
             kind, title, detail = "plan", "Approve the plan", _str(tool_input.get("plan"))
+            heading, question = PLAN_HEADING, PLAN_QUESTION
         elif tool in _COMMAND_TOOLS:
             kind, title, detail = "command", description or f"Run a {display} command", _str(tool_input.get("command"))
+            heading, about = f"{display} command", description or ""
         elif tool in _EDIT_TOOLS:
             path = _str(tool_input.get("file_path") or tool_input.get("notebook_path")) or ""
             body = tool_input.get("content") or tool_input.get("new_string") or tool_input.get("new_source")
             kind, title = "edit", f"{display} {path}".strip()
             detail = path + (f"\n{body}" if isinstance(body, str) else "")
+            cwd = self._options.cwd if self._options else None
+            new = diff is not None and diff.startswith("@@ -0,0 ")
+            heading, about = "Create file" if new else "Edit file", _inside(path, cwd)
+            name = re.split(r"[\\/]", path)[-1]
+            question = f"Do you want to create {name}?" if new else f"Do you want to make this edit to {name}?"
         elif tool.startswith("mcp__"):
             server = req.get("mcp_server") if isinstance(req.get("mcp_server"), dict) else {}
             name = server.get("name") or tool.split("__")[1]
@@ -1598,10 +1699,13 @@ class ClaudeOrchestrator:
             kind, title, detail = "tool", description or display, json.dumps(tool_input, indent=2, ensure_ascii=False)
         allow_label = {"plan": "Approve the plan", "question": "Send the answers"}.get(kind, "Allow")
         deny_label = {"plan": "Keep planning", "question": "Skip the question"}.get(kind, "Deny")
-        options = [ApprovalOption("allow", allow_label, "allow_once")]
+        yes = {"plan": PLAN_YES, "question": ""}.get(kind, "Yes")
+        no = {"plan": PLAN_NO, "question": ""}.get(kind, "No")
+        options = [ApprovalOption("allow", allow_label, "allow_once", wording=yes)]
         if suggestions and kind != "question":
-            options.append(ApprovalOption("allow_always", "Allow always", "allow_always", _describe(suggestions)))
-        options.append(ApprovalOption("deny", deny_label, "deny"))
+            options.append(ApprovalOption("allow_always", "Allow always", "allow_always", _describe(suggestions),
+                                          wording=_plainly(suggestions)))
+        options.append(ApprovalOption("deny", deny_label, "deny", wording=no))
         item_id = _str(req.get("tool_use_id"))
         approval = _Approval(request_id, kind, tool, tool_input, suggestions, tuple(options))
         event = ApprovalRequested(
@@ -1619,6 +1723,10 @@ class ClaudeOrchestrator:
             can_add_message=True,
             item_id=item_id,
             parent_id=self._tool_parent.get(item_id or ""),
+            heading=heading,
+            about=about,
+            question=question,
+            diff=diff,
         )
         return approval, event
 
@@ -1715,6 +1823,10 @@ class ClaudeOrchestrator:
                 errors = obj.get("errors")
                 error = ("; ".join(str(e) for e in errors) if isinstance(errors, list) and errors else None) or _str(
                     obj.get("result")) or _str(obj.get("subtype"))
+            if self._sent_now and not interrupted:
+                self._cut_short = True
+                self._emit(UsageUpdated(tokens=usage, cost_usd=cost_usd))
+                return  # cut short for a message on its way, which Claude takes up next: the same turn to the user
             duration = obj.get("duration_ms")
             self._close_turn(
                 "interrupted" if interrupted else ("failed" if failed else "completed"),
@@ -1836,6 +1948,9 @@ class ClaudeOrchestrator:
         if self._turn_id is None:
             return
         self._close_approvals("cancelled")
+        waiting, self._sent_now, self._cut_short = self._sent_now, {}, False
+        for message_id in waiting.values():
+            self._emit(SteerReturned(message_id, "stopped" if status == "interrupted" else "failed", error))
         turn, self._turn_id = self._turn_id, None
         self._interrupting = False
         self._emit(TurnEnded(turn, status, error, usage, duration_s))  # type: ignore[arg-type]
@@ -1843,7 +1958,7 @@ class ClaudeOrchestrator:
     def _close_approvals(self, reason: str) -> None:
         for request_id in list(self._approvals):
             self._approvals.pop(request_id)
-            self._emit(ApprovalClosed(request_id, reason))  # type: ignore[arg-type]
+            self._closed(request_id, reason)
 
     async def _end_interrupt_if_stuck(self, turn: str) -> None:
         """If Claude Code sends no `result` after an interrupt, end the turn here so the screen is not stuck."""
@@ -1955,6 +2070,7 @@ class ClaudeOrchestrator:
             slash_passthrough=True,
             background_tasks=True,
             stop_task=True,
+            send_now=True,
             unattended_modes=(UNATTENDED_MODE,),  # listed also when this session does not offer it
             mcp_edit=True,
             mcp_scopes=MCP_SCOPES,
@@ -2125,6 +2241,101 @@ def _counts(raw: Any) -> dict[str, int] | None:
     return out or None
 
 
+def _inside(path: str, cwd: str | None) -> str:
+    """The path as it is said to a person: from the session's folder when it is in it."""
+    try:
+        return str(Path(path).relative_to(cwd)) if cwd and path else path
+    except ValueError:
+        return path
+
+
+def _edit_target(req: dict[str, Any]) -> tuple[str, dict[str, Any], str] | None:
+    """The tool, input and path of an edit whose file is read for its ask's preview; None for any other request."""
+    tool = str(req.get("tool_name") or "")
+    tool_input = req.get("input") if isinstance(req.get("input"), dict) else {}
+    path = _str(tool_input.get("file_path") or tool_input.get("notebook_path")) or ""
+    if tool not in _EDIT_TOOLS or tool == "NotebookEdit" or not path:
+        return None
+    return tool, tool_input, path
+
+
+_DRIVE_REMOTE = 4  # what Windows' GetDriveTypeW says of a drive letter mapped to another machine's share
+
+
+def _not_here(path: str, cwd: str | None, joined: str) -> bool:
+    """Whether the file an edit names may be on another machine or a device, which nothing looks at before the user
+    said yes: looking would sign in to that machine and could wait on the network, and a device can block. Decided
+    without looking at a file: `images.elsewhere` of the path as given, of the session's folder and of the two joined
+    (`joined`, as Windows reads them), and on Windows a device's name (`NUL`, `COM1`) or a drive letter mapped to a
+    share. A link on this machine that leads to a share is not seen."""
+    if any(elsewhere(value) for value in (path, cwd or "", joined)):
+        return True
+    if os.name != "nt":
+        return False
+    isreserved = getattr(os.path, "isreserved", None)  # Python 3.13; `PureWindowsPath.is_reserved` before it
+    if isreserved(joined) if isreserved is not None else PureWindowsPath(joined).is_reserved():
+        return True
+    return _network_drive(PureWindowsPath(joined).drive)
+
+
+def _network_drive(drive: str) -> bool:
+    """Whether a drive letter (`Z:`) is mapped to a share on another machine: Windows is asked of the letter only."""
+    if len(drive) != 2 or drive[1] != ":":
+        return False
+    import ctypes
+
+    try:
+        return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == _DRIVE_REMOTE  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        return False
+
+
+def _file_text(target: Path) -> str | None:
+    """The text of the file an edit names, "" when there is none yet; None when it cannot be read or is larger than
+    `EDIT_PREVIEW_BYTES`. Blocking."""
+    try:
+        if not target.exists():
+            return ""
+        if not target.is_file() or target.stat().st_size > EDIT_PREVIEW_BYTES:
+            return None
+        return target.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+
+
+def _edit_preview(tool: str, tool_input: dict[str, Any], path: str, cwd: str | None) -> str | None:
+    """The change an edit would make, as a unified diff against the file as it is now, so that the one asked sees what
+    goes and what comes, at the file's own line numbers. None when it cannot be worked out (the file cannot be read,
+    is very large, or does not hold the text to be replaced): the ask then shows what the tool was given. A file that
+    may be on another machine or a device is not looked at (`_not_here`). Blocking: run it in a worker thread."""
+    if tool == "NotebookEdit" or not path:
+        return None
+    try:
+        joined = os.path.abspath(os.path.join(cwd or "", path))  # text only: Windows' GetFullPathName reads no disk
+    except (OSError, ValueError):  # ValueError: a path no file can have (a NUL in it)
+        return None
+    if _not_here(path, cwd, joined):
+        return None
+    before = _file_text(Path(joined))
+    if before is None:
+        return None
+    after = tool_input.get("content")
+    if tool != "Write":
+        after = before
+        edits = tool_input.get("edits") if tool == "MultiEdit" else [tool_input]
+        for edit in edits if isinstance(edits, list) else []:
+            old, new = (edit.get("old_string"), edit.get("new_string")) if isinstance(edit, dict) else (None, None)
+            if not isinstance(old, str) or not isinstance(new, str):
+                return None
+            if old and old not in after:
+                return None
+            after = after.replace(old, new, -1 if edit.get("replace_all") else 1) if old else new + after
+    if not isinstance(after, str):
+        return None
+    lines = list(difflib.unified_diff(before.splitlines(), after.splitlines(), lineterm=""))
+    return "\n".join(lines[2:]) or None  # without the two lines that name the file: the title does
+
+
 def _has_tool_result(obj: dict[str, Any]) -> bool:
     message = obj.get("message")
     content = message.get("content") if isinstance(message, dict) else None
@@ -2181,6 +2392,35 @@ def _describe(suggestions: list[Any]) -> str:
         else:
             parts.append(str(s.get("type")))
     return "; ".join(parts)
+
+
+_KEPT_WHERE = {"session": "for this session", "localSettings": "in this project", "projectSettings": "in this project",
+               "userSettings": "in every project"}
+
+
+def _mcp_words(tool: str) -> str:
+    """`mcp__server__tool` as "server tool"; any other tool's name as it is."""
+    return " ".join(tool.split("__")[1:]) if tool.startswith("mcp__") else tool
+
+
+def _plainly(suggestions: list[Any]) -> str:
+    """What "allow always" does, in plain words; "" when a suggestion is of a kind or a value not known here, so that
+    the answer keeps its label and Claude Code's own terms rather than say less than it does."""
+    parts = []
+    for s in suggestions:
+        where = _KEPT_WHERE.get(str(s.get("destination") or "session")) if isinstance(s, dict) else None
+        if where is None:
+            return ""
+        mode = next((m.label.lower() for m in MODE_CYCLE if m.id == s.get("mode")), None)
+        rules = [r for r in s.get("rules") or () if isinstance(r, dict) and r.get("toolName")]
+        if s.get("type") == "setMode" and mode:
+            parts.append(f"switch to {mode} {where}")
+        elif s.get("type") == "addRules" and s.get("behavior", "allow") == "allow" and rules:
+            names = ", ".join(str(r.get("ruleContent") or f"any {_mcp_words(str(r['toolName']))}") for r in rules)
+            parts.append(f"don't ask again for: {names} ({where})")
+        else:
+            return ""
+    return "Yes, and " + ", and ".join(parts) if parts else ""
 
 
 def _questions(tool_input: dict[str, Any]) -> tuple[Question, ...]:

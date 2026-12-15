@@ -1042,8 +1042,8 @@ async def test_two_sub_agents_on_the_screen_over_the_adapter(tmp_path: Path, mon
         await wait_until(pilot, lambda: app.turns_started == 1 and not app.busy and len(rows(app, TaskAnswerRow)) == 2
                          and all(not row.running for row in app.tasks.values()), timeout=30.0)
         assert [plain(row) for row in app.tasks.values()] == [
-            f"● Einstein · alpha · Codex sub-agent · {MODEL} · 0s · finished",
-            f"● Ramanujan · beta · Codex sub-agent · {MODEL} · 0s · finished"]
+            f"● Einstein · alpha · Codex sub-agent · {MODEL} · 0s · ✓ done",
+            f"● Ramanujan · beta · Codex sub-agent · {MODEL} · 0s · ✓ done"]
         assert [(row.who, row.text) for row in rows(app, TaskAnswerRow)] == [
             ("Codex sub-agent Einstein (alpha)", "alpha"), ("Codex sub-agent Ramanujan (beta)", "beta")]
         shown = screen_text(app)

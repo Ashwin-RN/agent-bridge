@@ -151,9 +151,9 @@ async def test_in_light_the_approvals_text_box_cursor_reads(tmp_path: Path, vim_
 
 # --- dark ---------------------------------------------------------------------------------------------------------
 
-# The cell Textual drew in dark before the light cursor was fixed, read from the screen then: reverse, its colours
-# #121212 on #E0E0E0, so a dark terminal shows #E0E0E0 on a #121212 block.
-DARK_CURSOR = Style(reverse=True, color="#121212", bgcolor="#e0e0e0")
+# A block of the text colour with the character under it dark. Textual's own was #E0E0E0 on a #121212 block, which a
+# black terminal hardly shows.
+DARK_CURSOR = Style(color="#373737", bgcolor="#ffffff")
 
 
 @pytest.mark.parametrize(("where", "vim_on", "normal"), [
@@ -165,4 +165,4 @@ async def test_in_dark_the_cursors_cell_is_as_it_was(tmp_path: Path, where: str,
         found = await cells(pilot, app, where, normal=normal)
         for spot, cell in found.items():
             assert cell.style == DARK_CURSOR, (spot, cell.style)
-            assert as_shown(cell.style, DARK_TERMINAL) == ("#E0E0E0", "#121212")
+            assert as_shown(cell.style, DARK_TERMINAL) == ("#373737", "#FFFFFF")

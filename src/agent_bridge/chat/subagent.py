@@ -75,6 +75,7 @@ class JobLog:
         self.ended = False
         self._reader = StreamLogReader(self.path)
         self._parser: StreamParser | None = None
+        self._codex_asks = False  # in the notice of `_CODEX_ASKS`
 
     def poll(self) -> list[JobItem]:
         items: list[JobItem] = []
@@ -112,6 +113,12 @@ class JobLog:
             return list(parser.feed(line))
         if k == "err":
             line = rec.get("line")
+            if isinstance(line, str) and line.startswith(_CODEX_ASKS):
+                self._codex_asks = True
+                return []
+            if self._codex_asks and isinstance(line, str) and (not line.strip() or line.startswith("- ")):
+                return []  # the rest of that notice: its advice for a terminal
+            self._codex_asks = False
             return [JobNote(f"stderr: {_one_line(line)}")] if isinstance(line, str) and line.strip() else []
         if k == "truncated":
             return [JobNote("The stream log reached its size cap: the rest of this job was not logged.")]
@@ -140,6 +147,9 @@ class RunEnded:
 
 
 FeedItem = StreamEvent | JobNote | RunEnded
+# Codex's notice, in every job of a user whose own Codex asks for approval, on how to run it from a terminal. The job
+# is the bridge's, which answers for it: it says nothing of the job, so it is not shown (the log keeps it).
+_CODEX_ASKS = "WARNING: This thread is configured to ask a human for approval."
 FEED_KEEP = 2000  # a task's kept events, joined, beyond which the oldest are let go
 
 

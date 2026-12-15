@@ -188,7 +188,7 @@ def pasted_path(text: str) -> str | None:
     """The path a terminal paste names when its text is exactly one path of an image file by its name (see
     `MEDIA_TYPES`): surrounding spaces and quotes taken off, a `file://` URL read as its path. None for any other
     text, and for a path on another machine or a device (`\\\\host\\share`, `//host/share`, `\\\\.\\pipe`,
-    `\\??\\UNC\\host\\share`), however it is written (`_elsewhere`): that one stays text. Nothing here looks at the
+    `\\??\\UNC\\host\\share`), however it is written (`elsewhere`): that one stays text. Nothing here looks at the
     disk."""
     value = text.strip()
     if not value or "\n" in value or "\r" in value:
@@ -207,7 +207,7 @@ def pasted_path(text: str) -> str | None:
         return None  # a URL of another kind is no file
     if not value or Path(value).suffix.lower() not in MEDIA_TYPES:
         return None
-    if _elsewhere(value):
+    if elsewhere(value):
         return None
     return value
 
@@ -218,9 +218,9 @@ _NAMESPACES = ("dosdevices", "device")
 _WINDOWS = os.name == "nt"  # the namespace names mean something to Windows only: elsewhere they are folders
 
 
-def _elsewhere(value: str) -> bool:
-    """Whether a pasted path may name another machine, a device or a pipe on Windows: looking at it would sign in
-    to that machine, and could wait on the network. Decided on the text alone:
+def elsewhere(value: str) -> bool:
+    """Whether a path (pasted, or named by an agent) may name another machine, a device or a pipe on Windows: looking
+    at it would sign in to that machine, and could wait on the network. Decided on the text alone:
     - two slashes first, of either kind (`\\\\host`, `//host`, `\\/host`, `\\\\?\\`, `\\\\.\\`): Windows reads each as
       `\\\\`;
     - on Windows, one slash and a first name with `?` in it, or of the namespace (`_NAMESPACES`). Windows hands a

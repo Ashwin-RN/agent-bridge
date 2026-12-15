@@ -138,7 +138,7 @@ def format_event(event: StreamEvent) -> list[str]:
         out += [f"  | {truncate(line, FIELD_CHARS)}" for line in tail]
         return out
     if k == "file_edit":
-        how = f" ({_one_line(event.text, 40)})" if event.text and len(event.text) <= 40 else ""
+        how = f" ({_one_line(event.text, 40)})" if event.text and len(event.text) <= 40 and "@@" not in event.text else ""
         return [f"edit {_one_line(event.path)}{how}"]
     if k == "error":
         return [f"error: {_one_line(event.text)}"]

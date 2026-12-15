@@ -293,6 +293,11 @@ class BridgeTasks:
         for job in self._watchers():
             job.cancel()
 
+    @property
+    def is_shut(self) -> bool:
+        """`shut` was called: no task here changes any more."""
+        return self._shut
+
     async def wait_shut(self) -> None:
         """Awaits the search and every follower, the ones stopped when their task's job id changed too. A file
         read already running in a worker thread cannot be stopped: it ends by itself and its result is dropped."""
@@ -340,6 +345,7 @@ class BridgeTasks:
             if job_id is not None and job_id != task.job_id and self._learn(task, job_id, wire=True):
                 _ran_on(task, report)
                 self._send(task, task.ended)
+            self._late_usage(task, report)
             return
         result = item.get("result")
         if _call_failed(item):
@@ -382,7 +388,16 @@ class BridgeTasks:
             if task is not None and not task.ended:
                 _ran_on(task, entry)
             if task is not None and state is not None:
+                self._late_usage(task, entry)
                 self._end(task, state, _end_detail(state, entry), _counts(entry.get("usage")))
+
+    def _late_usage(self, task: BridgeTask, report: dict[str, Any] | None) -> None:
+        """A job's log says it ended but not what it used: the first report with the count after that sends the task's
+        end again with it."""
+        usage = _counts(report.get("usage")) if report else None
+        if task.ended and usage and not task.usage:
+            task.usage = usage
+            self._send(task, task.ended)
 
     def _learn(self, task: BridgeTask, job_id: str, *, wire: bool) -> bool:
         """Gives `task` its job id. One from the wire is the truth: it replaces one found in the logs, and a task

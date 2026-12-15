@@ -239,7 +239,7 @@ async def test_the_models_take_their_levels_from_the_flat_ids_and_the_modes_are_
     assert caps.interrupt
     assert caps.resume and caps.sessions
     assert caps.images
-    assert not (caps.slash_passthrough or caps.run_command or caps.background_tasks or caps.stop_task)
+    assert caps.background_tasks and caps.stop_task and not (caps.slash_passthrough or caps.run_command)
     await s.close()
 
 

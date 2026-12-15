@@ -26,6 +26,7 @@ from textual.widget import Widget
 from textual.widgets import Static
 from textual.widgets.markdown import MarkdownFence
 
+from agent_bridge import __version__
 from agent_bridge.chat import clipboard, handover, images, mcp_edit, theme
 from agent_bridge.chat.activity import ActivityPainter
 from agent_bridge.chat.bottom import (
@@ -37,6 +38,9 @@ from agent_bridge.chat.bottom import (
     SlashMenu,
     TaskRow,
 )
+from agent_bridge.chat import carry as carrying_on
+from agent_bridge.chat import launches, model_grid, prompt_keys
+from agent_bridge.chat.carry import ROUTE_NAMES
 from agent_bridge.chat.contract import (
     Activity,
     ApprovalClosed,
@@ -49,6 +53,7 @@ from agent_bridge.chat.contract import (
     McpChange,
     McpChanged,
     McpChangeReady,
+    MessageGuess,
     Notice,
     OrchestratorError,
     RateLimit,
@@ -82,11 +87,13 @@ from agent_bridge.chat.transcript import (
     NoticeRow,
     Row,
     StepRow,
+    short_args,
     TaskAnswerRow,
     Transcript,
     UsageRow,
     UserRow,
     WelcomeBox,
+    short_path,
     warm_markdown,
 )
 from agent_bridge.config import state_dir_from_env
@@ -115,7 +122,9 @@ HELP_TEXT = """Shortcuts
   enter while the agent works: into its turn when the session can take it, else sent after the turn
   up/down on the first or last line: history
   alt+v, or ctrl+v where the terminal passes it on: paste the clipboard's image · a pasted image file path attaches it
-  esc: close a menu, or interrupt the agent
+  esc: close a menu, or interrupt the agent · esc twice: clear what is typed
+  !command: run it here in your shell; the agent sees the result with your next message · @: name a file
+  ctrl+r: search your earlier messages · ?: the shortcuts
   shift+tab or alt+m: next permission mode · alt+p: model
   ctrl+o: expand or collapse tool output · ctrl+end: newest text
   pageup/pagedown or the mouse wheel: scroll
@@ -128,6 +137,18 @@ Commands
   /mcp add [--env KEY=VALUE]... [--header "Key: Value"]... [--scope WORD] NAME COMMAND [ARGS...], or NAME URL
   /mcp remove [--scope WORD] NAME: change the agent's own MCP servers; abc shows what will happen and asks first"""
 
+# The model picker's columns, in order (`model_grid.py`), and why a model of another agent cannot be picked now.
+COLUMNS = {**ROUTE_NAMES, "nvidia": "Open models"}
+NO_MOVE_TURN = "A turn is running: wait for it, or stop it, then pick another agent"
+NO_MOVE_TASKS = "A sub-agent or a bridge job is running, and it would end with this session: wait for it, or stop it"
+NO_MOVE_STARTING = "The session is starting"
+NOT_MOVED = "This conversation was not moved to {title}. {why}"
+SEARCH_HINT = "Search your earlier messages"
+SEARCH_KEYS = "type to search · ctrl+r or ↑/↓ move · enter take it · esc back"
+SHELL_HINT = "! shell: runs here at once, and the agent sees the result with your next message"
+PANEL_HINT = "Esc closes this"
+TURN_LINE = "✻ {word} for {took} · done {at}"
+ASKED_CHARS = 40  # of an unnamed bridge job's prompt, as its row's name
 NO_MCP = "This session has no MCP servers."
 
 # `/mcp add` and `/mcp remove` (contract rule 16): the agent's own MCP servers, changed only after the user has seen
@@ -174,7 +195,7 @@ SWITCHING_LINE = "Switching sessions. Send it again once the new one is ready."
 ALREADY_HERE = "This window is in session {id} already."
 PREVIEW_WIDTH = 60
 
-TASK_KEEP_SECONDS = 30.0  # an ended task's row stays this long, then shows only under Ctrl+T
+TASK_KEEP_SECONDS = 5.0  # an ended task's row stays this long, then shows only under Ctrl+T
 SUB_POLL_SECONDS = 0.25  # how often an open sub-agent's log is read
 SUB_BATCH = 20  # more new items than this in one read are drawn together, not one by one
 SUB_TAIL = 500  # opening a log that already holds more than this draws only its newest part
@@ -184,12 +205,14 @@ ESC_ONCE, ESC_TWICE = "esc", "esc esc"
 TASK_HINT_KEYS = "↑/↓ move · enter open · x stop · {esc} back"
 TASK_HINT = TASK_HINT_KEYS.format(esc=ESC_ONCE)
 SUB_HEAD_BACK = "   {esc} to go back"
+PROMPT_HINT = 'Try "explain how this project is laid out"'  # dim, in an empty prompt
 WORKING_HINT = "({elapsed}s · {esc} to interrupt)"
 # A task whose route sends its work as events (contract rule 14): the lines its transcript puts between runs, and
 # the one at its top when the oldest of what it kept were let go.
 RUN_AGAIN = "It was given more work and runs again."
 RUN_ENDED = {"finished": "Finished.", "failed": "Failed.", "stopped": "Stopped."}
 FEED_LEFT_OUT = "The first {count} events of this sub-agent are not shown here."
+QUEUED = "ctrl+enter sends it now"  # beside the mode, while a message waits for the turn's end
 STEERING_MARK = " · going into this turn"  # after a message sent into the running turn, until the agent has it
 # A reopened session's earlier conversation: the line above it when older turns are left out, the mark on a turn
 # that was stopped, and the line that sets it apart from what follows.
@@ -228,6 +251,8 @@ SAVED_TURN_FAILED = ("This session started with the saved {values}. /model and /
 # The vim mode row: saved as true or false, and applied in this window at once. Nothing saved is off.
 VIM_ROW = "vim"
 VIM_ON, VIM_OFF = "on", "off"
+SAVED_GUESS = "Saved: the next-message guess is {value} from the next start."
+REMOVED_GUESS = "Removed the saved choice. The next message is guessed, as at first, from the next start."
 SAVED_VIM = "Saved: vim mode is {value}. It is {value} now."
 REMOVED_VIM = "Removed the saved vim mode, so it is off. It is off now."
 # The theme row: the themes of `theme.THEMES`, saved by name and put on in this window at once. Nothing saved is the
@@ -388,6 +413,16 @@ def resets_text(resets_at: str | None, now: float, tz: tzinfo | None = None) -> 
     return f"resets in {_span(left)} ({clock})"
 
 
+def _spell(seconds: int) -> str:
+    minutes, left = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes}m" if hours else f"{minutes}m {left}s" if minutes else f"{left}s"
+
+
+def _clock_time(at: float) -> str:
+    return time.strftime("%I:%M %p", time.localtime(at)).lstrip("0")
+
+
 def usage_bar(used_percent: float | None) -> str:
     """A `BAR_CELLS`-cell bar of how much of a window is used; all empty when the use is not reported."""
     share = 0.0 if used_percent is None else max(0.0, min(100.0, used_percent)) / 100
@@ -427,6 +462,7 @@ class ChatApp(App[int]):
         Binding("ctrl+c", "ctrl_c", show=False, priority=True),
         Binding("ctrl+o", "toggle_expand", show=False, priority=True),
         Binding("ctrl+t", "tasks", show=False, priority=True),
+        Binding("ctrl+r", "search_history", show=False, priority=True),
         Binding("ctrl+end", "jump_end", show=False, priority=True),
         Binding("pageup", "page(-1)", show=False, priority=True),
         Binding("pagedown", "page(1)", show=False, priority=True),
@@ -478,6 +514,15 @@ class ChatApp(App[int]):
         self.history = History(default_history_path() if history_path == "default" else history_path)  # type: ignore[arg-type]
         self._history_pos: int | None = None
         self._history_draft = ""
+        # the prompt's extra keys (`prompt_keys.py`)
+        self._search: str | None = None  # Ctrl+R: what the box held before the search of earlier messages
+        self._files: list[str] | None = None  # the folder's files, read as an @ is typed
+        self._shell: Any = None  # the worker of a `!` command that is running
+        self._panel: Widget | None = None  # the last panel of a command of abc's own (`_add_panel`)
+        self._shell_hint = False  # the box starts with "!": the footer says what that does
+        self.guess = ""  # the next message as the agent guesses it
+        self._shell_notes: list[str] = []  # what `!` commands gave since the last message: it goes with the next one
+        self._cleared_at: float | None = None  # when Esc was pressed on a text: a second one soon after clears it
         # session facts
         self.ready: SessionReady | None = None
         self.capabilities = Capabilities()
@@ -528,6 +573,7 @@ class ChatApp(App[int]):
         # A conversation carried on (`carry.py`, set by the command line): the first message the agent takes goes with
         # its handover, once this new session is filed under it in the work record.
         self.carry: Any = None
+        self.move_to: model_grid.Move | None = None  # set as the window ends to open again on another agent
         self._carry_for: str | None = None  # the session the carry-on was made for: the first `SessionReady`'s id
         self._send_after_next = False  # the first message goes once the event behind `SessionReady` is shown
         self.ended = False
@@ -541,6 +587,7 @@ class ChatApp(App[int]):
         self._front: list[int] = []
         # messages sent into the running turn (steer), by their id, in sending order: (number, text)
         self.steering: dict[str, tuple[int, str]] = {}
+        self._steer_notes: dict[str, list[str]] = {}  # what `!` gave, gone with a message the agent may not have yet
         self._steer_count = 0
         # messages given back to the prompt: what was put there, so later ones keep the sending order
         self._returned: list[tuple[int, str]] = []
@@ -548,7 +595,7 @@ class ChatApp(App[int]):
         self._returned_shown: str | None = None
         self._steer_errors: set[str] = set()  # error lines shown for returned messages in this turn
         # the conversation's rows are drawn by its painter (see activity.py)
-        self.painter = ActivityPainter(cwd=self._cwd, expanded=lambda: self.expanded)
+        self.painter = ActivityPainter(cwd=self._cwd, expanded=lambda: self.expanded, folds=True)
         # an open sub-agent: its rows are read from the bridge's stream log (see subagent.py)
         self.state_dir = Path(state_dir) if state_dir is not None else state_dir_from_env()
         self.sub_painter = ActivityPainter(cwd=self._cwd, expanded=lambda: self.expanded)
@@ -607,6 +654,7 @@ class ChatApp(App[int]):
         self.sub_painter.transcript = self.sub_view
         self.working = Static(id="working")
         self.queued = Static(id="queued")
+        self.shortcuts = Static(id="shortcuts")
         self.menu = SlashMenu(id="menu")
         self.prompt = PromptArea(
             id="prompt",
@@ -614,7 +662,9 @@ class ChatApp(App[int]):
             on_down=self._prompt_down,
             on_enter=self._prompt_enter,
             on_tab=self._prompt_tab,
+            on_right=self.take_guess,
             on_vim=self._vim_changed,
+            placeholder=PROMPT_HINT,
         )
         self.choice = ChoiceBox(id="choice")
         self.approval = ApprovalBox(id="approval")
@@ -627,11 +677,12 @@ class ChatApp(App[int]):
         with Vertical(id="bottom"):
             yield self.working
             yield self.queued
+            yield self.shortcuts
             yield self.menu
             yield self.approval
             yield self.choice
             with Horizontal(id="prompt-box"):
-                yield Static(Content("> "), classes="caret")
+                yield Static(Content(f"{theme.POINTER} "), classes="caret")
                 yield self.prompt
             with Horizontal(id="footer"):
                 yield self.footer_left
@@ -658,12 +709,18 @@ class ChatApp(App[int]):
     def _welcome_facts(self) -> dict[str, str]:
         ready = self.ready
         name = (ready.orchestrator if ready else "") or getattr(self.orchestrator, "name", "")
+        name = ROUTE_NAMES.get(name, name)
         if ready and ready.version:
             name = f"{name} {ready.version}"
+        folder = (ready.cwd if ready else "") or self.options.cwd
+        home = os.path.expanduser("~")
+        inside = short_path(folder, home)
         return {
-            "orchestrator": name,
+            "version": __version__,
+            "agent": name,
             "model": self._model_label() or "",
-            "cwd": (ready.cwd if ready else "") or self.options.cwd,
+            "effort": self.effort or "",
+            "folder": "~" + os.sep + inside if inside != folder else folder,
         }
 
     # --- the theme (see theme.py) ---
@@ -917,6 +974,9 @@ class ChatApp(App[int]):
             self._refresh_menu()
         elif isinstance(event, CallFailed):
             await self._ev_call_failed(event)
+        elif isinstance(event, MessageGuess):
+            if not self.busy and not self.queue:
+                self._guessed(event.text)
         elif isinstance(event, SteerDelivered):
             await self._ev_steer_delivered(event)
         elif isinstance(event, SteerReturned):
@@ -1006,6 +1066,8 @@ class ChatApp(App[int]):
         self.prompt.set_text(f"{text}\n{draft}" if draft else text)
 
     def _ev_ready(self, ready: SessionReady) -> None:
+        if self.ready is not None and self.ready.session_id != ready.session_id and self._fresh is None:
+            self._shell_notes.clear()  # what `!` gave was for the conversation left
         self.ready = ready
         self.capabilities = ready.capabilities
         self.model, self.effort, self.mode = ready.model, ready.effort, ready.mode
@@ -1013,6 +1075,7 @@ class ChatApp(App[int]):
         self.agent_commands = tuple(ready.slash_commands)
         self.welcome.show(self._welcome_facts())
         self._draw_footer()
+        self._remember_models()
 
     async def _ev_turn_started(self, event: TurnStarted) -> None:
         self.turns_started += 1
@@ -1036,6 +1099,10 @@ class ChatApp(App[int]):
                 # take one it does not have and refuse only the turn): one line says where they came from.
                 self._saved_said.update(("model", "effort"))
                 await self.add_row(NoticeRow(SAVED_TURN_FAILED.format(values=" and ".join(saved))))
+        elif event.status == "completed" and self._fresh is None:
+            took = int(self.clock() - self.turn_started_at)
+            if took >= 1:
+                await self.add_row(DimRow(TURN_LINE.format(word=self._working_words()[1], took=_spell(took), at=_clock_time(self.wall_clock()))))
         elif event.status == "interrupted":
             await self.add_row(NoticeRow("Interrupted · tell the agent what to do instead"))
         self._turns_ended += 1
@@ -1290,6 +1357,7 @@ class ChatApp(App[int]):
         entry = self.steering.pop(event.message_id, None)
         if entry is None:
             return
+        self._steer_notes.pop(event.message_id, None)
         self._draw_queue()
         await self.painter.end_texts()
         await self.painter.add_row(UserRow(entry[1]))
@@ -1301,6 +1369,7 @@ class ChatApp(App[int]):
         if entry is None:
             return
         number, text = entry
+        self._shell_notes[:0] = self._steer_notes.pop(event.message_id, [])  # they go with the message when it goes
         if event.reason == "no_turn" and not self.ended:
             at = bisect.bisect(self._front, number)  # among the ones that came back, by sending order
             self._front.insert(at, number)
@@ -1331,7 +1400,27 @@ class ChatApp(App[int]):
         self.prompt.set_text("\n".join(parts))
         self._returned_shown = self.prompt.text
 
-    async def _steer(self, text: str) -> None:
+    async def _send_everything_now(self, draft: str) -> None:
+        """Ctrl+Enter: the messages that wait, and the draft after them, go to the agent in the turn that runs. On a
+        route that cannot take one in, the turn is stopped and they go next."""
+        caps = self.capabilities
+        waiting = [text for text in self.queue if not text.startswith("/")]  # a command waits for the turn's end
+        if draft.strip():
+            waiting.append(draft)
+        if not waiting:
+            return
+        if not (caps.send_now or caps.steer):
+            if draft.strip():
+                self.queue.append(draft)
+            self._draw_queue()
+            await self._interrupt()
+            return
+        self.queue[:] = [text for text in self.queue if text.startswith("/")]
+        self._front.clear()
+        for text in waiting:
+            await self._steer(text, now=caps.send_now)
+
+    async def _steer(self, text: str, *, now: bool = False) -> None:
         self._steer_count += 1
         number = self._steer_count
         message_id = f"steer-{number}"
@@ -1344,12 +1433,16 @@ class ChatApp(App[int]):
         self._draw_queue()
         if self.record is not None:  # kept once the agent has it (`SteerDelivered`)
             self.record.steer(message_id, text)
+        sent, notes = self._with_notes(text)
+        self._steer_notes[message_id], self._shell_notes[:notes] = self._shell_notes[:notes], []
+        send = self.orchestrator.send_now if now else self.orchestrator.steer
         try:
             if carried.attachments:
-                await self.orchestrator.steer(message_id, text, carried.attachments)
+                await send(message_id, sent, carried.attachments)
             else:
-                await self.orchestrator.steer(message_id, text)
+                await send(message_id, sent)
         except Exception as exc:  # noqa: BLE001 - nothing is lost: the message goes back to the prompt
+            self._shell_notes[:0] = self._steer_notes.pop(message_id, [])
             if self.record is not None:
                 self.record.steer_dropped(message_id)
             if self.steering.pop(message_id, None) is None:
@@ -1409,6 +1502,10 @@ class ChatApp(App[int]):
     # --- approvals ---
 
     def _ev_approval(self, request: ApprovalRequested) -> None:
+        yes = launches.unasked(request, self._cwd())
+        if yes is not None:
+            self._call(self.orchestrator.answer, request.request_id, yes)
+            return
         self.approvals.append(request)
         if not self.approval.is_open:
             self._show_approval(request)
@@ -1419,7 +1516,7 @@ class ChatApp(App[int]):
         self.menu.close()
         self.choice.close()
         self._set_prompt_visible(False)
-        self.approval.open(request)
+        self.approval.open(launches.asked(request))
 
     def _ev_approval_closed(self, request_id: str) -> None:
         self.approvals = [r for r in self.approvals if r.request_id != request_id]
@@ -1435,8 +1532,21 @@ class ChatApp(App[int]):
         request = event.request
         self._ev_approval_closed(request.request_id)
         extra = {"answers": event.answers} if event.answers is not None else {}
+        if event.message and event.option.kind != "deny":  # a Yes with a note: the note is the owner's next message
+            self.run_worker(self._answer_and_tell(event), group="submit", exit_on_error=False)
+            return
         self._call(self.orchestrator.answer, request.request_id, event.option.id,
                    edited_input=event.edited_input, message=event.message, **extra)
+
+    async def _answer_and_tell(self, event: ApprovalBox.Answered) -> None:
+        try:
+            await self.orchestrator.answer(event.request.request_id, event.option.id, edited_input=event.edited_input)
+        except Exception as exc:  # noqa: BLE001 - the note is not lost: it goes to the prompt, unsent
+            draft = self.prompt.text
+            self.prompt.set_text(f"{event.message}\n{draft}" if draft else event.message or "")
+            await self.show_error(str(exc))
+            return
+        await self.submit(event.message or "")
 
     # --- tasks, usage, state ---
 
@@ -1447,6 +1557,9 @@ class ChatApp(App[int]):
             colour = theme.TASK_COLOURS[len(self.tasks) % len(theme.TASK_COLOURS)]
             row = TaskRow(event.task_id, colour, now)
             self.tasks[event.task_id] = row
+            step = self.items.get(event.item_id or "")
+            words = launches.step_words(step.tool_name, step.call_input) if isinstance(step, StepRow) else None
+            row.agent = words[2] if words else ""
             await self.task_list.mount(row)
             was_running: bool | None = None
         else:
@@ -1473,15 +1586,24 @@ class ChatApp(App[int]):
                     answer.renamed(f"{answer.kind} {_whose(event.name, answer.label)}")
         if event.kind:
             row.kind = event.kind
+        if row.kind == "bridge" and not row.name_given and not row.asked:
+            step = self.painter.items.get(event.item_id or "")  # the call that started it: the job's first words
+            asked = step.call_input.get("prompt") if isinstance(step, StepRow) and isinstance(step.call_input, dict) else None
+            if isinstance(asked, str) and asked.strip():
+                row.asked = short_args(asked.strip().splitlines()[0], limit=ASKED_CHARS)
         moved = bool(event.job_id) and row.job_id is not None and event.job_id != row.job_id
         if event.job_id:
             row.job_id = event.job_id
         if event.model:
             row.model = event.model
+        if event.ran_on:
+            row.ran_on = event.ran_on
         if event.backend:
             row.backend = event.backend
         if event.detail:
             row.detail = event.detail
+        if event.usage:
+            row.tokens = event.usage.get("total_tokens") or 0
         if not row.running and row.ended is None:
             row.ended = now
         row.draw(now)
@@ -1559,6 +1681,8 @@ class ChatApp(App[int]):
         self.prompt.focus()
 
     def on_task_row_action(self, event: TaskRow.Action) -> None:
+        if not self.screen_stack:
+            return  # the window is closing: the row that had the keyboard says it lost it
         row, action = event.row, event.action
         if action in ("focus", "blur"):
             if action == "blur":
@@ -1667,7 +1791,7 @@ class ChatApp(App[int]):
             # how its last run ended, and the route alone knows. The route stops that run as it starts, or refuses.
             self.run_worker(self._stop_ended(row), group="calls", exit_on_error=False)
         else:
-            self.flash(f"Stopping {row.title}…")
+            self.flash(f"Stopping {row.title.rstrip("…")}…")
             self._call(self.orchestrator.stop_task, task_id)
 
     async def _stop_ended(self, row: TaskRow) -> None:
@@ -1898,6 +2022,8 @@ class ChatApp(App[int]):
                 if limit.label is None and known is not None and known.label:
                     limit = dataclasses.replace(limit, label=known.label)
                 self.limits[limit.name] = limit
+        if event.limits:
+            self._remember_models()
         self._draw_footer()
         self._redraw_usage()
 
@@ -1939,14 +2065,15 @@ class ChatApp(App[int]):
         colour = theme.MODE_COLOURS[style]
         vim_label = self.prompt.vim_label
         if style == theme.MODE_DEFAULT:
-            named = bool(label) and label.lower() != "default"
-            if vim_label is None:
-                return Content.styled(f"? for shortcuts · {label}" if named else "? for shortcuts", theme.DIM)
-            return Content.styled(f"{label} · {vim_label}" if named else vim_label, theme.DIM)
+            # A route's first mode named "Default" is the one that asks: "manual", as Claude Code calls it.
+            named = label.lower() if label and label.lower() != "default" else "manual"
+            hint = f"{theme.PLAN_ICON} {named} mode on · "
+            return Content.styled(hint + (vim_label or (QUEUED if self.queue else "? for shortcuts")), theme.DIM)
+        cycle = (f" · {QUEUED}" if self.queue else " (shift+tab to cycle)", theme.DIM)
         if style == theme.MODE_PLAN:
-            hint = Content.styled(f"{theme.PLAN_ICON} plan mode on (shift+tab to cycle)", colour)
+            hint = Content.assemble((f"{theme.PLAN_ICON} plan mode on", colour), cycle)
         else:
-            hint = Content.styled(f"{theme.FAST_ICON} {label.lower()} on (shift+tab to cycle)", colour)
+            hint = Content.assemble((f"{theme.FAST_ICON} {label.lower()} on", colour), cycle)
         return Content.assemble(hint, (f" · {vim_label}", theme.DIM)) if vim_label else hint
 
     def esc_keys(self) -> str:
@@ -1965,6 +2092,8 @@ class ChatApp(App[int]):
     def _draw_footer(self) -> None:
         if self._flash_text and self.clock() < self._flash_until:
             self.footer_left.update(Content.styled(self._flash_text, theme.DIM))
+        elif self._search is not None or self.prompt.text.startswith("!"):
+            self.footer_left.update(Content.styled(SEARCH_KEYS if self._search is not None else SHELL_HINT, theme.DIM))
         elif self._task_focused() is not None:
             self._flash_text = ""
             self.footer_left.update(Content.styled(TASK_HINT_KEYS.format(esc=self.esc_keys()), theme.DIM))
@@ -1985,13 +2114,18 @@ class ChatApp(App[int]):
         self._flash_until = self.clock() + FLASH_SECONDS
         self._draw_footer()
 
+    def _working_words(self) -> tuple[str, str]:
+        return theme.WORKING_WORDS[self._turns_ended % len(theme.WORKING_WORDS)]
+
     def _draw_working(self) -> None:
         self.working.set_class(self.busy, "on")
         if not self.busy:
             return
+        if self.guess:
+            self._guessed("")  # a turn runs: the guess was for before it
         elapsed = max(0, int(self.clock() - self.turn_started_at))
         glyph = theme.WORKING_FRAMES[self._frame % len(theme.WORKING_FRAMES)]
-        self.working.update(Content.assemble((f"{glyph} ", theme.BRAND), "Working… ",
+        self.working.update(Content.assemble((f"{glyph} ", theme.BRAND), f"{self._working_words()[0]}… ",
                                              (WORKING_HINT.format(elapsed=elapsed, esc=self.esc_keys()), theme.DIM)))
 
     def _draw_queue(self) -> None:
@@ -2007,6 +2141,7 @@ class ChatApp(App[int]):
                 parts.append("\n")
             parts.append(f"> {' '.join(text.split())}")
         self.queued.update(Content.assemble(*parts))
+        self._draw_footer()
 
     def _ev_tick(self) -> None:
         self._frame += 1
@@ -2050,7 +2185,25 @@ class ChatApp(App[int]):
         self.menu.close()
         self._history_pos = None
         self.history.add(text)
+        if text.startswith("!") and text[1:].strip():
+            self._run_shell(text[1:].strip())
+            return
         self.run_worker(self.submit(text, insert=insert), group="submit", exit_on_error=False)
+
+    def on_prompt_area_send_now(self, event: PromptArea.SendNow) -> None:
+        text = event.text
+        at_rest = (not self.busy or self.ended or self._queue_held or self._before_start or self._fresh is not None
+                   or self._switching is not None)
+        if self._search is not None or at_rest or text.startswith(("/", "!")) or self._mcp_kind(text) is not None:
+            if text.strip() and self._search is None:
+                self.on_prompt_area_submitted(PromptArea.Submitted(self.prompt, text))  # as Enter does
+            return
+        if text.strip():
+            self.prompt.set_text("", insert=True)
+            self._history_pos = None
+            self.history.add(text)
+        self.menu.close()
+        self.run_worker(self._send_everything_now(text), group="submit", exit_on_error=False)
 
     async def submit(self, text: str, *, insert: bool | None = None) -> None:
         """A message or command from the prompt. One that cannot be sent goes back to the prompt box, with vim mode
@@ -2120,6 +2273,7 @@ class ChatApp(App[int]):
             sent = await self._carry_message(text)  # the conversation carried on: its handover and the message
         else:
             sent = await self._fresh_start(text)  # the handover and the message, when the session was started again
+        sent, notes = self._with_notes(sent)
         await self._lines_before_send()
         # the work record (`record.py`) keeps it before its turn's events can come, and takes it back if it is not sent;
         # the owner's own words only, never a handover
@@ -2153,6 +2307,7 @@ class ChatApp(App[int]):
             self._draw_working()
             await self.show_error(f"Could not send: {exc}")
         else:
+            del self._shell_notes[:notes]
             if carrying:
                 self.carry = None  # given: the next messages go as typed
             if carried.line:
@@ -2355,16 +2510,122 @@ class ChatApp(App[int]):
 
     def on_text_area_changed(self, event: PromptArea.Changed) -> None:
         if event.text_area is self.prompt:
+            if self._search is None and self.prompt.text == "?" and self.prompt.vim_typing:
+                self.prompt.set_text("", insert=True)
+                self._show_shortcuts(not self.shortcuts.has_class("on"))
+                return
+            if self.prompt.text:
+                self._show_shortcuts(False)
             self._refresh_menu()
+            shell = self.prompt.text.startswith("!")
+            if shell != self._shell_hint:  # only then: a change can also come as the window closes
+                self._shell_hint = shell
+                self._draw_footer()
 
     def _refresh_menu(self) -> None:
         """The slash menu follows what is typed. A change made in vim's normal or visual mode opens nothing."""
         text = self.prompt.text
+        if self._search is not None:
+            self.menu.show_items([MenuItem(found) for found in prompt_keys.earlier(self.history.entries, text)], "")
+            return
+        token = self._file_token()
+        if token is None:
+            self._files = None  # read again at the next @: the agent may have made files
+        elif self.prompt.display and self.prompt.vim_typing:
+            if self._files is None:
+                self._files = []
+                self.run_worker(self._read_files(), group="files", exclusive=True, exit_on_error=False)
+            self.menu.show_items([MenuItem(path) for path in prompt_keys.matching(self._files, token)], "@")
+            return
         if (text.startswith("/") and not any(ch.isspace() for ch in text) and self.prompt.display
                 and self.prompt.vim_typing):
             self.menu.show_items(self.menu_items(text[1:]))
         else:
             self.menu.close()
+
+    # --- the prompt's extra keys (`prompt_keys.py`) ---
+
+    def _file_token(self) -> str | None:
+        """What follows the @ the cursor is in, or None when it is in none."""
+        row, column = self.prompt.cursor_location
+        found = prompt_keys.TOKEN.search(self.prompt.document.get_line(row)[:column])
+        return found[1] if found else None
+
+    async def _read_files(self) -> None:
+        files = await asyncio.to_thread(prompt_keys.files_in, self._cwd())
+        if self._files is not None:
+            self._files = files
+            self._refresh_menu()
+
+    def _take_file(self, path: str) -> None:
+        row, column = self.prompt.cursor_location
+        token = self._file_token()
+        if token is None:  # the cursor has left the name: there is nothing to put the file in place of
+            self.menu.close()
+            return
+        start = column - len(token) - 1
+        self.prompt.replace(prompt_keys.as_typed(path), (row, start), (row, column), maintain_selection_offset=False)
+        self.menu.close()
+
+    def _show_shortcuts(self, on: bool) -> None:
+        self.shortcuts.set_class(on, "on")
+        if on:
+            widths = [max(len(line[i]) for line in prompt_keys.SHORTCUTS) + 3 for i in range(3)]
+            self.shortcuts.update(Content.styled("\n".join(
+                "  " + "".join(words.ljust(width) for words, width in zip(line, widths)).rstrip()
+                for line in prompt_keys.SHORTCUTS), theme.DIM))
+
+    def action_search_history(self) -> None:
+        """Ctrl+R: what is typed searches the earlier messages; again, the next older match."""
+        if self.approval.is_open or self.choice.is_open or not self.prompt.display:
+            return
+        if self._search is not None:
+            self.menu.move(1)
+            return
+        self._show_shortcuts(False)
+        self._search, self._history_pos = self.prompt.text, None
+        self.prompt.placeholder = SEARCH_HINT
+        self.prompt.set_text("", insert=True)
+        self.prompt.focus()
+        self._refresh_menu()
+        self._draw_footer()
+
+    def _end_search(self, text: str) -> None:
+        self._search = None
+        self._guessed(self.guess)
+        self.menu.close()
+        self.prompt.set_text(text, insert=True)
+        self._draw_footer()
+
+    def _run_shell(self, command: str) -> None:
+        if self._shell is not None and self._shell.is_running:
+            self.prompt.set_text(f"!{command}", insert=True)
+            self.flash("A shell command is running: Esc stops it")
+            return
+        self._shell = self.run_worker(self._shell_command(command), group="shell", exit_on_error=False)
+
+    async def _shell_command(self, command: str) -> None:
+        """`!`: the owner's own command, run in the session's folder with no agent asked. What it gave is on screen at
+        once and goes to the agent with the next message, as the footer says while it is typed."""
+        step = StepRow(None, "Shell", command, expanded=self.expanded)
+        await self.add_row(step)
+        self.transcript.follow()
+        try:
+            result = await prompt_keys.run_shell(command, self._cwd())
+        except asyncio.CancelledError:
+            step.close("Stopped")
+            raise
+        except Exception as exc:  # noqa: BLE001 - no shell, or the folder is gone
+            step.finish(f"Could not run it: {exc}", failed=True)
+            return
+        step.finish(result.output, failed=result.stopped or result.exit_code != 0, exit_code=result.exit_code)
+        self._shell_notes.append(prompt_keys.note(command, result))
+
+    def _with_notes(self, sent: str) -> tuple[str, int]:
+        """The message with what `!` commands gave before it, and how many of them went in."""
+        if not self._shell_notes or sent.lstrip().startswith("/"):
+            return sent, 0
+        return "\n\n".join([*self._shell_notes, sent]), len(self._shell_notes)
 
     async def run_slash(self, text: str) -> bool:
         """Run an app command. False means the text goes to the agent as a message."""
@@ -2393,10 +2654,10 @@ class ChatApp(App[int]):
             self.action_tasks()
             return True
         if name == "help":
-            await self.add_row(NoticeRow(self._help_text()))
+            await self._add_panel(NoticeRow(self._help_text()))
             return True
         if name == "status":
-            await self.add_row(NoticeRow(self.status_text()))
+            await self._add_panel(NoticeRow(self.status_text()))
             return True
         if name == "usage":
             await self._show_usage()
@@ -2408,7 +2669,7 @@ class ChatApp(App[int]):
             await self._fast_command(arg)
             return True
         if name == "mcp":
-            await self.add_row(NoticeRow(self.mcp_text()))
+            await self._add_panel(NoticeRow(self.mcp_text()))
             return True
         if name == "exit":
             await self.action_quit()
@@ -2518,7 +2779,8 @@ class ChatApp(App[int]):
         else:
             rows.append(("Limits", "none reported yet"))
         servers = len(ready.mcp_servers) if ready else 0
-        rows.append(("MCP servers", f"{servers} (/mcp lists them)" if servers else "none"))
+        rows.append(("MCP servers", f"{servers} (/mcp lists them)" if servers else
+                     "none" if self._turns_ended else "none named yet (some agents name theirs with the first answer)"))
         path = self.settings.path if self.settings is not None else None
         rows.append(("Settings", str(path) if path is not None else "none"))
         width = max(len(key) for key, _ in rows) + 2
@@ -2577,6 +2839,24 @@ class ChatApp(App[int]):
 
     # --- /usage (contract rule 15) ---
 
+    async def _add_panel(self, row: Widget) -> None:
+        """What a command of abc's own shows, a row Esc takes away again while nothing has come after it."""
+        self._panel = row
+        await self.add_row(row)
+        self.transcript.follow()
+        self.flash(PANEL_HINT)
+
+    def _close_panel(self) -> bool:
+        panel, self._panel = self._panel, None
+        rows = self.transcript.rows()
+        if panel is None or not rows or rows[-1] is not panel:
+            return False  # none, or the conversation has gone on: it stays as part of it, and Esc does its own work
+        panel.remove()  # off the screen only: a /usage panel keeps its place in `_limits_rows` for its read's answer
+        self.transcript.row_count -= 1
+        self._flash_until = self.clock()
+        self._draw_footer()
+        return True
+
     async def _show_usage(self) -> None:
         """One panel at once, filled in place as the answers come: the limits read now, and the context asked for as
         after a turn. Once the session has ended it shows what is known and asks nothing."""
@@ -2584,14 +2864,14 @@ class ChatApp(App[int]):
         self._trace_lines(row)
         if self.ended:
             row.ended = True
-            await self.add_row(row)
+            await self._add_panel(row)
             row.show(self.usage_text(row))
             return
         row.limits_line = USAGE_READING
         # the panels before it stop following, but one whose read has had no outcome yet
         self._usage_rows = [old for old in self._usage_rows if old.is_attached and (
             self._reading(old) or any(panel is old for panel in self._limits_also))]
-        await self.add_row(row)
+        await self._add_panel(row)
         self._usage_rows.append(row)  # once it is on screen: a redraw lets go of a panel that is not
         row.show(self.usage_text(row))
         if self.capabilities.context_meter and self._usage_refresh_ok:
@@ -2892,12 +3172,82 @@ class ChatApp(App[int]):
 
     def action_model_picker(self) -> None:
         caps = self.capabilities
-        if not caps.models:
+        others = self._other_columns()
+        if not caps.models and not others:
             self.flash("This session lists no models to pick from")
             return
+        agent = self._agent_name()
+        here = model_grid.Column(
+            agent, COLUMNS.get(agent, agent), caps.models, current=self.model, effort=self.effort, efforts=caps.efforts,
+            plan=self._plan_words(), here=True,
+            refused="" if caps.switch_model and caps.models else
+            "This session cannot switch models" if caps.models else "This session lists no models to pick from")
+        order = list(COLUMNS)
+        columns = sorted([here, *others], key=lambda c: order.index(c.agent) if c.agent in order else -1)
         items = [ChoiceItem(m.id, m.label, m.description) for m in caps.models]
-        note = "" if caps.switch_model else "This session cannot switch models"
-        self._open_choice("model", "Select model", items, self.model, caps.switch_model, note)
+        self._open_choice("model", "Select model", items, self.model, caps.switch_model, "", model_grid.Grid(columns))
+
+    def _agent_name(self) -> str:
+        return (self.ready.orchestrator if self.ready else "") or getattr(self.orchestrator, "name", "")
+
+    def _other_columns(self) -> list[model_grid.Column]:
+        """The other agents abc has, each as it was last seen. None when the command line gave no names (a test), or
+        this window is on none of them (the demo)."""
+        mine = self._agent_name()
+        if mine not in self.agent_names:
+            return []
+        refused = self._no_move()
+        moves = self._has_conversation() and mine in carrying_on.ROUTES
+        return [model_grid.remembered(self.state_dir, name, COLUMNS.get(name, name), refused=refused,
+                                      moves=moves and name in carrying_on.ROUTES)
+                for name in self.agent_names if name != mine]
+
+    def _has_conversation(self) -> bool:
+        return self.ready is not None and bool(self.ready.session_id) and self._reopenable
+
+    def _no_move(self) -> str:
+        """Why the window cannot go to another agent now, or ""."""
+        if self._before_start or self._starting or self._switching is not None:
+            return NO_MOVE_STARTING
+        if self.busy or self.queue or self.steering or self._sending is not None:
+            return NO_MOVE_TURN
+        return NO_MOVE_TASKS if any(row.running for row in self.tasks.values()) else ""
+
+    def _plan_words(self) -> str:
+        """The plan window with the least left, in the few words a column has."""
+        known = [limit for limit in self.limits.values() if limit.used_percent is not None]
+        if not known:
+            return ""
+        least = max(known, key=lambda limit: limit.used_percent or 0)
+        return f"{(least.label or least.name).replace('_', ' ')} {max(0, 100 - (least.used_percent or 0)):.0f}% left"
+
+    def _remember_models(self) -> None:
+        agent = self._agent_name()
+        if agent in self.agent_names and self.ready is not None:
+            model_grid.remember(self.state_dir, agent, self.capabilities.models, self.capabilities.efforts,
+                                self.model, self.effort, self._plan_words())
+
+    async def _move(self, column: model_grid.Column, model: str | None, effort: str | None) -> None:
+        """Ends this window to open it again on another agent, with this conversation when it can be carried on. That
+        is asked before anything is closed: a refusal is shown here, and the session goes on as it was."""
+        why = self._no_move()
+        if not why and column.moves:
+            if self.record is not None:  # the last turn may still be on its way to the file this reads
+                await asyncio.to_thread(self.record.writer.flush, handover.JOIN_WAIT_SECONDS)
+            try:
+                await asyncio.to_thread(
+                    carrying_on.resolve, self.state_dir, self.ready.session_id if self.ready else None,
+                    self.options.cwd, column.agent, record_on=self.options.record, model=model)
+            except carrying_on.Refused as exc:
+                why = str(exc)
+            why = why or self._no_move()  # a message may have gone out meanwhile
+        if why:
+            await self.show_error(NOT_MOVED.format(title=column.title, why=why))
+            return
+        self.move_to = model_grid.Move(column.agent, model, effort,
+                                       self.ready.session_id if column.moves and self.ready else None, self.prompt.text,
+                                       asks=self.mode in model_grid.ASKING)
+        await self.action_quit()
 
     def open_effort_picker(self) -> None:
         efforts = self._efforts()
@@ -2918,12 +3268,12 @@ class ChatApp(App[int]):
         self._open_choice("mode", "Select permission mode", items, self.mode, self.capabilities.switch_mode, note)
 
     def _open_choice(self, purpose: str, title: str, items: list[ChoiceItem], current: str | None,
-                     enabled: bool, note: str) -> None:
+                     enabled: bool, note: str, grid: model_grid.Grid | None = None) -> None:
         if self.approval.is_open or (self.choice.is_open and self.choice.purpose == MCP_CHANGE):
             return  # the MCP question is answered first
         self.menu.close()
         self._set_prompt_visible(False)
-        self.choice.open(purpose, title, items, current, enabled=enabled, note=note)
+        self.choice.open(purpose, title, items, current, enabled=enabled, note=note, grid=grid)
 
     async def on_choice_box_picked(self, event: ChoiceBox.Picked) -> None:
         if event.purpose == MCP_CHANGE:
@@ -2942,7 +3292,16 @@ class ChatApp(App[int]):
         self.choice.close()
         self._restore_prompt()
         if event.purpose == "model":
-            await self._set_model(event.item.id)
+            picked, self.choice.grid_pick = self.choice.grid_pick, None
+            column, level = (picked[0], picked[2]) if picked else (None, None)
+            if column is not None and not column.here:
+                self.run_worker(self._move(column, event.item.id or None, level), group="calls", exit_on_error=False)
+                return
+            changes = level is not None and level != self.effort and self.capabilities.switch_effort
+            if event.item.id != self.model:
+                await self._set_model(event.item.id, level if changes else None)
+            elif changes and level is not None:
+                await self._set_effort(level)
         elif event.purpose == "effort":
             await self._set_effort(event.item.id)
         elif event.purpose == "mode":
@@ -2973,6 +3332,9 @@ class ChatApp(App[int]):
                           choices([(name, name, "") for name in self.agent_names]), SAVED_AGENT, REMOVED_AGENT)]
         vim_row = ConfigRow(VIM_ROW, "Vim mode", ("vim",), choices([(VIM_ON, "On", ""), (VIM_OFF, "Off", "")]),
                             SAVED_VIM, REMOVED_VIM)
+        guess_row = ConfigRow("guess", "Next-message guess", ("guess",),
+                              choices([("on", "On", "A small extra request of your Claude plan after each reply"),
+                                       ("off", "Off", "")]), SAVED_GUESS, REMOVED_GUESS)
         theme_row = ConfigRow(THEME_ROW, "Theme", ("theme",),
                               choices([(name, one.label, one.description) for name, one in theme.THEMES.items()]),
                               SAVED_THEME, REMOVED_THEME)
@@ -2993,6 +3355,7 @@ class ChatApp(App[int]):
             ConfigRow("mode", "Permission mode", ("agents", agent, "mode"),
                       choices([(m.id, m.label, m.description) for m in caps.modes if m.id not in unattended]),
                       SAVED_MODE, REMOVED_MODE),
+            *([guess_row] if agent == "claude" else []),
             vim_row,
             theme_row,
         ]
@@ -3104,12 +3467,15 @@ class ChatApp(App[int]):
         if stale:
             await self.add_row(NoticeRow(STALE_EFFORT.format(effort=stale, model=self._config_value_text(row, value))))
 
-    async def _set_model(self, model: str) -> None:
+    async def _set_model(self, model: str, effort: str | None = None) -> None:
+        """With an `effort` both go in one call: as two they could cross on the way."""
         if not self.capabilities.switch_model:
             await self.show_error("This session cannot switch models.")
             return
         self._asked.add("model")
-        self._call(self.orchestrator.set_model, model, None)
+        if effort is not None:
+            self._asked.add("effort")
+        self._call(self.orchestrator.set_model, model, effort)
 
     async def _set_effort(self, effort: str) -> None:
         if not self.capabilities.switch_effort:
@@ -3126,6 +3492,8 @@ class ChatApp(App[int]):
         self._call(self.orchestrator.set_mode, mode)
 
     def _set_prompt_visible(self, visible: bool) -> None:
+        if not visible and self._search is not None:
+            self._end_search(self._search)  # a question takes the box's place: the draft is back when it returns
         self.query_one("#prompt-box").set_class(not visible, "hidden")
         self.prompt.display = visible
 
@@ -3170,6 +3538,15 @@ class ChatApp(App[int]):
         return True
 
     def _prompt_enter(self) -> bool:
+        if self._search is not None:
+            self._end_search(self.menu.current.name if self.menu.current is not None else self._search)
+            return True
+        if self.menu.is_open and self.menu.mark == "@" and self._file_token() is None:
+            self.menu.close()  # the cursor has left the name: Enter sends
+            return False
+        if self.menu.is_open and self.menu.mark == "@" and self.menu.current is not None:
+            self._take_file(self.menu.current.name)
+            return True
         if not self.menu.is_open or self.menu.current is None:
             return False
         item = self.menu.current
@@ -3179,15 +3556,41 @@ class ChatApp(App[int]):
         self.run_worker(self.submit(f"/{item.name}"), group="submit", exit_on_error=False)
         return True
 
+    def on_slash_menu_clicked(self, event: SlashMenu.Clicked) -> None:
+        self.prompt.focus()
+        self._prompt_enter()
+
+    def _guessed(self, text: str) -> None:
+        """The next message as the agent guesses it ("" for none): dim in the empty prompt until a turn starts."""
+        self.guess = text
+        if self._search is None:
+            self.prompt.placeholder = f"{text}  (→ or tab to use it)" if text else PROMPT_HINT
+
+    def take_guess(self) -> bool:
+        if not self.guess or self.prompt.text or self._search is not None:
+            return False
+        self.prompt.set_text(self.guess, insert=True)
+        return True
+
     def _prompt_tab(self) -> bool:
+        if self.take_guess():
+            return True
         if not self.menu.is_open or self.menu.current is None:
             return False
+        if self.menu.mark != "/":
+            return self._prompt_enter()  # a file or an earlier message: taken into the box
         self.prompt.set_text(f"/{self.menu.current.name} ")
         return True
 
     # --- keys ---
 
     async def action_escape(self) -> None:
+        if self._search is not None:
+            self._end_search(self._search)
+            return
+        if self.shortcuts.has_class("on"):
+            self._show_shortcuts(False)
+            return
         if self.menu.is_open:
             self.menu.close()
             return
@@ -3227,8 +3630,25 @@ class ChatApp(App[int]):
         if self.viewing is not None:
             self.close_task_view()  # Esc with a sub-agent open only closes it: the turn goes on
             return
+        if self._close_panel():
+            return
+        if self._shell is not None and self._shell.is_running:
+            self._shell.cancel()
+            return
         if self.busy and self.capabilities.interrupt:
             self.run_worker(self._interrupt(), group="calls", exit_on_error=False)
+            return
+        if self.prompt.text and self.focused is self.prompt and not self.prompt.vim_on:  # vim: Esc is a habit there
+            now = self.clock()
+            if self._cleared_at is not None and now - self._cleared_at <= CTRL_C_WINDOW:
+                self._cleared_at = None
+                self.history.add(self.prompt.text)  # Up brings it back
+                self.prompt.set_text("", insert=True)
+                self._flash_until = now
+                self._draw_footer()
+            else:
+                self._cleared_at = now
+                self.flash("Esc again to clear")
 
     async def _interrupt(self) -> None:
         try:
@@ -3239,6 +3659,9 @@ class ChatApp(App[int]):
         # always follows an interrupt. Nothing is cleared here.
 
     async def action_cycle_mode(self) -> None:
+        if self.choice.is_open and self.choice.grid is not None:
+            self.choice.grid_key("shift+tab")  # in the model picker: the agent before
+            return
         modes = self.capabilities.modes
         if not modes:
             self.flash("This session has no permission modes")
@@ -3254,7 +3677,7 @@ class ChatApp(App[int]):
     def action_toggle_expand(self) -> None:
         self.expanded = not self.expanded
         for transcript in (self.transcript, self.sub_view):
-            for row in transcript.query("StepRow, ThinkingRow"):
+            for row in transcript.query("StepRow, ThinkingRow, FoldRow"):
                 row.set_expanded(self.expanded)  # type: ignore[attr-defined]
             transcript.schedule_freeze()
 

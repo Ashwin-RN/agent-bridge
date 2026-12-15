@@ -14,6 +14,7 @@ import pytest
 from test_chat_app import CAPS, SIZE, FakeClock, act, make, plain, screen_text, started, wait_until
 from test_chat_claude import Session, _of, _ready
 
+from agent_bridge import __version__
 from agent_bridge.chat.app import TASK_HINT, TASK_KEEP_SECONDS
 from agent_bridge.chat.contract import ApprovalOption, ApprovalRequested, TaskUpdated, TurnEnded, TurnStarted
 from agent_bridge.chat.subagent import JobLog, JobNote, JobPrompt, collapse
@@ -197,11 +198,11 @@ async def test_a_named_sub_agents_row_shows_its_name_and_a_tidy_detail() -> None
                               detail="claude · requested small-model · low · running 4s · reading a.py · reviewer · claude"))
         await wait_until(pilot, lambda: "reading a.py" in plain(app.tasks["k1"]))
         row = app.tasks["k1"]
-        assert plain(row) == "● reviewer · claude · 4s · running · requested small-model · low · reading a.py"
+        assert plain(row) == "● reviewer · Claude · Small Model · 4s · running · low · reading a.py"
         assert (row.job_id, row.kind, row.model, row.label) == ("claude-aa11", "bridge", "small-model", "agent-bridge/run")
         orch.push(bridge_task(state="finished", detail="agent-bridge/run completed"))
         await wait_until(pilot, lambda: not row.running)
-        assert plain(row) == "● reviewer · claude · 4s · finished"
+        assert plain(row) == "● reviewer · Claude · Small Model · 4s · ✓ done"
 
 
 async def test_ctrl_t_puts_the_keyboard_on_the_rows_and_esc_gives_it_back() -> None:
@@ -423,7 +424,7 @@ async def test_a_task_that_is_not_a_bridge_job_opens_nothing() -> None:
         await pilot.press("enter")
         said_so = "No transcript to open for Search the docs: only a bridge job has one"
         await wait_until(pilot, lambda: plain(app.footer_left) == said_so)
-        assert app.viewing is None and "Welcome to abc" in screen_text(app)
+        assert app.viewing is None and f"abc v{__version__}" in screen_text(app)
 
 
 async def test_a_running_job_with_no_log_yet_is_waited_for(state: Path) -> None:

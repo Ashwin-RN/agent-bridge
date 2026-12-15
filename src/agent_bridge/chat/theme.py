@@ -32,8 +32,8 @@ DARK: Mapping[str, str | tuple[str, ...]] = MappingProxyType({
     "ERROR": "#FF6B80",
     "WARNING": "#FFC107",
     "BYPASS": "#FF6B80",  # ERROR
-    "DIFF_ADDED_BG": "#225C2B",
-    "DIFF_REMOVED_BG": "#7A2936",
+    "DIFF_ADDED_BG": "#022800",
+    "DIFF_REMOVED_BG": "#3D0100",
     "DIFF_ADDED_WORD": "#38A660",
     "DIFF_REMOVED_WORD": "#B3596B",
     "USER_BG": "#373737",  # rgb(55,55,55): behind a user message
@@ -50,7 +50,7 @@ DARK: Mapping[str, str | tuple[str, ...]] = MappingProxyType({
     # 87%`, which Textual works out as for a dark background whatever the terminal's is), and a list's number or
     # bullet in an approval's Markdown (its dark theme's `$text-primary`).
     "CODE": "#D2D2D2",
-    "CODE_INLINE": "#F2BA6D",
+    "CODE_INLINE": "#B1B9F9",
     "FOREGROUND": "#E0E0E0",
     "LINK": "#DDDDDD",
     "LIST_MARK": "#57A5E2",
@@ -86,7 +86,7 @@ LIGHT: Mapping[str, str | tuple[str, ...]] = MappingProxyType({
     "SCROLLBAR": "#8F8F8F",  # SUBTLE
     "TASK_COLOURS": ("#3A6796", "#137438", "#865D00", "#5D58A6", "#A84728", "#A33C63", "#0D6D88", "#B91C1C"),
     "CODE": "#333333",
-    "CODE_INLINE": "#A1401F",
+    "CODE_INLINE": "#4650C0",
     "FOREGROUND": "#1F1F1F",  # TEXT
     "LINK": "#2457A6",
     "LIST_MARK": "#2F5F8F",
@@ -148,7 +148,13 @@ TEXTUAL_THEME: str  # Textual's own theme that goes with this one
 BULLET = "●"
 RESULT = "⎿"
 THINKING = "✻"
-WORKING_FRAMES = ("·", "✢", "✳", "✶", "✻", "✽")
+MARK = (" ▄▀▀▀▄ ", "▄█▄▄▄█▄", "▀ ▀ ▀ ▀")  # abc's mark in the header, a bridge: one line for each of the header's
+# What the working line says while a turn runs, and the line that closes it: a pair a turn, taken in order. Add a pair
+# to have the words change from turn to turn.
+WORKING_WORDS = (("Working", "Worked"),)
+# Every glyph here is plain text: none has an emoji form, which a terminal may draw in colour (U+2733, the
+# eight-spoked asterisk, was a frame, and Windows Terminal can draw it as a green emoji; `test_chat_plain_glyphs.py`).
+WORKING_FRAMES = ("·", "✢", "✶", "✻", "✽")
 POINTER = "❯"
 PLAN_ICON = "⏸"
 FAST_ICON = "⏵⏵"
@@ -241,6 +247,16 @@ Screen {{
     padding: 0 1 0 0;
 }}
 
+Transcript {{
+    layers: floor default;
+}}
+Transcript > .floor {{
+    layer: floor;
+    width: 1;
+    height: 100%;
+    background: ansi_default;
+}}
+
 TranscriptBlock {{
     height: auto;
     width: 1fr;
@@ -254,14 +270,17 @@ TranscriptBlock {{
 .row.nested {{
     margin: 0;
 }}
+.row.folded {{
+    height: 0;
+    margin: 0;
+    overflow: hidden;
+}}
 
 WelcomeBox {{
-    width: auto;
-    max-width: 100%;
+    width: 1fr;
     height: auto;
-    border: round {BRAND};
-    padding: 0 1;
-    margin: 0 0 0 0;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
 }}
 
 UserRow {{
@@ -427,6 +446,15 @@ MarkerRow {{
     margin: 1 0 0 0;
 }}
 
+#shortcuts {{
+    height: auto;
+    display: none;
+    margin: 1 0 0 0;
+}}
+#shortcuts.on {{
+    display: block;
+}}
+
 #menu {{
     height: auto;
     display: none;
@@ -438,14 +466,11 @@ MarkerRow {{
 
 #prompt-box {{
     height: auto;
-    border: round {PROMPT_BORDER};
-    padding: 0 1;
+    border-top: solid {PROMPT_BORDER};
+    border-bottom: solid {PROMPT_BORDER};
     margin: 1 0 0 0;
     layout: horizontal;
 }}
-#prompt-box.mode-plan {{ border: round {PLAN}; }}
-#prompt-box.mode-accept {{ border: round {ACCEPT_EDITS}; }}
-#prompt-box.mode-bypass {{ border: round {BYPASS}; }}
 #prompt-box.hidden {{ display: none; }}
 #prompt-box > .caret {{
     width: 2;
@@ -464,6 +489,9 @@ PromptArea {{
     color: {FOREGROUND};
     scrollbar-size-vertical: 1;
 }}
+PromptArea .text-area--placeholder {{
+    color: {DIM};
+}}
 PromptArea:focus {{
     border: none;
     background: ansi_default;
@@ -474,13 +502,19 @@ PromptArea .text-area--cursor-line {{
 
 ChoiceBox, ApprovalBox {{
     height: auto;
-    border: round {DIM};
+    border-top: solid {ACCENT};
     padding: 0 1;
     margin: 1 0 0 0;
     display: none;
 }}
-ApprovalBox {{
-    border: round {ACCENT};
+DottedRule {{
+    height: 1;
+}}
+DottedRule.under {{
+    margin: 0 0 1 0;
+}}
+ApprovalBox > .title {{
+    margin: 0 0 1 0;
 }}
 ChoiceBox.on, ApprovalBox.on {{
     display: block;
@@ -488,7 +522,6 @@ ChoiceBox.on, ApprovalBox.on {{
 ApprovalBox > .detail-scroll {{
     height: auto;
     max-height: 16;
-    margin: 0 0 1 0;
 }}
 ApprovalBox Markdown {{
     background: ansi_default;
@@ -526,9 +559,10 @@ ApprovalBox > .edit:light .text-area--matching-bracket {{
 }}
 /* The cursor's cell in a text box. abc runs Textual with the terminal's own colours, so Textual's rule for that
 (`:ansi`) turns the cell's colours round (reverse) and its light rule gives the colours a block takes unturned: drawn
-turned round, by the bytes abc writes, the block was a pale grey on white (#E7E7E7, 1.24 to 1). In light: not turned
-round, a block of the text colour with the character under it pale. Dark is left as it was */
-PromptArea:light .text-area--cursor, ApprovalBox > .edit:light .text-area--cursor {{
+turned round, by the bytes abc writes, the block was a pale grey on white (#E7E7E7, 1.24 to 1), and in dark #121212
+on black (1.12 to 1). In both: not turned round, a block of the text colour with the character under it in the
+colour behind a user message */
+PromptArea .text-area--cursor, ApprovalBox > .edit .text-area--cursor {{
     color: {USER_BG};
     background: {TEXT};
     text-style: none;

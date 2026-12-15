@@ -13,6 +13,7 @@ from pathlib import Path
 from test_chat_app import SIZE, act, make, plain, ready, rows, screen_text, started, wait_until
 from test_chat_claude import Session, _of, _ready, _steps
 
+from agent_bridge import __version__
 from agent_bridge.chat.contract import (
     CallFailed,
     Notice,
@@ -148,7 +149,7 @@ async def test_screen_updates_in_place_on_a_repeated_session_ready() -> None:
         assert len(rows(app, UserRow)) == 1 and len(rows(app, AssistantRow)) == 1  # the transcript is kept
         assert app.effort == "low" and app.mode == "plan"
         assert "plan mode on" in plain(app.footer_left) and "Medium" in plain(app.footer_right)
-        assert screen_text(app).count("Welcome to abc") == 1
+        assert screen_text(app).count(f"abc v{__version__}") == 1
 
 
 # === Added after the Codex and agy reviews of the contract ========================================

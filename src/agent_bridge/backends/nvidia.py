@@ -135,10 +135,15 @@ def nvidia_auth_guidance(key_env: str) -> str:
     )
 
 
+# The names people and agents use for this backend's model; none is an id the endpoint knows, and sent as one it fails.
+_FAMILY_NAMES = frozenset({"nemotron", "nvidia", "nim"})
+
+
 def resolve_nvidia_model(settings: Settings | None, requested: str | None) -> str:
-    """Always return a concrete NVIDIA model id; default/auto/latest/inherit/cli map to the NVIDIA default."""
+    """Always return a concrete NVIDIA model id; default/auto/latest/inherit/cli map to the NVIDIA default,
+    and so does the family's name alone."""
     raw = (requested or "").strip()
-    if not raw or raw.lower() in _DEFAULT_MODEL_TOKENS:
+    if not raw or raw.lower() in _DEFAULT_MODEL_TOKENS or raw.lower() in _FAMILY_NAMES:
         configured = (settings.default_nvidia_model if settings is not None else DEFAULT_NVIDIA_MODEL) or ""
         cleaned = configured.strip()
         return cleaned if cleaned and cleaned.lower() not in _DEFAULT_MODEL_TOKENS else DEFAULT_NVIDIA_MODEL

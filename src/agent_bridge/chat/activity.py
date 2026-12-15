@@ -14,8 +14,10 @@ from textual.widget import Widget
 from agent_bridge.chat.transcript import (
     AssistantRow,
     ErrorRow,
+    FoldRow,
     NoticeRow,
     StepRow,
+    TranscriptBlock,
     ThinkingRow,
     Transcript,
     short_args,
@@ -28,10 +30,12 @@ BATCH_BREATH = 0.02  # seconds given back to the screen between two such steps
 
 
 class ActivityPainter:
-    def __init__(self, *, cwd: Callable[[], str], expanded: Callable[[], bool]) -> None:
+    def __init__(self, *, cwd: Callable[[], str], expanded: Callable[[], bool], folds: bool = False) -> None:
         self.transcript: Transcript  # set by the owner once the widget exists
         self._cwd = cwd
         self._expanded = expanded
+        self._folds = folds  # finished reads, searches and commands go into one line each time the agent moves on
+        self._run: list[StepRow] = []  # those since it last did anything else
         self.items: dict[str, Widget] = {}
         self.open_steps: list[StepRow] = []
         self.open_texts: list[AssistantRow] = []
@@ -71,6 +75,7 @@ class ActivityPainter:
         for step in self.open_steps:
             step.close(reason)
         self.open_steps.clear()
+        await self._fold()
         self.loose_text = self.loose_thinking = None
 
     async def end_texts(self) -> None:
@@ -90,7 +95,36 @@ class ActivityPainter:
             else:
                 await parent.kids.mount(row)
             return row
+        if isinstance(row, StepRow) and FoldRow.kind_of(row) is not None:
+            self._run.append(row)
+        elif not isinstance(row, ThinkingRow):
+            await self._fold()
         return await self.add_row(row)
+
+    async def _fold(self) -> None:
+        """Puts the run of reads, searches and commands that has ended under one line a group. One that failed or never
+        ended stays in sight and parts the groups; with Ctrl+O on, the steps show and the line does not."""
+        run, self._run = self._run, []
+        if not self._folds:
+            return
+        groups: list[list[StepRow]] = [[]]
+        for step in run:
+            if step.state == "ok" and not len(step.kids.children):
+                groups[-1].append(step)
+            elif groups[-1]:
+                groups.append([])
+        for steps in filter(None, groups):
+            fold = FoldRow(steps, expanded=self._expanded())
+            if self._batch is not None and steps[0] in self._batch:
+                self._batch.insert(self._batch.index(steps[0]), fold)
+            elif steps[0].parent is not None:
+                block = steps[0].parent
+                await block.mount(fold, before=steps[0])  # type: ignore[union-attr]
+                if isinstance(block, TranscriptBlock):
+                    self.transcript.row_count += 1
+                    if block.frozen:  # its height was set with the steps in sight: it takes its new one
+                        block.thaw()
+                        self.transcript.schedule_freeze()
 
     async def add_row(self, row: Widget) -> Widget:
         if self._batch is not None:

@@ -150,10 +150,21 @@ What is built on it (`NvidiaOrchestrator`, a `CodexOrchestrator`):
   (`_held_server_lines`), read from that session's own lines and never from the old session's servers. A bridge
   started late, inside a turn, says nothing unless it fails; a failure there would come as above, but none was
   recorded.
-- The model list is one model, the configured one, with the bridge's efforts (low, medium, high, xhigh) and the
-  configured effort as its default; Codex's OpenAI list is not offered. A model it does not have is sent as asked
-  and takes any effort, as on the Codex route. So `model/list` is written at start-up as on the Codex route, but
-  its reply is not waited for (`_ask_models`): `thread/start` follows the `account/read` reply alone.
+- The model list starts as one model, the configured one, with the bridge's efforts (low, medium, high, xhigh) and
+  the configured effort as its default; Codex's OpenAI list is not offered. A model it does not have is sent as
+  asked and takes any effort, as on the Codex route. So `model/list` is written at start-up as on the Codex route,
+  but its reply is not waited for (`_ask_models`): `thread/start` follows the `account/read` reply alone.
+- The endpoint's own list (`list_models`, given by abc's command line). Once the first `SessionReady` is out, one
+  `GET <base_url>/models` with the key in the session's environment goes on a thread of its own, with a short
+  timeout (`MODELS_TIMEOUT`), no redirect followed and the body bounded; nothing waits for it. NVIDIA's answer is
+  OpenAI's shape, `{"object": "list", "data": [{"id", "object", "created", "owned_by"}, ...]}`, some entries with
+  more (`supported_endpoints`, `model_type`). Left out: an entry whose `supported_endpoints` names neither chat nor
+  responses, and one whose id has a word of a model that cannot chat (`NOT_CHAT`: embedding, rerank, reward, guard
+  and safety, speech, image and video). The rest follow the configured model in the endpoint's order, each
+  `LISTED_DESCRIPTION` (the list cannot say which work as coding agents: they need tool calls over the Responses
+  API) with the configured one's efforts and default. When that changes the list, `SessionReady` goes again with
+  it (contract rule 1), unless a session switch is on its way, whose own `SessionReady` carries it. A failure of
+  any kind changes nothing and says nothing. The key is read from the environment for the call and kept nowhere.
 - Defaults only on a new session. A new session's `thread/start` (a plain start, `--continue` that finds none,
   /clear) names the model asked for, else the window's, else the configured one; at start-up its turns carry the
   effort asked for, else the configured one, which `SessionReady` reports. A reopened session gets only what was
@@ -185,7 +196,12 @@ What is built on it (`NvidiaOrchestrator`, a `CodexOrchestrator`):
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import json
+import re
+import threading
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -243,6 +259,15 @@ EFFORTS: tuple[str, ...] = get_args(EffortLevel)
 BRIDGE_PREFIX = "AGENT_BRIDGE_"
 STATE_DIR_VAR = "AGENT_BRIDGE_STATE_DIR"
 MODEL_DESCRIPTION = "NVIDIA's hosted model, as the bridge's settings name it"
+LISTED_DESCRIPTION = "Offered to your key; untested as a coding agent"
+MODELS_TIMEOUT = 5.0  # seconds, for each step of the one `GET <base_url>/models`
+MODELS_MAX_BYTES = 4 * 1024 * 1024
+# A word of a model id that names a model that cannot chat: embedding, rerank, reward, guard and safety, speech,
+# image and video ones. Matched at the start or end of each word of the id, so `nemoguard` and `embedqa` are caught.
+NOT_CHAT = ("embed", "rerank", "retriever", "reward", "guard", "safety", "pii", "asr", "tts", "speech", "audio",
+            "whisper", "parakeet", "canary", "fastpitch", "clip", "image", "video", "diffusion", "sdxl", "flux",
+            "detector", "ocr")
+CHAT_ENDPOINTS = ("chat", "responses")
 
 
 def codex_home(settings: Settings) -> Path:
@@ -331,13 +356,57 @@ def bridge_server_config(settings: Settings, *, command: Sequence[str], environ:
     return {"mcp_servers": {BRIDGE_SERVER: server}}
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is a failure: urllib would send the key on to wherever it points."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def fetch_models(base_url: str, key: str, *, timeout: float = MODELS_TIMEOUT) -> list[dict[str, Any]]:
+    """The entries of `GET <base_url>/models` (OpenAI's shape), asked with `key`. Raises on any failure; nothing it
+    raises holds the key."""
+    if not base_url.lower().startswith(("https://", "http://")):
+        raise ValueError("the base URL is not http or https")
+    request = urllib.request.Request(base_url.rstrip("/") + "/models",
+                                     headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+    with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as response:
+        body = response.read(MODELS_MAX_BYTES + 1)
+    if len(body) > MODELS_MAX_BYTES:
+        raise ValueError("the model list is too large")
+    data = json.loads(body).get("data")
+    if not isinstance(data, list):
+        raise ValueError("the model list has no data")
+    return [entry for entry in data if isinstance(entry, dict)]
+
+
+def chat_model_ids(entries: Sequence[dict[str, Any]]) -> list[str]:
+    """The ids of the entries that may chat, in their order, each once: not one whose `supported_endpoints` names
+    neither chat nor responses, nor one with a word of `NOT_CHAT` at the start or end of a word of its id."""
+    ids: list[str] = []
+    for entry in entries:
+        model_id = entry.get("id")
+        if not isinstance(model_id, str) or not model_id.strip() or model_id in ids:
+            continue
+        endpoints = entry.get("supported_endpoints")
+        if isinstance(endpoints, list) and endpoints and not any(
+                isinstance(e, str) and any(word in e.lower() for word in CHAT_ENDPOINTS) for e in endpoints):
+            continue
+        words = [w for w in re.split(r"[^a-z0-9]+", model_id.lower()) if w]
+        if any(w.startswith(stem) or w.endswith(stem) for w in words for stem in NOT_CHAT):
+            continue
+        ids.append(model_id)
+    return ids
+
+
 class NvidiaOrchestrator(CodexOrchestrator):
     """`Orchestrator` for NVIDIA's hosted model over `codex app-server --stdio`. See the module docstring.
 
     `settings` are the bridge's settings (read with `Settings.from_env()` in `start()` when none are given).
     `bridge_command` is the argv of the bridge Codex starts for each thread (the bridge's own by default; a test
-    passes another). Every other argument is the Codex route's, except that a `bridge_state_dir` given is replaced
-    at the start by the state folder handed to that bridge."""
+    passes another). `list_models` asks the endpoint for its models once the session is ready (see the docstring);
+    off unless given, so nothing built without it reaches the network. Every other argument is the Codex route's,
+    except that a `bridge_state_dir` given is replaced at the start by the state folder handed to that bridge."""
 
     name = "nvidia"
     _retry_without_config = False  # without the config the session would have no bridge (see the docstring)
@@ -346,8 +415,11 @@ class NvidiaOrchestrator(CodexOrchestrator):
     _offers_fast = False
 
     def __init__(self, *, settings: Settings | None = None, bridge_command: Sequence[str] | None = None,
-                 **codex: Any) -> None:
+                 list_models: bool = False, **codex: Any) -> None:
         super().__init__(**codex)
+        self._list_models = list_models
+        self._models_asked = False
+        self._listed: tuple[str, ...] = ()  # the endpoint's models that may chat, in its order
         self._nvidia_settings = settings
         self._bridge_command = list(bridge_command) if bridge_command else None
         self._nvidia_model: str | None = None
@@ -443,9 +515,58 @@ class NvidiaOrchestrator(CodexOrchestrator):
             pass  # the process is gone; `on_exit` reports it as a failed start
 
     def _offered_models(self, model_list: dict[str, Any]) -> tuple[ModelChoice, ...]:
+        """The configured model, then the endpoint's own that may chat (`_listed`), with the same efforts."""
         model = self._nvidia_model or resolve_nvidia_model(self._nvidia_settings, None)
         return (ModelChoice(id=model, label=model, description=MODEL_DESCRIPTION, efforts=EFFORTS,
-                            default_effort=self._nvidia_effort),)
+                            default_effort=self._nvidia_effort),
+                *(ModelChoice(id=other, label=other, description=LISTED_DESCRIPTION, efforts=EFFORTS,
+                              default_effort=self._nvidia_effort) for other in self._listed if other != model))
+
+    def _now_ready(self, history: Any = None) -> None:
+        super()._now_ready(history)
+        if self._list_models and not self._models_asked:
+            self._models_asked = True
+            self._ask_endpoint_models()
+
+    def _ask_endpoint_models(self) -> None:
+        """One `GET <base_url>/models` on a thread of its own; its answer comes back on the event loop. The key is
+        read for the call and goes only into the request."""
+        settings, options = self._nvidia_settings, self._options
+        if settings is None or options is None:
+            return
+        try:
+            key = lookup_nvidia_key(settings, environ=child_env(self._base_env, options.env))
+        except ValueError:
+            return
+        if key is None:
+            return
+        loop = asyncio.get_running_loop()
+        base_url = settings.nvidia_base_url
+
+        def ask() -> None:
+            try:
+                ids = chat_model_ids(fetch_models(base_url, key))
+            except Exception:  # noqa: BLE001 - any failure keeps the list shown, and says nothing
+                return
+            try:
+                loop.call_soon_threadsafe(self._endpoint_models, ids)
+            except RuntimeError:
+                pass  # the loop is closed: the window is gone
+
+        threading.Thread(target=ask, name="abc-nvidia-models", daemon=True).start()
+
+    def _endpoint_models(self, ids: list[str]) -> None:
+        """The endpoint's models are known: a list that differs goes out in `SessionReady` again (contract rule 1),
+        unless a session switch on its way carries it, or the session is ending."""
+        if self._ended or self._closing or not ids:
+            return
+        self._listed = tuple(ids)
+        models = self._offered_models({})
+        if models == self._models:
+            return
+        self._models = models
+        if self._ready and self._session_switch is None:
+            self._send_ready()
 
     def _capabilities(self) -> Capabilities:
         return replace(super()._capabilities(), images=False)

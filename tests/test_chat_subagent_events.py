@@ -59,7 +59,7 @@ async def test_the_row_shows_its_name_label_kind_model_time_state_and_what_it_do
         assert plain(row) == f"● alpha · Codex sub-agent · {MODEL} · 3s · running · Start-Sleep -Seconds 8"
         orch.push(agent("finished"), agent("finished", name="Einstein"))
         await wait_until(pilot, lambda: "Einstein" in plain(row))
-        assert plain(row) == f"● Einstein · alpha · Codex sub-agent · {MODEL} · 3s · finished"
+        assert plain(row) == f"● Einstein · alpha · Codex sub-agent · {MODEL} · 3s · ✓ done"
         assert row.title == "Einstein (alpha)"
 
 

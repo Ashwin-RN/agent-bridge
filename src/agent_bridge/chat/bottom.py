@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import textwrap
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -20,9 +21,10 @@ from textual.widget import Widget
 from textual.widgets import Static, TextArea
 from textual.widgets.text_area import Selection
 
-from agent_bridge.chat import images, theme, vim
-from agent_bridge.chat.contract import ApprovalOption, ApprovalRequested, Question
-from agent_bridge.chat.transcript import ChatMarkdown
+from agent_bridge.chat import clicks, images, launches, theme, vim
+from agent_bridge.chat.contract import ApprovalOption, ApprovalRequested, ModelChoice, Question
+from agent_bridge.chat.model_grid import Column, Grid
+from agent_bridge.chat.transcript import ChatMarkdown, DiffLine, DiffRender, diff_for_edit, parse_unified_diff
 
 
 def offset_location(text: str, offset: int) -> tuple[int, int]:
@@ -96,6 +98,15 @@ class PromptArea(TextArea):
     insert mode, a click, a drag or a move of the box's own, which leave it in normal mode.
     """
 
+    class SendNow(Message):
+        """Ctrl+Enter, or Ctrl+X Ctrl+S in a terminal that sends Ctrl+Enter as Enter: what waits goes now."""
+
+        def __init__(self, text: str) -> None:
+            super().__init__()
+            self.text = text
+
+    _ctrl_x = False  # Ctrl+X came last, with nothing selected to cut
+
     NEWLINE_KEYS = ("shift+enter", "ctrl+j")  # the box's own keys for a new line (`_on_key`)
     UNDO_ACTIONS = ("undo", "redo")  # the box's own undo and redo, found by their action in its bindings
 
@@ -107,12 +118,14 @@ class PromptArea(TextArea):
 
     def __init__(self, *, on_up: Callable[[], bool] | None = None, on_down: Callable[[], bool] | None = None,
                  on_enter: Callable[[], bool] | None = None, on_tab: Callable[[], bool] | None = None,
+                 on_right: Callable[[], bool] | None = None,
                  on_vim: Callable[[], None] | None = None, **kwargs: Any) -> None:
         super().__init__(soft_wrap=True, show_line_numbers=False, compact=True, **kwargs)
         self._hook_up = on_up
         self._hook_down = on_down
         self._hook_enter = on_enter
         self._hook_tab = on_tab
+        self._hook_right = on_right
         # How many times the screen itself replaced the box's text (`set_text`: a message sent, the history, a
         # message put back). An image read in a thread is attached only when this has not moved since it was asked.
         self.rewrites = 0
@@ -343,6 +356,16 @@ class PromptArea(TextArea):
     # --- keys ---
 
     async def _on_key(self, event: events.Key) -> None:
+        after_ctrl_x, self._ctrl_x = self._ctrl_x, event.key == "ctrl+x" and not self.selected_text
+        if event.key == "ctrl+enter" or (event.key == "ctrl+s" and after_ctrl_x):
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.SendNow(self.text))
+            return
+        if self._ctrl_x:  # the first of two keys: with nothing selected there is nothing to cut
+            event.stop()
+            event.prevent_default()
+            return
         if self.vim_state is not None and await self._vim_key(event):
             return
         if event.key == "enter":
@@ -360,6 +383,10 @@ class PromptArea(TextArea):
             event.stop()
             event.prevent_default()
             self.insert("\n")
+            return
+        if event.key == "right" and not self.text and self._hook_right is not None and self._hook_right():
+            event.stop()
+            event.prevent_default()
             return
         if event.key == "tab" and self._hook_tab is not None:
             if self._hook_tab():
@@ -563,17 +590,29 @@ class SlashMenu(Static):
 
     VISIBLE = 8
 
+    class Clicked(Message):
+        """The selected row was clicked: it is taken as Enter takes it."""
+
+    def on_click(self, event: events.Click) -> None:
+        pick = clicks.picked(self, event)
+        if pick is not None and pick < len(self.items):
+            self.selected = pick
+            self._draw()
+            self.post_message(self.Clicked())
+
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.items: list[MenuItem] = []
         self.selected = 0
+        self.mark = "/"
 
     @property
     def is_open(self) -> bool:
         return self.has_class("on")
 
-    def show_items(self, items: Sequence[MenuItem]) -> None:
+    def show_items(self, items: Sequence[MenuItem], mark: str = "/") -> None:
         self.items = list(items)
+        self.mark = mark  # before each name: "/" for a command, "@" for a file, "" for an earlier message
         self.selected = 0
         self.set_class(bool(self.items), "on")
         self._draw()
@@ -607,12 +646,11 @@ class SlashMenu(Static):
         for index, item in enumerate(window, start):
             if parts:
                 parts.append("\n")
-            name = f"/{item.name}".ljust(width)
+            name = " ".join(f"{self.mark}{item.name}".split()).ljust(width if self.mark == "/" else 0)
             if index == self.selected:
-                parts.append((f"{name}  {item.description}", theme.ACCENT))
+                parts.append(clicks.row((f"{name}  {item.description}", theme.ACCENT), pick=index))
             else:
-                parts.append(name)
-                parts.append((f"  {item.description}", theme.DIM))
+                parts.append(clicks.row(name, (f"  {item.description}", theme.DIM), pick=index))
         self.update(Content.assemble(*parts))
 
 
@@ -653,6 +691,8 @@ class ChoiceBox(Widget, can_focus=True):
         self.numbers = True
         self.wrap = True
         self.picked = False
+        self.grid: Grid | None = None
+        self.grid_pick: tuple[Column, ModelChoice, str | None] | None = None
         self.body = Static()
 
     def compose(self) -> Any:
@@ -664,7 +704,8 @@ class ChoiceBox(Widget, can_focus=True):
 
     def open(self, purpose: str, title: str, items: Sequence[ChoiceItem], current: str | None,
              *, enabled: bool, note: str = "", window: int | None = None, select: int | None = None,
-             foot: str = "", numbers: bool = True, wrap: bool = True) -> None:
+             foot: str = "", numbers: bool = True, wrap: bool = True, grid: Grid | None = None) -> None:
+        self.grid = grid  # the model picker's columns (`model_grid.py`), drawn in place of the rows
         self.purpose, self.title, self.items = purpose, title, list(items)
         self.numbers, self.wrap = numbers, wrap
         self.picked = False  # a pick is on its way to the app: Esc no longer cancels this box
@@ -695,7 +736,44 @@ class ChoiceBox(Widget, can_focus=True):
         if self.is_open:
             self._draw()
 
+    def on_resize(self) -> None:
+        if self.is_open and self.grid is not None:
+            self._draw()
+
+    def on_click(self, event: events.Click) -> None:
+        pick = clicks.picked(self, event)
+        if pick is None:
+            return
+        if self.grid is not None:
+            if self.grid.click(pick):
+                self.grid_key("enter")
+            else:
+                self._draw()
+        elif self.enabled and not self.picked and pick < len(self.items):
+            self.selected = pick
+            self._draw()
+            self.picked = True
+            self.post_message(self.Picked(self, self.purpose, self.items[pick]))
+
+    def grid_key(self, key: str, character: str | None = None) -> bool:
+        """A key of the model picker's columns: Enter and a row's number pick, any other moves. False when it is not one of theirs."""
+        assert self.grid is not None
+        if key == "enter" or (key.isdigit() and self.grid.number(key)):
+            if not self.picked:
+                self.grid_pick = self.grid.pick()
+                if self.grid_pick is not None:
+                    self.picked = True
+                    model = self.grid_pick[1]
+                    self.post_message(self.Picked(self, self.purpose, ChoiceItem(model.id, model.label)))
+        elif not self.grid.key(key, character):
+            return False
+        self._draw()
+        return True
+
     def _draw(self) -> None:
+        if self.grid is not None:
+            self.body.update(self.grid.draw((self.size.width or self.app.size.width) - 2))
+            return
         parts: list[tuple[str, str] | str] = [(self.title, "bold")]
         if self.note:
             parts += ["\n", (self.note, theme.DIM)]
@@ -706,14 +784,9 @@ class ChoiceBox(Widget, can_focus=True):
             pointer = theme.POINTER if index == self.selected else " "
             line = f"{pointer} {index + 1}. {item.label}{mark}" if self.numbers else f"{pointer} {item.label}{mark}"
             parts.append("\n")
-            if not self.enabled:
-                parts.append((line, theme.DIM))
-            elif index == self.selected:
-                parts.append((line, theme.ACCENT))
-            else:
-                parts.append(line)
-            if item.description:
-                parts.append((f"  {item.description}", theme.DIM))
+            style = theme.DIM if not self.enabled else theme.ACCENT if index == self.selected else ""
+            about = [(f"  {item.description}", theme.DIM)] if item.description else []
+            parts.append(clicks.row((line, style), *about, pick=index))
         if self.foot:
             parts += ["\n\n", (self.foot, theme.DIM)]
         hint = "Esc to cancel" if not self.enabled else "Enter to select · Esc to cancel"
@@ -721,6 +794,11 @@ class ChoiceBox(Widget, can_focus=True):
         self.body.update(Content.assemble(*parts))
 
     def on_key(self, event: events.Key) -> None:
+        if self.grid is not None:
+            if self.grid_key(event.key, event.character):
+                event.stop()
+                event.prevent_default()
+            return
         if not self.items:
             return
         key = event.key
@@ -797,6 +875,16 @@ def editable_text(value: dict[str, Any] | str | None) -> tuple[str, Callable[[st
 TYPE_OWN = "Type something else"
 
 
+ASK_HEADINGS = {"command": "Command", "edit": "Edit file", "mcp": "Tool use", "tool": "Tool use"}
+
+
+class DottedRule(Static):
+    """A dim dotted line across the dialog, over and under what is to be read."""
+
+    def render(self) -> Content:
+        return Content.styled("╌" * max(1, self.size.width), theme.SUBTLE)
+
+
 class ApprovalBox(Vertical, can_focus=True):
     """The approval dialog, in the prompt's place while it is open.
 
@@ -827,7 +915,9 @@ class ApprovalBox(Vertical, can_focus=True):
         self.q_index = 0
         self.q_answers: dict[str, tuple[str, ...]] = {}
         self.q_ticked: set[int] = set()
+        self._note_on: ApprovalOption | None = None  # the answer a note is being typed for
         self.title_view = Static(classes="title")
+        self.rules = (DottedRule(classes="over"), DottedRule(classes="under"))
         self.detail_scroll = VerticalScroll(classes="detail-scroll")
         self.detail_text = Static()
         self.detail_md = ChatMarkdown("")
@@ -837,12 +927,15 @@ class ApprovalBox(Vertical, can_focus=True):
         self.hint = Static()
         self._back: Callable[[str], dict[str, Any] | str] | None = None
         self.error = ""
+        self._diff: list[DiffLine] | None = None  # what an edit would change, drawn again when the theme changes
 
     def compose(self) -> Any:
         yield self.title_view
+        yield self.rules[0]
         with self.detail_scroll:
             yield self.detail_text
             yield self.detail_md
+        yield self.rules[1]
         yield self.question
         yield self.options_view
         yield self.editor
@@ -868,14 +961,26 @@ class ApprovalBox(Vertical, can_focus=True):
         if detail is None and request.input is not None and not request.questions:
             detail, _ = editable_text(request.input)  # a question is shown as a question, not as its raw input
         is_plan = request.kind == "plan"
+        diff = None
+        if request.kind == "edit":
+            diff = parse_unified_diff(request.diff or detail or "")
+            if diff is None and isinstance(request.input, dict) and "old_string" in request.input:
+                diff = diff_for_edit(request.input, None)  # no line numbers: where in the file is not known
+        self._diff = diff
         self.detail_md.display = is_plan
         self.detail_text.display = not is_plan
         if is_plan:
             self.detail_md.update(detail or "")
+        elif diff:
+            self.detail_text.update(self._diff_drawn())
         else:
             self.detail_text.update(Content(detail or ""))
-        self.detail_scroll.display = bool(detail)
-        self.question.update(Content("Do you want to proceed?"))
+        for part in (self.detail_scroll, *self.rules):
+            part.display = bool(detail)
+        self.detail_scroll.scroll_home(animate=False)
+        self.question.update(Content(
+            request.question or (request.title if not request.heading and request.title.endswith("?") else "")
+            or "Do you want to proceed?"))
         self.q_index, self.q_answers, self.q_ticked = 0, {}, set()
         if request.questions:
             self.stage = "question"
@@ -892,11 +997,23 @@ class ApprovalBox(Vertical, can_focus=True):
         """Draws the open dialog again with the theme's colours now: its title, its choices and its hint."""
         if self.request is not None:
             self._draw_title()
+            if self._diff:
+                self.detail_text.update(self._diff_drawn())
             self._draw()
 
     def _draw_title(self) -> None:
-        if self.request is not None:
-            self.title_view.update(Content.styled(self.request.title or "Permission needed", f"bold {theme.ACCENT}"))
+        request = self.request
+        if request is not None:
+            # A title that is itself the question goes over the answers; the kind of ask is then the heading.
+            asks = not request.heading and request.title.endswith("?")
+            title = ASK_HEADINGS.get(request.kind, "Permission needed") if asks else request.title
+            heading = (request.heading or title or "Permission needed", f"bold {theme.ACCENT}")
+            about = (f"\n{request.about}", theme.DIM) if request.about else ""
+            self.title_view.update(Content.assemble(heading, about))
+
+    def _diff_drawn(self) -> DiffRender:
+        request = self.request
+        return DiffRender(self._diff or [], path=request.about if request is not None else "")
 
     @property
     def options(self) -> tuple[ApprovalOption, ...]:
@@ -944,13 +1061,16 @@ class ApprovalBox(Vertical, can_focus=True):
             tick = ""
             if question.multi_select and index != own:
                 tick = "[x] " if index in self.q_ticked else "[ ] "
-            line = f"{tick}{index + 1}. {label}"
+            number = f"{tick}{index + 1}. "
             if index == self.selected:
-                parts.append((f"{theme.POINTER} {line}", theme.ACCENT))
+                line = [(f"{theme.POINTER} ", theme.ACCENT), (number, theme.DIM), (label, theme.ACCENT)]
             else:
-                parts.append(f"  {line}")
-            if description:
-                parts.append((f"  {description}", theme.DIM))
+                line = ["  ", (number, theme.DIM), label]
+            parts.append(clicks.row(*line, pick=index))
+            if description:  # on lines of its own under the answer, in line with it
+                margin = " " * (2 + len(number))
+                width = max(20, (self.size.width or 80) - len(margin) - 2)
+                parts += [(f"\n{margin}{line}", theme.DIM) for line in textwrap.wrap(description, width)]
         self.options_view.update(Content.assemble(*parts))
         if self.stage == "question_text":
             hint = "Type your answer · Enter to send it · Esc to go back"
@@ -1023,18 +1143,20 @@ class ApprovalBox(Vertical, can_focus=True):
         for index, option in enumerate(self.options):
             if parts:
                 parts.append("\n")
-            line = f"{index + 1}. {option.label}"
+            words = option.wording or option.label
             if index == self.selected:
-                parts.append((f"{theme.POINTER} {line}", theme.ACCENT))
+                line = [(f"{theme.POINTER} ", theme.ACCENT), (f"{index + 1}. ", theme.DIM), (words, theme.ACCENT)]
             else:
-                parts.append(f"  {line}")
-            if option.description:
-                parts.append((f"  {option.description}", theme.DIM))
+                line = ["  ", (f"{index + 1}. ", theme.DIM), words]
+            if option.description and not option.wording:
+                line.append((f"  {option.description}", theme.DIM))
+            parts.append(clicks.row(*line, pick=index))
         self.options_view.update(Content.assemble(*parts))
         request = self.request
         hints: list[str] = []
         if self.stage == "message":
-            hints.append("Tell the agent what to do instead · Enter to send · Esc to go back")
+            told = "what to do instead" if self._note_on is None or self._note_on.kind == "deny" else "what to do next"
+            hints.append(f"Tell the agent {told} · Enter to send · Esc to go back")
         elif self.stage == "edit":
             hints.append("Edit, then Enter to keep it · Esc to go back")
         else:
@@ -1042,6 +1164,8 @@ class ApprovalBox(Vertical, can_focus=True):
                 hints.append("e to edit before allowing")
             if request is not None and request.can_add_message and self.deny_option() is not None:
                 hints.append("m to refuse with a message")
+            if self.options and self._takes_note(self.options[self.selected]):
+                hints.append("Tab to add a note")
             hints.append("Esc to cancel")
         if self.edited is not None and self.stage == "options":
             hints.insert(0, "input edited")
@@ -1076,10 +1200,29 @@ class ApprovalBox(Vertical, can_focus=True):
             self.start_edit()
         elif key == "m" and self.request.can_add_message and self.deny_option() is not None:
             self.start_message()
+        elif key == "tab" and count and self._takes_note(self.options[self.selected]):
+            self.start_message(self.options[self.selected])
         else:
             return
         event.stop()
         event.prevent_default()
+
+    def on_click(self, event: events.Click) -> None:
+        """A click on an answer is its number typed."""
+        pick = clicks.picked(self, event)
+        if self.request is None or pick is None:
+            return
+        if self.stage == "question" and self.current_question is not None:
+            rows, own = self._question_rows()
+            if pick < len(rows):
+                self.selected = pick
+                self._question_pick(self.current_question, rows, own, toggle=self.current_question.multi_select)
+                if self.request is not None and self.stage in ("question", "question_text"):
+                    self._draw_question()
+        elif self.stage == "options" and pick < len(self.options):
+            self.selected = pick
+            self._draw()
+            self.choose(self.options[pick])
 
     def choose(self, option: ApprovalOption) -> None:
         request = self.request
@@ -1088,7 +1231,16 @@ class ApprovalBox(Vertical, can_focus=True):
         edited = self.edited if option.kind in ("allow_once", "allow_always") else None
         self.post_message(self.Answered(self, request, option, edited, None))
 
-    def start_message(self) -> None:
+    def _takes_note(self, option: ApprovalOption) -> bool:
+        """Whether Tab adds a note to this answer: a No takes it as its message; after a Yes it is sent to the agent
+        as a message of the owner's, so not for a sub-agent's ask, whose own agent it would not reach."""
+        request = self.request
+        if request is None or not request.can_add_message:
+            return False
+        return option.kind == "deny" or (option.kind in ("allow_once", "allow_always") and request.parent_id is None)
+
+    def start_message(self, option: ApprovalOption | None = None) -> None:
+        self._note_on = option or self.deny_option()
         self.stage = "message"
         self.editor.load_text("")
         self.editor.display = True
@@ -1124,9 +1276,10 @@ class ApprovalBox(Vertical, can_focus=True):
         if request is None:
             return
         if self.stage == "message":
-            deny = self.deny_option()
-            if deny is not None:
-                self.post_message(self.Answered(self, request, deny, None, event.text.strip() or None))
+            option = self._note_on
+            if option is not None:
+                edited = self.edited if option.kind in ("allow_once", "allow_always") else None
+                self.post_message(self.Answered(self, request, option, edited, event.text.strip() or None))
             return
         if self.stage == "question_text":
             question = self.current_question
@@ -1149,10 +1302,17 @@ class ApprovalBox(Vertical, can_focus=True):
             self.back_to_options()
 
 
+# What a job's detail repeats or says in the bridge's own terms: agy's steps as they start and end, the plan used.
+_TASK_NOISE = re.compile(r"^(?:[a-z]+(?:_[a-z]+)* \([A-Z_]+\)|agy_gemini|agy_claude_gpt)$")
 _TASK_TIMING = re.compile(r"^(?:queued|running|completed|failed|cancelled|timed out|timed_out)(?: \d[\dhms]*)?$")
 
 
+def _tokens(count: int) -> str:
+    return f"{count / 1_000_000:.1f}m" if count >= 999_950 else f"{count / 1000:.1f}k" if count >= 1000 else str(count)
+
+
 class TaskRow(Static, can_focus=True):
+    ran_on: str | None = None  # the model the bridge says the job runs on, which may not be the one asked for
     """One background task: its name, backend, elapsed time, state and latest detail.
 
     With the keyboard on a row (Ctrl+T or /tasks): Up and Down move, Enter opens the task's
@@ -1175,7 +1335,10 @@ class TaskRow(Static, can_focus=True):
         self.ended: float | None = None
         self.state = "started"
         self.label = task_id
+        self.agent = ""  # who does it, from the call that started it, where the route's event does not say
         self.name_given: str | None = None  # the sub-agent's own name, shown in place of the label
+        self.tokens = 0  # what a bridge job used, once it has ended
+        self.asked: str | None = None  # what an unnamed bridge job was asked, shown in place of the label
         self.kind = ""
         self.job_id: str | None = None
         self.model: str | None = None
@@ -1192,7 +1355,7 @@ class TaskRow(Static, can_focus=True):
     def title(self) -> str:
         if self.activity and self.name_given and self.label and self.label != self.name_given:
             return f"{self.name_given} ({self.label})"
-        return self.name_given or self.label
+        return self.name_given or self.asked or self.label
 
     @property
     def kind_word(self) -> str:
@@ -1204,13 +1367,16 @@ class TaskRow(Static, can_focus=True):
         """The detail without what the row already says. Only a named sub-agent's detail is tidied:
         a bridge job's progress line repeats its backend, its name and the time it has run."""
         detail = " ".join(self.detail.split())
-        if not detail or not self.name_given:
+        if not detail or not (self.name_given or self.asked):
             return detail
+        if self.kind == "bridge" and detail.startswith("{"):  # the job's whole report: opening the row shows it in words
+            return ""
         if detail.startswith(self.label):  # "<the route's label> completed": the state word says it
             return ""
-        said = {self.name_given, self.backend}
+        said = {self.name_given, self.backend, *(["codex", "claude", "nvidia", "neon"] if self.kind == "bridge" else [])}
         parts = [part for part in detail.split(" · ")
-                 if part not in said and not _TASK_TIMING.match(part)]
+                 if part not in said and not _TASK_TIMING.match(part) and not _TASK_NOISE.match(part)
+                 and not (self.kind == "bridge" and launches.names_the_model(part, self.ran_on or self.model))]
         return " · ".join(parts)
 
     def draw(self, now: float | None = None) -> None:
@@ -1219,16 +1385,19 @@ class TaskRow(Static, can_focus=True):
         end = self.ended if self.ended is not None else now
         elapsed = max(0, int(end - self.started))
         state_colour = {"finished": theme.SUCCESS, "failed": theme.ERROR, "stopped": theme.DIM}.get(self.state, theme.DIM)
-        word = {"started": "running", "progress": "running"}.get(self.state, self.state)
+        word = {"started": "running", "progress": "running", "finished": "✓ done"}.get(self.state, self.state)
         mark = theme.POINTER if self.has_focus else theme.BULLET
         if self.activity:
             self.update(Content.assemble(*self._agent_parts(mark, elapsed, word, state_colour)))
             return
         parts: list[tuple[str, str] | str] = [(f"{mark} ", self.colour), (self.title, theme.TEXT)]
-        if self.backend:
-            parts.append((f" · {self.backend}", theme.DIM))
+        agent = launches.who(self.backend, self.model, self.ran_on) if self.kind == "bridge" else self.backend or self.agent
+        if agent:
+            parts.append((f" · {agent}", theme.DIM))
         parts.append((f" · {elapsed}s · ", theme.DIM))
         parts.append((word, state_colour))
+        if self.tokens and not self.running:
+            parts.append((f" · {_tokens(self.tokens)} tokens", theme.DIM))
         detail = self.shown_detail()
         if detail:
             parts.append((f" · {detail}", theme.DIM))
@@ -1256,6 +1425,12 @@ class TaskRow(Static, can_focus=True):
             event.stop()
             event.prevent_default()
             self.post_message(TaskRow.Action(self, action))
+
+    def on_click(self, event: events.Click) -> None:
+        if not clicks.plain(self, event):
+            return
+        event.stop()
+        self.post_message(TaskRow.Action(self, "open"))
 
     def on_focus(self) -> None:
         self.draw()

@@ -54,6 +54,9 @@ starts one job and returns at once; `jobs` collects replies, or lists jobs; `can
 `backends` checks the CLIs. Default mode is read_only. `completed` only means a job ended: read \
 its `response`.
 
+- Models by `backend`: Gemini's Hydrogen, Neon and Carbon on `neon`; Astra, Sol and Luna on `codex`; Nemotron on \
+`nvidia`. Claude Code starts Opus, Sonnet and Haiku with its own Agent tool; everything else with `run`. Give each \
+job a short `label` naming its task. To the user, name the model, not this server.
 - Fan out by calling `run` once per job, in parallel, routed by the `order` of `usage(quota=True)`.
 - Collect a job with the call in its receipt's `next`: `jobs(job_ids=[...], wait_seconds=...)`. A \
 long reply comes in pages; call again with the `next_offset` it gives. `response_file=True` keeps a \
@@ -455,7 +458,7 @@ def create_server(
         ctx: Context,
         backend: Annotated[
             str | None,
-            Field(description="codex, neon (agy), agy-claude, agy-opus, agy-gpt, claude or nvidia. "
+            Field(description="codex (Astra, Sol, Luna), neon (agy: Neon, Hydrogen, Carbon), agy-claude, agy-opus, agy-gpt, claude or nvidia. "
                   "May be left out with resume_from."),
         ] = None,
         prompt: str = "",

@@ -629,6 +629,9 @@ from agent_bridge.chat.codex_review import check as review_check
 from agent_bridge.chat.codex_review import target as review_target
 from agent_bridge.chat.codex_steer import NOTE_LOST, STEER, Steer, Steers
 from agent_bridge.chat.contract import (
+    PLAN_HEADING,
+    PLAN_NO,
+    PLAN_QUESTION,
     Activity,
     ApprovalClosed,
     ApprovalOption,
@@ -3797,7 +3800,8 @@ class CodexOrchestrator:
         options = [ApprovalOption("allow", "Yes", "allow_once")]
         if session_offered:
             options.append(ApprovalOption("allow_session", "Yes, for this session", "allow_always",
-                                          f"{session_text} {_SESSION_ONLY}"))
+                                          f"{session_text} {_SESSION_ONLY}",
+                                          wording=f"Yes, and don't {session_text.removeprefix('Do not ').removesuffix('.')} in this session"))
         options.append(ApprovalOption("deny", "No", "deny"))
         options.append(ApprovalOption("stop", "No, and stop the turn", "other"))
         return ApprovalRequested(
@@ -4045,8 +4049,10 @@ class CodexOrchestrator:
         back = mode_after_plan(self._mode_before_plan)
         options = (
             ApprovalOption("allow", "Approve the plan", "allow_once",
-                           f"Codex leaves plan mode for {back} and carries out the plan."),
-            ApprovalOption("deny", "Keep planning", "deny", "Codex stays in plan mode; say what to change."),
+                           f"Codex leaves plan mode for {back} and carries out the plan.",
+                           wording=f"Yes, and carry the plan out in {back} mode"),
+            ApprovalOption("deny", "Keep planning", "deny", "Codex stays in plan mode; say what to change.",
+                           wording=PLAN_NO),
         )
         self._requests[request_id] = _Request(request_id, None, PREPARE_PLAN, "plan", False, options, plan=text)
         self._emit(ApprovalRequested(
@@ -4059,6 +4065,8 @@ class CodexOrchestrator:
             can_edit_input=False,  # Codex carries out its own plan whatever text `prepareApprovedPlan` is sent
             can_add_message=False,
             item_id=self._plan_item,
+            heading=PLAN_HEADING,
+            question=PLAN_QUESTION,
         ))
 
     def _approve_plan(self, text: str) -> None:

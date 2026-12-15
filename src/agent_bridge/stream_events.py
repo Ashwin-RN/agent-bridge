@@ -367,6 +367,7 @@ def _mcp_output(item: dict[str, Any]) -> str | None:
 
 _CLAUDE_COMMAND_TOOLS = {"Bash", "PowerShell"}
 _CLAUDE_EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+_CLAUDE_AGENT_TOOLS = {"Agent", "Task"}
 _CLAUDE_QUIET_SYSTEM = {"thinking_tokens", "task_updated", "status", "hook_started", "hook_response"}
 
 
@@ -547,6 +548,8 @@ class _ClaudeParser:
             name, tool_input = self._tools.get(use_id or "", ("", {}))
             output = _block_text(block.get("content"))
             is_error = bool(block.get("is_error"))
+            if len(content) == 1 and not is_error:  # the structured result is of the message, so of its one block
+                output = _claude_shown_result(name, obj.get("tool_use_result")) or output
             status = "error" if is_error else "ok"
             raw = "user/tool_result"
             if name in _CLAUDE_COMMAND_TOOLS:
@@ -562,6 +565,30 @@ class _ClaudeParser:
                 events.append(StreamEvent("tool_result", tool=name or None, output=output, item_id=use_id,
                                           parent_id=parent, status=status, raw_type=raw))
         return events
+
+
+def _claude_shown_result(name: str, result: Any) -> str | None:
+    """What a person is to see of a Claude tool result, from the structured result sent beside the text for the model:
+    an edit's patch as a unified diff, with the file's own line numbers, a sub-agent's report without the notes Claude
+    Code wraps it in, and each question with its answer. None when there is nothing better than the text."""
+    if not isinstance(result, dict):
+        return None
+    if name in _CLAUDE_EDIT_TOOLS:
+        patch = result.get("structuredPatch")
+        lines: list[str] = []
+        for hunk in patch if isinstance(patch, list) else []:
+            body = hunk.get("lines") if isinstance(hunk, dict) else None
+            starts = (hunk.get("oldStart"), hunk.get("newStart")) if isinstance(hunk, dict) else ()
+            if not isinstance(body, list) or not all(type(n) is int for n in starts):
+                return None
+            lines.append(f"@@ -{starts[0]} +{starts[1]} @@")
+            lines.extend(line for line in body if isinstance(line, str))
+        return "\n".join(lines) or None
+    if name in _CLAUDE_AGENT_TOOLS:
+        return _block_text(result.get("content"))
+    if name == "AskUserQuestion" and isinstance(result.get("answers"), dict):
+        return "\n".join(f"{asked} → {given}" for asked, given in result["answers"].items()) or None
+    return None
 
 
 def _block_text(content: Any) -> str | None:

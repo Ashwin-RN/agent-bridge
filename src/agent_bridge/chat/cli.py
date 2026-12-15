@@ -190,6 +190,8 @@ def _orchestrator_options(name: str) -> dict[str, Any]:
             handed = codex_bridge_env(os.environ)
             if handed:
                 options["bridge_env"] = handed
+        if name == "nvidia":
+            options["list_models"] = True  # the picker offers what the key's endpoint lists, not only the model set
         return options
     return {}
 
@@ -382,6 +384,7 @@ def session_options(args: argparse.Namespace, cwd: str | None = None, saved: Any
         fresh_start=fresh_start_on(args, saved),
         fresh_start_warm=fresh_start_value(args, saved) == "warm",
         record_share=record_share_on(args, saved) if saved is not None else True,
+        guess=saved is not None and not getattr(args, "print_mode", False) and getattr(saved, "guess", None) != "off",
     )
 
 
@@ -441,6 +444,10 @@ def saved_start(args: argparse.Namespace, saved: Any, agent: str, *, mode: bool)
     # counts. With the picker (-r alone) no session is chosen yet: the screen drops them when one is picked.
     reopening = (args.resume is not None and args.resume is not PICK) or args.continue_last
     keys = (() if reopening else ("model", "effort")) + (("mode",) if mode else ())
+    if getattr(args, "switched", False) and args.model is not None:
+        # A model picked in the window before (`model_grid.Move`) came with its level, or with none for a model that
+        # offers none: the saved level was for the saved model.
+        keys = tuple(key for key in keys if key != "effort")
     return {key: entry[key] for key in keys if key in entry and getattr(args, key) is None}
 
 
@@ -617,6 +624,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         notices.append(record_line)
     for line in notices:
         print(line, file=sys.stderr)
+    code, app = _window(args, saved, agent, notices)
+    last: tuple[str, str] | None = None  # the session last left that can be reopened
+    while app is not None:
+        left = None if args.demo else app.session_to_reopen()
+        if left:
+            last = (agent, left)
+        move = getattr(app, "move_to", None)
+        if move is None:
+            break
+        # A model of another agent was picked (`model_grid.Move`): the same start, on that agent, with that model.
+        # What the first start was told to do (a message, a session to reopen, a permission mode) is not done again.
+        agent = move.agent
+        args = argparse.Namespace(**{**vars(args), "orchestrator": agent, "model": move.model, "effort": move.effort,
+                                     "switched": True, "mode": _mode_after(move, saved), "skip_permissions": False, "resume": None, "continue_last": False,
+                                     "message": move.draft.strip() or None, "carry_on": move.session})
+        code, app = _window(args, saved, agent, [], hold_message=True)
+    if last is not None:  # none on the demo, which plays a script: there is nothing to reopen
+        line = reopen_line(*last, default_saved=saved.default_agent is not None)
+        if line:
+            print(line)
+    return code
+
+
+def _mode_after(move: Any, saved: Any) -> str | None:
+    """The mode a window opened by a switch starts in: when the one before asked, a mode that asks, the agent's saved
+    one if it does; else None, and the agent starts as it does without a switch."""
+    from agent_bridge.chat.model_grid import ASK_MODE, ASKING
+
+    if not move.asks or saved.agent(move.agent).get("mode") in ASKING:
+        return None
+    return ASK_MODE.get(move.agent)
+
+
+def _window(args: argparse.Namespace, saved: Any, agent: str, notices: list[str], *,
+            hold_message: bool = False) -> tuple[int, Any]:
+    """One window on `agent`, from its start to its end: abc's exit code, and the screen that ran last, or None when
+    none was started. `hold_message` leaves the message in the prompt box, unsent."""
     used = {} if args.demo else saved_start(args, saved, agent, mode=True)  # passed as the flags would be
     failed_note = None if args.demo else saved_agent_line(args, saved, agent)
     options = dataclasses.replace(session_options(args, saved=saved), **used)
@@ -626,7 +670,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         carried = None if args.demo else carry_on(args, options, agent)
     except Exception as exc:  # noqa: BLE001 - `carry.Refused`: its line, and nothing is started
         print(str(exc), file=sys.stderr)
-        return 2
+        return 2, None
     carried_lines = carried.lines() if carried is not None else []  # on the screen once it is ready
     if args.demo:
         from agent_bridge.chat.demo import demo_orchestrator
@@ -638,10 +682,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(problem, file=sys.stderr)
             if failed_note:
                 print(failed_note, file=sys.stderr)
-            return 1
+            return 1, None
 
     app = _screen(orchestrator, options, start_asks(args), saved, [*notices, *carried_lines], used,
-                  failed_note=failed_note)
+                  failed_note=failed_note, hold_message=hold_message)
     if not args.demo:
         app.trace = session_trace(orchestrator, agent, options)
         app.trace_off = trace_off_line(options) if app.trace is None else None
@@ -654,7 +698,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         orchestrator, problem = load_orchestrator(agent)
         if orchestrator is None:
             print(problem, file=sys.stderr)
-            return 1
+            return 1, None
         options = dataclasses.replace(getattr(app, "options", options), model=args.model, effort=args.effort,
                                       mode=args.mode)
         asks = start_asks(args)
@@ -669,17 +713,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             carried_lines = carried.lines()
         # A message given with `-r` is never sent into a session the user has only picked: it stays in the box.
         app = _screen(orchestrator, options, asks, saved, [*notices, *carried_lines, retry], {},
-                      failed_note=failed_note, hold_message=picked)
+                      failed_note=failed_note, hold_message=picked or hold_message)
         app.trace = session_trace(orchestrator, agent, options)
         app.trace_off = trace_off_line(options) if app.trace is None else None
         app.record = session_record(orchestrator, agent, options)
         _carry_into(app, carried)
         app.run()
-    if not args.demo:  # the demo plays a script: there is nothing to reopen
-        line = reopen_line(agent, app.session_to_reopen(), default_saved=saved.default_agent is not None)
-        if line:
-            print(line)
-    return app.return_code or 0
+    return app.return_code or 0, app
 
 
 def _carry_into(app: Any, carried: Any) -> None:

@@ -89,7 +89,7 @@ async def test_vim_mode_is_off_by_default_and_the_box_types_and_esc_stops_the_tu
         await _busy(pilot, app, orch)
         await pilot.press(*"hjkl")
         assert app.prompt.text == "hjkl"  # typed, not moved
-        assert plain(app.footer_left) == "? for shortcuts"
+        assert plain(app.footer_left) == "⏸ manual mode on · ? for shortcuts"
         await pilot.press("escape")
         await wait_until(pilot, lambda: len(orch.called("interrupt")) == 1)
         assert app.prompt.text == "hjkl"
@@ -340,15 +340,15 @@ async def test_the_bottom_line_shows_the_vim_mode_and_a_half_typed_command(tmp_p
     async with app.run_test(size=SIZE) as pilot:
         await started(pilot, app)
         right = plain(app.footer_right)
-        assert plain(app.footer_left) == "-- INSERT --"
+        assert plain(app.footer_left) == "⏸ manual mode on · -- INSERT --"
         await pilot.press(*"one two", "escape")
-        assert plain(app.footer_left) == "-- NORMAL --"
+        assert plain(app.footer_left) == "⏸ manual mode on · -- NORMAL --"
         await pilot.press("2", "d")
-        assert plain(app.footer_left) == "-- NORMAL -- 2d"
+        assert plain(app.footer_left) == "⏸ manual mode on · -- NORMAL -- 2d"
         await pilot.press("escape", "v")
-        assert plain(app.footer_left) == "-- VISUAL --"
+        assert plain(app.footer_left) == "⏸ manual mode on · -- VISUAL --"
         await pilot.press("escape", "V")
-        assert plain(app.footer_left) == "-- VISUAL LINE --"
+        assert plain(app.footer_left) == "⏸ manual mode on · -- VISUAL LINE --"
         assert plain(app.footer_right) == right  # the model, effort and context stay
         await pilot.press("escape", "shift+tab")  # another permission mode: its hint stays, before the vim line
         await wait_until(pilot, lambda: app.mode == "accept_edits")
@@ -945,13 +945,13 @@ async def test_the_footer_after_vim_mode_is_turned_off_from_insert_normal_and_vi
             prompt.set_vim(True)
             prompt.set_text("abcd", insert=True)
             await pilot.press(*keys)
-            assert plain(app.footer_left) == label
+            assert plain(app.footer_left) == "⏸ manual mode on · " + label
             prompt.set_vim(False)
             await pilot.pause()
-            assert plain(app.footer_left) == "? for shortcuts" and prompt.vim_label is None, label
+            assert plain(app.footer_left) == "⏸ manual mode on · ? for shortcuts" and prompt.vim_label is None, label
             assert not _selected(app)[0] and prompt.selection.is_empty, label  # no paint left (the cursor is not on 0)
             await pilot.press("z")
-            assert "z" in prompt.text and plain(app.footer_left) == "? for shortcuts", label
+            assert "z" in prompt.text and plain(app.footer_left) == "⏸ manual mode on · ? for shortcuts", label
 
 
 async def test_a_message_that_could_not_be_sent_comes_back_in_the_mode_it_was_sent_from(tmp_path: Path) -> None:

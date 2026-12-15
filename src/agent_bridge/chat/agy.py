@@ -48,11 +48,13 @@ its list is answered (see Sessions):
 agy missing, exiting before the session is ready, or refusing a step is the single event
 `SessionEnded("failed_to_start")`, and no process is left.
 
-What the route offers. One model per value of the `model` option, in agy's order. Its levels are read from the flat
-ids: for base `B`, each flat id `B-<level>` that is not itself a base value (`gemini-pro-orchestrator-neon` starts
-with `gemini-pro-orchestrator-` and is a base value of its own), in the order the `thought_level` option lists
-them, any others after in agy's order. Gemini 4 Neon and Hydrogen offered low to xhigh, Gemini 4 Carbon and Claude
-Opus and Sonnet low to high, the three Orchestrators none. The modes are agy's, and plan is plan mode.
+What the route offers. One model per value of the `model` option, in agy's order but with agy's Orchestrators (a
+planner and an executor model in one) last, each with one line on what it is (`_model_choices`). Its levels are
+read from the flat ids: for base `B`, each flat id `B-<level>` that is not itself a base value
+(`gemini-pro-orchestrator-neon` starts with `gemini-pro-orchestrator-` and is a base value of its own), in the order
+the `thought_level` option lists them, any others after in agy's order. Gemini 4 Neon and Hydrogen offered low to
+xhigh, Gemini 4 Carbon and Claude Opus and Sonnet low to high, the three Orchestrators none. The modes are agy's,
+and plan is plan mode.
 
 Switches. `set_model` and `set_effort` write `session/set_config_option` (`model`, `thought_level`) and
 `set_mode` writes `session/set_mode`; agy took each during a turn too, answered at once, and the turn went on. A
@@ -393,8 +395,16 @@ agy's command takes secret values only on its command line, and the confirmation
 time abc starts agy. A batch file (`agy.cmd`) is refused: cmd.exe would read the server's settings. While an apply
 is on its way a switch of session is refused, and a close ends a command still running and waits for it.
 
-Not built yet: agy's own slash commands, bridge jobs as task rows and sub-agents. `refresh_usage` (the screen takes
-that quietly), `stop_task` and `run_command` raise `Unsupported`. Not done at all: audio and embedded context, which
+Bridge jobs as rows (`bridge_tasks.py`, as on the Codex route). Each `run` call of the bridge's tools is one task:
+its job id, activity and end come from the call's result and from the job's stream log. agy gives a client no way to
+call an MCP tool, and the bridge takes a cancel only from the process that runs the job, so x on a row and Stop leave
+that process a request in the state folder (`stop_requests.py`). A bridge too old to look for one leaves the job
+running, and abc says so after `STOP_ASKED_SECONDS`. Once the rows are gone (a switch of session, a close, agy's end)
+a request is left `STOP_LEFT_SECONDS` more for the bridge to take, then taken back, and a close waits for that.
+
+Not built yet: agy's own slash commands and agy's own sub-agents. `refresh_usage` (the screen takes
+that quietly) and `run_command` raise `Unsupported`, and `stop_task` does for anything but a bridge job (see Bridge
+jobs as rows). Not done at all: audio and embedded context, which
 agy offers and abc has no attachment for, and images in a reopened session's history, which agy does not replay.
 """
 
@@ -418,8 +428,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from agent_bridge import stop_requests
 from agent_bridge.chat import mcp_edit
+from agent_bridge.chat.bridge_tasks import BridgeTasks
 from agent_bridge.chat.codex import (
+    BRIDGE_SERVER,
     NO_SESSION_ID,
     SAME_SESSION,
     SESSIONS_PAGE,
@@ -623,6 +636,12 @@ SAFETY_BACKEND = "neon"  # the backend name the bridge keys an agy session's saf
 WAITING_CODE = -32603
 WAITING_TEXT = "waiting for a permission"
 REFUSALS = 3  # a steer refused so this many times comes back failed
+STOP_ASKED_SECONDS = 10.0  # a stop request the job has not ended by this long after was not taken
+STOP_LEFT_SECONDS = 2 * stop_requests.WATCH_SECONDS  # once the rows are gone: how long a request is left to be taken
+STOP_NOT_TAKEN = ("the bridge that runs it did not take the request, so the job may still be running (a bridge older "
+                  "than this abc takes none)")
+STOP_NOT_ENDED = "the bridge took the request, and the job has not ended yet"
+RUN_BEGUN_SECONDS = 1.0  # a bridge run that waits for its job, with no ask in this long: agy has begun it
 RETRY_WAIT = 1.0  # seconds a steer refused while no call was known to wait waits for agy's word on the permission
 
 _OPTION_LABELS = {
@@ -811,6 +830,9 @@ class AgyOrchestrator:
         self._bridge_state_dir = Path(bridge_state_dir) if bridge_state_dir is not None else None
         self._folder_wait = folder_wait_seconds
         self._reply_wait = reply_wait_seconds
+        self._bridge = self._new_bridge()  # the bridge jobs agy starts, as task rows (see Bridge jobs as rows)
+        self._old_bridges: list[BridgeTasks] = []  # those of the sessions this window left: awaited at the close
+        self._runs: dict[str, asyncio.TimerHandle] = {}  # waited `run` calls just begun: shown unless agy asks first
 
         self._queue: asyncio.Queue[ChatEvent] = asyncio.Queue()
         self._peer: RpcPeer | None = None
@@ -848,6 +870,7 @@ class AgyOrchestrator:
         self._mode_hold: str | None = None  # a mode the session did not take: prompts wait until agy confirms one
         self._context: tuple[int, int] | None = None  # the last context reading: used, size
         self._tasks: set[asyncio.Task[Any]] = set()  # the adapter's own tasks (a read of the bridge's jobs)
+        self._stops: set[asyncio.Task[None]] = set()  # stop requests still waited on (`_ask_stop`): a close awaits them
 
         # the turn
         self._turn_id: str | None = None
@@ -1119,7 +1142,10 @@ class AgyOrchestrator:
                 pass
 
     async def stop_task(self, task_id: str) -> None:
-        raise Unsupported(NOT_YET)
+        """Stops a bridge job agy started (see Bridge jobs as rows). Nothing else agy runs can be stopped alone."""
+        if task_id not in self._bridge.tasks:
+            raise Unsupported(NOT_YET)
+        self._bridge.stop(task_id)
 
     async def run_command(self, name: str, argument: str = "") -> None:
         raise Unsupported(NOT_YET)
@@ -1780,7 +1806,7 @@ class AgyOrchestrator:
             switch_model=True, switch_effort=True, switch_mode=True, images=prompts.get("image") is True,
             interrupt=True,
             resume=offered.get("loadSession") is True, context_meter=True, slash_passthrough=False,
-            background_tasks=False, stop_task=False, steer=True, run_command=False,
+            background_tasks=True, stop_task=True, steer=True, run_command=False,
             sessions=sessions.get("load") is not None and sessions.get("list") is not None,
             # Each mode agy is known to list asks or plans (its skip is a start flag, reported as mode `default`).
             # One it lists that abc does not know is not offered for saving: abc cannot tell what it asks.
@@ -1815,6 +1841,9 @@ class AgyOrchestrator:
         options = [s for s in self._settings if s.call != "set_mode" and not s.follows and not s.told]
         self._settings.clear()  # what was in line went to the new session's set-up (`_asked`, `_asked_mode`)
         self._session_id = switch.target
+        self._bridge.shut()  # the rows were the session's that is left
+        self._old_bridges.append(self._bridge)
+        self._bridge = self._new_bridge()
         self._model, self._effort, self._mode = switch.model, switch.effort, switch.mode
         self._mode_hold = switch.refused_mode  # the set-up asked for the mode a hold waited for, if there was one
         self._models, self._flat, self._modes = switch.models, switch.flat, switch.modes
@@ -2260,8 +2289,82 @@ class AgyOrchestrator:
             self._close_text()
             for event in events:
                 self._activity(event)
+        self._bridge_call(call_id, fields, released)
         if released:
             self._flush()
+
+    def _new_bridge(self) -> BridgeTasks:
+        return BridgeTasks(self._emit, lambda call, message: self._emit(CallFailed(call, message)),
+                           self._cancel_job, self._bridge_state_dir)
+
+    def _cancel_job(self, job_id: str, on_reply: Callable[[Any], None]) -> asyncio.Future[Any]:
+        """Asks the bridge process agy started to stop the job (`stop_requests.py`): agy gives a client no way to call
+        the bridge's own `cancel`. The job's log tells its end; a request nothing took is an error reply."""
+        if self._bridge_state_dir is None:
+            raise OrchestratorError("abc does not know the bridge's state folder.")
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        task = asyncio.create_task(self._ask_stop(self._bridge, self._bridge_state_dir, job_id, on_reply, future))
+        self._stops.add(task)
+        task.add_done_callback(self._stops.discard)
+        return future
+
+    async def _ask_stop(self, bridge: BridgeTasks, state_dir: Path, job_id: str, on_reply: Callable[[Any], None],
+                        future: asyncio.Future[Any]) -> None:
+        """Leaves the request and waits for the job's row to end, for at most `STOP_ASKED_SECONDS`. Once the rows are
+        gone (`bridge.is_shut`: a switch of session, a close, agy's end) no row ends any more: the request is left
+        `STOP_LEFT_SECONDS` for the bridge to take. A request nothing took is taken back."""
+        error: RpcError | None = None
+        try:
+            await asyncio.to_thread(stop_requests.ask, state_dir, job_id)
+            deadline = time.monotonic() + STOP_ASKED_SECONDS
+            while any(t.job_id == job_id and not t.ended for t in bridge.tasks.values()):
+                if bridge.is_shut:
+                    left = time.monotonic() + STOP_LEFT_SECONDS
+                    while time.monotonic() < left and await asyncio.to_thread(stop_requests.waiting, state_dir, job_id):
+                        await asyncio.sleep(0.1)
+                    break
+                if time.monotonic() > deadline:
+                    waiting = await asyncio.to_thread(stop_requests.take, state_dir, [job_id])
+                    error = RpcError(0, STOP_NOT_TAKEN if waiting else STOP_NOT_ENDED)
+                    break
+                await asyncio.sleep(0.1)
+        except (OSError, ValueError) as exc:
+            error = RpcError(0, str(exc))
+        finally:
+            stop_requests.take(state_dir, [job_id])  # not left for later
+            if not future.done():
+                future.set_result(None)
+        on_reply(Reply(error=error) if error is not None else Reply(result={"structuredContent": {
+            "job_id": job_id, "status": "cancelled"}}))
+
+    def _bridge_call(self, call_id: str, call: dict[str, Any], allowed: bool) -> None:
+        """One update of a call of the bridge's own tools, for its task row. agy says `in_progress` before it asks for
+        permission and again once it has it, so a `run` is a task once it was allowed (`allowed`: it was waiting
+        for that and moved on) or has completed. One agy never asks about shows no such step: a run that waits for
+        its job is taken as begun when `RUN_BEGUN_SECONDS` pass with no ask."""
+        if call.get("name") != "call_mcp_tool":
+            return
+        server, tool, args = _mcp_parts(call.get("rawInput"))
+        if server != BRIDGE_SERVER:
+            return
+        item = {"id": call_id, "tool": tool, "arguments": args}
+        status = call.get("status")
+        timer = self._runs.pop(call_id, None)
+        if timer is not None:
+            timer.cancel()
+        if status in ("completed", "failed"):
+            if status == "failed" and call_id not in self._bridge.tasks:
+                return  # refused, or it never began: no job, so no row
+            text = _output(call)
+            result = {"content": [{"type": "text", "text": text}]} if text else None
+            self._bridge.on_item("item/completed", {**item, "status": status, "result": result}, self._turn_id,
+                                 self._turn_id)
+        elif status == "in_progress" and tool == "run":
+            if allowed:
+                self._bridge.on_item("item/started", item, self._turn_id, self._turn_id)
+            elif call_id not in self._bridge.tasks and isinstance(args, dict) and args.get("wait_seconds"):
+                self._runs[call_id] = asyncio.get_running_loop().call_later(
+                    RUN_BEGUN_SECONDS, self._bridge_call, call_id, call, True)
 
     def _step_events(self, call_id: str, call: dict[str, Any], raw: str) -> list[StreamEvent]:
         """The start event of a call seen for the first time, and the result of one that just ended."""
@@ -2598,6 +2701,12 @@ class AgyOrchestrator:
         self._shown.clear()
         self._done.clear()
         self._waiting.clear()
+        runs, self._runs = self._runs, {}
+        for timer in runs.values():
+            timer.cancel()
+        self._bridge.turn_ended(turn, status == "interrupted")
+        if status == "interrupted" and not self._closing:  # at a close the bridge ends with agy, and its jobs with it
+            self._bridge.stop_turn(turn)
         if self._parked is not None:
             self._parked.cancel()
             self._parked = None
@@ -2629,9 +2738,10 @@ class AgyOrchestrator:
         await self._stop_limits()  # its process ended first, its outcome before `SessionEnded` (see Limits)
         self._changes.end()  # an MCP call on its way: its outcome, and its command ended and waited for (rule 16)
         await self._changes.settle()
-        if self._ended:
+        if self._ended:  # agy ended first: what its bridges still run is awaited all the same
             if self._peer is not None:
                 await self._peer.close()
+            await self._settle_bridges()
             return
         if reason == "closed" and self._turn_id is not None and self._peer is not None and self._peer.running:
             # agy is told, as Stop tells it, before it is ended (a Stop that ends the turn itself gives back its wait)
@@ -2645,6 +2755,16 @@ class AgyOrchestrator:
             await self._peer.close()
         code = self._peer.returncode if self._peer is not None and reason == "closed" else None
         self._end(reason, code, error)
+        await self._settle_bridges()
+
+    async def _settle_bridges(self) -> None:
+        """Each bridge's search and followers stopped and awaited, and each stop request still waited on (`_ask_stop`,
+        which lets a request go within `STOP_LEFT_SECONDS` once the rows are gone)."""
+        for bridge in (*self._old_bridges, self._bridge):
+            bridge.shut()
+            await bridge.wait_shut()
+        if self._stops:
+            await asyncio.wait(set(self._stops))
 
     def _end(self, reason: str, code: int | None, error: str | None) -> None:
         if self._ended:
@@ -2662,6 +2782,7 @@ class AgyOrchestrator:
             limits.cancel()
             self._limits_ending = limits  # `close()` waits for its process to be gone
             self._emit(CallFailed("read_limits", LIMITS_ENDED))
+        self._bridge.shut()
         self._fail_unresolved()
         self._changes.end()  # an MCP call on its way: its CallFailed, its command stopped (contract rule 16)
         self._queue.put_nowait(SessionEnded(reason, code, error))
@@ -2811,10 +2932,28 @@ def _effort_problem(effort: str, model: str | None, models: Sequence[ModelChoice
     return NO_LEVEL.format(label=label, effort=effort) if offered else NO_LEVELS.format(label=label)
 
 
+# agy's Orchestrators (`gemini-pro-orchestrator`, `-neon`, `-argon`) are two models in one: by agy's docs a larger
+# planner model plans and reviews the work, and a faster executor model does the searches, edits, builds and tests.
+# The planner is the one their label names; the executor is set in agy, not here.
+ORCHESTRATOR_WORD = "orchestrator"
+ORCHESTRATOR_DESCRIPTION = "agy's own pair: {planner} plans and reviews, a faster model does the edits and commands"
+
+
+def _is_orchestrator(value: str) -> bool:
+    return ORCHESTRATOR_WORD in value.lower().split("-")
+
+
+def _orchestrator_description(label: str) -> str:
+    """The line for an Orchestrator: the planner is the name in its label's brackets, "Orchestrator (Neon)"."""
+    inner = label[label.find("(") + 1: label.rfind(")")].strip() if "(" in label and label.endswith(")") else ""
+    return ORCHESTRATOR_DESCRIPTION.format(planner=inner or "a larger model")
+
+
 def _model_choices(config: list[dict[str, Any]], available: list[dict[str, Any]],
                    ) -> tuple[tuple[ModelChoice, ...], dict[str, tuple[str, str]]]:
     """The models agy offers, from the `model` option's values, each with the levels its flat ids give; and every
-    flat id that is a base value and a level, by that id."""
+    flat id that is a base value and a level, by that id. Its Orchestrators get a line on what they are: every model
+    picked in abc already leads the conversation, so their name says nothing there (the picker puts them last)."""
     bases = [(str(o["value"]), _str(o.get("name")) or str(o["value"]))
              for o in _option_values(config, MODEL_OPTION) if o.get("value")]
     values = {value for value, _ in bases}
@@ -2832,7 +2971,10 @@ def _model_choices(config: list[dict[str, Any]], available: list[dict[str, Any]]
     for value, label in bases:
         levels = [level for owner, level in flat.values() if owner == value]
         ordered = [level for level in order if level in levels] + [level for level in levels if level not in order]
-        choices.append(ModelChoice(value, label, efforts=tuple(ordered)))
+        if _is_orchestrator(value):
+            choices.append(ModelChoice(value, label, _orchestrator_description(label), efforts=tuple(ordered)))
+        else:
+            choices.append(ModelChoice(value, label, efforts=tuple(ordered)))
     return tuple(choices), flat
 
 

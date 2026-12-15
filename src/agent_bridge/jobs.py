@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from agent_bridge import file_changes, stream_log
+from agent_bridge import file_changes, stop_requests, stream_log
 from agent_bridge.backends.base import BackendAdapter
 from agent_bridge.backends.registry import BackendRegistry, get_default_registry
 from agent_bridge.config import (
@@ -31,6 +31,7 @@ from agent_bridge.config import (
     resolve_backend_and_model_hint,
 )
 from agent_bridge.dashboard import build_dashboard, resolve_window
+from agent_bridge.model_homes import misplaced
 from agent_bridge.models import JobRecord, JobStatus, RunCancelled, RunRequest, RunResult
 from agent_bridge.nesting import NOT_NESTED, NestedBridgeError, Nesting, process_identity
 from agent_bridge.process_control import (
@@ -229,6 +230,8 @@ class JobManager:
         self._owned_tasks: set[asyncio.Task[Any]] = set()
         # The one task stopping each job, shared by every caller of `cancel()`.
         self._stopping: dict[str, asyncio.Task[JobRecord]] = {}
+        # Looks for stop requests left by another window (`stop_requests.py`) while a job runs here.
+        self._stop_watch: asyncio.Task[None] | None = None
 
         self.store.register_owner(
             self.owner_id,
@@ -341,6 +344,19 @@ class JobManager:
         self._owned_tasks.discard(task)
         if not task.cancelled() and task.exception() is not None:
             logger.warning("Background task %s failed: %r", task.get_name(), task.exception())
+
+    async def _watch_stop_requests(self) -> None:
+        while running := [job_id for job_id, task in self._tasks.items() if not task.done()]:
+            try:
+                asked = await asyncio.to_thread(stop_requests.take, self.settings.state_dir, running)
+            except Exception as exc:  # the next look may work
+                logger.warning("Could not look for stop requests: %s", exc)
+                asked = []
+            for job_id in asked:
+                self._own_task(self.cancel(job_id), name=f"asked-stop-{job_id}")
+            tasks = [self._tasks[job_id] for job_id in running if job_id in self._tasks]
+            if tasks:  # until the next look, or sooner when every job has ended
+                await asyncio.wait(tasks, timeout=stop_requests.WATCH_SECONDS)
 
     async def _cancel_jobs_owned(self, job_ids: list[str]) -> list[JobRecord | BaseException]:
         """Cancel `job_ids` in a task the manager owns, and wait for it while the caller may.
@@ -481,6 +497,9 @@ class JobManager:
             raise ValueError(f"backend is required ({available}).")
 
         adapter = self.registry.get(resolved_backend)
+        wrong = misplaced(resolved_backend, model)
+        if wrong:
+            raise ValueError(wrong)
 
         if resolved_session_id and not adapter.capabilities.resume:
             raise ValueError(f"Backend {resolved_backend!r} does not support resuming sessions.")
@@ -720,6 +739,8 @@ class JobManager:
             name=f"job-{record.job_id}",
         )
         self._tasks[record.job_id] = task
+        if self._stop_watch is None or self._stop_watch.done():
+            self._stop_watch = self._own_task(self._watch_stop_requests(), name="stop-requests")
 
     def start(self, request: RunRequest) -> JobRecord:
         record = self._build_and_schedule_job(request, persist_sync=True)
