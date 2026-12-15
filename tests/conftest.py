@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -50,6 +51,17 @@ def _own_claude_config(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest
     reads the real `~/.claude`: abc reads Claude Code's saved sessions there. A test that needs another folder sets
     `CLAUDE_CONFIG_DIR` itself."""
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path_factory.mktemp("claude") / "config"))
+
+
+@pytest.fixture(autouse=True)
+def _colours_back_to_default() -> Iterator[None]:
+    """Put abc's colours back to its default theme after every test: a window opened with a scene lays the scene's
+    colours over the theme's for the whole process, and a later test would read them."""
+    yield
+    from agent_bridge.chat import theme
+
+    theme.use_look(None)
+    theme.use(theme.DEFAULT_THEME)
 
 
 @pytest.fixture
