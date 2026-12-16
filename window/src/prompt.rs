@@ -76,10 +76,12 @@ impl Prompt {
     /// A message that did not go: ahead of what was typed since, behind those that came back before it.
     pub fn give_back(&mut self, text: &str) {
         let now = self.editor.text.clone();
-        let since = match now.strip_prefix(&self.returned) {
-            Some(rest) if rest.is_empty() || rest.starts_with('\n') => rest.trim_start_matches('\n'),
+        let rest = Some(self.returned.as_str()).filter(|r| !r.is_empty()).and_then(|r| now.strip_prefix(r));
+        let since = match rest {
+            Some("") => "",
+            Some(rest) if rest.starts_with('\n') => &rest[1..],
             _ => {
-                self.returned.clear(); // what came back was changed since
+                self.returned.clear(); // nothing came back before, or it was changed since
                 &now
             }
         };

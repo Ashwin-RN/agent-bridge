@@ -545,6 +545,17 @@ async def test_a_job_started_after_a_move_that_failed_has_the_options_of_the_age
     await one.close()
 
 
+async def test_a_job_that_waited_for_its_turn_is_still_its_first_leads(make, tmp_path):
+    one, window = await make(Starter(tmp_path, claude=[ScriptedOrchestrator(READY)]))
+    await window.until(SessionReady)
+    jobs_on(one, tmp_path, claude=[job_route(delay=5.0)])
+    one.jobs.max_running = 0  # no place free yet
+    job = await one.jobs.start(request(tmp_path))
+    one.agent.ready = dataclasses.replace(READY, session_id="another")
+    assert job.lead_session == READY.session_id
+    await one.close()
+
+
 async def test_what_a_job_used_is_counted_under_its_lead_and_usage_says_it(make, tmp_path):
     state = tmp_path / "state"
     trace.apply_migrations(state)

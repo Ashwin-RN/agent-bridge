@@ -404,3 +404,35 @@ async def test_big_results_past_their_days_are_deleted_when_a_window_opens_and_t
     await window.until(SessionReady)
     assert not old.parent.exists() and new.exists() and counts.exists()
     await one.close()
+
+
+def test_only_abcs_own_folders_are_cleared_and_one_that_cannot_be_read_stops_nothing(tmp_path, monkeypatch):
+    def old(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x", encoding="utf-8")
+        os.utime(path, (1, 1))
+        return path
+
+    theirs = old(tmp_path / "theirs" / "notes" / "mine.txt")
+    linked = tmp_path / "state" / "results"
+    linked.parent.mkdir()
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(tmp_path / "theirs"), str(linked))
+    else:
+        linked.symlink_to(tmp_path / "theirs")
+    kept.drop_old(linked, 1, kept.RESULT_NAME)
+    assert theirs.exists()
+    root = tmp_path / "own"
+    shut, gone = old(root / "a-shut" / "t.txt"), old(root / "b" / "t.txt")
+    read = type(root).iterdir
+
+    def refuse(self):
+        if self.name == "a-shut":
+            raise PermissionError("access denied")
+        return read(self)
+
+    monkeypatch.setattr(type(root), "iterdir", refuse)
+    kept.drop_old(root, 1, kept.RESULT_NAME)
+    assert shut.exists() and not gone.exists()

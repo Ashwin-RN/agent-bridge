@@ -263,6 +263,7 @@ impl App {
             Event::Waiting { queued, steering } => (self.queued, self.steering) = (queued, steering),
             Event::GivenBack { text } => self.prompt.give_back(&text),
             Event::TurnStarted { origin } => {
+                self.facts.counted = false;
                 self.turn = Some(Instant::now());
                 if origin == "agent" {
                     self.painter.notice("The agent started this turn on its own");
@@ -437,8 +438,8 @@ impl App {
         let at = self.sessions.len();
         self.sessions.extend(list.sessions);
         self.more_sessions = list.next_cursor;
-        if self.dialog.as_ref().is_some_and(|d| !matches!(d, Dialog::List(l) if l.what == What::Sessions)) {
-            return; // something else was opened meanwhile
+        if !first && self.dialog.as_ref().is_some_and(|d| !matches!(d, Dialog::List(l) if l.what == What::Sessions)) {
+            return; // something else was opened meanwhile; a start waits for its pick, whatever is open
         }
         if self.sessions.is_empty() {
             self.say("There is no saved session in this folder yet");

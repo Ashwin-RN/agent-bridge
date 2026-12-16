@@ -135,7 +135,7 @@ impl Facts {
 
     /// A turn ended: its tokens, unless they came before; a turn that ran no model has none, and the last ones stay.
     pub fn turn_ended(&mut self, tokens: BTreeMap<String, i64>) {
-        if !std::mem::take(&mut self.counted) && tokens.values().any(|n| *n > 0) {
+        if !self.counted && tokens.values().any(|n| *n > 0) {
             self.usage.tokens = tokens;
         }
     }

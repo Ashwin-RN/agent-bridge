@@ -52,6 +52,7 @@ class Job:
     scope: Scope
     chosen: Chosen
     reads: ReadRecord
+    lead_session: str | None = None  # the session it was started from: what it uses is counted under it
     created: float = field(default_factory=time.monotonic)
     state: str = QUEUED
     outcome: str | None = None  # how the last run ended: finished, failed, stopped

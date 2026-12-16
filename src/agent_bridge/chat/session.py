@@ -44,7 +44,7 @@ from agent_bridge.chat.contract import (
 from agent_bridge.chat.follow import Tasks
 from agent_bridge.chat.fresh import plan_words
 from agent_bridge.chat.mcp_ask import McpAsk
-from agent_bridge.chat.guess import Guesser
+from agent_bridge.chat.guess import Asked, Guesser
 from agent_bridge.chat.history import History
 from agent_bridge.stream_events import StreamEvent
 
@@ -350,14 +350,21 @@ class Session:
             await self._heard(agent, SessionEnded("failed_to_start" if agent.ready is None else "exited", error=LOST))
 
     async def _heard(self, agent: Agent, event: Any) -> None:
-        asked, guesser, before = None, self.guesser, self.guesser.generation if self.guesser is not None else 0
-        if guesser is not None:
-            asked = guesser.event(event)
+        asked = self._guess_from(event)
         await self._on(agent, event)
-        if guesser is not None and guesser.generation != before and not self.busy:
-            self.tell(MessageGuess(""))  # the turn it was made from has since read what no guess is made from
         if asked is not None and not self.busy and not self.queue:
             self.guesser.start(asked, self._guessed)  # type: ignore[union-attr]
+
+    def _guess_from(self, event: Any) -> Asked | None:
+        """What to ask for a guess after `event`, the lead's or a job's. A guess that stands is taken back when the turn
+        it was made from has since read what no guess is made from."""
+        if self.guesser is None:
+            return None
+        before = self.guesser.generation
+        asked = self.guesser.event(event)
+        if self.guesser.generation != before and not self.busy:
+            self.tell(MessageGuess(""))
+        return asked
 
     def _record_lines(self, record: Any) -> None:
         for line in record.take_lines():
@@ -1233,14 +1240,15 @@ class Session:
         """A job's work in the lead's work record, as a sub-agent's: its steps and answer, and its row told as a bridge
         job's, by the marker its processes carry (`routes.parent_job`), so that its shell's `abc recall` reads the
         lead's conversation."""
-        record = self.agent.record if self.agent is not None else None
-        if record is None or isinstance(event, TaskActivity) and not isinstance(event.event, StreamEvent):
+        if isinstance(event, TaskActivity) and not isinstance(event.event, StreamEvent):
             return  # the brief and the user's messages to the job are not its work
         if isinstance(event, TaskUpdated):
             job = self.jobs.jobs[event.task_id]
             event = dataclasses.replace(event, kind="bridge", job_id=parent_job(self.jobs.job_key(job)),
                                         backend=job.chosen.route, model=job.chosen.model)
-        record.event(event)
+        if self.agent is not None and self.agent.record is not None:
+            self.agent.record.event(event)
+        self._guess_from(event)
 
     def _task(self, event: Any) -> None:
         """A task's event, the lead's or a job's, as the window is told it."""

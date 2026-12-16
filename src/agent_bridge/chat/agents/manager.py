@@ -205,7 +205,7 @@ class AgentManager:
         reads = await asyncio.to_thread(ReadRecord, given, cwd)
         self._count += 1
         job = Job(f"a{self._count}", name, request.kind, request.size, request.mode, request.brief, cwd, given,
-                  chosen, reads)
+                  chosen, reads, self.lead_session())
         self.jobs[job.id] = job
         job.detail = QUEUED
         self._emit_task(job, "started")
@@ -310,7 +310,7 @@ class AgentManager:
                                      model=job.chosen.model, effort=job.chosen.effort, job_id=self.job_key(job),
                                      settings=self.settings, resume=job.session_id if job.reopen else None)
         trace = SessionTrace.open(self.state_dir, route=job.chosen.route, options=options,
-                                  parent=self.lead_session()) if options.tracing else None
+                                  parent=job.lead_session) if options.tracing else None
         if trace is not None:
             trace.attach(job.orchestrator)
             self.traces.append(trace)

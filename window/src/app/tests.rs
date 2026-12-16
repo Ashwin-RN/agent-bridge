@@ -762,6 +762,13 @@ fn messages_given_back_stand_in_the_order_they_were_sent_ahead_of_the_draft() {
     w.press(KeyCode::Enter);
     w.say("GivenBack", json!({"text": "fourth"}));
     assert_eq!(w.app.prompt.editor.text, "fourth");
+    for draft in ["\n\nindented", "\nx"] {
+        w.app.prompt.set(draft);
+        w.say("GivenBack", json!({"text": "a"}));
+        w.say("GivenBack", json!({"text": "b"}));
+        assert_eq!(w.app.prompt.editor.text, format!("a\nb\n{draft}"), "the draft stays as it was typed");
+        w.press(KeyCode::Enter);
+    }
 }
 
 #[test]
@@ -784,8 +791,13 @@ fn the_last_turns_tokens_are_shown_whenever_they_come_and_a_turn_with_none_keeps
     w.say("UsageUpdated", json!({"tokens": {"output_tokens": 0}}));
     shows(&mut w, "output 22");
     w.say("UsageUpdated", json!({"tokens": {"output_tokens": 33}}));
-    end(&mut w, 44); // its own count came first
-    shows(&mut w, "output 33");
+    shows(&mut w, "output 33"); // told after the turn's end: that turn's, not the next one's
+    end(&mut w, 44);
+    shows(&mut w, "output 44");
+    w.say("TurnStarted", json!({"turn_id": "t", "origin": "user"}));
+    w.say("UsageUpdated", json!({"tokens": {"output_tokens": 55}}));
+    w.say("TurnEnded", json!({"turn_id": "t", "status": "completed", "usage": {"output_tokens": 66}}));
+    shows(&mut w, "output 55"); // its own count came first
 }
 
 #[test]
@@ -854,4 +866,14 @@ fn the_faster_tier_is_told_in_the_agents_own_words() {
     w.say("StateChanged", json!({"fast": true}));
     w.app.open(Dialog::Panel(Panel::Status, 0));
     assert!(!w.shows("on ("), "no brackets with nothing in them");
+}
+
+#[test]
+fn the_pick_a_start_waits_for_is_shown_whatever_is_open() {
+    let mut w = Window::new();
+    w.app.facts.started = false;
+    w.app.facts.hello.pick_session = true;
+    w.app.command("config");
+    w.say("SessionList", json!({"sessions": [{"session_id": "a", "preview": "an old talk"}]}));
+    assert!(w.shows("an old talk"));
 }

@@ -12,6 +12,8 @@ from agent_bridge.chat.contract import (
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.chat.settings import load_settings
 from agent_bridge.stream_events import StreamEvent
+from test_abc_agent_manager import ready as job_ready, request
+from test_abc_agent_session import jobs_on
 from test_session import READY, Starter, make, ready, sent, until_true  # noqa: F401 - `make` is a fixture
 
 ASKED = "add a retry to the upload"
@@ -146,6 +148,23 @@ async def test_a_guess_told_is_taken_back_when_a_sub_agent_of_its_turn_later_rea
     await asyncio.sleep(0.2)
     # the window shows the last guess it was told until it is told another: one with no words takes it away
     assert guesses(window)[-1] == ""
+    await one.close()
+
+
+async def test_a_guess_is_taken_back_when_abcs_own_job_of_its_turn_reads_a_secrets_file(make, tmp_path):
+    stand = Stand()
+    one, window, agent = await guessing(make, tmp_path, [[TurnStarted("t1")]], stand)
+    secret = Activity(StreamEvent("tool_call", tool="Read", input={"file_path": ".env"}, item_id="r"))
+    route = ScriptedOrchestrator(job_ready("dontAsk"), [[TurnStarted("j1")]])
+    jobs_on(one, tmp_path, claude=[route])
+    await one.submit(ASKED)
+    await window.until(TurnStarted)
+    await one.jobs.start(request(tmp_path))
+    await until_true(lambda: "send" in [c.name for c in route.calls])
+    agent.push(Activity(StreamEvent("message", text="Done.")), TurnEnded("t1"))
+    await window.until(MessageGuess(GUESS))
+    route.push(secret)
+    await until_true(lambda: guesses(window)[-1] == "")
     await one.close()
 
 
