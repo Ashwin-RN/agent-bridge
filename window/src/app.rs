@@ -69,7 +69,8 @@ enum Asked {
     Counts,
     Limits,
     /// An image, with the pasted path that named it.
-    Image(String),
+    /// With the path it was pasted as, and the message it is for (`Prompt::message`).
+    Image(String, usize),
     /// An approval's answer, after which this is sent.
     Note(String),
 }
@@ -157,6 +158,7 @@ impl App {
             Incoming::Event(event) => self.event(event),
             Incoming::Answer(id, answer) => {
                 let why = self.asked.remove(&id);
+                self.hits.clear(); // it may put a list in another's place
                 match answer {
                     Ok(value) => self.answer(why, value),
                     Err(line) => self.refused(why, &line),
@@ -168,13 +170,16 @@ impl App {
 
     fn answer(&mut self, why: Option<Asked>, value: Value) {
         match why {
-            Some(Asked::Message(text)) if value == json!(true) => self.prompt.remember(text),
+            Some(Asked::Message(text)) if value != json!(false) => self.prompt.remember(text),
             Some(Asked::Agents(title)) => {
                 self.dialog = Models::new(contract::shaped(value)).map(|models| Dialog::Models(title, models));
             }
             Some(Asked::Files) => self.prompt.have_files(contract::shaped(value)),
             Some(Asked::Counts) => self.facts.counts = contract::shaped(value),
-            Some(Asked::Image(path)) => match value.as_str() {
+            Some(Asked::Image(_, message)) if message != self.prompt.message => {
+                self.say("The image came after the message had gone");
+            }
+            Some(Asked::Image(path, _)) => match value.as_str() {
                 Some(mark) => self.prompt.attached(mark, &path),
                 None if path.is_empty() => self.say("There is no image in the clipboard"),
                 None => {}
@@ -252,7 +257,7 @@ impl App {
                     self.ask("agents", json!({}), Asked::Agents(PICK_ANOTHER));
                 }
             }
-            Event::ApprovalRequested(request) => self.asks.push_back(Ask::new(*request)),
+            Event::ApprovalRequested(request) => self.asks.push_back(Ask::new(*request, !self.asks.is_empty())),
             Event::ApprovalClosed { request_id } => self.asks.retain(|a| a.request.request_id != request_id),
             Event::TaskUpdated(task) => self.task(*task),
             Event::TaskActivity { task_id, event } => self.tasks.did(&task_id, &event),
@@ -446,7 +451,7 @@ impl App {
         self.flash.take_if(|(_, until)| *until <= now);
         if let Some(path) = self.prompt.pasted() {
             let params = json!({"path": path, "draft": self.prompt.editor.text});
-            self.ask("attach_image", params, Asked::Image(path));
+            self.ask("attach_image", params, Asked::Image(path, self.prompt.message));
         }
         if now < self.due {
             return;
@@ -471,6 +476,7 @@ impl App {
 
     pub fn key(&mut self, mut key: KeyEvent) {
         self.still();
+        self.hits.clear(); // a click after it is for what it changes
         let held = |m| key.modifiers.contains(m);
         let (ctrl, alt) = (held(KeyModifiers::CONTROL), held(KeyModifiers::ALT));
         if let KeyCode::Char(c) = &mut key.code
@@ -478,7 +484,6 @@ impl App {
         {
             c.make_ascii_lowercase(); // with Caps Lock on, Ctrl+C comes as Ctrl+"C"
         }
-        let asks = self.asks.front().is_some();
         match key.code {
             KeyCode::Esc => return self.escape(),
             KeyCode::Char('c') if ctrl => return self.ctrl_c(),
@@ -486,9 +491,13 @@ impl App {
             KeyCode::End if ctrl => return self.view().follow(),
             _ => {}
         }
-        if asks {
-            let answer = self.asks.front_mut().and_then(|ask| ask.key(&key));
-            return self.answered(answer);
+        match self.asks.front_mut() {
+            Some(ask) if ask.seen() => {
+                let answer = ask.key(&key);
+                return self.answered(answer);
+            }
+            Some(ask) if ask.follows => return,
+            _ => {} // none, or one that just came up: the key is for what it covers
         }
         if let Some(dialog) = &mut self.dialog {
             let done = dialog.key(&key);
@@ -512,7 +521,7 @@ impl App {
     /// Text that came faster than a hand types.
     pub fn paste(&mut self, text: &str, follows: bool) {
         self.still();
-        if let Some(ask) = self.asks.front_mut() {
+        if let Some(ask) = self.asks.front_mut().filter(|ask| ask.follows || ask.seen()) {
             if ask.typing() {
                 ask.editor.insert(text);
             }
@@ -529,8 +538,9 @@ impl App {
             Act::Files => self.ask("files", json!({}), Asked::Files),
             Act::PasteImage => {
                 let draft = json!({"draft": self.prompt.editor.text});
-                self.ask("paste_image", draft, Asked::Image(String::new()));
+                self.ask("paste_image", draft, Asked::Image(String::new(), self.prompt.message));
             }
+            Act::SendNow(text) if self.tasks.open.is_some() => self.submit(text),
             Act::SendNow(text) => self.ask("send_now", json!({"text": text}), Asked::Message(text)),
             Act::Submit(text) => {
                 let name = text.trim().strip_prefix('/').unwrap_or_default().to_string();
@@ -543,7 +553,16 @@ impl App {
             }
         }
     }
+    /// A message goes to whose conversation is on the screen; a task that takes none gives way to the main one.
     fn submit(&mut self, text: String) {
+        if let Some(task) = self.tasks.open.map(|n| &self.tasks.list[n].told) {
+            if task.messages && !text.starts_with(['/', '!']) {
+                let params = json!({"task_id": task.task_id, "text": text});
+                self.view().follow();
+                return self.ask("tell_task", params, Asked::Message(text));
+            }
+            self.open_task(None);
+        }
         self.view().follow();
         self.ask("submit", json!({"text": text}), Asked::Message(text));
     }
@@ -794,6 +813,9 @@ impl App {
                 self.still();
                 self.view().unpick();
                 if let Some((area, hit)) = hit {
+                    if !matches!(hit, Hit::Conversation | Hit::Prompt) {
+                        self.hits.clear(); // what is there changes now: the next click is for the next frame
+                    }
                     self.press(hit, at.x - area.x, at.y - area.y);
                 }
             }
@@ -830,7 +852,7 @@ impl App {
             Hit::Task(n) => self.open_task(Some(n)),
             Hit::Spot(spot) => {
                 if let Some(ask) = self.asks.front_mut() {
-                    let answer = ask.click(spot);
+                    let answer = if ask.seen() { ask.click(spot) } else { None };
                     self.answered(answer);
                 } else if let Some(dialog) = &mut self.dialog {
                     let done = dialog.click(spot);

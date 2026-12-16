@@ -56,6 +56,8 @@ pub struct Prompt {
     pub commands: Vec<Item>,
     pub guess: String,
     pub shortcuts: bool,
+    /// Counts the messages that left: what was asked for one is not for the next.
+    pub message: usize,
     past: Option<(usize, String)>, // the earlier message shown, and what was typed before it
     search: Option<String>,        // what was typed before Ctrl+R
     menu: Option<Menu>,
@@ -88,6 +90,7 @@ impl Prompt {
 
     fn take(&mut self) -> String {
         (self.past, self.menu, self.pasting) = (None, None, None);
+        self.message += 1;
         if let Some(vim) = &mut self.vim {
             vim.start_typing();
         }
@@ -117,6 +120,7 @@ impl Prompt {
             return act;
         }
         match key.code {
+            KeyCode::Enter if self.search.is_some() => return Act::Done, // nothing found: no message is in the prompt
             KeyCode::Char('r') if ctrl && self.types() => return self.find_earlier(),
             KeyCode::Char('r') if ctrl => self.editor.redo(),
             KeyCode::Char('v') if ctrl || alt => return Act::PasteImage,

@@ -411,6 +411,8 @@ class _ClaudeParser:
             if status in (None, "allowed"):
                 return []
             return [StreamEvent("notice", text=f"rate limit {status}", status=str(status), raw_type=etype)]
+        if etype == "conversation_reset":  # after /clear
+            return []
         if etype == "result":
             events: list[StreamEvent] = []
             subtype = _str_or_none(obj.get("subtype"))

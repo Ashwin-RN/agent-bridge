@@ -74,6 +74,10 @@ impl Window {
         println!("looking for {text:?} in\n{}\n", screen.join("\n")); // seen only when the test fails
         screen.iter().any(|line| line.contains(text))
     }
+    /// The question in view has been there for a while.
+    fn look(&mut self) {
+        self.app.asks.front_mut().unwrap().look();
+    }
     fn approval(&mut self, id: &str) {
         self.say(
             "ApprovalRequested",
@@ -121,6 +125,7 @@ fn approvals_are_asked_in_turn_over_what_is_open_and_nothing_typed_is_lost() {
     w.approval("one");
     w.approval("two");
     assert!(w.shows("Run one?") && !w.shows("Run two?"));
+    w.look();
     w.press(KeyCode::Enter);
     let (_, method, params) = w.only_call();
     assert_eq!(
@@ -187,6 +192,34 @@ fn a_sub_agent_opens_in_place_of_the_conversation_and_escape_comes_back() {
     assert!(w.calls().is_empty(), "abc sends this task's work all along");
     w.press(KeyCode::Esc);
     assert!(w.shows("the main talk"));
+}
+
+#[test]
+fn what_is_written_under_an_open_sub_agent_goes_to_it() {
+    let mut w = Window::new();
+    let task = |id: &str, takes: bool| json!({"task_id": id, "state": "started", "kind": "agent", "name": id, "activity": true, "messages": takes});
+    w.say("TaskUpdated", task("listens", true));
+    w.say("TaskUpdated", task("deaf", false));
+    let at = w.find("listens");
+    w.mouse(MouseEventKind::Down(MouseButton::Left), at);
+    w.write("look at the tests too");
+    w.press(KeyCode::Enter);
+    let (id, method, params) = w.only_call();
+    assert_eq!(
+        (method.as_str(), &params),
+        ("tell_task", &json!({"task_id": "listens", "text": "look at the tests too"}))
+    );
+    w.answer(json!({"id": id, "result": null}));
+    w.say("TaskActivity", json!({"task_id": "listens", "event": {"text": "look at the tests too"}}));
+    assert!(w.shows("❯ look at the tests too"), "said in the sub-agent's own conversation");
+    w.press(KeyCode::Esc);
+    assert!(!w.shows("look at the tests too"));
+    // one that takes no messages gives way to the main conversation
+    let at = w.find("deaf");
+    w.mouse(MouseEventKind::Down(MouseButton::Left), at);
+    w.write("to the agent");
+    w.press(KeyCode::Enter);
+    assert_eq!(w.only_call().1, "submit");
 }
 
 #[test]
@@ -269,4 +302,61 @@ fn no_size_of_the_terminal_is_too_small() {
             }
         }
     }
+}
+
+#[test]
+fn an_answer_is_only_given_to_a_question_that_has_been_seen() {
+    let mut w = Window::new();
+    w.write("my own words");
+    w.approval("one");
+    w.approval("two");
+    let yes = w.find("1. Yes");
+    w.mouse(MouseEventKind::Down(MouseButton::Left), yes);
+    w.press(KeyCode::Char('1'));
+    w.press(KeyCode::Enter);
+    let (_, method, params) = w.only_call();
+    assert_eq!((method.as_str(), &params["text"]), ("submit", &json!("my own words1")), "the keys were for the prompt");
+    w.look();
+    w.press(KeyCode::Enter);
+    assert_eq!(w.only_call().2["request_id"], "one");
+    assert!(w.shows("Run two?"));
+    w.press(KeyCode::Char('1')); // typed twice for the first one
+    w.press(KeyCode::Enter);
+    assert!(w.calls().is_empty() && w.app.prompt.editor.text.is_empty());
+    w.look();
+    let yes = w.find("1. Yes");
+    w.mouse(MouseEventKind::Down(MouseButton::Left), yes);
+    assert_eq!(w.only_call().2["request_id"], "two");
+}
+
+#[test]
+fn a_second_click_before_the_next_frame_takes_nothing_from_the_list_that_comes() {
+    let mut w = Window::new();
+    w.app.command("config");
+    let at = w.find("Vim");
+    w.mouse(MouseEventKind::Down(MouseButton::Left), at);
+    w.mouse(MouseEventKind::Down(MouseButton::Left), at);
+    assert!(w.calls().is_empty(), "the first opened the setting's choices; the second was not for them");
+}
+
+#[test]
+fn an_image_that_comes_after_its_message_went_is_not_put_in_the_next() {
+    let mut w = Window::new();
+    w.app.key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    let (id, method, _) = w.only_call();
+    assert_eq!(method, "paste_image");
+    w.write("look");
+    w.press(KeyCode::Enter);
+    w.write("next");
+    w.answer(json!({"id": id, "result": "[Image #1]"}));
+    assert!(w.shows("next") && !w.shows("[Image #1]"));
+}
+
+#[test]
+fn a_search_that_finds_nothing_is_not_sent() {
+    let mut w = Window::new();
+    w.app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    w.write("!nothing like it");
+    w.press(KeyCode::Enter);
+    assert!(w.calls().is_empty());
 }

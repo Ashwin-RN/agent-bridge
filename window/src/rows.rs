@@ -180,13 +180,15 @@ impl Step {
     }
 
     fn finish(&mut self, event: &Event) {
+        let status = event.status.as_deref().unwrap_or_default().to_lowercase();
         let failed =
-            matches!(event.status.as_deref().map(str::to_lowercase).as_deref(), Some("error" | "failed" | "declined"))
-                || event.exit_code.is_some_and(|c| c != 0);
+            matches!(status.as_str(), "error" | "failed" | "declined") || event.exit_code.is_some_and(|c| c != 0);
         self.state = if failed { State::Failed } else { State::Done };
         self.output = printed(event.output.as_deref().unwrap_or_default());
         if self.output.starts_with(LAUNCHED) {
             self.summary = Some("Working in the background".into()); // the rest is a note to the model
+        } else if status == "declined" {
+            self.summary = Some("Refused: it was not run".into());
         } else if self.output.trim().is_empty() {
             self.summary = event.exit_code.filter(|c| *c != 0).map(|c| format!("Exit code {c}"));
         }
@@ -658,6 +660,13 @@ mod tests {
         let rows = shown(&[run, done], false);
         assert_eq!(rows[..4], ["● Bash(cargo test)", "  ⎿  running 3 tests", "     ok a", "     ok b"]);
         assert_eq!(rows[4], "     … +3 lines (ctrl+o to expand)");
+    }
+
+    #[test]
+    fn a_refused_command_says_that_it_was_not_run() {
+        let run = json!({"kind": "command", "item_id": "c", "tool": "Shell", "input": {"command": "rm x"}});
+        let refused = json!({"kind": "command_result", "item_id": "c", "status": "declined"});
+        assert_eq!(shown(&[run, refused], false), ["● Shell(rm x)", "  ⎿  Refused: it was not run"]);
     }
 
     #[test]

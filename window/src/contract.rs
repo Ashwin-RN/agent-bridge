@@ -122,6 +122,7 @@ said! {
         name: Option<String>,
         model: Option<String>,
         activity: bool,
+        messages: bool,
         ran_on: Option<String>,
     }
     TaskAnswer { task_id: String, text: String, name: Option<String>, label: Option<String> }

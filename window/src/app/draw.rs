@@ -143,6 +143,8 @@ impl App {
             dim("type to search · ctrl+r or ↑/↓ move · enter take it · esc back")
         } else if self.prompt.editor.text.starts_with('!') {
             dim("! shell: runs here at once, and the agent sees the result with your next message")
+        } else if let Some(task) = self.tasks.open.map(|n| &self.tasks.list[n]).filter(|task| task.told.messages) {
+            dim(&format!("enter sends to {} · esc back", task.name()))
         } else if self.tasks.at.is_some() {
             dim("↑/↓ move · enter open · x stop · esc back")
         } else {

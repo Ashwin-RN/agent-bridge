@@ -22,6 +22,8 @@ const POINTER: &str = "❯ ";
 const LIST_ROWS: usize = 10;
 const EDITOR_ROWS: usize = 10;
 /// Letters typed within this long of one another are one word in the model picker.
+/// How long a question is on the screen before it takes an answer.
+const SEEN: Duration = Duration::from_millis(400);
 const WORD: Duration = Duration::from_millis(1200);
 /// A window narrower than this shows the model picker's agents one at a time.
 const NARROW: usize = 100;
@@ -487,6 +489,9 @@ pub struct Ask {
     asked: usize, // the question in view
     ticked: BTreeSet<usize>,
     answers: BTreeMap<String, Vec<String>>,
+    /// It came while another was asked, and is shown in that one's place.
+    pub follows: bool,
+    shown: Option<Instant>,
 }
 
 impl ApprovalOption {
@@ -504,7 +509,7 @@ fn editable(input: &Value) -> String {
 }
 
 impl Ask {
-    pub fn new(request: ApprovalRequested) -> Ask {
+    pub fn new(request: ApprovalRequested, follows: bool) -> Ask {
         let text = request.detail.clone().unwrap_or_else(|| {
             if request.input.is_null() || !request.questions.is_empty() {
                 String::new()
@@ -535,7 +540,18 @@ impl Ask {
             asked: 0,
             ticked: BTreeSet::new(),
             answers: BTreeMap::new(),
+            follows,
+            shown: None,
         }
+    }
+
+    /// Whether a key or a click now can be meant for it: one made as it came up was for what was there before.
+    pub fn seen(&self) -> bool {
+        self.shown.is_some_and(|at| at.elapsed() >= SEEN)
+    }
+    #[cfg(test)]
+    pub fn look(&mut self) {
+        self.shown = Instant::now().checked_sub(SEEN);
     }
 
     fn refusal(&self) -> Option<usize> {
@@ -715,6 +731,7 @@ impl Ask {
 
     /// `most` is the height there is: a long detail is cut to it and scrolls.
     pub fn draw(&mut self, width: usize, most: usize, palette: &Palette) -> Sheet {
+        self.shown.get_or_insert_with(Instant::now);
         let mut answers = Sheet::default();
         if self.stage == Stage::Question || self.stage == Stage::Own {
             self.draw_question(&mut answers, width, palette);
@@ -932,7 +949,7 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
     fn ask(value: Value) -> Ask {
-        Ask::new(serde_json::from_value(value).unwrap())
+        Ask::new(serde_json::from_value(value).unwrap(), false)
     }
     fn keys(ask: &mut Ask, keys: &str) -> Option<Answer> {
         keys.chars().fold(None, |_, c| ask.key(&press(if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) })))

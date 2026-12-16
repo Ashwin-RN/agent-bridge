@@ -3,7 +3,6 @@
 use crate::contract::{Hello, ModelChoice, RateLimit, SessionReady, StateChanged, UsageUpdated};
 use crate::style::Run;
 use chrono::{DateTime, Local, TimeDelta};
-use std::collections::BTreeMap;
 use unicode_width::UnicodeWidthStr;
 
 const BAR: usize = 20;
@@ -210,15 +209,10 @@ impl Facts {
         } else if usage.limits.is_empty() {
             rows.push(("Limits".into(), "none reported".into()));
         }
-        let tokens = |tokens: &BTreeMap<String, i64>| {
-            tokens
-                .iter()
-                .map(|(name, n)| format!("{} {}", plain_name(name), grouped(*n)))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        };
-        let last = if usage.tokens.is_empty() { "no turn reported yet".into() } else { tokens(&usage.tokens) };
-        rows.push(("Last turn".into(), last));
+        let spent = usage.tokens.iter().filter(|(_, n)| **n > 0);
+        let spent = spent.map(|(name, n)| format!("{} {}", plain_name(name).replace(" tokens", ""), grouped(*n)));
+        let last = Some(spent.collect::<Vec<_>>().join(" · ")).filter(|said| !said.is_empty());
+        rows.push(("Last turn's tokens".into(), last.unwrap_or_else(|| "none reported yet".into())));
         rows.extend(usage.cost_usd.map(|cost| ("Session cost".to_string(), format!("${cost:.2}"))));
         rows
     }

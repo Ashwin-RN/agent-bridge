@@ -98,6 +98,7 @@ impl Tasks {
             model: now.model.or(old.model),
             ran_on: now.ran_on.or(old.ran_on),
             activity: now.activity || old.activity,
+            messages: now.messages || old.messages,
             ..now
         };
         // a sub-agent may be given more work after it ended: its row counts each run by itself

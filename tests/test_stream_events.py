@@ -372,3 +372,7 @@ def test_claude_whole_blocks_without_a_stream_are_numbered_by_their_place_in_the
     events = parse_lines("claude", _claude_wire("permission.jsonl"))
     message = _kind(events, "message")[-1]
     assert message.item_id == "msg_demo0004:1" and message.text.startswith("I created `probe.txt`")
+
+
+def test_claudes_word_that_a_conversation_was_cleared_is_not_shown() -> None:
+    assert StreamParser("claude").feed('{"type": "conversation_reset", "session_id": "s"}') == []
