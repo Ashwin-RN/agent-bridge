@@ -313,6 +313,7 @@ Pass `response_file=True` on `run` or `jobs` to keep a long reply out of the con
 | `transient_service` | A network or server error | Retry a read-only task; inspect `git status`/`git diff` first on an edit task |
 | `interactive_fallback` | `agy` fell back to interactive approval prompts | Use `codex` or `claude` with `mode="edit"` and `worktree=True` |
 | `permission_error` | The sandbox denied an action, or `agy`/`claude` was denied an action and ended with no reply | Use `mode="edit"` or `extra_dirs` if writes were intended, or tell the agent to use file tools |
+| `too_many_agents` | `agy` opened more than three sub-agents of its own, so the job was stopped | Give smaller jobs, and say in the prompt that the agent is to do the work itself |
 | `cli_error` | Any other CLI failure, missing CLI, a session held by another job, or a stream that ended without its final event | Read `error` and `stderr_tail`, check `backends`, and inspect `git diff` on edit tasks |
 | `launch_error` | The subprocess could not be started safely | Read `error` |
 | `cancelled` | The job was cancelled | Inspect `git status`/`git diff` on edit tasks |

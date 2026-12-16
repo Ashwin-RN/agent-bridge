@@ -15,7 +15,7 @@ owner through the host (`AgentManager(on_approval=...)`), and is refused when th
 
 - Claude Code: `acceptEdits`, with the bridge's deny rules for `git push` (`CLAUDE_EDIT_DENY_RULES`).
 - Codex and NVIDIA: `ask` (`workspace-write` sandbox, Codex asks before what the sandbox would block).
-- agy: `accept-edits`.
+- agy: `accept-edits`, told to start no sub-agents of its own (`AGY_ALONE`), as its read jobs are.
 
 No job gets the bridge's MCP server: Claude Code's by `--strict-mcp-config`; Codex's and NVIDIA's by
 `SessionOptions.bridge_server` off, as Codex hands that server only the variables its config names, so the nesting
@@ -73,9 +73,9 @@ def _claude() -> dict[str, RouteMode]:
 
 
 def _agy() -> dict[str, RouteMode]:
-    from agent_bridge.backends.agy import AGY_READ_ONLY_GUARD
+    from agent_bridge.backends.agy import AGY_ALONE, AGY_READ_ONLY_GUARD
 
-    return {READ: RouteMode("default", guard=AGY_READ_ONLY_GUARD), EDIT: RouteMode("accept-edits")}
+    return {READ: RouteMode("default", guard=AGY_READ_ONLY_GUARD), EDIT: RouteMode("accept-edits", guard=AGY_ALONE)}
 
 
 def _codex() -> dict[str, RouteMode]:

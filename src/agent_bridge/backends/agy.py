@@ -42,9 +42,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger("agent_bridge.backends.agy")
 
 AGY_MAX_INLINE_PROMPT_CHARS = 20_000
+# agy's own sub-agents. It has no switch that takes them away, and reports no tokens for them: one job opened 28 and
+# used up the plan's five-hour limit. A job is told to work alone, and one that opens more than the limit is stopped;
+# abc's agy route holds a turn to the same limit (`chat/agy.py`).
+AGY_ALONE = "Do the work yourself: start no sub-agents.\n\n"
+AGY_AGENT_TOOL = "invoke_subagent"
+AGY_AGENT_LIMIT = 3
+AGY_AGENTS_OVER = (
+    "agy opened {count} sub-agents of its own, and abc stops it at more than {limit}: they use up the plan quickly, "
+    "and agy does not report what they use."
+)
 AGY_READ_ONLY_GUARD = (
     "This is a read-only run. Do not create, edit, move or delete any file, and do not run any command "
-    "that changes anything. Put your whole answer in your final reply.\n\n"
+    "that changes anything. Put your whole answer in your final reply. " + AGY_ALONE
 )
 AGY_REMOTE_TURN_CANCEL_ERROR = (
     "Job cancelled. agy had reported that its turn may still be running at the server; stopping the local "
@@ -60,6 +70,10 @@ _AGY_TIMEOUT_PATTERNS = (
     re.compile(r"\bstill\s+in\s+progress\b", re.I),
     re.compile(r"\bturn\s+timed\s+out\b", re.I),
 )
+
+
+class _TooManyAgents(Exception):
+    """agy opened more sub-agents of its own than a job may (`AGY_AGENT_LIMIT`)."""
 
 
 def _agy_remote_turn_cancel_guidance(job_id: str) -> str:
@@ -807,6 +821,7 @@ class NeonRunner:
         partial_text_parts: list[str] = []
         result_envelope: dict[str, Any] | None = None
         plain_envelope: dict[str, Any] | None = None
+        own_agents: dict[Any, int] = {}  # how many sub-agents of its own each step opened
 
         def _handle_line(line: str) -> None:
             nonlocal session_id, actual_model, init_permission_mode, result_envelope, plain_envelope
@@ -856,6 +871,12 @@ class NeonRunner:
                     state = su.get("state")
                     if on_activity and isinstance(st, str):
                         on_activity(_describe_agy_step(su))
+                    if st == "subagent" and su.get("tool_name") == AGY_AGENT_TOOL:
+                        info = su.get("subagent_info")
+                        opened = info.get("subagents") if isinstance(info, dict) else None
+                        own_agents[su.get("step_index")] = len(opened) if isinstance(opened, list) else 1
+                        if sum(own_agents.values()) > AGY_AGENT_LIMIT:
+                            raise _TooManyAgents
                     if state == "DONE" and isinstance(su.get("usage"), dict):
                         idx = su.get("step_index")
                         key = int(idx) if isinstance(idx, int) else len(step_usages_by_index)
@@ -910,6 +931,7 @@ class NeonRunner:
 
         cancelled = False
         timed_out_locally = False
+        too_many_agents = False
         process_stopped = True
         try:
             wait_budget = deadline - time.monotonic()
@@ -927,6 +949,9 @@ class NeonRunner:
                 )
         except asyncio.TimeoutError:
             timed_out_locally = True
+            process_stopped = managed.verified_stopped and (not managed.is_alive())
+        except _TooManyAgents:
+            too_many_agents = True
             process_stopped = managed.verified_stopped and (not managed.is_alive())
         except asyncio.CancelledError:
             cancelled = True
@@ -1013,6 +1038,9 @@ class NeonRunner:
                 if provider_metrics is not None:
                     provider_metrics["cumulative_only"] = True
                 usage_status = "partial"
+        if own_agents:
+            provider_metrics = {**(provider_metrics or {}), "native_subagents": sum(own_agents.values()),
+                                "usage_scope": "main_agent"}
 
         if cancelled:
             # The timeout path honours agy's word that its turn goes on at the server; so does a cancel.
@@ -1103,6 +1131,33 @@ class NeonRunner:
                 failure_reason=reason,
                 provider_state=pstate,
                 retry_guidance=guidance,
+                stderr_tail=stderr_tail,
+                provider_invoked=True,
+            )
+
+        if too_many_agents:
+            return RunResult(
+                status="failed",
+                response=partial_text,
+                session_id=session_id,
+                model=actual_model,
+                effort=request.effort,
+                model_notice=combined_notice,
+                effective_cwd=request.cwd,
+                duration_seconds=elapsed,
+                cleanup_seconds=cleanup_secs,
+                usage=usage,
+                provider_metrics=provider_metrics,
+                usage_status=usage_status,
+                observed_turn_progress=observed_progress,
+                exit_code=proc.returncode,
+                error=AGY_AGENTS_OVER.format(count=sum(own_agents.values()), limit=AGY_AGENT_LIMIT),
+                failure_reason="too_many_agents",
+                provider_state="stopped" if process_stopped else "possibly_running",
+                retry_guidance=(
+                    "Give a smaller job, or several small ones, and say in the prompt that the agent is to do the "
+                    "work itself."
+                ),
                 stderr_tail=stderr_tail,
                 provider_invoked=True,
             )

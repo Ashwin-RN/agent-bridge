@@ -431,6 +431,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from agent_bridge import stop_requests
+from agent_bridge.backends.agy import AGY_AGENT_LIMIT, AGY_AGENT_TOOL, AGY_AGENTS_OVER
 from agent_bridge.chat import agy_past_images, mcp_edit
 from agent_bridge.chat.bridge_tasks import BridgeTasks
 from agent_bridge.chat.codex import (
@@ -888,6 +889,7 @@ class AgyOrchestrator:
         self._held: list[_Prompt] = []  # steers and notes not written yet, in the order asked
         self._orders = 0
         self._tokens: dict[str, int] | None = None
+        self._over_agents: str | None = None  # why abc stops the turn: too many sub-agents of agy's own
         self._text: _Text | None = None
         self._texts = 0
         self._calls: dict[str, dict[str, Any]] = {}  # the turn's tool calls by id, their fields merged
@@ -2332,6 +2334,15 @@ class AgyOrchestrator:
         self._bridge_call(call_id, fields, released)
         if released:
             self._flush()
+        self._count_agents()
+
+    def _count_agents(self) -> None:
+        """Stops a turn that opened more sub-agents of agy's own than `AGY_AGENT_LIMIT`: agy has no switch
+        for them (`SessionOptions.own_agents` cannot be kept here). The turn's end says why."""
+        opened = sum(call.get("name") == AGY_AGENT_TOOL for call in self._calls.values())
+        if opened > AGY_AGENT_LIMIT and not self._stopping:
+            self._over_agents = AGY_AGENTS_OVER.format(count=opened, limit=AGY_AGENT_LIMIT)
+            self._begin_stop()
 
     def _new_bridge(self) -> BridgeTasks:
         return BridgeTasks(self._emit, lambda call, message: self._emit(CallFailed(call, message)),
@@ -2756,6 +2767,9 @@ class AgyOrchestrator:
         self._stopping = False
         self._stop_drain = None
         tokens, self._tokens = self._tokens, None
+        over, self._over_agents = self._over_agents, None
+        if over is not None:
+            status, error = "failed", over
         self._emit(TurnEnded(turn, status, error, tokens))  # type: ignore[arg-type]
 
     # --- the end ------------------------------------------------------------------------------
