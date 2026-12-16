@@ -1,0 +1,89 @@
+"""Which model takes a job: the one the owner named, the one the owner gave this kind of job (`/jobs`), else the
+picker's (`pick.py`: the cheapest good enough for the kind and size, weighed by what is left of each plan, from the
+plans' last readings kept in the bridge's database, read only). Nothing that bills by use is ever chosen unasked:
+`paid.refusal` stands in front of every choice, a named model included, as it does for the bridge's jobs.
+
+Read the files here off the event loop (`asyncio.to_thread`): the plans' lists and the quota readings are files.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection
+from dataclasses import dataclass
+from pathlib import Path
+
+from agent_bridge import paid, pick
+from agent_bridge.config import Settings
+
+ROUTE_OF = {backend: route for route, backend in pick.AGENTS.items()}  # the bridge's backend names to abc's routes
+NAMED = "named by the owner"
+OWN_CHOICE = "{kind} jobs go there by the owner's own choice (/jobs)"
+NO_PICK = ("abc agent: no model to pick for a {job}: no agent this window runs jobs on lists a model the public scores "
+           "know, or every plan is all but used up. Name a model the owner chose with --model.")
+NOT_LISTED = ("abc agent: no plan lists a model called {model!r}. Give it as the model picker names it (\"terra\", "
+              "\"Astra 6.3 high\"), or as ROUTE:MODEL ({routes}).")
+NOT_HERE = "abc agent: {model} runs on {route}, which this window does not run jobs on."
+
+
+class ChooseError(Exception):
+    """No model can take the job. The message is fit to show."""
+
+
+@dataclass(frozen=True)
+class Chosen:
+    route: str  # abc's route: claude, codex, agy, nvidia
+    model: str | None  # what the route is given
+    label: str  # the model's name for people
+    effort: str | None
+    why: str
+    named: bool = False
+
+
+def _paid(route: str, settings: Settings) -> str | None:
+    return paid.refusal(pick.AGENTS.get(route, route), settings)
+
+
+def _named(model: str, state_dir: Path, settings: Settings, routes: Collection[str]) -> Chosen:
+    found = pick.find(state_dir, model)
+    if found is not None:
+        backend, model_id, label, level = found
+        route = ROUTE_OF.get(backend, backend)
+    else:
+        route, sep, raw = model.partition(":")
+        if not sep or route not in routes or not raw.strip():
+            raise ChooseError(NOT_LISTED.format(model=model, routes=", ".join(sorted(routes))))
+        model_id, label, level = raw.strip(), raw.strip(), None
+    if route not in routes:
+        raise ChooseError(NOT_HERE.format(model=label, route=route))
+    refused = _paid(route, settings)
+    if refused:
+        raise ChooseError(f"abc agent: {refused}")
+    return Chosen(route, model_id, label, level, NAMED, named=True)
+
+
+def choose(kind: str, size: str, *, model: str | None, state_dir: Path, settings: Settings, routes: Collection[str],
+           exclude: Collection[str] = ()) -> Chosen:
+    """The model for a job. Raises `ChooseError` with a line fit to show."""
+    if kind not in pick.KINDS:
+        raise ChooseError(f"abc agent: --kind is one of {', '.join(pick.KINDS)}, not {kind!r}.")
+    if size not in pick.SIZES:
+        raise ChooseError(f"abc agent: --size is one of {', '.join(pick.SIZES)}, not {size!r}.")
+    if model and model.strip():
+        return _named(model.strip(), state_dir, settings, routes)
+    usable = {route for route in routes if route not in exclude and route in pick.AGENTS and not _paid(route, settings)}
+    own = pick.fixed(state_dir, kind)
+    if own is not None and ROUTE_OF.get(own[0]) in usable:
+        backend, model_id, level = own
+        return Chosen(ROUTE_OF[backend], model_id, model_id, level, OWN_CHOICE.format(kind=kind))
+    from agent_bridge.chat.cli import plan_pools
+    from agent_bridge.config import classify_quota_pool
+
+    backends = {pick.AGENTS[route] for route in usable}
+    found = [one for one in pick.candidates(state_dir) if one.backend in backends]
+    picked = pick.pick(found, kind, size, plan_pools(state_dir), pool_of=classify_quota_pool)
+    if picked is None:
+        job = " ".join([*([size] if size != "normal" else []), kind, "job"])
+        raise ChooseError(NO_PICK.format(job=job))
+    label = next((one.label for one in found if (one.backend, one.model) == (picked.backend, picked.model)),
+                 picked.model)
+    return Chosen(ROUTE_OF[picked.backend], picked.model, label, picked.effort or None, picked.why)

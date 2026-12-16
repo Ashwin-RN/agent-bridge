@@ -688,15 +688,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         from agent_bridge.chat.trace import migrate_main
 
         return migrate_main(argv[1:])
-    if argv[:1] and argv[0] in RECORD_COMMANDS:
-        # As doctor: before the Textual check and the parser. `recall` is run by a model in its own shell: written in
-        # UTF-8, as `abc -p` writes, so no character of the record can fail the command.
-        from agent_bridge.chat import record_cli
-
+    if argv[:1] and (argv[0] in RECORD_COMMANDS or argv[0] == "agent"):
+        # As doctor: before the Textual check and the parser. `recall` and `agent` (abc's own sub-agents,
+        # `agents/client.py`) are run by a model in its own shell: written in UTF-8, as `abc -p` writes, so no
+        # character can fail the command.
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
         except Exception:  # noqa: BLE001
             pass
+        if argv[0] == "agent":
+            from agent_bridge.chat.agents import client
+
+            return client.main(argv[1:])
+        from agent_bridge.chat import record_cli
+
         return (record_cli.recall_main if argv[0] == "recall" else record_cli.record_main)(argv[1:])
     drop_outer_session_ids(os.environ)
     parser = build_parser()
@@ -717,6 +722,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("abc doctor takes no -p, and -p would send the word doctor to the agent: to send the word "
                          "doctor, put -- before it (abc -p -- doctor)")
         return print_main(args)
+    if os.environ.get("ABC_WINDOW") == "1" and not args.demo:
+        return _new_window(args)  # for now: abc's window of its own (`window.py`), until it takes this one's place
     if not textual_available():
         print(INSTALL_HINT, file=sys.stderr)
         return 1
@@ -776,6 +783,100 @@ def main(argv: Sequence[str] | None = None) -> int:
         if line:
             print(line)
     return code
+
+
+def _new_window(args: argparse.Namespace) -> int:
+    """abc in its window of its own: the conversation is a `session.Session`, the window draws it (`window.py`)."""
+    from agent_bridge.chat import window
+    from agent_bridge.chat.history import History, default_history_path
+    from agent_bridge.chat.session import Session
+    from agent_bridge.config import state_dir_from_env
+
+    saved = load_saved()
+    notices = [saved.problem] if saved.problem else []
+    agent, unknown = pick_agent(args, saved)
+    notices += [line for line in (unknown, record_notice(args, saved)) if line]
+    for line in notices:
+        print(line, file=sys.stderr)
+    fresh = refresher(saved)
+    session = Session(_Starter(args, saved, notices, agent_chosen(args, saved)), agent, saved,
+                      History(default_history_path()), state_dir_from_env(), refresher=fresh, message=args.message,
+                      pick=args.resume is PICK)
+    code = window.Window(session).run()
+    wanted = session.updates_to_install()
+    if wanted and fresh is not None:
+        from agent_bridge.chat import updates
+
+        updates.install(wanted, fresh.settings)
+    left = session.reopen()
+    if left and (line := reopen_line(*left, default_saved=saved.default_agent is not None)):
+        print(line)
+    return code
+
+
+class _Starter:
+    """The starts of abc's own window (`session.Starter`): each agent's session made as the flags and the settings file
+    ask, with abc's records of it."""
+
+    def __init__(self, args: argparse.Namespace, saved: Any, notices: list[str], chosen: bool) -> None:
+        self.args, self.saved, self.notices, self.chosen = args, saved, tuple(notices), chosen
+        self.cwd, self.names = os.getcwd(), tuple(ORCHESTRATORS)
+        self._order: list[tuple[str, str]] | None = None
+
+    def open(self, agent: str, *, moved: bool = False, model: str | None = None, effort: str | None = None,
+             mode: str | None = None, carry_session: str | None = None) -> Any:
+        args, notices = self.args, self.notices
+        if moved:  # another agent picked in the window: what the first start was told to do is not done again
+            args = argparse.Namespace(**{**vars(args), "orchestrator": agent, "model": model, "effort": effort,
+                                         "switched": True, "mode": mode, "skip_permissions": False, "resume": None,
+                                         "continue_last": False, "message": None, "carry_on": carry_session})
+            notices = ()
+        used = saved_start(args, self.saved, agent, mode=True)
+        options = record_reach(dataclasses.replace(session_options(args, cwd=self.cwd, saved=self.saved), **used),
+                               agent)
+        from agent_bridge.chat import carry
+        from agent_bridge.chat.contract import OrchestratorError
+
+        try:
+            carried = carry_on(args, options, agent)
+        except carry.Refused as exc:
+            raise OrchestratorError(str(exc)) from exc
+        return self._agent(agent, options, carried, used, notices, saved_agent_line(args, self.saved, agent))
+
+    def again(self, failed: Any, error: str | None) -> Any:
+        """The start once more without the saved values: the flags as they were given."""
+        options = dataclasses.replace(failed.options, **{key: None for key in failed.saved})
+        carried = failed.carry and dataclasses.replace(failed.carry, to_model=options.model)
+        retry = RETRY_NOTICE.format(values=saved_words(failed.saved)) + (
+            " " + RETRY_ERROR.format(error=error) if error else "")
+        before = set(failed.carry.lines()) if failed.carry is not None else set()
+        notices = (*(line for line in failed.notices if line not in before), retry)
+        return self._agent(failed.name, options, carried, {}, notices, failed.failed_note)
+
+    def _agent(self, agent: str, options: Any, carried: Any, used: dict[str, str], notices: Sequence[str],
+               failed_note: str | None) -> Any:
+        from agent_bridge.chat.contract import OrchestratorError
+        from agent_bridge.chat.session import Agent
+
+        orchestrator, problem = load_orchestrator(agent)
+        if orchestrator is None:
+            raise OrchestratorError(_problem_words(problem) or NOT_STARTED.format(agent=agent))
+        trace = session_trace(orchestrator, agent, options)
+        made = Agent(agent, orchestrator, options, trace=trace, trace_off=None if trace else trace_off_line(options),
+                     record=session_record(orchestrator, agent, options), carry=carried, saved=dict(used),
+                     notices=(*notices, *(carried.lines() if carried is not None else ())), failed_note=failed_note)
+        _carry_into(made, carried)
+        return made
+
+    def next_best(self, failed: Sequence[tuple[str, str | None]]) -> tuple[str, str] | None:
+        if self._order is None:
+            self._order = fallback_order([failed[0][0]])
+        tried = {name for name, _ in failed}
+        found = next(((name, why) for name, why in self._order if name not in tried), None)
+        if found is None:
+            return None
+        held = bool(self.args.message and self.args.message.strip())
+        return found[0], fallback_notice(failed, found[0], found[1], held=held)
 
 
 def _mode_after(move: Any, saved: Any) -> str | None:

@@ -22,7 +22,9 @@ Start-up is exactly this, and no other call:
    ask about when it may not ask, and the approval can be given at `thread/start` only, so a session that
    started without it could never switch to a mode that does not ask and keep the bridge. A Codex with no `agent-bridge` server refuses that config with an
    error that names `mcp_servers.agent-bridge`; on that error alone `thread/start` is sent once more
-   without the bridge's entry. `ephemeral` is not sent. A reopened session sends `thread/resume` here instead (see
+   without the bridge's entry. With `SessionOptions.bridge_server` off (abc's own jobs) the entry turns the
+   owner's registered server off for the thread instead (`enabled = false`), retried without it the same way.
+   `ephemeral` is not sent. A reopened session sends `thread/resume` here instead (see
    Reopening). With `codex` in `SessionOptions.tools_routes`, `config` also gives the thread abc's own tool server,
    `abc-tools` (`toolsvc/launch.py`), whole: its command, its environment (the session's folder, the window's
    results id, the two tools offered, the state folder) and `inspect` and `recall` approved in advance by name, the
@@ -54,6 +56,8 @@ mode is repeated on `turn/start`:
   mode `plan`. Codex reads and plans and changes nothing itself; see Plan mode.
 - `full-access`: `never` with `danger-full-access`, no sandbox. Only with `--dangerously-skip-permissions`,
   which picks it whatever `--mode` says; only then is it listed.
+- `read-only`: `never` with `read-only`, collaboration `default`. For abc's read jobs (`agents/routes.py`); listed
+  only while the session is in it.
 
 Approvals. Three server requests become an `ApprovalRequested` inside the open turn:
 `item/commandExecution/requestApproval`, `item/fileChange/requestApproval` (its diff comes from the
@@ -794,6 +798,7 @@ CLOSE_CANCEL_SECONDS = 5.0
 DEFAULT_MODE = "workspace"
 FULL_ACCESS = "full-access"
 PLAN = "plan"
+READ_ONLY = "read-only"  # abc's read jobs (`agents/routes.py`): not in the mode menu
 SUB_AGENT = "Sub-agent: "
 
 # Codex's own sub-agents (see Sub-agents). The step line a `subAgentActivity` that started one is, live and in a
@@ -835,6 +840,7 @@ MODES: dict[str, Mode] = {
                "never", "read-only", collaboration="plan"),
     FULL_ACCESS: Mode(Choice(FULL_ACCESS, "Never ask, no sandbox", "Codex asks nothing and runs with no sandbox"),
                       "never", "danger-full-access"),
+    READ_ONLY: Mode(Choice(READ_ONLY, "Read only", "Codex asks nothing and changes nothing"), "never", "read-only"),
 }
 
 # How `thread/settings/update` spells each mode's sandbox; `thread/start` takes the names in `Mode.sandbox`.
@@ -968,7 +974,7 @@ _TURN_STATUS = {"completed": "completed", "interrupted": "interrupted", "failed"
 
 def mode_problem(mode: str) -> str:
     """The line a start with an unknown mode, or with `full-access` but no flag, ends with."""
-    others = ", ".join(m for m in MODES if m != FULL_ACCESS)
+    others = ", ".join(m for m in MODES if m not in (FULL_ACCESS, READ_ONLY))
     if mode == FULL_ACCESS:
         return (f"The {FULL_ACCESS} mode needs --dangerously-skip-permissions. "
                 f"Codex's other modes are {others} (the default is {DEFAULT_MODE}).")
@@ -2906,7 +2912,9 @@ class CodexOrchestrator:
 
         def with_config(bridge: bool, tools: bool) -> dict[str, Any]:
             """The call's params with the bridge's config and abc's tool server (its entry whole), as asked."""
-            config = copy.deepcopy(self._bridge_config()) if bridge else {}
+            config = {}
+            if bridge:
+                config = copy.deepcopy(self._bridge_config() if self._options.bridge_server else self._no_bridge())
             if tools and self._tools_entry is not None:
                 config.setdefault("mcp_servers", {}).update(copy.deepcopy(self._tools_entry))
             return {**plain, "config": config} if config else dict(plain)
@@ -2928,8 +2936,8 @@ class CodexOrchestrator:
                 drop_tools = tools and self._tools_entry is not None and TOOLS_CONFIG_KEY in message
                 # Not with a state folder handed over (`bridge_env`): without the config the bridge Codex starts would
                 # open the usual folder, so the refusal is shown instead.
-                drop_bridge = (bridge and self._retry_without_config and not self._bridge_env
-                               and BRIDGE_CONFIG_KEY in message)
+                drop_bridge = (bridge and BRIDGE_CONFIG_KEY in message and (not self._options.bridge_server or (
+                    self._retry_without_config and not self._bridge_env)))
                 if not (drop_tools or drop_bridge):
                     refusal(reply)
                     return
@@ -2941,6 +2949,12 @@ class CodexOrchestrator:
             return refused
 
         self._call(method, params, started, on_error=retry(True, True), fail=fail, alive=alive, late=late)
+
+    def _no_bridge(self) -> dict[str, Any]:
+        """The config of a thread that is not to have the bridge's server (`SessionOptions.bridge_server` off): the
+        server the owner registered with Codex turned off for it. A Codex with none registered refuses the entry, and
+        the call goes again without it (`_open_thread`)."""
+        return {"mcp_servers": {BRIDGE_SERVER: {"enabled": False}}}
 
     def _drop_tools(self, message: str) -> None:
         """Codex refused abc's tool server's entry: no later call sends it, its notes name files, and one line says
@@ -3156,9 +3170,11 @@ class CodexOrchestrator:
         return tuple(McpServer(name, status) for name, status in self._mcp.items())
 
     def _modes(self) -> tuple[Choice, ...]:
-        """The modes, `full-access` only when the session was started with the flag that allows it."""
+        """The modes, `full-access` only when the session was started with the flag that allows it, `read-only` only
+        while the session is in it."""
         allowed = self._options is not None and self._options.skip_permissions
-        return tuple(m.choice for name, m in MODES.items() if name != FULL_ACCESS or allowed)
+        return tuple(m.choice for name, m in MODES.items()
+                     if (name != FULL_ACCESS or allowed) and (name != READ_ONLY or self._mode == READ_ONLY))
 
     # --- switching ----------------------------------------------------------------------------
 

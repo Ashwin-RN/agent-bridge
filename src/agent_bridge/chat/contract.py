@@ -324,6 +324,9 @@ class SessionOptions:
     # runs without asking in the modes that ask. Off, as here; `cli.record_reach` turns it on when the record is
     # there.
     recall_unasked: bool = False
+    # Codex and NVIDIA only: the thread gets the bridge's MCP server, its tools approved in advance. Off for abc's own
+    # jobs (`agents/`): the server is left out of their threads, so a job cannot start bridge jobs.
+    bridge_server: bool = True
 
 
 @dataclass(frozen=True)
@@ -824,6 +827,162 @@ class Orchestrator(Protocol):
         """Turn the agent's faster tier on or off for the session and return at once (rule 17): one `StateChanged`
         with `fast` follows, or one `CallFailed("set_fast")`. Raises `Unsupported` where `Capabilities.fast` is None,
         unless it turns off a tier that is still on."""
+
+
+# --- The window -----------------------------------------------------------------------------------
+#
+# abc's window is a program of its own (`window/`). `session.py` keeps the conversation: it has the orchestrator, sends
+# it what the window asks, and tells the window every `ChatEvent` as it came, and these. Some are told in the window's
+# words, or settled on this side:
+#
+# - The user's message is a `UserMessage` once the agent has it: after `send` was taken (its turn's `TurnStarted` may
+#   come just before it), and for a message steered into a turn when it reached the agent. `SteerDelivered` and
+#   `SteerReturned` are not told: a steered message that did not reach the agent comes back as `GivenBack`, or waits in
+#   `Waiting.queued` for the next turn. `GivenBack` is only ever for a message that was waiting (queued, steering, or
+#   the one given on the command line); a `submit` or `send_now` refused with an error leaves its text in the prompt.
+# - A refusal with no call to answer (a message sent from the queue, a steered one, a `move` that did not start) is a
+#   `CallFailed` with the call's name: "send", "steer", "move".
+# - `!` and a command: an `Activity` with a `command` step and then its `command_result`, tool "Shell", item ids
+#   "shell-N", outside any turn. `Working` is on while it runs: Esc has something to stop.
+# - A step that starts an agent, and its result, come with tool "Agent" and input {"description", "who"}
+#   (`launches.py`); a bridge job's `TaskUpdated` with `backend` as who runs it and `name` as its label, else the first
+#   line of its prompt. An approval abc can answer itself never reaches the window.
+# - `SessionEnded(reason="failed_to_start")` comes only when nothing else will be tried; the window then opens its model
+#   picker, and `agents` and `move` work.
+# - `McpChangeReady.lines` begin with the question's title. It may come while an approval is open: the window asks
+#   them in turn.
+
+
+@dataclass(frozen=True)
+class Hello:
+    """The first thing the window is told."""
+
+    version: str
+    cwd: str
+    home: str
+    settings: dict[str, Any]  # abc's saved settings by their names in the file; what is not saved is not there
+    settings_path: str | None
+    agents: tuple[Choice, ...]  # the agents abc has, with their titles
+    history: tuple[str, ...]  # the messages sent before, oldest first
+    prompt: str = ""  # a message given on the command line that waits in the prompt (`abc -r`, or held)
+    pick_session: bool = False  # a `SessionList` follows (or a `Notice` when there is none, and the session starts),
+    # and the session starts with `open_session`
+
+
+@dataclass(frozen=True)
+class Working:
+    """Whether Esc has something to stop: from the moment a message is sent, so before its `TurnStarted`, until the
+    turn and what was queued behind it are over; and while the user's `!` command runs."""
+
+    on: bool
+
+
+@dataclass(frozen=True)
+class Waiting:
+    """The messages that have not gone yet, whole each time: `queued` go after the turn, `steering` into it."""
+
+    queued: tuple[str, ...] = ()
+    steering: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class GivenBack:
+    """A message that did not go: it returns to the prompt, before what was typed since."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class Cleared:
+    """The conversation on the screen is over: its rows and its tasks go."""
+
+
+@dataclass(frozen=True)
+class AgentColumn:
+    """One agent in the model picker."""
+
+    agent: str
+    title: str
+    models: tuple[ModelChoice, ...]
+    efforts: tuple[str, ...] = ()  # for a model that lists none of its own
+    model: str | None = None  # used now, or last
+    effort: str | None = None
+    plan: str = ""  # what is left of its plan, in a few words
+    here: bool = False  # the agent of this session
+    refused: str = ""  # why none of its models can be picked now
+
+
+# A message of the user's that went to the agent, a step of a past turn and a step in a task's work are told by the
+# same `UserMessage` and `StreamEvent`: `TaskActivity.event` may be either.
+WindowEvent = ChatEvent | Hello | UserMessage | Working | Waiting | GivenBack | Cleared
+
+
+class WindowCalls(Protocol):
+    """What the window may ask. Each is answered with its result, or with an `OrchestratorError` whose line the window
+    shows. What a call brings about comes as events."""
+
+    async def submit(self, text: str) -> bool:
+        """The user pressed Enter: a message, a command abc or the agent runs, or `!` and a command for the shell. A
+        message goes now, into the running turn, or after it, as the agent can take it. True: the text may be kept in
+        the history (it holds no secret)."""
+
+    async def send_now(self, text: str) -> bool:
+        """`submit`, with all that waits: into the running turn at once, or in place of it."""
+
+    async def interrupt(self) -> None:
+        """Stops the user's shell command if one runs, else the turn."""
+
+    async def answer(self, request_id: str, option_id: str, edited_input: dict[str, Any] | str | None = None,
+                     message: str | None = None, answers: Mapping[str, Sequence[str]] | None = None) -> None: ...
+
+    async def set_model(self, model: str, effort: str | None = None) -> None: ...
+
+    async def set_effort(self, effort: str) -> None: ...
+
+    async def set_mode(self, mode: str) -> None: ...
+
+    async def agents(self) -> tuple[AgentColumn, ...]:
+        """The model picker's columns."""
+
+    async def move(self, agent: str, model: str | None = None, effort: str | None = None) -> None:
+        """Goes on with another agent in this window, with the conversation when it can be carried over."""
+
+    async def list_sessions(self, cursor: str | None = None) -> None: ...
+
+    async def open_session(self, session_id: str | None) -> None:
+        """Opens a saved session; None, where `Hello.pick_session` asked, starts a new one."""
+
+    async def read_limits(self) -> None: ...
+
+    async def counts(self) -> tuple[str, ...]:
+        """What abc's own record says of this session's use, a line each, for `/usage`."""
+
+    async def save(self, key: Sequence[str], value: str | bool | None) -> None:
+        """Saves one of abc's settings; None removes it. Nothing is told when it was saved, but a `Notice` when it was
+        not written, or when the effort saved for an agent was removed because the model saved now lacks it."""
+
+    async def apply_mcp_change(self, change_id: str) -> None: ...
+
+    async def drop_mcp_change(self, change_id: str) -> None: ...
+
+    async def files(self) -> tuple[str, ...]:
+        """The project's files, for `@`."""
+
+    async def paste_image(self, draft: str) -> str | None:
+        """Takes the clipboard's image: the mark that stands for it in the message; None when it holds none. `draft`
+        is the text in the prompt: an image it marks is kept."""
+
+    async def attach_image(self, path: str, draft: str) -> str | None:
+        """Takes an image file, as `paste_image`; None when `path` names no file. `path` is the text pasted, as it came
+        (quoted, or a file URL)."""
+
+    async def open_task(self, task_id: str) -> None:
+        """Sends the work of a bridge job as `TaskActivity` events from its start, until `close_task`. (A task with
+        `TaskUpdated.activity` has sent its work all along.)"""
+
+    async def close_task(self, task_id: str) -> None: ...
+
+    async def stop_task(self, task_id: str) -> None: ...
 
 
 @dataclass

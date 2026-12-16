@@ -1,0 +1,152 @@
+"""The window's end of `abc agent`: a small server in the window's process, on loopback TCP only.
+
+Why loopback TCP: it is the one transport with a public asyncio server and a standard-library client on Windows,
+macOS and Linux alike (this Python has no AF_UNIX on Windows; a named pipe needs asyncio's private Proactor calls on
+the server's side). A shell sandbox decides what reaches it. Claude Code on Windows has no shell sandbox, so its
+lead reaches it as any program of the owner's does. A sandbox that cuts the network may cut the loopback too; one that
+runs the shell as another user (as Codex's Windows sandbox can) may also be kept off a pipe made with default rights,
+so a pipe is not plainly better there. NOT CHECKED on any route's sandbox yet: whether Codex's, agy's and Claude
+Code's sandboxes let a lead reach the window. On Linux, where Codex's sandbox is said to let Unix sockets through and
+not TCP, a Unix socket may serve better: the address is tagged (`tcp:`), so one can be added beside it later without
+changing what the lead is given.
+
+Rules kept here:
+- bound to 127.0.0.1 on a port the system picks; never another interface;
+- a random token per window (`secrets.token_urlsafe`), compared in constant time; a request without it gets nothing
+  but a refusal, and nothing of the request is acted on;
+- one request line of at most `wire.MAX_REQUEST` bytes, read within `wire.READ_SECONDS`; one reply;
+- the address and the token go to the lead only through `env()`; nothing here logs or writes either;
+- what a client sends wrong is answered with a line (`AgentError`); a client that goes away is let go.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import secrets
+from typing import Any
+
+from agent_bridge.chat.agents import replies, wire
+from agent_bridge.chat.agents.job import AgentError, StartRequest
+from agent_bridge.chat.agents.manager import AgentManager
+
+HOST = "127.0.0.1"
+OPS = frozenset({"start", "list", "read", "tell", "stop"})
+NO_TOKEN = "abc agent: refused: the request did not carry this window's token."
+
+
+class AgentServer:
+    def __init__(self, manager: AgentManager) -> None:
+        self.manager = manager
+        self._token = secrets.token_urlsafe(32)
+        self._server: asyncio.base_events.Server | None = None
+        self._port: int | None = None
+        self._clients: set[asyncio.Task[Any]] = set()
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._client, HOST, 0, limit=wire.MAX_REQUEST + 2)
+        self._port = self._server.sockets[0].getsockname()[1]
+
+    @property
+    def address(self) -> str:
+        return f"tcp:{HOST}:{self._port}"
+
+    def env(self) -> dict[str, str]:
+        return {wire.ADDR_ENV: self.address, wire.TOKEN_ENV: self._token} if self._port is not None else {}
+
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            for task in list(self._clients):
+                task.cancel()
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), 2.0)
+            except TimeoutError:
+                pass  # a client still writing: its task was cancelled above
+            self._server = None
+
+    async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._clients.add(task)
+        try:
+            reply = await self._reply(reader)
+            writer.write(json.dumps(reply, ensure_ascii=False).encode("utf-8") + b"\n")
+            await asyncio.wait_for(writer.drain(), wire.READ_SECONDS)
+        except (OSError, TimeoutError):
+            pass  # the client went away
+        finally:
+            if task is not None:
+                self._clients.discard(task)
+            writer.close()
+
+    async def _reply(self, reader: asyncio.StreamReader) -> dict[str, Any]:
+        try:
+            line = await asyncio.wait_for(reader.readline(), wire.READ_SECONDS)
+        except TimeoutError:
+            return _error("abc agent: the request did not come in time.")
+        except ValueError:  # the stream's limit overrun
+            return _error(f"abc agent: the request is over {wire.MAX_REQUEST:,} bytes.")
+        try:
+            request = json.loads(line.decode("utf-8"))
+        except ValueError:  # bad UTF-8 or bad JSON
+            return _error("abc agent: the request could not be read.")
+        if not isinstance(request, dict):
+            return _error("abc agent: the request could not be read.")
+        token = request.get("token")
+        if not isinstance(token, str) or not hmac.compare_digest(token.encode("utf-8"), self._token.encode("utf-8")):
+            return _error(NO_TOKEN)
+        op, args, cwd = request.get("op"), request.get("args"), request.get("cwd")
+        if op not in OPS or not isinstance(args, dict):
+            return _error("abc agent: the window does not know that request.", 2)
+        try:
+            text, data = await self._do(op, args, cwd if isinstance(cwd, str) else "")
+        except AgentError as exc:
+            return _error(str(exc), exc.code)
+        return {"ok": True, "text": text, "data": data}
+
+    async def _do(self, op: str, args: dict[str, Any], cwd: str) -> tuple[str, dict[str, Any]]:
+        manager = self.manager
+        if op == "start":
+            files = args.get("files") or []
+            if not isinstance(files, list) or not all(isinstance(one, str) for one in files):
+                raise _malformed("files is a list of paths")
+            request = StartRequest(kind=_text(args, "kind"), size=_text(args, "size"), name=_text(args, "name"),
+                                   brief=_text(args, "brief"), files=tuple(files), mode=_text(args, "mode") or "read",
+                                   model=_text(args, "model") or None, whole=bool(args.get("whole")), cwd=cwd)
+            return replies.started(await manager.start(request), manager.max_running)
+        if op == "list":
+            return replies.listing(manager.jobs.values())
+        job_id = _text(args, "id")
+        if op == "read":
+            offset = args.get("offset")
+            if offset is not None and (not isinstance(offset, int) or isinstance(offset, bool)):
+                raise _malformed("offset is a number")
+            wait = args.get("wait") or 0
+            if not isinstance(wait, (int, float)) or isinstance(wait, bool):
+                raise _malformed("wait is a number")
+            job = await manager.settle(job_id, max(0.0, min(float(wait), wire.MAX_WAIT)))
+            return replies.read(job, full=bool(args.get("full")), offset=offset)
+        if op == "tell":
+            line = await manager.tell(job_id, _text(args, "text"))
+            return line, {"id": job_id, "result": line}
+        line = await manager.stop(job_id)
+        return line, {"id": job_id, "result": line}
+
+
+def _text(args: dict[str, Any], key: str) -> str:
+    value = args.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise _malformed(f"{key} is text")
+    return value
+
+
+def _malformed(why: str) -> AgentError:
+    return AgentError(f"abc agent: the request was not well formed ({why}).", 2)
+
+
+def _error(message: str, code: int = 1) -> dict[str, Any]:
+    return {"ok": False, "error": message, "code": code}

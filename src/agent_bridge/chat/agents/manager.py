@@ -1,0 +1,648 @@
+"""The jobs of one abc window: abc's own sub-agents, each on a live session of its own.
+
+`AgentManager` lives on the window's asyncio loop. `start()` counts a job's files (`scope.py`), refuses a load over
+the limit unless the whole of it is asked for, chooses the model (`choose.py`), and runs the job on an `Orchestrator`
+of the chosen route, started with the job's own options (`routes.job_options`); the brief goes once the session is
+ready in the mode asked for. The window gets the job's events through `emit`, by contract rule 14: `TaskUpdated`
+(kind `agent`, with `activity`) opens and ends each run, `TaskActivity` carries each step, and a run with an answer
+gives one `TaskAnswer` before its end. The job's own sub-agents' task events are not passed on.
+
+An approval a job asks for is not the window's: a read job's is refused here; an edit job's goes to the host's
+`on_approval(job_id, event)` and is answered with `answer()`, or is refused when the host gave none.
+
+`tell()` puts a message into the running turn (`steer`, else `send_now`), else keeps it for when the turn ends; to an
+ended run it is a follow-up on the same session. An ended job's session is closed once it has sat idle for
+`IDLE_SECONDS`, or when more than `MAX_IDLE` sit idle; a message to it then reopens it by `resume` where the route
+can. `stop()` and `close()` leave no process behind.
+
+Each run's answer is kept in `<state>/chat/agents/<window>/<job>-<run>.md`, with what the job was given and what it
+opened (`reads.py`), for `KEEP_DAYS`.
+
+The window: `AgentManager(emit=..., cwd=..., base_options=..., on_approval=...)`, `await open()`, `lead_env()` into
+the lead's `SessionOptions.env` (the only way the address and token reach a lead), and `await close()`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import secrets
+import time
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any, cast
+
+from agent_bridge.chat.agents import replies, routes, scope as scoping
+from agent_bridge.chat.agents.choose import ChooseError, Chosen, choose
+from agent_bridge.chat.agents.job import (ENDED, QUEUED, RUNNING, STARTING, WAITING, AgentError, Job, StartRequest,
+                                          one_line, step_line)
+from agent_bridge.chat.agents.reads import ReadRecord
+from agent_bridge.chat.contract import (
+    Activity,
+    ApprovalClosed,
+    ApprovalRequested,
+    Busy,
+    OrchestratorError,
+    SendsNow,
+    SessionEnded,
+    SessionOptions,
+    SessionReady,
+    SteerDelivered,
+    SteerReturned,
+    TaskActivity,
+    TaskAnswer,
+    TaskUpdated,
+    TurnEnded,
+    TurnStarted,
+    UsageUpdated,
+)
+from agent_bridge.config import Settings
+from agent_bridge.stream_events import StreamEvent
+
+MAX_RUNNING = 4  # jobs whose sessions start at once; more wait their turn
+CLOSE_SECONDS = 5.0  # for each session to close, and for its events to end after
+TELL_WAIT = 3.0  # how long `tell` waits to say whether a message went into the running turn
+START_TRIES = 3  # models tried for a job whose picked model's route did not start
+FILES_TOLD_MOST = 200  # files listed under the brief
+NAME_MOST = 60
+IDLE_SECONDS = 600.0  # an ended job's session is closed after sitting idle this long
+MAX_IDLE = 3  # ended jobs whose sessions stay open; past it the one idle longest is closed
+KEEP_DAYS = 7  # saved answers older than this are deleted when a window opens
+RUN_END = {"completed": "finished", "interrupted": "stopped", "failed": "failed"}
+
+
+def _default_make(route: str) -> Any:
+    from agent_bridge.chat.cli import load_orchestrator
+
+    orchestrator, problem = load_orchestrator(route)
+    if orchestrator is None:
+        raise AgentError(problem or f"abc agent: abc cannot start {route}.")
+    return orchestrator
+
+
+class AgentManager:
+    def __init__(
+        self,
+        emit: Callable[[Any], None],
+        *,
+        cwd: str,
+        base_options: SessionOptions | None = None,
+        make_orchestrator: Callable[[str], Any] = _default_make,
+        routes_run: Sequence[str] | None = None,
+        state_dir: Path | None = None,
+        settings: Settings | None = None,
+        on_approval: Callable[[str, ApprovalRequested | ApprovalClosed], None] | None = None,
+        line_limit: int = scoping.LINE_LIMIT,
+        max_running: int = MAX_RUNNING,
+    ) -> None:
+        if routes_run is None:
+            from agent_bridge.chat.cli import ORCHESTRATORS
+
+            routes_run = tuple(ORCHESTRATORS)
+        if state_dir is None:
+            from agent_bridge.config import state_dir_from_env
+
+            state_dir = state_dir_from_env()
+        self.emit = emit
+        self.cwd = cwd
+        self.base_options = base_options
+        self.make = make_orchestrator
+        self.routes = tuple(routes_run)
+        self.state_dir = Path(state_dir)
+        self._settings = settings
+        self.on_approval = on_approval
+        self.line_limit = line_limit
+        self.max_running = max_running
+        self.window_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+        self.jobs: dict[str, Job] = {}
+        self._closed = False
+        self._server: Any = None
+        self._closing: set[asyncio.Task[None]] = set()  # idle sessions being closed
+
+    @property
+    def settings(self) -> Settings:
+        if self._settings is None:
+            self._settings = Settings.from_env()
+        return self._settings
+
+    def answers_root(self) -> Path:
+        return self.state_dir / "chat" / "agents"
+
+    async def open(self) -> None:
+        """Delete answers older than `KEEP_DAYS`, then start the server the command talks to (`server.py`)."""
+        from agent_bridge.chat.agents.server import AgentServer
+
+        await asyncio.to_thread(self._drop_old_answers)
+        if self._server is None:
+            self._server = AgentServer(self)
+            await self._server.start()
+
+    def _drop_old_answers(self) -> None:
+        root = self.answers_root()
+        if not root.is_dir():
+            return
+        cutoff = time.time() - KEEP_DAYS * 86_400
+        for folder in root.iterdir():
+            for path in folder.glob("*.md"):
+                try:
+                    if path.stat().st_mtime < cutoff:
+                        path.unlink()
+                except OSError:
+                    pass  # gone already, or held open by a reader
+            try:
+                folder.rmdir()
+            except OSError:
+                pass  # not empty, or not a folder
+
+    def lead_env(self) -> dict[str, str]:
+        """The window's address and token, for the lead's `SessionOptions.env`. Empty before `open()`."""
+        return self._server.env() if self._server is not None else {}
+
+    # --- starting ---
+
+    def _choose(self, kind: str, size: str, model: str | None, exclude: Sequence[str] = ()) -> Chosen:
+        try:
+            return choose(kind, size, model=model, state_dir=self.state_dir, settings=self.settings,
+                          routes=self.routes, exclude=exclude)
+        except ChooseError as exc:
+            raise AgentError(str(exc)) from exc
+
+    async def start(self, request: StartRequest) -> Job:
+        if self._closed:
+            raise AgentError("abc agent: the window is closing; no job starts now.")
+        name = " ".join(request.name.split())[:NAME_MOST]
+        if not name:
+            raise AgentError("abc agent: give the job a short --name.", 2)
+        if not request.brief.strip():
+            raise AgentError("abc agent: the brief is empty.", 2)
+        if request.mode not in (routes.READ, routes.EDIT):
+            raise AgentError("abc agent: --mode is read or edit.", 2)
+        cwd = request.cwd if request.cwd and os.path.isdir(request.cwd) else self.cwd
+        given = None
+        if request.files:
+            given = await asyncio.to_thread(scoping.count, list(request.files), cwd)
+            if not given.files:
+                raise AgentError(f"abc agent: none of the files given could be read ({given.words()}).")
+            refusal = None if request.whole else scoping.over_limit(given, self.line_limit)
+            if refusal:
+                raise AgentError(refusal)
+        chosen = await asyncio.to_thread(self._choose, request.kind, request.size, request.model)
+        job = Job(f"a{len(self.jobs) + 1}", name, request.kind, request.size, request.mode, request.brief, cwd, given,
+                  chosen, ReadRecord(cwd))
+        self.jobs[job.id] = job
+        job.detail = QUEUED
+        self._emit_task(job, "started")
+        self._launch_waiting()
+        return job
+
+    def _launch_waiting(self) -> None:
+        running = sum(1 for job in self.jobs.values() if job.state in (STARTING, RUNNING, WAITING))
+        for job in self.jobs.values():
+            if self._closed or running >= self.max_running:
+                return
+            if job.state == QUEUED and job.pump is None and not job.stopping:
+                running += 1
+                job.state, job.detail = STARTING, "starting"
+                self._emit_task(job, "progress")
+                self._launch(job)
+
+    def _launch(self, job: Job) -> None:
+        job.pump = asyncio.get_running_loop().create_task(self._run(job), name=f"abc-agent-{job.id}")
+
+    def _brief(self, job: Job) -> str:
+        chosen = routes.route_mode(job.chosen.route, job.mode)
+        text = (chosen.guard if chosen is not None else "") + job.brief.rstrip()
+        if job.scope is not None and job.scope.files:
+            files = job.scope.files
+            listed = "\n".join(f"- {one.named} ({scoping.plural(one.lines, 'line')})" for one in files[:FILES_TOLD_MOST])
+            more = len(files) - FILES_TOLD_MOST
+            text += (f"\n\nThe files you were given ({job.scope.words()}):\n{listed}"
+                     + (f"\n- and {more:,} more" if more > 0 else ""))
+        return text
+
+    # --- one job's session ---
+
+    async def _run(self, job: Job) -> None:
+        """The job's task: its session, and the next model's when a picked one does not start. A fault of abc's own
+        ends here, as a failed job that names it."""
+        try:
+            while (failure := await self._session(job)) is not None and not job.stopping:
+                job.tried.append(job.chosen.route)
+                before = job.chosen
+                if job.reopen:
+                    self._end_run(job, "failed", f"{job.route_name()} could not reopen its session: {failure}")
+                    break
+                if before.named or len(job.tried) >= START_TRIES:
+                    self._end_run(job, "failed", f"{job.route_name()} did not start: {failure}")
+                    break
+                try:
+                    job.chosen = await asyncio.to_thread(self._choose, job.kind, job.size, None, job.tried)
+                except AgentError as exc:
+                    self._end_run(job, "failed", f"{job.route_name()} did not start ({failure}), and no other model "
+                                                 f"could be picked: {exc}")
+                    break
+                job.notes.append(f"{before.label} did not start ({failure}); {job.chosen.label} took the job.")
+                job.orchestrator, job.detail = None, f"trying {job.chosen.label}"
+                self._emit_task(job, "progress")
+        except Exception as exc:  # noqa: BLE001 - abc's own fault: the job fails, saying what it was
+            await self._close(job)
+            if not job.run_open:  # the fault came between runs, or as one ended: it is told as a run of its own
+                self._open_run(job, "abc's own fault")
+            job.texts, job.last_text = {}, ""  # an answer whose keeping may be what failed is not kept again
+            self._end_run(job, "failed", f"abc could not run the job: {type(exc).__name__}: {exc}")
+        finally:
+            job.session_over, job.reopen = True, False
+            self._end_run(job, "stopped" if job.stopping else "failed",
+                          None if job.stopping else "the job's session ended")
+            self._touch(job)
+            self._launch_waiting()
+
+    async def _session(self, job: Job) -> str | None:
+        """Run the job's session until it ends. A line saying why when it did not start. A job stopped before its
+        route is made never makes it; one stopped while its route starts is closed once the start returns."""
+        if job.stopping or self._closed:
+            return None
+        try:
+            job.orchestrator = self.make(job.chosen.route)
+        except AgentError as exc:
+            return str(exc)
+        options = routes.job_options(self.base_options, route=job.chosen.route, mode=job.mode, cwd=job.cwd,
+                                     model=job.chosen.model, effort=job.chosen.effort, job_id=job.id,
+                                     settings=self.settings, resume=job.session_id if job.reopen else None)
+        try:
+            await job.orchestrator.start(options)
+        except OrchestratorError as exc:
+            await self._close(job)
+            return str(exc) or type(exc).__name__
+        except asyncio.CancelledError:
+            await asyncio.shield(self._close(job))
+            raise
+        if job.stopping or self._closed:
+            await self._close(job)  # its events still run to SessionEnded below
+        stream = job.orchestrator.events()
+        try:
+            async for event in stream:
+                if isinstance(event, SessionEnded):
+                    if job.ready is None and event.reason == "failed_to_start":
+                        return event.error or "it failed to start"
+                    if not job.stopping:
+                        self._end_run(job, "failed", event.error or f"the session ended ({event.reason})")
+                    break
+                await self._handle(job, event)
+                self._touch(job)
+        except asyncio.CancelledError:
+            await asyncio.shield(self._close(job))
+            raise
+        finally:
+            aclose = getattr(stream, "aclose", None)  # an async generator's; a plain iterator has none
+            if aclose is not None:
+                await aclose()
+        return None
+
+    async def _handle(self, job: Job, event: Any) -> None:
+        if isinstance(event, SessionReady):
+            first = job.ready is None
+            job.ready, job.session_id, job.can_resume = event, event.session_id, event.capabilities.resume
+            if first:
+                await self._ready(job, event)
+        elif isinstance(event, TurnStarted):
+            job.turn_open = True
+            if not job.run_open:  # a turn the job's agent started by itself after its run ended
+                self._open_run(job, "working on its own")
+        elif isinstance(event, Activity):
+            self._step(job, event.event)
+        elif isinstance(event, ApprovalRequested):
+            await self._approval(job, event)
+        elif isinstance(event, ApprovalClosed):
+            if job.approvals.pop(event.request_id, None) is not None and self.on_approval is not None:
+                self.on_approval(job.id, event)
+            if not job.approvals and job.state == WAITING:
+                job.state = RUNNING
+        elif isinstance(event, UsageUpdated):
+            if event.tokens:
+                job.run_tokens = dict(event.tokens)
+        elif isinstance(event, SteerDelivered):
+            if job.steering.pop(event.message_id, None) is not None:
+                job.steer_outcome[event.message_id] = "delivered"
+        elif isinstance(event, SteerReturned):
+            text = job.steering.pop(event.message_id, None)
+            if text is None:
+                return
+            if event.reason == "no_turn":
+                job.next_messages.append(text)
+                job.steer_outcome[event.message_id] = "queued"
+                if not job.turn_open and not job.run_open:
+                    await self._send_next(job)
+            else:
+                job.steer_outcome[event.message_id] = f"returned ({event.reason}" + (
+                    f": {event.error})" if event.error else ")")
+        elif isinstance(event, TurnEnded):
+            job.turn_open = False
+            if not job.run_tokens and event.usage:
+                job.run_tokens = dict(event.usage)
+            self._end_run(job, RUN_END.get(event.status, "failed"), event.error)
+            if not job.stopping:
+                await self._send_next(job)
+
+    async def _ready(self, job: Job, ready: SessionReady) -> None:
+        if job.stopping or self._closed:
+            return  # stopped while its session started: it is being closed, and gets nothing
+        wanted = routes.route_mode(job.chosen.route, job.mode)
+        if wanted is not None and ready.mode is not None and ready.mode != wanted.mode:
+            await self._close(job)
+            self._end_run(job, "failed", f"the session runs in {ready.mode!r}, not in {wanted.mode!r} as a "
+                                         f"{job.mode} job must, so nothing was sent")
+            return
+        job.state = WAITING if job.approvals else RUNNING
+        if job.reopen:
+            job.reopen = False
+            await self._send(job, job.next_messages.pop(0))
+            return
+        job.detail = "sent the brief"
+        self._emit_task(job, "progress")
+        await self._send(job, self._brief(job))
+
+    def _step(self, job: Job, event: StreamEvent) -> None:
+        if not job.run_open:
+            return  # contract rule 14: a task's steps only inside a run
+        self.emit(TaskActivity(job.id, event))
+        job.reads.note(event)
+        kind = event.kind
+        if kind in ("tool_call", "command", "file_edit", "tool_result", "command_result"):
+            job.texts, job.piece = {}, None  # the answer is what comes after the last step
+        elif kind == "message_delta" and event.text is not None:
+            key = event.item_id
+            if key is None:
+                if job.piece is None:
+                    job.pieces += 1
+                    job.piece = f"piece-{job.pieces}"
+                key = job.piece
+            job.texts[key] = job.texts.get(key, "") + event.text
+            job.last_text = job.texts[key]
+        elif kind == "message" and event.text is not None:
+            if event.item_id is None:
+                job.pieces += 1
+            job.texts[event.item_id or f"whole-{job.pieces}"] = event.text
+            if event.text.strip():
+                job.last_text = event.text
+        if kind != "message_delta":
+            job.piece = None
+        line = step_line(event)
+        if line and line != job.detail and job.state != WAITING:
+            job.detail = line
+            self._emit_task(job, "progress")
+
+    async def _approval(self, job: Job, event: ApprovalRequested) -> None:
+        if job.mode == routes.EDIT and self.on_approval is not None:
+            job.approvals[event.request_id] = event
+            job.state, job.detail = WAITING, one_line(f"waiting for an answer: {event.title or event.kind}")
+            self._emit_task(job, "progress")
+            self.on_approval(job.id, event)
+            return
+        title = event.title or event.kind
+        deny = next((option for option in event.options if option.kind == "deny"), None)
+        if deny is None:
+            job.refused.append(f"{title} (could not be refused, so the turn was stopped)")
+            await job.orchestrator.interrupt()
+            return
+        job.refused.append(title)
+        why = "a read job asks for nothing" if job.mode == routes.READ else "no one can answer a job's question here"
+        job.notes.append(f"refused: {title} ({why})")
+        await job.orchestrator.answer(event.request_id, deny.id)
+
+    async def _send_next(self, job: Job) -> None:
+        if job.next_messages and not job.session_over and job.ready is not None:
+            self._open_run(job, "sent a message")
+            await self._send(job, job.next_messages.pop(0))
+
+    async def _send(self, job: Job, text: str) -> None:
+        try:
+            await job.orchestrator.send(text)
+        except Busy:
+            job.next_messages.insert(0, text)  # a turn of the agent's own is running: it goes when that ends
+        except OrchestratorError as exc:
+            self._end_run(job, "failed", f"the message could not be sent: {exc}")
+
+    def _open_run(self, job: Job, detail: str) -> None:
+        """The job's next run (contract rule 14: a `started` after an end), on the same session."""
+        if job.idle_timer is not None:
+            job.idle_timer.cancel()
+            job.idle_timer = None
+        job.run += 1
+        job.run_open, job.state, job.outcome, job.error, job.ended_at = True, RUNNING, None, None, None
+        job.texts, job.piece, job.last_text, job.detail = {}, None, "", detail
+        self._emit_task(job, "started")
+
+    def _end_run(self, job: Job, outcome: str, error: str | None = None) -> None:
+        if not job.run_open:
+            return
+        job.run_open = False
+        answer = "\n\n".join(part.strip() for part in job.texts.values() if part.strip()) or job.last_text.strip()
+        job.state, job.outcome, job.error, job.ended_at = ENDED, outcome, error, time.monotonic()
+        for key, value in job.run_tokens.items():
+            job.past_tokens[key] = job.past_tokens.get(key, 0) + value
+        job.run_tokens = {}
+        job.approvals.clear()
+        if answer:
+            job.answer = answer
+            job.answer_path = self._save(job, answer)
+            self.emit(TaskAnswer(job.id, answer, name=job.name, label=self._label(job)))
+        job.detail = outcome + (f": {one_line(error, 80)}" if error else "")
+        self._emit_task(job, outcome)
+        self._touch(job)
+        self._launch_waiting()  # a job whose run ended no longer holds a place
+        if not job.session_over:
+            job.idle_timer = asyncio.get_running_loop().call_later(IDLE_SECONDS, self._rest_if_idle, job)
+            idle = sorted((one for one in self.jobs.values() if one.idle()), key=lambda one: one.ended_at or 0.0)
+            for one in idle[: max(0, len(idle) - MAX_IDLE)]:
+                self._rest(one)
+
+    def _rest_if_idle(self, job: Job) -> None:
+        job.idle_timer = None
+        if job.idle():
+            self._rest(job)
+
+    def _rest(self, job: Job) -> None:
+        """Close an idle job's session; a message reopens it by resume (`tell`)."""
+        if job.idle_timer is not None:
+            job.idle_timer.cancel()
+            job.idle_timer = None
+        job.rested = True
+        task = asyncio.get_running_loop().create_task(self._close(job))
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+
+    def _save(self, job: Job, answer: str) -> str | None:
+        folder = self.answers_root() / self.window_id
+        path = folder / f"{job.id}-{job.run}.md"
+        head = (f"# {job.id} {job.name}, run {job.run}: {job.outcome}\n\n{replies.model_words(job)}\n\n"
+                f"What it read: {job.reads.summary(job.scope)}\n\n")
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            path.write_text(head + answer + "\n", encoding="utf-8")
+        except OSError:
+            return None  # `read` still gives the answer
+        return str(path)
+
+    async def _close(self, job: Job) -> None:
+        if job.orchestrator is None:
+            return
+        try:
+            await asyncio.wait_for(job.orchestrator.close(), CLOSE_SECONDS)
+        except (OrchestratorError, OSError, TimeoutError):
+            pass  # the route's own close failed or hung: nothing more abc can do for it
+
+    # --- events to the window ---
+
+    @staticmethod
+    def _label(job: Job) -> str:
+        return f"{job.mode} {job.kind} job"
+
+    def _emit_task(self, job: Job, state: Any) -> None:
+        self.emit(TaskUpdated(task_id=job.id, state=state, kind="agent", label=self._label(job),
+                              detail=job.detail or None, backend=job.chosen.route, usage=job.tokens() or None,
+                              name=job.name, model=job.chosen.label, activity=True))
+
+    @staticmethod
+    def _touch(job: Job) -> None:
+        changed, job.changed = job.changed, asyncio.Event()
+        changed.set()
+
+    @staticmethod
+    async def _wait(job: Job, done: Callable[[], bool], seconds: float) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, seconds)
+        while not done():
+            left = deadline - loop.time()
+            if left <= 0:
+                return False
+            try:
+                await asyncio.wait_for(job.changed.wait(), left)
+            except TimeoutError:
+                return done()
+        return True
+
+    # --- what the command asks ---
+
+    def job(self, job_id: str) -> Job:
+        job = self.jobs.get(job_id.strip())
+        if job is None:
+            raise AgentError(f"abc agent: this window has no job {job_id!r} (its jobs: {', '.join(self.jobs) or 'none yet'}).")
+        return job
+
+    async def settle(self, job_id: str, seconds: float) -> Job:
+        """The job, once its run has ended or it waits for the owner, or after `seconds`."""
+        job = self.job(job_id)
+        await self._wait(job, lambda: job.state in (ENDED, WAITING), seconds)
+        return job
+
+    async def tell(self, job_id: str, text: str) -> str:
+        """Send a job a message. The line says what happened to it."""
+        job = self.job(job_id)
+        if not text.strip():
+            raise AgentError("abc agent: the message is empty.", 2)
+        if job.rested and job.pump is not None:
+            await asyncio.wait([job.pump], timeout=CLOSE_SECONDS)  # its idle close may still be under way
+        if job.session_over:
+            if not job.rested:
+                raise AgentError(f"abc agent: {job.id} has ended and its session is closed, so it takes no more "
+                                 "messages. Start a new job.")
+            if not (job.can_resume and job.session_id):
+                raise AgentError(f"abc agent: {job.id}'s session was closed after sitting idle, and "
+                                 f"{job.route_name()} cannot reopen it. Start a new job.")
+            job.rested, job.session_over, job.reopen, job.ready = False, False, True, None
+            job.next_messages.insert(0, text)
+            self._open_run(job, "reopening its session")
+            job.state = STARTING
+            self._launch(job)
+            return (f"{job.id}'s session was closed after sitting idle: abc reopens it ({job.route_name()} resume) "
+                    f"and sends the message as run {job.run}.")
+        if job.ready is None or job.state in (QUEUED, STARTING):
+            job.next_messages.append(text)
+            return f"{job.id} has not started yet: the message goes after what it was given first."
+        if not job.turn_open and not job.run_open:
+            job.next_messages.insert(0, text)
+            await self._send_next(job)
+            return f"Sent to {job.id} as a follow-up on the same session (run {job.run})."
+        if not job.turn_open:
+            job.next_messages.append(text)
+            return f"Kept for {job.id}: it goes as the next message when its turn ends."
+        caps = job.ready.capabilities
+        job.messages += 1
+        message_id = f"{job.id}-m{job.messages}"
+        try:
+            if caps.steer:
+                job.steering[message_id] = text
+                await job.orchestrator.steer(message_id, text)
+            elif caps.send_now:
+                job.steering[message_id] = text
+                await cast(SendsNow, job.orchestrator).send_now(message_id, text)
+        except OrchestratorError:
+            job.steering.pop(message_id, None)
+        if message_id not in job.steering and message_id not in job.steer_outcome:
+            job.next_messages.append(text)
+            return (f"Kept for {job.id}: {job.route_name()} cannot take a message into a running turn, so it goes as "
+                    "the next message when this turn ends.")
+        await self._wait(job, lambda: message_id in job.steer_outcome, TELL_WAIT)
+        outcome = job.steer_outcome.get(message_id)
+        if outcome == "delivered":
+            return f"Delivered to {job.id} in its running turn: the agent reads it at its next step."
+        if outcome == "queued":
+            return f"Kept for {job.id}: its turn ended before the message went in, so it goes as the next message."
+        if outcome is not None:
+            return f"Not delivered to {job.id}: {outcome}."
+        return (f"Sent into {job.id}'s running turn; not yet confirmed. If the turn ends before it goes in, it goes as "
+                "the next message.")
+
+    async def stop(self, job_id: str) -> str:
+        job = self.job(job_id)
+        if job.session_over and not job.run_open:
+            return f"{job.id} had already ended ({job.outcome})."
+        job.stopping = True
+        await self._stop(job)
+        return f"Stopped {job.id}: {job.outcome or 'stopped'}; its session is closed."
+
+    async def _stop(self, job: Job) -> None:
+        if job.pump is None:
+            self._end_run(job, "stopped")
+            job.session_over = True
+            return
+        if job.turn_open and job.orchestrator is not None:
+            try:
+                await asyncio.wait_for(job.orchestrator.interrupt(), CLOSE_SECONDS)
+            except (OrchestratorError, TimeoutError):
+                pass  # the close below ends the turn too
+        await self._close(job)
+        done, _ = await asyncio.wait([job.pump], timeout=CLOSE_SECONDS)
+        if not done:
+            job.pump.cancel()  # its own close of what it made runs as it ends
+            await asyncio.wait([job.pump], timeout=CLOSE_SECONDS)
+            await self._close(job)
+        self._end_run(job, "stopped")
+        job.session_over = True
+
+    async def answer(self, job_id: str, request_id: str, option_id: str, **kwargs: Any) -> None:
+        """The owner's answer to what an edit job asked (`on_approval`)."""
+        job = self.job(job_id)
+        if request_id not in job.approvals:
+            raise AgentError(f"abc agent: {job.id} has no open question {request_id!r}.")
+        await job.orchestrator.answer(request_id, option_id, **kwargs)
+
+    async def close(self) -> None:
+        """Close the server and every job's session, each within a bound. Safe to call twice."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._server is not None:
+            await self._server.close()
+        for job in self.jobs.values():
+            job.stopping = True
+            if job.idle_timer is not None:
+                job.idle_timer.cancel()
+        stopped = await asyncio.gather(*(self._stop(job) for job in self.jobs.values() if not job.session_over),
+                                       return_exceptions=True)  # every close runs to its end before a fault is raised
+        if self._closing:
+            await asyncio.wait(self._closing, timeout=CLOSE_SECONDS)
+        for fault in stopped:
+            if isinstance(fault, BaseException):
+                raise fault

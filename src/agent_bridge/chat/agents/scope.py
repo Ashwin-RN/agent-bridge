@@ -1,0 +1,190 @@
+"""The files a job is given, counted without any model, and how to split a load too big for one agent.
+
+`count` takes what `--files` named (files, folders, `PATH:START-END` for a part of a file), walks the folders (leaving
+out `SKIP_DIRS` and files that are not text) and counts the lines. `over_limit` says, when the total is over
+`LINE_LIMIT`, how to split it into balanced groups by lines; a file over the limit alone is cut into parts of itself.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+from dataclasses import dataclass, field
+
+# The most lines one job is given unless `--whole` is passed. NOT MEASURED YET: to be set by measurement (the share of
+# its files a job really opens, by size, on the routes abc runs). The Lean Tests run gave four agents about 70,000 lines
+# and most of the big files were left unread; this is a placeholder below that.
+LINE_LIMIT = 15_000
+
+SKIP_DIRS = frozenset({".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
+                       ".pytest_cache", ".ruff_cache", ".tox", "dist", "build", ".idea", ".vscode"})
+FILES_MOST = 5_000  # files counted at most; past it the count says it was cut
+SNIFF_BYTES = 8192  # a file with a NUL byte here is not text
+LISTED_MOST = 12  # files named in a line before "and N more"
+_PART = re.compile(r"^(?P<path>.+):(?P<start>\d+)-(?P<end>\d+)$")
+
+
+@dataclass(frozen=True)
+class Given:
+    """One file a job is given: all of it, or lines `start` to `end`."""
+
+    path: str  # absolute
+    shown: str  # as it is shown: relative to the job's folder where it is under it
+    lines: int  # the lines given (of the part, for a part)
+    file_lines: int  # the lines of the whole file
+    start: int | None = None
+    end: int | None = None
+
+    @property
+    def named(self) -> str:
+        return f"{self.shown}:{self.start}-{self.end}" if self.start is not None else self.shown
+
+
+@dataclass
+class Scope:
+    files: list[Given] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    not_text: int = 0
+    cut: bool = False  # more than FILES_MOST files
+
+    @property
+    def total(self) -> int:
+        return sum(one.lines for one in self.files)
+
+    def words(self) -> str:
+        """"12 files, 9,400 lines", with what was left out."""
+        text = f"{plural(len(self.files), 'file')}, {plural(self.total, 'line')}"
+        extra = []
+        if self.missing:
+            extra.append(f"not found: {listed(self.missing)}")
+        if self.not_text:
+            extra.append(f"{plural(self.not_text, 'file')} not text, left out")
+        if self.cut:
+            extra.append(f"counted the first {FILES_MOST:,} files only")
+        return text + (f" ({'; '.join(extra)})" if extra else "")
+
+
+def plural(count: int, word: str) -> str:
+    return f"{count:,} {word}{'' if count == 1 else 's'}"
+
+
+def listed(names: list[str], most: int = LISTED_MOST) -> str:
+    shown = ", ".join(names[:most])
+    return shown + (f" and {len(names) - most:,} more" if len(names) > most else "")
+
+
+def shown_path(path: str, cwd: str) -> str:
+    try:
+        relative = os.path.relpath(path, cwd)
+    except ValueError:  # another drive
+        return path
+    return path if relative.startswith("..") else relative
+
+
+def count_lines(path: str) -> int | None:
+    """The lines of a text file, or None for one that is not text or cannot be read."""
+    try:
+        with open(path, "rb") as handle:
+            first = handle.read(SNIFF_BYTES)
+            if b"\0" in first:
+                return None
+            lines, last = first.count(b"\n"), first[-1:]
+            while chunk := handle.read(1024 * 1024):
+                lines += chunk.count(b"\n")
+                last = chunk[-1:]
+    except OSError:
+        return None
+    return lines + (1 if last and last != b"\n" else 0)
+
+
+def _walk(folder: str) -> list[str]:
+    found: list[str] = []
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        found += [os.path.join(root, name) for name in sorted(files)]
+        if len(found) > FILES_MOST:
+            break
+    return found
+
+
+def count(entries: list[str], cwd: str) -> Scope:
+    """Count what `--files` named, made absolute from `cwd`. Each file once, its first naming kept."""
+    scope, seen = Scope(), set()
+    for entry in entries:
+        start = end = None
+        match = _PART.match(entry)
+        if match and not os.path.exists(entry):
+            entry, start, end = match["path"], int(match["start"]), int(match["end"])
+            if end < start:
+                start, end = end, start
+        path = os.path.normpath(os.path.join(cwd, os.path.expanduser(entry)))
+        paths = _walk(path) if os.path.isdir(path) else [path] if os.path.isfile(path) else None
+        if paths is None:
+            scope.missing.append(shown_path(path, cwd))
+            continue
+        for one in paths:
+            if len(scope.files) >= FILES_MOST:
+                scope.cut = True
+                break
+            key = (os.path.normcase(one), start, end)
+            if key in seen:
+                continue
+            seen.add(key)
+            lines = count_lines(one)
+            if lines is None:
+                scope.not_text += 1
+                continue
+            if start is not None and end is not None:
+                part = max(0, min(end, lines) - start + 1)
+                scope.files.append(Given(one, shown_path(one, cwd), part, lines, start, end))
+            else:
+                scope.files.append(Given(one, shown_path(one, cwd), lines, lines))
+    return scope
+
+
+def split(scope: Scope, limit: int = LINE_LIMIT) -> list[list[tuple[str, int]]]:
+    """Balanced groups of the scope, each at most `limit` lines where the parts allow: (name, lines) each. A file over
+    the limit alone is cut into equal parts of itself first. Largest first into the lightest group."""
+    units: list[tuple[str, int]] = []
+    for one in scope.files:
+        if one.lines <= limit:
+            units.append((one.named, one.lines))
+            continue
+        first = one.start or 1
+        pieces = math.ceil(one.lines / limit)
+        size = math.ceil(one.lines / pieces)
+        for index in range(pieces):
+            low = first + index * size
+            high = min(first + one.lines - 1, low + size - 1)
+            units.append((f"{one.shown}:{low}-{high}", high - low + 1))
+    total = sum(lines for _, lines in units)
+    groups_needed = max(1, math.ceil(total / limit))
+    while True:
+        groups: list[list[tuple[str, int]]] = [[] for _ in range(groups_needed)]
+        sizes = [0] * groups_needed
+        for unit in sorted(units, key=lambda unit: -unit[1]):
+            lightest = sizes.index(min(sizes))
+            groups[lightest].append(unit)
+            sizes[lightest] += unit[1]
+        if max(sizes) <= limit or groups_needed >= len(units):
+            return [group for group in groups if group]
+        groups_needed += 1
+
+
+def over_limit(scope: Scope, limit: int = LINE_LIMIT) -> str | None:
+    """The refusal of a load over `limit`, with the split it suggests; None when it is within it."""
+    if scope.total <= limit:
+        return None
+    groups = split(scope, limit)
+    lines = [f"abc agent: {scope.words()} is more than one job reads well (the limit is {limit:,} lines). Split it "
+             f"into {len(groups)} jobs, each with its own --files:"]
+    for number, group in enumerate(groups, 1):
+        size = sum(lines for _, lines in group)
+        lines.append(f"  job {number} ({plural(size, 'line')}): --files {' '.join(_quoted(name) for name, _ in group)}")
+    lines.append("Or pass --whole to give it to one job all the same.")
+    return "\n".join(lines)
+
+
+def _quoted(name: str) -> str:
+    return f'"{name}"' if any(ch.isspace() for ch in name) else name

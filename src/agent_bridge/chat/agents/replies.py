@@ -1,0 +1,114 @@
+"""The words `abc agent` answers with, and the same as data for `--json`."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Any
+
+from agent_bridge.chat.agents.job import ENDED, QUEUED, WAITING, Job, one_line
+from agent_bridge.chat.agents.scope import listed
+
+SHORT_ANSWER = 1500  # characters of an answer `read` gives without --full
+PAGE = 20_000  # characters of an answer one `read --offset` gives
+FULL_MOST = 60_000  # characters `read --full` gives at once
+
+
+def elapsed(seconds: float) -> str:
+    seconds = int(max(0, seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m {seconds % 60:02d}s"
+    return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
+
+
+def token_words(tokens: dict[str, int]) -> str:
+    return ", ".join(f"{key} {value:,}" for key, value in list(tokens.items())[:4])
+
+
+def model_words(job: Job) -> str:
+    chosen = job.chosen
+    return " ".join(part for part in (job.route_name(), chosen.label, chosen.effort) if part) + f" ({chosen.why})"
+
+
+def state_words(job: Job) -> str:
+    if job.state != ENDED:
+        return job.state
+    words = f"ended ({job.outcome}{': ' + one_line(job.error, 120) if job.error else ''})"
+    if not job.session_over:
+        return words + ", takes follow-ups"
+    if job.rested and job.can_resume:
+        return words + ", its session closed while idle and reopens on a message"
+    return words
+
+
+def view(job: Job) -> dict[str, Any]:
+    return {"id": job.id, "name": job.name, "kind": job.kind, "size": job.size, "mode": job.mode,
+            "state": job.state, "outcome": job.outcome, "error": job.error, "seconds": round(job.seconds(), 1),
+            "run": job.run, "route": job.chosen.route, "model": job.chosen.model, "model_label": job.chosen.label,
+            "effort": job.chosen.effort, "why": job.chosen.why, "step": job.detail, "tokens": job.tokens(),
+            "answer_path": job.answer_path, "refused": list(job.refused), "notes": list(job.notes),
+            "waiting_messages": len(job.next_messages), "session_open": not job.session_over,
+            "given": job.scope.words() if job.scope is not None else None}
+
+
+def started(job: Job, max_running: int) -> tuple[str, dict[str, Any]]:
+    lines = [f"Started {job.id} ({job.name}) on {model_words(job)}."]
+    if job.scope is not None:
+        lines.append(f"Given: {job.scope.words()}.")
+    if job.state == QUEUED:
+        lines.append(f"Queued: {max_running} jobs are running; it starts when one ends.")
+    lines.append(f"Its answer: abc agent read {job.id} --wait 300")
+    return "\n".join(lines), view(job)
+
+
+def listing(jobs: Iterable[Job]) -> tuple[str, dict[str, Any]]:
+    jobs = list(jobs)
+    if not jobs:
+        return "No jobs in this window yet.", {"jobs": []}
+    lines = []
+    for job in jobs:
+        line = f"{job.id}  {job.name}  {state_words(job)}  {elapsed(job.seconds())}  {model_words(job)}"
+        if job.state != ENDED and job.detail:
+            line += f"  step: {job.detail}"
+        if tokens := job.tokens():
+            line += f"  tokens: {token_words(tokens)}"
+        lines.append(line)
+    return "\n".join(lines), {"jobs": [view(job) for job in jobs]}
+
+
+def read(job: Job, *, full: bool = False, offset: int | None = None) -> tuple[str, dict[str, Any]]:
+    lines = [f"{job.id} {job.name}: {state_words(job)} after {elapsed(job.seconds())}, run {job.run}. "
+             f"{model_words(job)}."]
+    if job.state != ENDED and job.detail:
+        lines.append(f"Step: {job.detail}")
+    if tokens := job.tokens():
+        lines.append(f"Tokens: {token_words(tokens)}")
+    if job.state == WAITING:
+        lines.append(f"Waiting for the owner to answer: {', '.join(e.title or e.kind for e in job.approvals.values())}.")
+    if job.refused:
+        lines.append(f"Refused for the job: {listed(job.refused, 4)}.")
+    lines += [f"Note: {note}" for note in job.notes[-3:] if not note.startswith("refused:")]
+    if job.next_messages:
+        lines.append(f"Messages waiting to go: {len(job.next_messages)}.")
+    lines.append(("What it read: " if job.state == ENDED else "What it has read so far: ") + job.reads.summary(job.scope))
+    data = view(job) | {"reads": job.reads.data(job.scope)}
+    answer = job.answer or ""
+    if not answer:
+        lines.append("No answer yet." + ("" if job.state == ENDED else f" abc agent read {job.id} --wait 300 waits for it."))
+        return "\n".join(lines), data | {"answer": "", "next_offset": None}
+    if full or offset is not None:
+        start = max(0, offset or 0)
+        part = answer[start:start + (FULL_MOST if full and offset is None else PAGE)]
+        after = start + len(part)
+        lines += ["", part]
+        if after < len(answer):
+            lines.append(f"[{len(answer) - after:,} more characters: abc agent read {job.id} --offset {after}]")
+        return "\n".join(lines), data | {"answer": part, "next_offset": after if after < len(answer) else None}
+    short = answer if len(answer) <= SHORT_ANSWER else answer[:SHORT_ANSWER].rsplit("\n", 1)[0]
+    lines += ["", short]
+    if len(short) < len(answer):
+        where = f"in {job.answer_path}, or " if job.answer_path else ""
+        lines.append(f"[{len(answer) - len(short):,} more characters: the whole answer is {where}abc agent read "
+                     f"{job.id} --full]")
+    return "\n".join(lines), data | {"answer": short, "next_offset": len(short) if len(short) < len(answer) else None}
