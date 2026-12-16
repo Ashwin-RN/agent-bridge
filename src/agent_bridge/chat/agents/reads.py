@@ -26,7 +26,7 @@ EDIT_TOOLS = frozenset({"edit", "write", "multiedit", "notebookedit", "write_fil
                         "replace_file_content"})
 SURE_CHARS = 8  # a shorter line of a file's own may stand in any output: it counts only with others around it
 SURE_LINES = 3
-_NUMBERED = re.compile(r"^(?:.*?[:-])?\s*\d+(?:[:|→-]|\s|$)")
+_NUMBERED = re.compile(r"^(?:\S.*?[:-]|\s*)\d+(?:[:|→-]|\s|$)")
 
 
 class _File:

@@ -144,3 +144,9 @@ def test_a_line_seen_before_still_leads_to_the_lines_around_it(tmp_path: Path) -
     scope = scoping.count(["a.py", "b.py"], str(tmp_path))
     text = said(tmp_path, scope, "a.py:6:NAME = 'module a'", (tmp_path / "a.py").read_text(encoding="utf-8"))
     assert "In part" not in text and "Not at all: b.py." in text
+
+
+def test_a_number_at_the_end_of_a_line_is_not_taken_for_a_lines_own(tmp_path: Path) -> None:
+    scope = given(tmp_path, a=3, b=3)
+    shown = "def a_1(x):\nretries: 4\n    if x is None:"  # another text between two lines of the file
+    assert "In part: a.py (1 of 20 lines)" in said(tmp_path, scope, shown)

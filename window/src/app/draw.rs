@@ -1,7 +1,7 @@
 //! How the window is drawn: from the bottom up, what is under the conversation takes its lines and the conversation the
 //! rest. What can be clicked is noted as it is drawn.
 
-use super::{App, words};
+use super::{App, Asked, words};
 use crate::dialog::{Sheet, in_view};
 use crate::editor::Editor;
 use crate::facts::Mode;
@@ -86,8 +86,20 @@ impl App {
                 |t: &String| vec![(format!("  {POINTER}{}", t.replace('\n', " ")), "DIM"), (mark.into(), "SUBTLE")];
             texts.iter().map(line).collect()
         };
-        let mut lines = waiting(&self.steering, " · going into this turn");
-        lines.extend(waiting(&self.queued, ""));
+        let lines = if let Some(n) = self.tasks.open {
+            let id = &self.tasks.list[n].told.task_id;
+            let mut going: Vec<_> = self.asked.iter().collect();
+            going.sort_by_key(|(call, _)| **call);
+            let texts = going.into_iter().filter_map(|(_, asked)| match asked {
+                Asked::ToTask(to, text) if to == id => Some(text.clone()),
+                _ => None,
+            });
+            waiting(&texts.collect::<Vec<_>>(), " · on its way")
+        } else {
+            let mut lines = waiting(&self.steering, " · going into this turn");
+            lines.extend(waiting(&self.queued, ""));
+            lines
+        };
         for line in text_lines(&lines, width, 0, false, palette).iter().rev() {
             under.line(line, None);
         }

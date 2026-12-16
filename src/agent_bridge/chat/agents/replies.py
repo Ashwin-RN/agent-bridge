@@ -71,12 +71,16 @@ def view(job: Job) -> dict[str, Any]:
             "given": job.scope.words() if job.scope.files else None}
 
 
+def queued(max_running: int) -> str:
+    return f"when another job ends ({max_running} run at a time, and one that edits the same folder)"
+
+
 def started(job: Job, max_running: int) -> tuple[str, dict[str, Any]]:
     lines = [f"Started {job.id} ({job.name}) on {model_words(job)}."]
     if job.scope.files:
         lines.append(f"Given: {job.scope.words()}.")
     if job.state == QUEUED:
-        lines.append(f"Queued: {max_running} jobs are running; it starts when one ends.")
+        lines.append(f"Queued: it starts {queued(max_running)}.")
     lines.append(f"Its answer: abc agent read {job.id} --wait 300")
     return "\n".join(lines), view(job)
 

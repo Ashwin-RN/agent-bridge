@@ -203,9 +203,9 @@ class AgentServer:
         if op == "tell":
             line, _ = await manager.tell(job_id, _text(args, "text"))
             return line, {"id": job_id, "result": line}
-        line = await manager.stop(job_id)
         job = manager.job(job_id)
-        job.read_run = job.run  # the lead stopped it: it is not told the end again
+        job.read_run = job.run  # the lead stops it: it is not told the end again
+        line = await manager.stop(job_id)
         return line, {"id": job_id, "result": line}
 
 

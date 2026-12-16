@@ -209,6 +209,7 @@ fn what_is_written_under_an_open_sub_agent_goes_to_it() {
         (method.as_str(), &params),
         ("tell_task", &json!({"task_id": "listens", "text": "look at the tests too"}))
     );
+    assert!(w.shows("look at the tests too · on its way"));
     w.answer(json!({"id": id, "result": null}));
     w.say("TaskActivity", json!({"task_id": "listens", "event": {"text": "look at the tests too"}}));
     assert!(w.shows("❯ look at the tests too"), "said in the sub-agent's own conversation");
@@ -262,6 +263,19 @@ fn a_paste_never_sends_and_a_typed_enter_after_it_does() {
     w.app.paste("b\nc\n", true);
     assert!(w.calls().is_empty());
     assert_eq!(w.app.prompt.editor.text, "ab\nc\n");
+    w.press(KeyCode::Enter);
+    assert_eq!(w.only_call().1, "submit");
+}
+
+#[test]
+fn an_ended_sub_agent_that_takes_no_more_messages_is_not_written_to() {
+    let mut w = Window::new();
+    let task = |state: &str, takes: bool| json!({"task_id": "a1", "state": state, "kind": "agent", "name": "job", "activity": true, "messages": takes});
+    w.say("TaskUpdated", task("started", true));
+    let at = w.find("job");
+    w.mouse(MouseEventKind::Down(MouseButton::Left), at);
+    w.say("TaskUpdated", task("failed", false));
+    w.write("go on");
     w.press(KeyCode::Enter);
     assert_eq!(w.only_call().1, "submit");
 }

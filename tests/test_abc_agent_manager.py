@@ -662,3 +662,28 @@ async def test_read_gives_the_tokens_as_one_figure_and_the_cache_s_part(tmp_path
     text = await settle(manager, job.id)
     assert [one for one in text.splitlines() if one.startswith("Tokens:")] == [line]
     await manager.close()
+
+
+async def test_a_job_is_started_only_from_the_windows_folder(tmp_path: Path) -> None:
+    """A relative path in a command is read against the window's folder when it is let through without a question."""
+    here, elsewhere = tmp_path / "here", tmp_path / "elsewhere"
+    (here / "sub").mkdir(parents=True)
+    elsewhere.mkdir()
+    manager = make_manager(here, Routes(claude=[ScriptedOrchestrator(ready("dontAsk"), [turn("t1", "Done.")])]), [])
+    with pytest.raises(AgentError, match="from the window's folder"):
+        await manager.start(request(elsewhere, cwd=str(elsewhere)))
+    assert (await manager.start(request(here, cwd=str(here / "sub")))).cwd == str(here / "sub")
+    await manager.close()
+
+
+async def test_a_job_whose_session_is_gone_says_it_takes_no_messages(tmp_path: Path) -> None:
+    events: list[Any] = []
+    route = ScriptedOrchestrator(ready("dontAsk"), [turn("t1", "Done.")], delay=0.3)
+    manager = make_manager(tmp_path, Routes(claude=[route]), events)
+    job = await manager.start(request(tmp_path))
+    await manager._wait(job, lambda: job.turn_open, 5)
+    route.push(SessionEnded("crashed", error="gone"))
+    await settle(manager, job.id)
+    last = [e for e in events if isinstance(e, TaskUpdated)][-1]
+    assert last.state == "failed" and not last.messages and job.idle_timer is None
+    await manager.close()

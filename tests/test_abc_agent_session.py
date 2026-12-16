@@ -21,7 +21,7 @@ from agent_bridge.chat import cli, record_cli
 from agent_bridge.chat.agents import replies, wire
 from agent_bridge.chat.agents.routes import LEAD_NOTE
 from agent_bridge.chat.contract import (
-    ApprovalRequested, Notice, OrchestratorError, SessionOptions, SessionReady, SteerDelivered, TaskActivity,
+    ApprovalClosed, ApprovalRequested, Notice, OrchestratorError, SessionOptions, SessionReady, SteerDelivered, TaskActivity,
     TaskUpdated, TurnEnded, TurnStarted, UserMessage)
 from agent_bridge.chat.history import History
 from agent_bridge.chat.scripted import ScriptedOrchestrator
@@ -315,6 +315,10 @@ async def test_a_lead_kept_off_the_loopback_reaches_the_window_through_files_in_
     ("abc agent read a*", False),
     ("cmd /c abc agent list", False),
     ("abc agent page x", False),
+    ("abc agent list" + " " * 5000 + ";", False),  # read once over: no line takes long
+    ('abc agent start --kind look-up --size small --name n --files .env:1-50 --brief "x"', False),
+    ('abc agent start --kind look-up --size small --name n --files C:secret.txt --brief "x"', False),
+    ('abc agent start --kind look-up --size small --name n --files a.py:1-50 --brief "x"', True),
     ("abc page https://example.org/guide \"how are retries limited\"", False),  # out to the network
 ])
 def test_the_leads_plain_abc_agent_commands_need_no_question_and_anything_else_is_asked(tmp_path, line, unasked):
@@ -496,4 +500,46 @@ async def test_a_run_whose_follow_up_has_started_is_told_when_that_one_ends(make
     await until(lambda: started.run == 2 and started.run_open)
     one._tell_lead()
     assert one._lead_notes == [] and not window.of(Notice)
+    await one.close()
+
+
+async def waiting_edit_job(make, tmp_path):
+    """A window with a job that edits, waiting for the user's answer."""
+    job = ScriptedOrchestrator(job_ready("acceptEdits"), [[TurnStarted("t1")]], delay=0.02)
+    one, window = await make(Starter(tmp_path, claude=[ScriptedOrchestrator(ready(sessions=True))]))
+    await window.until(SessionReady)
+    jobs_on(one, tmp_path, claude=[job])
+    started = await one.jobs.start(request(tmp_path, mode="edit", kind="build"))
+    await until(lambda: started.turn_open)
+    job.push(ApprovalRequested("q1", "command", "Run make", (ALLOW, DENY)))
+    await window.until(ApprovalRequested)
+    return one, window, started
+
+
+async def test_a_question_of_a_job_that_is_stopped_goes_from_the_window(make, tmp_path):
+    one, window, job = await waiting_edit_job(make, tmp_path)
+    await one.jobs.stop(job.id)
+    assert (await window.until(ApprovalClosed)).request_id == f"{job.id}:q1" and not one._asks
+    await one.close()
+
+
+async def test_a_question_of_a_job_left_behind_by_clear_goes_at_once_and_a_later_one_is_not_asked(make, tmp_path):
+    one, window, job = await waiting_edit_job(make, tmp_path)
+    one._forget_jobs()
+    await one.jobs._approval(job, ApprovalRequested("q2", "command", "Run more", (ALLOW, DENY)))  # asked as it is stopped
+    assert (await window.until(ApprovalClosed)).request_id == f"{job.id}:q1"
+    await asyncio.sleep(0.1)
+    assert len(window.of(ApprovalRequested)) == 1 and not window.reader.done()
+    await one.close()
+
+
+async def test_a_job_started_after_a_move_that_failed_has_the_options_of_the_agent_still_here(make, tmp_path):
+    from test_session import failing
+
+    one, window = await make(Starter(tmp_path, claude=[ScriptedOrchestrator(READY)], codex=[failing("no")]))
+    await window.until(SessionReady)
+    before = one.jobs.base_options
+    await one.move("codex")
+    await until(lambda: one._coming is None)
+    assert one.jobs.base_options is before
     await one.close()

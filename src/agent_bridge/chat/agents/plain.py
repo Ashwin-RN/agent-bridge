@@ -9,8 +9,8 @@ The line is read strictly, so that Bash, PowerShell and cmd all run it as the sa
 of letters, digits and `_ . / : = + -`, each either bare or with one double-quoted part at its end that holds nothing a
 shell expands, escapes or reads as a quote (no `$`, backtick, `%`, `!`, `^`, curly quote, control character, or
 backslash before the closing quote; a Windows path's backslashes are kept by every shell there, or doubled by Bash,
-which comes to the same path). No single quotes (cmd does not read them as quotes), no second command, redirect, pipe, glob or
-substitution. Whatever does not match, or does not parse as one of the command's own forms, is asked. A route
+which comes to the same path). No single quotes (cmd does not read them as quotes), no second command, redirect,
+pipe, glob or substitution. Whatever does not match, or does not parse as one of the command's own forms, is asked. A route
 that wraps the command in a shell of its own (Codex: `powershell.exe -Command '...'`, `bash -lc '...'`) is read
 inside that wrapper, only when it is exactly that.
 """
@@ -24,11 +24,12 @@ import re
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from agent_bridge.chat.agents.scope import PART
 from agent_bridge.toolsvc.gate import is_secret
 
 _CURLY = "‘’‚‛“”„‟"
-_WORD = r'[A-Za-z0-9_./:=+-]*(?:"(?:[^"$`\\%!^\x00-\x1f\x7f' + _CURLY + r']|\\(?!"))*")?'
-_LINE = re.compile(f" *(?:{_WORD})(?: +(?:{_WORD}))* *")
+_WORD = r'(?=[^ ])[A-Za-z0-9_./:=+-]*(?:"(?:[^"$`\\%!^\x00-\x1f\x7f' + _CURLY + r']|\\(?!"))*")?'
+_LINE = re.compile(f" *{_WORD}(?: +{_WORD})* *")  # no word is empty, so a line is read once over, however it ends
 _WRAPPED = (re.compile(r'(?:"[^"\']*[\\/](?:powershell|pwsh)(?:\.exe)?"|(?:[^\s"\']*[\\/])?(?:powershell|pwsh)(?:\.exe)?)'
                        r' -Command \'([^\']*)\'', re.I),
             re.compile(r'(?:/usr)?/bin/(?:ba|z)?sh -lc \'([^\']*)\''))
@@ -38,7 +39,7 @@ def words(line: str) -> list[str] | None:
     """The words of `line` as every shell gives them to the command, or None when it is not that plain."""
     if not _LINE.fullmatch(line):
         return None
-    return [word.replace('"', "") for word in re.findall(_WORD, line) if word]
+    return [word.replace('"', "") for word in re.findall(_WORD, line)]
 
 
 def unwrapped(line: str) -> str:
@@ -49,8 +50,14 @@ def unwrapped(line: str) -> str:
     return line
 
 
-def _inside(path: str, folder: str) -> bool:
-    """Whether `path` lies in `folder` and holds no secrets, by its text only: no disk is read."""
+def inside(path: str, folder: str) -> bool:
+    """Whether `path`, or the file of a part (`PATH:START-END`), lies in `folder` and holds no secrets, by its text
+    only: no disk is read."""
+    if (part := PART.match(path)) is not None:
+        path = part["path"]
+    drive, rest = os.path.splitdrive(path)
+    if drive and rest[:1] not in ("/", "\\"):
+        return False  # `C:name` is wherever that drive's own folder is
     home = os.path.normcase(os.path.abspath(folder))
     there = os.path.normcase(os.path.abspath(os.path.join(home, path)))
     if there != home and not there.startswith(home.rstrip(os.sep) + os.sep):
@@ -85,7 +92,7 @@ def plain(line: object, folder: str, pages: Path) -> bool:
     if args.op != "start":  # list, read, tell, stop
         return True
     given_files = [*args.files, *([args.brief_file] if args.brief_file else [])]
-    return args.mode == "read" and all(_inside(path, folder) for path in given_files)
+    return args.mode == "read" and all(inside(path, folder) for path in given_files)
 
 
 def unasked(request: Any, folder: str, pages: Path) -> str | None:

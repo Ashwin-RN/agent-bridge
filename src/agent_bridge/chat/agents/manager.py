@@ -42,6 +42,7 @@ from agent_bridge.chat.agents import replies, routes, scope as scoping, wire
 from agent_bridge.chat.agents.choose import ChooseError, Chosen, choose
 from agent_bridge.chat.agents.job import (ENDED, QUEUED, RUNNING, STARTING, WAITING, AgentError, Job, StartRequest,
                                           one_line, step_line)
+from agent_bridge.chat.agents.plain import inside
 from agent_bridge.chat.agents.reads import ReadRecord
 from agent_bridge.chat.contract import (
     Activity,
@@ -199,7 +200,10 @@ class AgentManager:
             raise AgentError("abc agent: the brief is empty.", 2)
         if request.mode not in (routes.READ, routes.EDIT):
             raise AgentError("abc agent: --mode is read or edit.", 2)
-        cwd = request.cwd if request.cwd and os.path.isdir(request.cwd) else self.cwd
+        cwd = request.cwd or self.cwd
+        if not inside(cwd, self.cwd):  # what names files from elsewhere was not seen as that when it was let through
+            raise AgentError(f"abc agent: start a job from the window's folder ({self.cwd}) or one inside it. A file "
+                             "elsewhere is named by its whole path.")
         given = scoping.Scope()
         if request.files:
             given = await asyncio.to_thread(scoping.count, list(request.files), cwd)
@@ -266,21 +270,21 @@ class AgentManager:
     async def _run(self, job: Job) -> None:
         """The job's task: its session, and the next model's when a picked one does not start. A fault of abc's own
         ends here, as a failed job that names it."""
+        why = "the job's session ended"
         try:
             while (failure := await self._session(job)) is not None and not job.stopping:
                 job.tried.append(job.chosen.route)
                 before = job.chosen
                 if job.reopen:
-                    self._end_run(job, "failed", f"{job.route_name()} could not reopen its session: {failure}")
+                    why = f"{job.route_name()} could not reopen its session: {failure}"
                     break
                 if before.named or len(job.tried) >= START_TRIES:
-                    self._end_run(job, "failed", f"{job.route_name()} did not start: {failure}")
+                    why = f"{job.route_name()} did not start: {failure}"
                     break
                 try:
                     job.chosen = await asyncio.to_thread(self._choose, job.kind, job.size, None, job.tried)
                 except AgentError as exc:
-                    self._end_run(job, "failed", f"{job.route_name()} did not start ({failure}), and no other model "
-                                                 f"could be picked: {exc}")
+                    why = f"{job.route_name()} did not start ({failure}), and no other model could be picked: {exc}"
                     break
                 job.notes.append(f"{before.label} did not start ({failure}); {job.chosen.label} took the job.")
                 job.orchestrator, job.detail = None, f"trying {job.chosen.label}"
@@ -292,8 +296,7 @@ class AgentManager:
             for message_id in job.steering:  # a session that ended without settling a steer (contract rule 10)
                 job.steer_outcome[message_id] = "its session ended first"
             job.steering.clear()
-            self._end_run(job, "stopped" if job.stopping else "failed",
-                          None if job.stopping else "the job's session ended")
+            self._end_run(job, "stopped" if job.stopping else "failed", None if job.stopping else why)
             self._touch(job)
             self._launch_waiting()
 
@@ -301,6 +304,7 @@ class AgentManager:
         await self._close(job)
         if not job.run_open:  # the fault came between runs, or as one ended: it is told as a run of its own
             self._open_run(job, "abc's own fault")
+        job.session_over = True
         job.texts, job.last_text = {}, ""  # an answer whose keeping may be what failed is not kept again
         self._end_run(job, "failed", f"abc could not run the job: {type(exc).__name__}: {exc}")
 
@@ -333,6 +337,7 @@ class AgentManager:
                     if job.ready is None and event.reason == "failed_to_start":
                         return event.error or "it failed to start"
                     await asyncio.to_thread(job.reads.catch_up)  # for what it read, kept with the answer
+                    job.session_over = True
                     if not job.stopping:
                         self._end_run(job, "failed", event.error or f"the session ended ({event.reason})")
                     break
@@ -444,7 +449,7 @@ class AgentManager:
             self._emit_task(job, "progress")
 
     async def _approval(self, job: Job, event: ApprovalRequested) -> None:
-        if job.mode == routes.EDIT and self.on_approval is not None:
+        if job.mode == routes.EDIT and self.on_approval is not None and not job.stopping:
             job.approvals[event.request_id] = event
             job.state, job.detail = WAITING, one_line(f"waiting for an answer: {event.title or event.kind}")
             self._emit_task(job, "progress")
@@ -518,6 +523,8 @@ class AgentManager:
         for key, value in job.run_tokens.items():
             job.past_tokens[key] = job.past_tokens.get(key, 0) + value
         job.run_tokens = {}
+        for request_id in job.approvals:  # only an edit job's are kept, so there is one to tell
+            self.on_approval(job.id, ApprovalClosed(request_id, "cancelled"))
         job.approvals.clear()
         job.answer = answer or None  # the last ended run's, and none when that run gave none
         job.answer_path = self._save(job, answer) if answer else None
@@ -632,6 +639,8 @@ class AgentManager:
                 if not closed:
                     raise AgentError(f"abc agent: {job.id}'s session is still closing after sitting idle; send the "
                                      "message again in a moment.")
+                if not job.rested:
+                    return await self.tell(job_id, text)  # another message reopened it meanwhile
             if not (job.can_resume and job.session_id):
                 raise AgentError(f"abc agent: {job.id}'s session was closed after sitting idle, and "
                                  f"{job.route_name()} cannot reopen it. Start a new job.")
@@ -686,8 +695,7 @@ class AgentManager:
                 "the next message."), False
 
     def _queued(self, job: Job) -> str:
-        return (f"Queued for {job.id}: {self.max_running} jobs are running; the message goes as run {job.run} when "
-                "one ends.")
+        return f"Queued for {job.id}: the message goes as run {job.run} {replies.queued(self.max_running)}."
 
     async def stop(self, job_id: str) -> str:
         job = self.job(job_id)
@@ -698,9 +706,10 @@ class AgentManager:
         return f"Stopped {job.id}: {job.outcome or 'stopped'}; its session is closed."
 
     async def _stop(self, job: Job) -> None:
+        job.rested = False  # stopped by name: a message does not reopen it
         if job.pump is None:
-            self._end_run(job, "stopped")
             job.session_over = True
+            self._end_run(job, "stopped")
             return
         if job.turn_open and job.orchestrator is not None:
             try:
@@ -713,8 +722,8 @@ class AgentManager:
             job.pump.cancel()  # its own close of what it made runs as it ends
             await asyncio.wait([job.pump], timeout=CLOSE_SECONDS)
             await self._close(job)
-        self._end_run(job, "stopped")
         job.session_over = True
+        self._end_run(job, "stopped")
 
     async def answer(self, job_id: str, request_id: str, option_id: str, **kwargs: Any) -> None:
         """The owner's answer to what an edit job asked (`on_approval`)."""
@@ -727,6 +736,8 @@ class AgentManager:
         """The conversation the jobs belong to is left: the list starts again empty at once, and each job is stopped
         by what this gives, to be awaited."""
         left = list(self.jobs.values())
+        for job in left:
+            job.stopping = True
         self.jobs.clear()
         self._left += left
         return self._stop_left(left)

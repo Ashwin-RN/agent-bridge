@@ -249,7 +249,8 @@ class Session:
         elif agent is not self.agent:
             self._take(agent)
         agent.options = dataclasses.replace(agent.options, env={**(agent.options.env or {}), **self.jobs.lead_env(agent.name)})
-        self.jobs.base_options = agent.options
+        if not coming:
+            self.jobs.base_options = agent.options
         try:
             await agent.orchestrator.start(agent.options)
         except OrchestratorError as exc:
@@ -314,6 +315,7 @@ class Session:
                 old = self.agent
                 self._coming = None
                 self._take(agent)
+                self.jobs.base_options = agent.options
                 for said in early:
                     await self._heard(agent, said)
                 early.clear()
@@ -1008,7 +1010,7 @@ class Session:
         agent = self._live()
         if self.busy:
             raise OrchestratorError(NO_SWITCH)
-        if self.switching is not None:
+        if self.switching is not None or self._coming is not None:
             raise OrchestratorError(SWITCHING)
         self._give_first_back()  # never sent into a session it was not given for
         self.switching = call
@@ -1261,7 +1263,9 @@ class Session:
             await agent.orchestrator.steer(message_id, text)
         except OrchestratorError:
             if self._note_steers.pop(message_id, None) is not None:
-                self._lead_notes.insert(0, text)  # it goes when the turn ends
+                self._lead_notes.insert(0, text)  # it goes when the turn ends, or now when it has
+                if not self.busy:
+                    self._go()
 
     def _forget_jobs(self) -> None:
         """The conversation is left: its jobs are stopped, and their rows and what waited to be told of them go."""
@@ -1269,6 +1273,8 @@ class Session:
             self.tasks.known.pop(task_id, None)
         self._runs_ended.clear()
         self._lead_notes.clear()
+        for request_id in self._asks:
+            self.tell(ApprovalClosed(request_id, "cancelled"))
         self._asks.clear()
         self._spawn(self.jobs.forget())
 

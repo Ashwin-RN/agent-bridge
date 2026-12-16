@@ -19,12 +19,12 @@ from agent_bridge.chat.agents.wire import DROP_FOLDER
 # and most of the big files were left unread; this is a placeholder below that.
 LINE_LIMIT = 15_000
 
-SKIP_DIRS = frozenset({DROP_FOLDER, ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
-                       ".pytest_cache", ".ruff_cache", ".tox", "dist", "build", ".idea", ".vscode"})
+SKIP_DIRS = frozenset({DROP_FOLDER, ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
+                       ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", "dist", "build", ".idea", ".vscode"})
 FILES_MOST = 5_000  # files counted at most; past it the count says it was cut
 SNIFF_BYTES = 8192  # a file with a NUL byte here is not text
 LISTED_MOST = 12  # files named in a line before "and N more"
-_PART = re.compile(r"^(?P<path>.+):(?P<start>\d+)-(?P<end>\d+)$")
+PART = re.compile(r"^(?P<path>.+):(?P<start>\d+)-(?P<end>\d+)$")
 
 
 @dataclass(frozen=True)
@@ -115,7 +115,7 @@ def count(entries: list[str], cwd: str) -> Scope:
     scope, seen = Scope(), set()
     for entry in entries:
         start = end = None
-        match = _PART.match(entry)
+        match = PART.match(entry)
         if match and not os.path.exists(os.path.join(cwd, os.path.expanduser(entry))):
             entry, start, end = match["path"], int(match["start"]), int(match["end"])
             start, end = max(1, min(start, end)), max(1, start, end)  # lines count from 1

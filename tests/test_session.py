@@ -881,3 +881,22 @@ async def test_a_message_typed_while_the_conversation_is_made_ready_to_move_does
     await moving
     assert sent(old) == [] and one.switching is None
     await one.close()
+
+
+async def test_clear_while_another_agent_starts_is_refused_and_the_window_goes_on(make, tmp_path):
+    gate = asyncio.Event()
+    new = gated(ScriptedOrchestrator(READY, [turn()]), gate)
+    starter = Starter(tmp_path, claude=[ScriptedOrchestrator(ready(sessions=True))], codex=[new])
+    one, window = await make(starter)
+    await window.until(SessionReady)
+    moving = asyncio.create_task(one.move("codex"))
+    await until_true(lambda: one._coming is not None)
+    with pytest.raises(OrchestratorError):
+        await one.submit("/clear")
+    gate.set()
+    await moving
+    await window.until(SessionReady, 2)
+    await one.submit("hello")
+    await window.until(TurnEnded)
+    assert sent(new) == ["hello"]
+    await one.close()

@@ -64,6 +64,8 @@ const RESUME: (&str, &str) = ("resume", "Open a saved session of this folder");
 enum Asked {
     /// The message comes back to the prompt when it is refused.
     Message(String),
+    /// One for this task, shown under its conversation until it has gone.
+    ToTask(String, String),
     Agents(&'static str),
     Files,
     Counts,
@@ -172,6 +174,7 @@ impl App {
     fn answer(&mut self, why: Option<Asked>, value: Value) {
         match why {
             Some(Asked::Message(text)) if value != json!(false) => self.prompt.remember(text),
+            Some(Asked::ToTask(_, text)) => self.prompt.remember(text),
             Some(Asked::Agents(title)) => {
                 self.dialog = Models::new(contract::shaped(value)).map(|models| Dialog::Models(title, models));
             }
@@ -205,7 +208,7 @@ impl App {
     fn refused(&mut self, why: Option<Asked>, line: &str) {
         self.painter.error(line);
         match why {
-            Some(Asked::Message(text) | Asked::Note(text)) => self.prompt.give_back(&text),
+            Some(Asked::Message(text) | Asked::ToTask(_, text) | Asked::Note(text)) => self.prompt.give_back(&text),
             Some(Asked::Limits) => self.facts.reading = false,
             _ => {}
         }
@@ -575,8 +578,9 @@ impl App {
         if let Some(task) = self.tasks.open.map(|n| &self.tasks.list[n].told) {
             if task.messages && !text.starts_with(['/', '!']) {
                 let params = json!({"task_id": task.task_id, "text": text});
+                let told = Asked::ToTask(task.task_id.clone(), text);
                 self.view().follow();
-                return self.ask("tell_task", params, Asked::Message(text));
+                return self.ask("tell_task", params, told);
             }
             self.open_task(None);
         }
