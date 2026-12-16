@@ -1,0 +1,96 @@
+"""The one entry of `abc page`: `answer(args, root=..., state_dir=..., window=...)`, called by the window's server
+for a lead's command, or by the command itself when no window started its shell.
+
+A page not kept yet for this window, and a file at every ask (it may have changed), is read by `work.py` in a process
+of its own, stopped after `READ_SECONDS`; all the rest (parsing its reply, keeping, ranking, the words) runs in a
+thread, so the window's loop never waits on it. Raises `AgentError` with a line fit to show for anything that cannot
+be done.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from agent_bridge.chat.agents.job import AgentError
+from agent_bridge.chat.pages import READ_SECONDS, store
+from agent_bridge.chat.pages.extract import Doc
+
+WORKER = [sys.executable, "-I", "-m", "agent_bridge.chat.pages.work"]
+_LOCKS: dict[Path, asyncio.Lock] = {}
+
+
+def _keep(pages: Path, folder: Path, kept: store.Kept) -> None:
+    store.drop_old(pages)
+    store.keep(folder, kept)
+
+
+def is_url(source: str) -> bool:
+    return source.lower().startswith(("http://", "https://"))
+
+
+async def answer(args: dict[str, Any], *, root: str, state_dir: Path, window: str) -> tuple[str, dict[str, Any]]:
+    source, question = args.get("source"), args.get("question") or ""
+    lines, outline = args.get("lines"), bool(args.get("outline"))
+    if not isinstance(source, str) or not source.strip() or not isinstance(question, str) \
+            or not (lines is None or isinstance(lines, str)):
+        raise AgentError("abc page: the request was not well formed.", 2)
+    source = source.strip()
+    if is_url(source):
+        source = source.split("#", 1)[0]
+    elif "://" in source:
+        raise AgentError(f"abc page: only http and https pages are read, not {source.split('://', 1)[0]}.", 2)
+    pages = Path(state_dir) / "chat" / "pages"
+    folder = pages / window
+    async with _LOCKS.setdefault(store.place_file(folder, source), asyncio.Lock()):  # one ask of a page at a time
+        try:
+            kept = await asyncio.to_thread(store.find, folder, source) if is_url(source) else None
+            if kept is None:
+                kept = await _read(source, root, state_dir)
+                await asyncio.to_thread(_keep, pages, folder, kept)
+            if lines is not None:
+                text = await asyncio.to_thread(store.show_lines, kept, lines)
+            elif outline or not question.strip():
+                text = await asyncio.to_thread(store.show_outline, kept)
+            else:
+                text = await asyncio.to_thread(store.show_passages, folder, kept, question)
+        except ValueError as exc:  # --lines given wrong
+            raise AgentError(f"abc page: {exc}.", 2) from None
+        except (OSError, sqlite3.Error) as exc:
+            raise AgentError(f"abc page: the page could not be read or kept ({exc}).") from None
+    return text, {"source": source, "url": kept.url, "via": kept.via, "lines": len(kept.doc.lines),
+                  "chars": kept.doc.chars}
+
+
+async def _read(source: str, root: str, state_dir: Path) -> store.Kept:
+    request = json.dumps({"source": source, "root": root, "state": str(state_dir)}).encode("utf-8")
+    worker = await asyncio.create_subprocess_exec(*WORKER, stdin=asyncio.subprocess.PIPE,
+                                                  stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(worker.communicate(request), READ_SECONDS)
+    except TimeoutError:
+        worker.kill()
+        await worker.wait()
+        raise AgentError(f"abc page: reading {source} took more than {READ_SECONDS:g} seconds; it was "
+                         "stopped.") from None
+    return await asyncio.to_thread(_kept, source, out, err)
+
+
+def _kept(source: str, out: bytes, err: bytes) -> store.Kept:
+    """The worker's reply as a page to keep; read off the loop, as a big page's reply takes a while to parse."""
+    try:
+        reply = json.loads(out.decode("utf-8"))
+    except ValueError:
+        last = err.decode("utf-8", errors="replace").strip().splitlines()[-1:] or ["no output"]
+        raise AgentError(f"abc page: reading {source} failed ({last[0]}).") from None
+    if not reply.get("ok"):
+        raise AgentError(f"abc page: {reply.get('error')}.")
+    given = reply["doc"]
+    doc = Doc(given["title"], given["kind"], given["lines"], [tuple(h) for h in given["heads"]],  # type: ignore[misc]
+              [tuple(p) for p in given["pages"]])  # type: ignore[misc]
+    return store.Kept(source, reply["url"], reply["via"], reply["why"], time.time(), doc)

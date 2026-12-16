@@ -376,3 +376,8 @@ def test_claude_whole_blocks_without_a_stream_are_numbered_by_their_place_in_the
 
 def test_claudes_word_that_a_conversation_was_cleared_is_not_shown() -> None:
     assert StreamParser("claude").feed('{"type": "conversation_reset", "session_id": "s"}') == []
+
+
+def test_a_claude_plan_near_its_limit_is_told_in_plain_words() -> None:
+    line = '{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning"}}'
+    assert [event.text for event in StreamParser("claude").feed(line)] == ["Close to a limit of this plan"]

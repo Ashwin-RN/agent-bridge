@@ -11,7 +11,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-chat = ["textual>=8.2,<8.3"]
+chat = [
+    "pypdf>=7.4.0",
+    "textual>=8.2,<8.3",
+]
 
 [project.scripts]
 agent-bridge = "agent_bridge.cli:main"
@@ -19,6 +22,7 @@ abc = "agent_bridge.chat.cli:main"
 
 [dependency-groups]
 dev = [
+    "pypdf>=7.4.0",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "textual>=8.2,<8.3",

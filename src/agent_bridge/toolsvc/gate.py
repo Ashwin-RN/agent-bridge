@@ -39,6 +39,7 @@ import sys
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path, PureWindowsPath
+from typing import Any
 
 # A file whose name matches one of these is never shown, nor anything under a folder of these names. Lower case;
 # a name is compared in lower case, without trailing dots and spaces (Windows opens `.env.` as `.env`).
@@ -332,6 +333,11 @@ def load_deny(state_dir: Path, given: str) -> DenyRules:
         raise Refused(DENY_UNREADABLE.format(why="the file is missing or cannot be opened")) from None
     except ValueError:
         raise Refused(DENY_UNREADABLE.format(why="it is not JSON")) from None
+    return deny_rules(data)
+
+
+def deny_rules(data: Any) -> DenyRules:
+    """The deny rules of `load_deny`'s JSON value, given as it is: `tools_policy.ClaudePolicy.deny_content()` is one."""
     off: str | None = None
     refuse: list[str] = []
     if isinstance(data, dict):

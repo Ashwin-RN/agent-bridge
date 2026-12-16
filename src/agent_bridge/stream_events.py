@@ -410,7 +410,8 @@ class _ClaudeParser:
             status = info.get("status") if isinstance(info, dict) else None
             if status in (None, "allowed"):
                 return []
-            return [StreamEvent("notice", text=f"rate limit {status}", status=str(status), raw_type=etype)]
+            text = "Close to a limit of this plan" if status == "allowed_warning" else f"rate limit {status}"
+            return [StreamEvent("notice", text=text, status=str(status), raw_type=etype)]
         if etype == "conversation_reset":  # after /clear
             return []
         if etype == "result":
