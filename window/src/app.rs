@@ -1,52 +1,107 @@
-//! The window's state: what the events change, what the keys do, and how it is drawn.
+//! The window's state: what the events change, what the keys and the mouse do, and how it is drawn.
+//!
+//! One place has the keyboard at a time, in this order: what the agent asks, the dialog the user opened, the rows of
+//! the tasks, the prompt.
 
-use crate::contract::{self, Event, Hello, Incoming, SessionReady};
-use crate::editor::Editor;
+mod draw;
+#[cfg(test)]
+mod tests;
+
+use crate::contract::{self, Event, Hello, Incoming, SessionInfo, SessionList, SessionReady, TaskUpdated};
+use crate::dialog::{Answer, Ask, Dialog, Done, Item, List, Models, Picked, What};
+use crate::facts::{Facts, Panel, span};
+use crate::prompt::{Act, Prompt};
 use crate::rows::{Painter, short_path};
 use crate::scene::Scene;
-use crate::style::{Ln, Palette, Run};
+use crate::settings;
+use crate::tasks::Tasks;
 use crate::theme::{NO_SCENE, Skin, Themes};
-use crate::transcript::{Art, Part, Transcript, WHEEL, text_lines};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::Style;
+use crate::transcript::{Art, Part, Transcript, WHEEL};
+use crate::vim::Vim;
+use chrono::{Local, TimeDelta, Timelike};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use draw::Hit;
+use ratatui::layout::{Position, Rect};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
-use unicode_width::UnicodeWidthStr;
 
 const SCENE_FRAME: Duration = Duration::from_millis(50);
 const WORK_FRAME: Duration = Duration::from_millis(120);
+/// The running tasks' times.
+const TASK_FRAME: Duration = Duration::from_secs(1);
 /// A second Esc or Ctrl+C counts within this long.
 const TWICE: Duration = Duration::from_secs(2);
-const PROMPT_MOST: usize = 10;
-const POINTER: &str = "❯ ";
-const PLACEHOLDER: &str = "Try \"explain how this project is laid out\"";
-/// How far the working word's bright spot goes in a frame, in letters.
-const SHIMMER: f32 = 1.4;
+/// The item of the session list that asks for more of them.
+const MORE: &str = "\0more";
+const PICK: &str = "Select model";
+const PICK_ANOTHER: &str = "Select another agent and model";
+
+/// The commands the window runs itself, when nothing is typed after them.
+const OWN: [(&str, &str); 10] = [
+    ("model", "Choose the agent, its model and effort"),
+    ("effort", "Choose the reasoning effort"),
+    ("mode", "Choose the permission mode"),
+    ("help", "Keys and commands"),
+    ("exit", "Leave abc"),
+    ("tasks", "Sub-agents and background tasks: open one or stop it"),
+    ("status", "The session: its id, folder, model, context and limits"),
+    ("usage", "Context, limits and the last turn's tokens, with the limits read now"),
+    ("mcp", "The session's MCP servers and their states"),
+    ("config", "abc's settings"),
+];
+/// The commands abc (Python) runs.
+const ABCS: [(&str, &str); 4] = [
+    ("clear", "Clear the conversation and start a fresh session"),
+    ("update", "Install newer versions of Claude Code and Codex when this window closes"),
+    ("jobs", "Which model each kind of sub-agent job goes to, and giving one another: /jobs edit terra"),
+    ("fast", "The agent's faster tier, where it offers one: on or off for this session"),
+];
+const RESUME: (&str, &str) = ("resume", "Open a saved session of this folder");
+
+/// What an answer from abc is waited for.
+enum Asked {
+    /// The message comes back to the prompt when it is refused.
+    Message(String),
+    Agents(&'static str),
+    Files,
+    Counts,
+    Limits,
+    /// An image, with the pasted path that named it.
+    Image(String),
+    /// An approval's answer, after which this is sent.
+    Note(String),
+}
 
 pub struct App {
     themes: Themes,
     skin: Skin,
     scene: Option<Scene>,
-    hello: Option<Hello>,
-    session: SessionReady,
-    context_left: Option<u8>,
-    transcript: Transcript,
+    facts: Facts,
     painter: Painter,
-    editor: Editor,
+    tasks: Tasks,
+    answered: Vec<(String, u64)>, // the sub-agents' answers: the task and the row
+    prompt: Prompt,
+    asks: VecDeque<Ask>,
+    dialog: Option<Dialog>,
+    sessions: Vec<SessionInfo>, // those in the list, and where the next page starts
+    more_sessions: Option<String>,
+    working: Option<Instant>,
     turn: Option<Instant>,
-    queue: Vec<String>,
+    queued: Vec<String>,
+    steering: Vec<String>,
     frame: usize, // of the working line and the header's picture
     due: Instant, // when the next frame of what moves is
     last_esc: Option<Instant>,
     last_ctrl_c: Option<Instant>,
     flash: Option<(String, Instant)>,
+    hits: Vec<(Rect, Hit)>,
     calls: u64,
-    sent: HashMap<u64, String>, // messages on their way, by their call: a refused one comes back to the prompt
+    asked: HashMap<u64, Asked>,
     link: Sender<String>,
+    /// Text for the clipboard, sent to the terminal with the next frame.
+    pub copied: Option<String>,
     pub quit: bool,
 }
 
@@ -57,22 +112,29 @@ impl App {
             skin: themes.skin(None, Some(NO_SCENE), 0),
             themes,
             scene: None,
-            hello: None,
-            session: SessionReady::default(),
-            context_left: None,
-            transcript: Transcript::default(),
+            facts: Facts::default(),
             painter: Painter::default(),
-            editor: Editor::default(),
+            tasks: Tasks::default(),
+            answered: Vec::new(),
+            prompt: Prompt::default(),
+            asks: VecDeque::new(),
+            dialog: None,
+            sessions: Vec::new(),
+            more_sessions: None,
+            working: None,
             turn: None,
-            queue: Vec::new(),
+            queued: Vec::new(),
+            steering: Vec::new(),
             frame: 0,
             due: Instant::now(),
             last_esc: None,
             last_ctrl_c: None,
             flash: None,
+            hits: Vec::new(),
             calls: 0,
-            sent: HashMap::new(),
+            asked: HashMap::new(),
             link,
+            copied: None,
             quit: false,
         }
     }
@@ -83,119 +145,282 @@ impl App {
         let _ = self.link.send(contract::call(self.calls, method, params));
         self.calls
     }
+    fn ask(&mut self, method: &str, params: Value, why: Asked) {
+        let id = self.call(method, params);
+        self.asked.insert(id, why);
+    }
 
     // --- what abc says ---
 
     pub fn hear(&mut self, incoming: Incoming) {
         match incoming {
             Incoming::Event(event) => self.event(event),
-            Incoming::Refused(id, why) => {
-                self.painter.error(&mut self.transcript, &why);
-                if let Some(text) = self.sent.remove(&id).filter(|_| self.editor.text.is_empty()) {
-                    self.editor.set(&text);
+            Incoming::Answer(id, answer) => {
+                let why = self.asked.remove(&id);
+                match answer {
+                    Ok(value) => self.answer(why, value),
+                    Err(line) => self.refused(why, &line),
                 }
             }
+            Incoming::Unread(why) => self.painter.error(&why),
+        }
+    }
+
+    fn answer(&mut self, why: Option<Asked>, value: Value) {
+        match why {
+            Some(Asked::Message(text)) if value == json!(true) => self.prompt.remember(text),
+            Some(Asked::Agents(title)) => {
+                self.dialog = Models::new(contract::shaped(value)).map(|models| Dialog::Models(title, models));
+            }
+            Some(Asked::Files) => self.prompt.have_files(contract::shaped(value)),
+            Some(Asked::Counts) => self.facts.counts = contract::shaped(value),
+            Some(Asked::Image(path)) => match value.as_str() {
+                Some(mark) => self.prompt.attached(mark, &path),
+                None if path.is_empty() => self.say("There is no image in the clipboard"),
+                None => {}
+            },
+            Some(Asked::Note(text)) => self.submit(text),
+            Some(Asked::Message(_) | Asked::Limits) | None => {}
+        }
+    }
+
+    fn refused(&mut self, why: Option<Asked>, line: &str) {
+        self.painter.error(line);
+        match why {
+            Some(Asked::Message(text) | Asked::Note(text)) => self.prompt.give_back(&text),
+            Some(Asked::Limits) => self.facts.reading = false,
+            _ => {}
         }
     }
 
     fn event(&mut self, event: Event) {
-        let to = &mut self.transcript;
         match event {
-            Event::Hello(hello) => {
-                let saved = &hello.settings;
-                self.skin = self.themes.skin(saved.theme.as_deref(), saved.scene.as_deref(), hello.hour);
-                self.scene = self.skin.scene.as_ref().and_then(|(look, focus)| Scene::of(look, *focus));
-                self.painter.cwd = hello.cwd.clone();
-                self.hello = Some(hello);
-                if self.scene.is_some() {
-                    self.painter.row(to, vec![Part::Scene]);
-                }
-                self.painter.row(to, vec![Part::Head(Vec::new())]);
-                self.head();
-            }
-            Event::SessionReady(ready) => {
-                self.session = *ready;
-                self.painter.cwd = self.session.cwd.clone();
-                self.head();
-            }
+            Event::Hello(hello) => self.hello(*hello),
+            Event::SessionReady(ready) => self.ready(*ready),
             Event::SessionHistory { turns, older } => {
                 self.still();
-                let to = &mut self.transcript;
                 if older {
-                    self.painter.notice(to, "Older turns of this session are not shown.");
+                    self.painter.notice("Older turns of this session are not shown.");
                 }
                 for turn in turns {
-                    for entry in turn.entries {
-                        if entry.kind.is_empty() {
-                            self.painter.user(to, entry.text.as_deref().unwrap_or_default());
-                        } else {
-                            self.painter.paint(to, &entry);
-                        }
-                    }
-                    end_turn(&mut self.painter, to, &turn.status, turn.error.as_deref());
+                    turn.entries.iter().for_each(|entry| self.painter.paint(entry));
+                    self.end_turn(&turn.status, turn.error.as_deref());
                 }
             }
-            Event::TurnStarted {} => {
-                self.still();
-                (self.turn, self.due) = (Some(Instant::now()), Instant::now() + WORK_FRAME);
+            Event::SessionList(list) => self.session_list(list),
+            Event::Cleared {} => {
+                (self.tasks, self.answered) = (Tasks::default(), Vec::new());
+                (self.facts.usage, self.facts.counts) = Default::default();
+                self.fresh();
             }
-            Event::Activity { event } => self.painter.paint(to, &event),
-            Event::TurnEnded { status, error } => {
-                end_turn(&mut self.painter, to, &status, error.as_deref());
-                self.turn = None;
-                if !self.queue.is_empty() {
-                    let next = self.queue.remove(0);
-                    self.send(next);
+            Event::UserMessage { text } => {
+                self.still();
+                self.painter.user(&text);
+                self.painter.view.follow();
+            }
+            Event::Working { on } => {
+                self.still();
+                self.prompt.guess.clear();
+                self.working = on.then(|| self.working.unwrap_or_else(Instant::now));
+                self.due = self.due.max(Instant::now());
+            }
+            Event::Waiting { queued, steering } => (self.queued, self.steering) = (queued, steering),
+            Event::GivenBack { text } => self.prompt.give_back(&text),
+            Event::TurnStarted {} => self.turn = Some(Instant::now()),
+            Event::Activity { event } => self.painter.paint(&event),
+            Event::TurnEnded { status, error, usage } => {
+                self.end_turn(&status, error.as_deref());
+                if self.facts.usage.tokens.is_empty() {
+                    self.facts.usage.tokens = usage;
+                }
+                let took = self.turn.take().map(|t| t.elapsed()).unwrap_or_default();
+                if status == "completed" && took >= Duration::from_secs(1) {
+                    let took = span(TimeDelta::from_std(took).unwrap_or_default());
+                    self.painter.took(format!("✻ Worked for {took} · done at {}", Local::now().format("%H:%M")));
                 }
             }
             Event::SessionEnded { reason, error } => {
-                self.turn = None;
-                let why = error.unwrap_or_else(|| format!("The session ended ({reason})."));
-                self.painter.error(to, &why);
+                (self.facts.ended, self.working, self.turn) = (true, None, None);
+                self.asks.clear();
+                self.painter.close("The session ended");
+                if let Some(error) = error {
+                    self.painter.error(&error);
+                } else if reason != "closed" {
+                    self.painter.error(&format!("The session ended ({}).", reason.replace('_', " ")));
+                }
+                if reason == "failed_to_start" {
+                    self.ask("agents", json!({}), Asked::Agents(PICK_ANOTHER));
+                }
             }
-            Event::UsageUpdated { context_used: Some(used), context_size: Some(size) } if size > 0.0 => {
-                self.context_left = Some((100.0 - used * 100.0 / size).clamp(0.0, 100.0).round() as u8);
+            Event::ApprovalRequested(request) => self.asks.push_back(Ask::new(*request)),
+            Event::ApprovalClosed { request_id } => self.asks.retain(|a| a.request.request_id != request_id),
+            Event::TaskUpdated(task) => self.task(*task),
+            Event::TaskActivity { task_id, event } => self.tasks.did(&task_id, &event),
+            Event::TaskAnswer(answer) => {
+                let task = self.tasks.find(&answer.task_id).map(|n| &self.tasks.list[n]);
+                let named = answer.name.or(answer.label);
+                let who = task.map(|t| t.whose()).or(named).unwrap_or_else(|| "Sub-agent".into());
+                let row = self.painter.answer(&who, task.map_or("DIM", |t| t.colour), &answer.text);
+                self.answered.push((answer.task_id, row));
             }
-            Event::UsageUpdated { .. } => {}
-            Event::StateChanged { model, effort, mode } => {
-                let now = &mut self.session;
-                now.model = model.or(now.model.take());
-                now.effort = effort.or(now.effort.take());
-                now.mode = mode.or(now.mode.take());
+            Event::UsageUpdated(usage) => self.facts.used(usage),
+            Event::StateChanged(now) => {
+                let fast = now.fast.filter(|on| Some(*on) != self.facts.ready.fast);
+                self.facts.changed(now);
                 self.head();
+                if let Some(on) = fast {
+                    let about = self.facts.ready.capabilities.fast.as_ref().map(|f| f.description.clone());
+                    let about = about.filter(|a| on && !a.is_empty()).map(|a| format!(": {a}")).unwrap_or_default();
+                    self.painter.notice(&format!("Fast is {}{about}", if on { "on" } else { "off" }));
+                }
             }
-            Event::CallFailed { message } => self.painter.error(to, &message),
-            Event::Notice { text } => self.painter.notice(to, &text),
+            Event::CommandsChanged { slash_commands } => {
+                self.facts.ready.slash_commands = slash_commands;
+                self.commands();
+            }
+            Event::CallFailed { message } => self.painter.error(&message),
+            Event::MessageGuess { text } => {
+                if self.working.is_none() {
+                    self.prompt.guess = text;
+                }
+            }
+            Event::Notice { text } => self.painter.notice(&text),
+            Event::McpChangeReady(change) => {
+                let yes_no = vec![Item::new("yes", "Yes, do it", ""), Item::new("no", "No", "")];
+                let mut list = List::new(What::Mcp(change.change_id), "Change the agent's MCP servers?", yes_no, None);
+                let replaces = (change.replaces == Some(true)).then(|| "Replaces the server of that name.".to_string());
+                let loads =
+                    (!change.loads.is_empty()).then(|| format!("In use from: {}.", change.loads.replace('_', " ")));
+                list.note = change.lines.into_iter().chain(replaces).chain(loads).collect::<Vec<_>>().join("\n");
+                self.dialog = Some(Dialog::List(list));
+            }
+            Event::McpChanged { lines } => self.painter.notice(&lines.join("\n")),
+            Event::SteerDelivered {} | Event::SteerReturned {} => {}
         }
     }
 
-    fn model(&self) -> String {
-        let model = self.session.model.as_deref().unwrap_or_default();
-        self.session.capabilities.models.iter().find(|m| m.id == model).map_or(model, |m| &m.label).to_string()
+    fn hello(&mut self, hello: Hello) {
+        self.prompt.history = hello.history.clone();
+        self.prompt.set(&hello.prompt);
+        self.painter.cwd = hello.cwd.clone();
+        self.facts.hello = hello;
+        self.look();
+        self.vim();
+        self.commands();
+        self.fresh();
+    }
+
+    fn ready(&mut self, ready: SessionReady) {
+        (self.facts.started, self.facts.ended) = (true, false);
+        self.painter.cwd = if ready.cwd.is_empty() { self.facts.hello.cwd.clone() } else { ready.cwd.clone() };
+        self.facts.ready = ready;
+        self.commands();
+        self.head();
+    }
+
+    /// The menu's commands: the window's, abc's, then the agent's own.
+    fn commands(&mut self) {
+        let resume = self.facts.ready.capabilities.sessions.then_some(RESUME);
+        let ours = OWN.into_iter().chain(ABCS).chain(resume).map(|(name, about)| Item::new(name, name, about));
+        let mut all: Vec<Item> = ours.collect();
+        for command in &self.facts.ready.slash_commands {
+            if !all.iter().any(|item| item.id == command.name) {
+                all.push(Item::new(&command.name, &command.name, &command.description));
+            }
+        }
+        self.prompt.commands = all;
+    }
+
+    /// A conversation with nothing in it but the scene and the header.
+    fn fresh(&mut self) {
+        self.painter = Painter::new(&self.painter.cwd, self.painter.expanded);
+        if self.scene.is_some() {
+            self.painter.row(vec![Part::Scene]);
+        }
+        self.painter.row(vec![Part::Head(Vec::new())]);
+        self.head();
     }
 
     /// The header says what the session runs on.
     fn head(&mut self) {
-        let Some(hello) = &self.hello else { return };
-        let cwd = if self.session.cwd.is_empty() { &hello.cwd } else { &self.session.cwd };
-        let inside = short_path(cwd, &hello.home);
-        let folder = if inside == *cwd { inside } else { format!("~/{inside}") };
-        let effort = self.session.effort.as_ref().map(|e| format!("{e} effort"));
-        let agent = words([Some(self.session.orchestrator.clone()), self.session.version.clone()], " ");
+        let facts = &self.facts;
+        let inside = short_path(facts.cwd(), &facts.hello.home);
+        let folder = if inside == facts.cwd() { inside } else { format!("~/{inside}") };
+        let effort = facts.ready.effort.as_ref().map(|e| format!("{e} effort"));
+        let agent = words([Some(facts.title().to_string()), facts.ready.version.clone()], " ");
         let lines = vec![
-            vec![("abc".into(), "TEXT b"), (format!(" v{}", hello.version), "DIM")],
-            vec![(words([Some(self.model()), effort, Some(agent)], " · "), "DIM")],
+            vec![("abc".into(), "TEXT b"), (format!(" v{}", facts.hello.version), "DIM")],
+            vec![(words([Some(facts.model_label()), effort, Some(agent)], " · "), "DIM")],
             vec![(folder, "DIM")],
         ];
-        self.transcript.set_head(lines);
+        self.painter.view.set_head(lines);
     }
 
-    fn send(&mut self, text: String) {
-        self.painter.user(&mut self.transcript, &text);
-        self.transcript.to_end();
-        let id = self.call("send", json!({"text": text}));
-        self.sent.clear(); // the one before was taken: this one is sent after its turn
-        self.sent.insert(id, text);
+    fn end_turn(&mut self, status: &str, error: Option<&str>) {
+        let stopped = status == "interrupted";
+        self.painter.close(if stopped { "Interrupted" } else { "No result" });
+        if let Some(error) = error {
+            self.painter.error(error);
+        } else if stopped {
+            self.painter.notice("Interrupted");
+        }
+    }
+
+    fn task(&mut self, now: TaskUpdated) {
+        let id = now.task_id.clone();
+        self.tasks.told(now, &self.painter.cwd);
+        if let Some(n) = self.tasks.find(&id) {
+            let task = &self.tasks.list[n];
+            for (_, row) in self.answered.iter().filter(|(task, _)| *task == id) {
+                self.painter.rename(*row, &task.whose(), task.colour);
+            }
+        }
+        self.due = self.due.max(Instant::now());
+    }
+
+    fn session_list(&mut self, list: SessionList) {
+        if list.cursor.is_none() {
+            self.sessions.clear();
+        }
+        let first = !self.facts.started && self.facts.hello.pick_session;
+        let at = self.sessions.len();
+        self.sessions.extend(list.sessions);
+        self.more_sessions = list.next_cursor;
+        if self.sessions.is_empty() {
+            self.say("There is no saved session in this folder yet");
+            if first {
+                self.call("open_session", json!({"session_id": null}));
+            }
+            return;
+        }
+        let now = Local::now().timestamp() as f64;
+        let item = |s: &SessionInfo| {
+            let label = s.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| s.preview.clone());
+            let used = s.used_at.map(|at| format!("{} ago", span(TimeDelta::seconds((now - at).max(0.0) as i64))));
+            let here = s.current.then(|| "this one".to_string());
+            Item::new(&s.session_id, &label.replace('\n', " "), &words([used, s.made_by.clone(), here], " · "))
+        };
+        let more = self.more_sessions.iter().map(|_| Item::new(MORE, "More…", ""));
+        let items = self.sessions.iter().map(item).chain(more).collect();
+        let what = if first { What::FirstSession } else { What::Sessions };
+        let mut list = List::new(what, "Open a saved session", items, None);
+        list.at = at;
+        list.note = if first { "Esc starts a new one." } else { "Newest first." }.into();
+        self.dialog = Some(Dialog::List(list));
+    }
+
+    // --- the look ---
+
+    fn look(&mut self) {
+        let saved = |key| settings::saved(&self.facts, &[key]);
+        self.skin = self.themes.skin(saved("theme").as_deref(), saved("scene").as_deref(), Local::now().hour());
+        self.scene = self.skin.scene.as_ref().and_then(|(look, focus)| Scene::of(look, *focus));
+        self.painter.view.redo();
+        self.tasks.list.iter_mut().for_each(|t| t.painter.view.redo());
+    }
+    fn vim(&mut self) {
+        let on = settings::saved(&self.facts, &["vim"]).as_deref() == Some("on");
+        self.prompt.vim = on.then(Vim::default);
     }
 
     /// The opening scene stands still from here on.
@@ -207,94 +432,251 @@ impl App {
 
     // --- what moves by itself ---
 
-    /// When the next frame of something that moves is due; None when nothing does.
+    /// When something is to change with no one doing anything; None when nothing is.
     pub fn next_frame(&self) -> Option<Instant> {
+        let moves = self.working.is_some() || self.tasks.running() || self.scene_plays();
         let flash = self.flash.as_ref().map(|(_, until)| *until);
-        let plays = self.scene.as_ref().is_some_and(|s| s.moving) && self.transcript.art_shows();
-        (self.turn.is_some() || plays).then_some(self.due).into_iter().chain(flash).min()
+        [moves.then_some(self.due), flash, self.prompt.due(), self.tasks.due()].into_iter().flatten().min()
+    }
+    fn scene_plays(&self) -> bool {
+        self.scene.as_ref().is_some_and(|s| s.moving) && self.painter.view.art_shows()
     }
 
     pub fn advance(&mut self, now: Instant) {
         self.flash.take_if(|(_, until)| *until <= now);
+        if let Some(path) = self.prompt.pasted() {
+            let params = json!({"path": path, "draft": self.prompt.editor.text});
+            self.ask("attach_image", params, Asked::Image(path));
+        }
         if now < self.due {
             return;
         }
         self.frame += 1;
-        let step = match &mut self.scene {
-            Some(scene) if scene.moving => {
-                scene.step();
-                SCENE_FRAME
-            }
-            _ => WORK_FRAME,
+        let step = if self.scene_plays() {
+            self.scene.as_mut().into_iter().for_each(Scene::step);
+            SCENE_FRAME
+        } else if self.working.is_some() {
+            WORK_FRAME
+        } else {
+            TASK_FRAME
         };
         // the next one by the clock, not by when this one came, so the motion is even; late ones are let go
-        self.due = (self.due + step).max(now);
+        self.due += step;
+        if self.due <= now {
+            self.due = now + step;
+        }
     }
 
-    // --- what the user does ---
+    // --- the keyboard ---
 
-    /// `pasted`: the key came in a burst no hand types, so an Enter in it is a line break of a pasted text.
-    pub fn key(&mut self, key: KeyEvent, pasted: bool) {
+    pub fn key(&mut self, mut key: KeyEvent) {
         self.still();
         let held = |m| key.modifiers.contains(m);
-        let (ctrl, alt, shift) = (held(KeyModifiers::CONTROL), held(KeyModifiers::ALT), held(KeyModifiers::SHIFT));
-        let e = &mut self.editor;
+        let (ctrl, alt) = (held(KeyModifiers::CONTROL), held(KeyModifiers::ALT));
+        if let KeyCode::Char(c) = &mut key.code
+            && ctrl != alt
+        {
+            c.make_ascii_lowercase(); // with Caps Lock on, Ctrl+C comes as Ctrl+"C"
+        }
+        let asks = self.asks.front().is_some();
         match key.code {
-            // Ctrl and Alt together are AltGr when what they give is no plain letter
-            KeyCode::Char(c) if ctrl == alt && !(ctrl && c.is_ascii_alphanumeric()) => {
-                e.insert(c.encode_utf8(&mut [0; 4]));
+            KeyCode::Esc => return self.escape(),
+            KeyCode::Char('c') if ctrl => return self.ctrl_c(),
+            KeyCode::Char('o') if ctrl => return self.expand(),
+            KeyCode::End if ctrl => return self.view().follow(),
+            _ => {}
+        }
+        if asks {
+            let answer = self.asks.front_mut().and_then(|ask| ask.key(&key));
+            return self.answered(answer);
+        }
+        if let Some(dialog) = &mut self.dialog {
+            let done = dialog.key(&key);
+            return self.done(done);
+        }
+        match key.code {
+            KeyCode::PageUp => self.view().page(-1),
+            KeyCode::PageDown => self.view().page(1),
+            KeyCode::BackTab => self.next_mode(),
+            KeyCode::Char('m') if alt && !ctrl => self.next_mode(),
+            KeyCode::Char('p') if alt && !ctrl => self.command("model"),
+            KeyCode::Char('t') if ctrl => self.command("tasks"),
+            _ if self.tasks.at.is_some() => self.task_key(key.code),
+            _ => {
+                let act = self.prompt.key(key);
+                self.act(act);
             }
-            KeyCode::Enter if pasted || shift || ctrl => e.insert("\n"),
-            KeyCode::Char('j') if ctrl => e.insert("\n"),
-            KeyCode::Enter if !alt => self.enter(),
-            KeyCode::Backspace if ctrl || alt => e.delete_to(e.word_left(e.at)),
-            KeyCode::Backspace => e.delete_to(e.left(e.at)),
-            KeyCode::Delete if ctrl => e.delete_to(e.word_right(e.at)),
-            KeyCode::Delete => e.delete_to(e.right(e.at)),
-            KeyCode::Char('w') if ctrl => e.delete_to(e.word_left(e.at)),
-            KeyCode::Char('u') if ctrl => e.delete_to(e.line_start(e.at)),
-            KeyCode::Char('k') if ctrl => e.delete_to(e.line_end(e.at)),
-            KeyCode::Char('z') if ctrl => e.undo(),
-            KeyCode::Char('y') if ctrl => e.redo(),
-            KeyCode::Left if ctrl || alt => e.go(e.word_left(e.at), shift),
-            KeyCode::Right if ctrl || alt => e.go(e.word_right(e.at), shift),
-            KeyCode::Left => e.go(e.left(e.at), shift),
-            KeyCode::Right => e.go(e.right(e.at), shift),
-            KeyCode::End if ctrl => self.transcript.to_end(),
-            KeyCode::Home => e.go(e.line_start(e.at), shift),
-            KeyCode::End => e.go(e.line_end(e.at), shift),
-            KeyCode::Char('a') if ctrl => e.go(e.line_start(e.at), false),
-            KeyCode::Char('e') if ctrl => e.go(e.line_end(e.at), false),
-            KeyCode::Up => _ = e.vertical(-1, shift),
-            KeyCode::Down => _ = e.vertical(1, shift),
-            KeyCode::PageUp => self.transcript.page(-1),
-            KeyCode::PageDown => self.transcript.page(1),
-            KeyCode::Char('o') if ctrl => self.painter.expand(&mut self.transcript, !self.painter.expanded),
-            KeyCode::Char('c') if ctrl => self.ctrl_c(),
-            KeyCode::Esc => self.escape(),
+        }
+    }
+
+    /// Text that came faster than a hand types.
+    pub fn paste(&mut self, text: &str, follows: bool) {
+        self.still();
+        if let Some(ask) = self.asks.front_mut() {
+            if ask.typing() {
+                ask.editor.insert(text);
+            }
+        } else if self.dialog.is_none() {
+            self.tasks.at = None;
+            let act = self.prompt.paste(text, follows);
+            self.act(act);
+        }
+    }
+
+    fn act(&mut self, act: Act) {
+        match act {
+            Act::Done | Act::Unused => {}
+            Act::Files => self.ask("files", json!({}), Asked::Files),
+            Act::PasteImage => {
+                let draft = json!({"draft": self.prompt.editor.text});
+                self.ask("paste_image", draft, Asked::Image(String::new()));
+            }
+            Act::SendNow(text) => self.ask("send_now", json!({"text": text}), Asked::Message(text)),
+            Act::Submit(text) => {
+                let name = text.trim().strip_prefix('/').unwrap_or_default().to_string();
+                if OWN.iter().any(|(own, _)| *own == name) || name == RESUME.0 {
+                    self.prompt.remember(text);
+                    self.command(&name);
+                } else {
+                    self.submit(text);
+                }
+            }
+        }
+    }
+    fn submit(&mut self, text: String) {
+        self.view().follow();
+        self.ask("submit", json!({"text": text}), Asked::Message(text));
+    }
+
+    /// One of the window's own commands.
+    fn command(&mut self, name: &str) {
+        let can = &self.facts.ready.capabilities;
+        match name {
+            "model" => self.ask("agents", json!({}), Asked::Agents(PICK)),
+            "effort" if !can.switch_effort || self.facts.efforts().is_empty() => {
+                self.say("This model has no effort to choose");
+            }
+            "effort" => {
+                let items = self.facts.efforts().iter().map(|e| Item::new(e, e, "")).collect();
+                self.list(List::new(What::Effort, "Select effort", items, self.facts.ready.effort.clone()));
+            }
+            "mode" if !can.switch_mode || can.modes.is_empty() => self.say("This session cannot switch its mode"),
+            "mode" => {
+                let items = can.modes.iter().map(|m| Item::new(&m.id, &m.label, &m.description)).collect();
+                self.list(List::new(What::Mode, "Select permission mode", items, self.facts.ready.mode.clone()));
+            }
+            "help" => self.dialog = Some(Dialog::Panel(Panel::Help, 0)),
+            "status" => self.dialog = Some(Dialog::Panel(Panel::Status, 0)),
+            "mcp" => self.dialog = Some(Dialog::Panel(Panel::Mcp, 0)),
+            "usage" => {
+                self.dialog = Some(Dialog::Panel(Panel::Usage, 0));
+                self.ask("counts", json!({}), Asked::Counts);
+                if !self.facts.ended {
+                    self.facts.reading = true;
+                    self.ask("read_limits", json!({}), Asked::Limits);
+                }
+            }
+            "config" => self.settings(0),
+            "resume" => _ = self.call("list_sessions", json!({"cursor": null})),
+            "tasks" if self.tasks.list.is_empty() => self.say("No background tasks"),
+            "tasks" => {
+                let running = self.tasks.list.iter().position(|t| t.running());
+                self.tasks.at = self.tasks.open.or(running).or(Some(self.tasks.list.len() - 1));
+            }
+            _ => self.quit = true,
+        }
+    }
+    fn list(&mut self, list: List) {
+        self.dialog = Some(Dialog::List(list));
+    }
+    fn settings(&mut self, at: usize) {
+        let rows = settings::all(&self.facts, &self.themes);
+        self.list(settings::list(&rows, &self.facts, at));
+    }
+
+    fn next_mode(&mut self) {
+        let modes = &self.facts.ready.capabilities.modes;
+        if !self.facts.ready.capabilities.switch_mode || modes.len() < 2 {
+            return self.say("This session cannot switch its mode");
+        }
+        let now = modes.iter().position(|m| Some(&m.id) == self.facts.ready.mode.as_ref());
+        let next = modes[now.map_or(0, |n| (n + 1) % modes.len())].id.clone();
+        self.call("set_mode", json!({"mode": next}));
+    }
+
+    fn task_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up | KeyCode::Down => self.tasks.step(code == KeyCode::Down),
+            KeyCode::Enter => self.open_task(self.tasks.at),
+            KeyCode::Char('x') => {
+                let Some(task) = self.tasks.at.map(|n| &self.tasks.list[n]) else { return };
+                let (id, name) = (task.told.task_id.clone(), task.name().to_string());
+                if !self.facts.ready.capabilities.stop_task {
+                    self.say("This session cannot stop a task");
+                } else if !task.running() && !task.told.activity {
+                    self.say(&format!("{name} has already ended"));
+                } else {
+                    self.say(&format!("Stopping {name}…"));
+                    self.call("stop_task", json!({"task_id": id}));
+                }
+            }
             _ => {}
         }
     }
 
-    fn enter(&mut self) {
-        if self.editor.text.trim().is_empty() {
-            return;
+    /// Shows a task's own conversation, or with None the main one again.
+    fn open_task(&mut self, to: Option<usize>) {
+        let of_bridge = |tasks: &Tasks, n: usize| {
+            let told = &tasks.list[n].told;
+            (!told.activity && told.job_id.is_some()).then(|| told.task_id.clone())
+        };
+        if let Some(id) = self.tasks.open.take().and_then(|n| of_bridge(&self.tasks, n)) {
+            self.call("close_task", json!({"task_id": id}));
         }
-        let text = self.editor.take();
-        if self.turn.is_some() {
-            self.queue.push(text);
-        } else {
-            self.send(text);
+        self.tasks.at = None;
+        let Some(n) = to else { return };
+        if let Some(id) = of_bridge(&self.tasks, n) {
+            // abc sends a bridge job's work from its start each time it is opened
+            self.tasks.list[n].painter = Painter::new(&self.painter.cwd, false);
+            self.call("open_task", json!({"task_id": id}));
+        } else if !self.tasks.list[n].told.activity {
+            return self.say("This task keeps no conversation to open");
         }
+        self.tasks.list[n].painter.expand(self.painter.expanded);
+        self.tasks.open = Some(n);
     }
 
     fn escape(&mut self) {
         let again = self.last_esc.replace(Instant::now()).is_some_and(|t| t.elapsed() < TWICE);
-        if self.turn.is_some() {
+        if let Some(ask) = self.asks.front_mut() {
+            let answer = ask.escape();
+            return self.answered(answer);
+        }
+        match self.dialog.take() {
+            Some(Dialog::List(list)) => match list.what {
+                What::Setting(n) => return self.settings(n),
+                What::FirstSession => {
+                    self.call("open_session", json!({"session_id": null}));
+                    return;
+                }
+                What::Mcp(id) => {
+                    self.call("drop_mcp_change", json!({"change_id": id}));
+                    return;
+                }
+                _ => return,
+            },
+            Some(_) => return,
+            None => {}
+        }
+        if self.tasks.at.take().is_some() || self.prompt.escape() {
+        } else if self.tasks.open.is_some() {
+            self.open_task(None);
+        } else if self.working.is_some() {
             self.call("interrupt", json!({}));
-        } else if !self.editor.text.is_empty() {
+        } else if !self.prompt.editor.text.is_empty() && self.prompt.vim.is_none() {
             if again {
-                self.editor.set("");
+                self.prompt.remember(self.prompt.editor.text.clone()); // Up brings it back
+                self.prompt.set("");
             } else {
                 self.say("Press Esc again to clear");
             }
@@ -302,6 +684,14 @@ impl App {
     }
 
     fn ctrl_c(&mut self) {
+        let picked = self.prompt.editor.selection().map(|(a, b)| self.prompt.editor.text[a..b].to_string());
+        let painter = self.tasks.open.map_or(&self.painter, |n| &self.tasks.list[n].painter);
+        let art = Art { picture: &[], scene: None, scene_rows: 0 };
+        if let Some(text) = painter.view.picked_text(&self.skin.palette, &art).or(picked) {
+            self.copied = Some(text);
+            self.view().unpick();
+            return self.say("Copied");
+        }
         if self.last_ctrl_c.replace(Instant::now()).is_some_and(|t| t.elapsed() < TWICE) {
             self.quit = true;
         } else {
@@ -309,109 +699,165 @@ impl App {
         }
     }
 
+    fn expand(&mut self) {
+        let on = !self.painter.expanded;
+        self.painter.expand(on);
+        self.tasks.list.iter_mut().for_each(|t| t.painter.expand(on));
+    }
+
     /// A line in the footer for a moment.
     fn say(&mut self, text: &str) {
         self.flash = Some((text.into(), Instant::now() + TWICE));
     }
 
+    // --- what was picked ---
+
+    fn answered(&mut self, answer: Option<Answer>) {
+        let Some(mut answer) = answer else { return };
+        self.asks.pop_front();
+        let (params, note) = (answer.params(), answer.note.take());
+        let id = self.call("answer", params);
+        if let Some(note) = note {
+            self.asked.insert(id, Asked::Note(note));
+        }
+    }
+
+    fn done(&mut self, done: Option<Done>) {
+        match done {
+            None => {}
+            Some(Done::Model(picked)) => {
+                self.dialog = None;
+                self.model(picked);
+            }
+            Some(Done::Item(what, item)) => {
+                self.dialog = None;
+                self.picked(what, item);
+            }
+        }
+    }
+
+    fn model(&mut self, picked: Picked) {
+        let ready = &self.facts.ready;
+        let effort = picked.effort.filter(|e| !picked.here || Some(e) != ready.effort.as_ref());
+        if !picked.here {
+            self.call("move", json!({"agent": picked.agent, "model": picked.model, "effort": effort}));
+        } else if picked.model.is_some() && picked.model != ready.model {
+            self.call("set_model", json!({"model": picked.model, "effort": effort}));
+        } else if effort.is_some() {
+            self.call("set_effort", json!({"effort": effort}));
+        }
+    }
+
+    fn picked(&mut self, what: What, item: Item) {
+        match what {
+            What::Effort => _ = self.call("set_effort", json!({"effort": item.id})),
+            What::Mode => _ = self.call("set_mode", json!({"mode": item.id})),
+            What::Sessions | What::FirstSession if item.id == MORE => {
+                self.call("list_sessions", json!({"cursor": self.more_sessions}));
+            }
+            What::Sessions | What::FirstSession => _ = self.call("open_session", json!({"session_id": item.id})),
+            What::Mcp(id) => {
+                let method = if item.id == "yes" { "apply_mcp_change" } else { "drop_mcp_change" };
+                self.call(method, json!({"change_id": id}));
+            }
+            What::Settings => {
+                let rows = settings::all(&self.facts, &self.themes);
+                if let Some(n) = rows.iter().position(|row| row.key.join("/") == item.id) {
+                    self.list(rows[n].values(n, &self.facts));
+                }
+            }
+            What::Setting(n) => {
+                let rows = settings::all(&self.facts, &self.themes);
+                let params = rows[n].take(&item.id, &mut self.facts);
+                self.call("save", params);
+                match rows[n].key[0].as_str() {
+                    "theme" | "scene" => self.look(),
+                    "vim" => self.vim(),
+                    "guess_nvidia" => self.prompt.guess.clear(),
+                    _ => {}
+                }
+                self.settings(n);
+            }
+        }
+    }
+
+    // --- the mouse ---
+
     pub fn mouse(&mut self, event: MouseEvent) {
+        let at = Position::new(event.column, event.row);
+        let hit = self.hits.iter().find(|(area, _)| area.contains(at)).copied();
+        let of_view = self.hits.iter().find(|(_, hit)| matches!(hit, Hit::Conversation)).map(|(area, _)| *area);
         match event.kind {
-            MouseEventKind::ScrollUp => self.transcript.scroll(-WHEEL),
-            MouseEventKind::ScrollDown => self.transcript.scroll(WHEEL),
+            MouseEventKind::ScrollUp => self.view().scroll(-WHEEL),
+            MouseEventKind::ScrollDown => self.view().scroll(WHEEL),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.still();
+                self.view().unpick();
+                if let Some((area, hit)) = hit {
+                    self.press(hit, at.x - area.x, at.y - area.y);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(area) = of_view {
+                    let x = at.x.clamp(area.left(), area.right().max(1) - 1) - area.x;
+                    let y = at.y.clamp(area.top(), area.bottom().max(1) - 1) - area.y;
+                    self.view().drag(x, y);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some((area, Hit::Conversation)) = hit {
+                    let painter = self.painter();
+                    if let Some(row) = painter.view.clicked(at.y - area.y) {
+                        painter.toggle(row);
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    pub fn coloured(&mut self) {
-        self.transcript.coloured();
-    }
-
-    // --- drawing ---
-
-    pub fn draw(&mut self, frame: &mut Frame) {
-        let area = frame.area();
-        let buf = frame.buffer_mut();
-        let palette = &self.skin.palette;
-        let (left, width) = (area.x, area.width);
-        let room = width.saturating_sub(POINTER.width() as u16);
-        let lines = self.editor.layout(room as usize, PROMPT_MOST) as u16;
-
-        // from the bottom up: what is there takes its lines, the conversation the rest
-        let mut y = area.bottom().saturating_sub(1);
-        self.footer(palette, width as usize).draw(buf, left, y, width);
-        y = y.saturating_sub(lines + 2);
-        let rule = Ln::of(palette.fg("PROMPT_BORDER"), "─".repeat(width as usize));
-        rule.draw(buf, left, y, width);
-        rule.draw(buf, left, y + lines + 1, width);
-        Ln::of(palette.fg("TEXT"), POINTER).draw(buf, left, y + 1, width);
-        let cursor = self.editor.draw(buf, Rect::new(left + width - room, y + 1, room, lines), palette);
-        if self.editor.text.is_empty() {
-            // the cursor stands on the hint's first letter
-            let (first, rest) = PLACEHOLDER.split_at(1);
-            Ln::of(palette.fg("DIM"), rest).draw(buf, cursor.0 + 1, cursor.1, room.saturating_sub(1));
-            Ln::of(Style::new(), first).draw(buf, cursor.0, cursor.1, 1);
-        }
-        if !self.queue.is_empty() {
-            let queued = |t: &String| vec![(format!("  {POINTER}{}", t.replace('\n', " ")), "DIM")];
-            let queued: Vec<Vec<Run>> = self.queue.iter().map(queued).collect();
-            for line in text_lines(&queued, width as usize, 0, false, palette).iter().rev() {
-                y = y.saturating_sub(1);
-                line.draw(buf, left, y, width);
+    fn press(&mut self, hit: Hit, x: u16, y: u16) {
+        match hit {
+            Hit::Conversation => self.view().press(x, y),
+            Hit::Prompt => {
+                self.tasks.at = None;
+                self.prompt.editor.click(x as usize, y as usize);
+            }
+            Hit::Menu(n) => {
+                let act = self.prompt.click_menu(n);
+                self.act(act);
+            }
+            Hit::Task(n) => self.open_task(Some(n)),
+            Hit::Spot(spot) => {
+                if let Some(ask) = self.asks.front_mut() {
+                    let answer = ask.click(spot);
+                    self.answered(answer);
+                } else if let Some(dialog) = &mut self.dialog {
+                    let done = dialog.click(spot);
+                    self.done(done);
+                }
             }
         }
-        if let Some(since) = self.turn {
-            y = y.saturating_sub(2);
-            self.working(palette, since).draw(buf, left, y, width);
-        }
-        y = y.saturating_sub(1);
-
-        let view = Rect::new(left, area.y, width, y.saturating_sub(area.y));
-        let scene_rows = self.scene.as_ref().map_or(0, |s| s.rows(width, area.height)) as usize;
-        let art = Art { picture: self.skin.picture(self.frame), scene: self.scene.as_ref(), scene_rows };
-        self.transcript.layout(view.width, view.height, palette, &art);
-        self.transcript.draw(buf, view, palette, &art);
     }
 
-    fn working(&self, palette: &Palette, since: Instant) -> Ln {
-        let glyph = &self.skin.glyphs[self.frame % self.skin.glyphs.len()];
-        let mut line = Ln::of(palette.fg("BRAND"), format!("{glyph} "));
-        let word = "Working…";
-        let spot = (self.frame as f32 * SHIMMER) % (word.width() as f32 + 8.0) - 4.0;
-        for (n, c) in word.chars().enumerate() {
-            let bright = self.skin.scene.is_some() && (n as f32 - spot).abs() < 1.5;
-            line.push(palette.fg(if bright { "BRAND_SHIMMER" } else { "BRAND" }), c.encode_utf8(&mut [0; 4]));
-        }
-        line.push(palette.fg("DIM"), &format!(" ({}s · esc to interrupt)", since.elapsed().as_secs()));
-        line
+    pub fn coloured(&mut self) {
+        self.painter.view.coloured();
+        self.tasks.list.iter_mut().for_each(|t| t.painter.view.coloured());
     }
 
-    fn footer(&self, palette: &Palette, width: usize) -> Ln {
-        let modes = &self.session.capabilities.modes;
-        let mode = self.session.mode.as_deref().unwrap_or_default();
-        let label = modes.iter().find(|m| m.id == mode).map_or(mode, |m| &m.label).to_lowercase();
-        let label = if label.is_empty() || label == "default" { "manual mode" } else { &label };
-        let left = match &self.flash {
-            Some((text, _)) => text.clone(),
-            None => format!("{label} · ? for shortcuts"),
-        };
-        let context = self.context_left.map(|n| format!("{n}% context left"));
-        let right = words([Some(self.model()), self.session.effort.clone(), context], " · ");
-        let gap = width.saturating_sub(4 + left.width() + right.width()).max(2);
-        Ln::of(palette.fg("DIM"), format!("  {left}{}{right}", " ".repeat(gap)))
+    /// The conversation on the screen: a task's, or the main one.
+    fn painter(&mut self) -> &mut Painter {
+        match self.tasks.open {
+            Some(n) => &mut self.tasks.list[n].painter,
+            None => &mut self.painter,
+        }
+    }
+    fn view(&mut self) -> &mut Transcript {
+        &mut self.painter().view
     }
 }
 
 /// The words there are, with `between` them.
 fn words<const N: usize>(words: [Option<String>; N], between: &str) -> String {
     words.into_iter().flatten().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(between)
-}
-
-fn end_turn(painter: &mut Painter, to: &mut Transcript, status: &str, error: Option<&str>) {
-    let stopped = status == "interrupted";
-    painter.close(to, if stopped { "Interrupted" } else { "No result" });
-    if let Some(error) = error {
-        painter.error(to, error);
-    } else if stopped {
-        painter.notice(to, "Interrupted");
-    }
 }

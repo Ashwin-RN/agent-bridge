@@ -3,7 +3,7 @@
 A window's `Refresher` runs beside the session, never in its start: `FIRST_AFTER` seconds after the window is ready and
 then every `EVERY` seconds it asks each agent on this PC what it offers now. No message is sent, so no plan is used:
 Claude Code and Codex are asked over their own protocols (`one_shot.py`), agy with `agy models`, NVIDIA's endpoint with
-its list request. What they say goes into the picker's file (`model_grid.refreshed`), which the bridge reads for the
+its list request. What they say goes into the picker's file (`models_seen.refreshed`), which the bridge reads for the
 names it gives the lead agent (`model_names.py`). One notice names what is new and what went; a first list, a list that
 could not be read and an empty one say nothing and change nothing. Windows share the file, and one that finds it
 younger than `SHARED_FOR` asks nothing.
@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge import pick, scores
-from agent_bridge.chat import model_grid
+from agent_bridge.chat import models_seen
 from agent_bridge.chat.contract import ModelChoice, RateLimit
 from agent_bridge.config import classify_quota_pool
 
@@ -223,7 +223,7 @@ class Refresher:
         now = {kind: pick.spoken(c.label, c.effort)
                for kind, c in pick.leaders(self.state_dir, classify_quota_pool, self.agents).items()}
         if now and now != before:
-            model_grid.write_json(path, now)
+            models_seen.write_json(path, now)
         if not isinstance(before, dict):
             return []
         by_change: dict[tuple[str, str], list[str]] = {}
@@ -234,13 +234,13 @@ class Refresher:
 
     async def _lists(self, own: str) -> list[str]:
         now = self.clock()
-        due = [a for a in self.agents if not 0 <= now - model_grid.listed_at(self.state_dir, a) < SHARED_FOR]
+        due = [a for a in self.agents if not 0 <= now - models_seen.listed_at(self.state_dir, a) < SHARED_FOR]
         found = await asyncio.gather(*(self._read(agent, self.settings) for agent in due))
         lines = []
         for agent, listed in zip(due, found):
             if listed is None or not listed.models:
                 continue
-            new, gone = model_grid.refreshed(self.state_dir, agent, listed.models, listed.efforts, plan=listed.plan,
+            new, gone = models_seen.refreshed(self.state_dir, agent, listed.models, listed.efforts, plan=listed.plan,
                                              now=now)
             name = PLANS.get(agent, agent)
             if new:
@@ -269,7 +269,7 @@ class Refresher:
                 except Exception:  # noqa: BLE001 - no network: asked again at the next round
                     tags[agent] = None
             if any(tags.values()):
-                model_grid.write_json(path, {"at": now, "latest": tags})
+                models_seen.write_json(path, {"at": now, "latest": tags})
         self.outdated = tuple(Outdated(a, have[a], tags[a]) for a in agents  # type: ignore[arg-type]
                               if have.get(a) and version(str(tags.get(a))) and newer(tags[a], have[a]))
         unsaid = [one for one in self.outdated if one not in self._said]

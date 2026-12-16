@@ -5,13 +5,13 @@
 //! in as few lines as say something. Look-ups (reads, searches, listings) that follow one another share one row, which
 //! counts them as they come, so a hundred of them take the room of one and nothing folds away later.
 
-use crate::code::{Coloured, lang_of};
 use crate::contract::Step as Event;
 use crate::diff::{self, Line as DiffLine};
+use crate::md::Md;
 use crate::style::{Run, printed};
 use crate::transcript::{Part, Row, Transcript};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const BULLET: &str = "● ";
 const UNDER: &str = "  ⎿  ";
@@ -23,6 +23,8 @@ const FEW_DIFF: usize = 12;
 /// The most of a running command's output a row keeps: its end.
 const LIVE_KEPT: usize = 8192;
 const HEAD_CHARS: usize = 160;
+/// How Claude Code's note to its model starts when a sub-agent runs beside the turn.
+const LAUNCHED: &str = "Async agent launched";
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -59,17 +61,25 @@ enum Item {
     Thinking(String),
 }
 
-/// One conversation's rows as they are built. Each transcript has its own, so two never share a row.
+/// A text whose pieces are still coming.
+struct Open {
+    kind: String,
+    id: Option<String>,
+    row: u64,
+}
+
+/// One conversation: what came in it, and the rows that show it.
 #[derive(Default)]
 pub struct Painter {
+    pub view: Transcript,
     pub cwd: String,
     pub expanded: bool,
+    opened: HashSet<u64>, // the rows the user opened by themselves
     next: u64,
     items: HashMap<u64, Item>,
-    by_id: HashMap<String, u64>,         // the row of each item id of the agent's
-    looking: Option<u64>,                // the row the next look-up joins
-    text: Option<(u64, Option<String>)>, // the answer being streamed: its row and item id
-    thinking: Option<(u64, Option<String>)>,
+    by_id: HashMap<String, u64>, // the row of each item id of the agent's
+    looking: Option<u64>,        // the row the next look-up joins
+    texts: Vec<Open>,
     last_child: HashMap<u64, u64>, // the last row under a step: the next one goes after it
 }
 
@@ -175,7 +185,9 @@ impl Step {
                 || event.exit_code.is_some_and(|c| c != 0);
         self.state = if failed { State::Failed } else { State::Done };
         self.output = printed(event.output.as_deref().unwrap_or_default());
-        if self.output.trim().is_empty() {
+        if self.output.starts_with(LAUNCHED) {
+            self.summary = Some("Working in the background".into()); // the rest is a note to the model
+        } else if self.output.trim().is_empty() {
             self.summary = event.exit_code.filter(|c| *c != 0).map(|c| format!("Exit code {c}"));
         }
     }
@@ -196,9 +208,14 @@ impl Step {
             _ => "Update",
         }
         .into();
-        if matches!(event.status.as_deref().map(str::to_lowercase).as_deref(), Some("error" | "failed")) {
+        let status = event.status.as_deref().unwrap_or_default().to_lowercase();
+        if matches!(status.as_str(), "error" | "failed" | "declined") {
             self.state = State::Failed;
-            self.summary = Some(one_line(if text.is_empty() { "The edit failed" } else { text }, HEAD_CHARS));
+            self.summary = Some(match status.as_str() {
+                "declined" => "Refused: nothing was changed".into(),
+                _ if text.is_empty() => "The edit failed".into(),
+                _ => one_line(text, HEAD_CHARS),
+            });
             return;
         }
         self.state = State::Done;
@@ -287,10 +304,7 @@ impl Step {
         ];
         if !self.diff.is_empty() {
             let most = if expanded { MANY } else { FEW_DIFF };
-            parts.push(Part::Diff {
-                lines: self.diff.iter().take(most).cloned().collect(),
-                code: Coloured::new(lang_of(&self.about)),
-            });
+            parts.push(Part::diff(self.diff.iter().take(most).cloned().collect(), &self.about));
             if self.diff.len() > most {
                 let more = format!("{UNDER_MORE}… +{} (ctrl+o to expand)", plural(self.diff.len() - most, "line"));
                 parts.push(Part::Text { lines: vec![vec![(more, "DIM")]], hang: 5, wrap: false });
@@ -333,31 +347,35 @@ fn looked(steps: &[Step]) -> Vec<Part> {
 }
 
 impl Painter {
+    pub fn new(cwd: &str, expanded: bool) -> Painter {
+        Painter { cwd: cwd.into(), expanded, ..Default::default() }
+    }
+
     fn id(&mut self) -> u64 {
         self.next += 1;
         self.next
     }
 
     /// Puts a row under its parent step when it has one, else at the end.
-    fn place(&mut self, to: &mut Transcript, mut row: Row, parent: Option<&str>) {
+    fn place(&mut self, mut row: Row, parent: Option<&str>) {
         let id = row.id;
         match parent.and_then(|p| self.by_id.get(p)).copied() {
             Some(parent) => {
                 let after = self.last_child.insert(parent, id).unwrap_or(parent);
                 (row.top, row.indent) = (0, 2);
-                to.put_after(after, row);
+                self.view.put_after(after, row);
             }
-            None => to.put(row),
+            None => self.view.put(row),
         }
     }
 
-    pub fn row(&mut self, to: &mut Transcript, parts: Vec<Part>) {
+    pub fn row(&mut self, parts: Vec<Part>) {
         self.looking = None;
         let id = self.id();
-        to.put(Row::new(id, parts));
+        self.view.put(Row::new(id, parts));
     }
 
-    pub fn user(&mut self, to: &mut Transcript, text: &str) {
+    pub fn user(&mut self, text: &str) {
         self.looking = None;
         let lines = text.lines().enumerate();
         let lines =
@@ -365,33 +383,49 @@ impl Painter {
         let id = self.id();
         let mut row = Row::new(id, vec![Part::Text { lines, hang: 2, wrap: true }]);
         row.bg = Some("USER_BG");
-        to.put(row);
+        self.view.put(row);
+    }
+
+    /// A sub-agent's answer, under its name.
+    pub fn answer(&mut self, who: &str, colour: &'static str, text: &str) -> u64 {
+        self.row(vec![answer_head(who, colour), Part::Answer(Box::new(Md::new(text)))]);
+        self.next
+    }
+    /// The sub-agent got its name after it answered.
+    pub fn rename(&mut self, row: u64, who: &str, colour: &'static str) {
+        self.view.set_first(row, answer_head(who, colour));
     }
 
     /// A quiet line about the session.
-    pub fn notice(&mut self, to: &mut Transcript, text: &str) {
+    pub fn notice(&mut self, text: &str) {
         let lines = text.lines().enumerate();
         let lines = lines
             .map(|(n, l)| vec![(if n == 0 { UNDER } else { UNDER_MORE }.into(), "DIM"), (l.into(), "DIM")])
             .collect();
-        self.row(to, vec![Part::Text { lines, hang: 5, wrap: true }]);
+        self.row(vec![Part::Text { lines, hang: 5, wrap: true }]);
     }
 
-    pub fn error(&mut self, to: &mut Transcript, text: &str) {
+    /// How long a turn took.
+    pub fn took(&mut self, text: String) {
+        self.row(vec![Part::Text { lines: vec![vec![(text, "DIM")]], hang: 2, wrap: true }]);
+    }
+
+    pub fn error(&mut self, text: &str) {
         let lines = text.lines().enumerate();
         let lines = lines
             .map(|(n, l)| vec![(if n == 0 { BULLET } else { "  " }.into(), "ERROR"), (l.into(), "ERROR")])
             .collect();
-        self.row(to, vec![Part::Text { lines, hang: 2, wrap: true }]);
+        self.row(vec![Part::Text { lines, hang: 2, wrap: true }]);
     }
 
-    fn draw(&self, to: &mut Transcript, row: u64) {
+    fn draw(&mut self, row: u64) {
+        let open = self.expanded != self.opened.contains(&row);
         let parts = match &self.items[&row] {
-            Item::Steps(steps) if steps.len() > 1 && !self.expanded => looked(steps),
-            Item::Steps(steps) => steps.iter().flat_map(|s| s.parts(self.expanded)).collect(),
-            Item::Thinking(text) => thinking(text, self.expanded),
+            Item::Steps(steps) if steps.len() > 1 && !open => looked(steps),
+            Item::Steps(steps) => steps.iter().flat_map(|s| s.parts(open)).collect(),
+            Item::Thinking(text) => thinking(text, open),
         };
-        to.set(row, parts);
+        self.view.set(row, parts);
     }
 
     fn step(&mut self, event: &Event) -> Option<(u64, &mut Step)> {
@@ -404,11 +438,11 @@ impl Painter {
     }
 
     /// Does something to the event's step, which is made first when the event is the first of it.
-    fn change(&mut self, to: &mut Transcript, event: &Event, how: impl FnOnce(&mut Step, &str)) {
+    fn change(&mut self, event: &Event, how: impl FnOnce(&mut Step, &str)) {
         let cwd = self.cwd.clone();
         if let Some((row, step)) = self.step(event) {
             how(step, &cwd);
-            self.draw(to, row);
+            self.draw(row);
             return;
         }
         let mut step = Step::new(event, &cwd);
@@ -418,7 +452,7 @@ impl Painter {
             Some(row) => row,
             None => {
                 let row = self.id();
-                self.place(to, Row::new(row, Vec::new()), event.parent_id.as_deref());
+                self.place(Row::new(row, Vec::new()), event.parent_id.as_deref());
                 self.items.insert(row, Item::Steps(Vec::new()));
                 row
             }
@@ -432,60 +466,71 @@ impl Painter {
         if let Some(Item::Steps(steps)) = self.items.get_mut(&row) {
             steps.push(step);
         }
-        self.draw(to, row);
+        self.draw(row);
     }
 
-    pub fn paint(&mut self, to: &mut Transcript, event: &Event) {
+    /// The row of the text this event goes on with; the text is taken from those open.
+    fn open(&mut self, kind: &str, event: &Event) -> Option<u64> {
+        let at = self.texts.iter().position(|t| t.kind == kind && t.id == event.item_id)?;
+        Some(self.texts.remove(at).row)
+    }
+    fn keep(&mut self, kind: &str, event: &Event, row: u64) {
+        self.texts.push(Open { kind: kind.into(), id: event.item_id.clone(), row });
+    }
+
+    pub fn paint(&mut self, event: &Event) {
         // pieces with no id of their own are one text, over when anything else comes (contract rule 4)
-        if !event.kind.starts_with("message") && matches!(self.text, Some((_, None))) {
-            self.text = None;
-        }
-        if !event.kind.starts_with("thinking") && matches!(self.thinking, Some((_, None))) {
-            self.thinking = None;
-        }
+        let kind = event.kind.trim_end_matches("_delta");
+        self.texts.retain(|t| t.id.is_some() || t.kind == kind);
         let text = event.text.as_deref().unwrap_or_default();
         match event.kind.as_str() {
             "message_delta" | "message" => {
                 let whole = event.kind == "message";
-                let row = match &self.text {
-                    Some((row, id)) if *id == event.item_id => *row,
-                    _ if text.trim().is_empty() => return, // a row only for text there is
-                    _ => {
+                let row = match self.open(kind, event) {
+                    Some(row) => row,
+                    None if text.trim().is_empty() => return, // a row only for text there is
+                    None => {
                         let row = self.id();
                         self.looking = None;
-                        self.place(to, Row::new(row, vec![Part::answer()]), event.parent_id.as_deref());
+                        self.place(Row::new(row, vec![Part::answer()]), event.parent_id.as_deref());
                         row
                     }
                 };
-                self.text = (!whole).then(|| (row, event.item_id.clone()));
-                if whole { to.whole(row, text) } else { to.add(row, text) }
+                if whole {
+                    self.view.whole(row, text);
+                } else {
+                    self.keep(kind, event, row);
+                    self.view.add(row, text);
+                }
             }
             "thinking_delta" | "thinking" => {
-                let row = match &self.thinking {
-                    Some((row, id)) if *id == event.item_id => *row,
-                    _ => {
+                let row = match self.open(kind, event) {
+                    Some(row) => row,
+                    None => {
                         let row = self.id();
                         self.looking = None;
-                        self.place(to, Row::new(row, thinking("", false)), event.parent_id.as_deref());
+                        self.place(Row::new(row, thinking("", false)), event.parent_id.as_deref());
                         self.items.insert(row, Item::Thinking(String::new()));
                         row
                     }
                 };
                 let whole = event.kind == "thinking";
-                self.thinking = (!whole).then(|| (row, event.item_id.clone()));
+                if !whole {
+                    self.keep(kind, event, row);
+                }
                 if let Some(Item::Thinking(so_far)) = self.items.get_mut(&row) {
                     if whole {
                         so_far.clear();
                     }
                     so_far.push_str(text);
                 }
-                if self.expanded {
-                    self.draw(to, row);
+                if self.expanded || self.opened.contains(&row) {
+                    self.draw(row);
                 }
             }
             "tool_call" | "command" => {
                 if self.step(event).is_none() {
-                    self.change(to, event, |_, _| ());
+                    self.change(event, |_, _| ());
                 }
             }
             "command_output" => {
@@ -493,21 +538,23 @@ impl Painter {
                     step.output.push_str(text);
                     let over = step.output.len().saturating_sub(LIVE_KEPT);
                     step.output.drain(..step.output.ceil_char_boundary(over));
-                    self.draw(to, row);
+                    self.draw(row);
                 }
             }
-            "tool_result" | "command_result" => self.change(to, event, |step, _| step.finish(event)),
-            "file_edit" => self.change(to, event, |step, cwd| step.edited(event, cwd)),
-            "error" => self.error(to, if text.is_empty() { "Error" } else { text }),
+            "tool_result" | "command_result" => self.change(event, |step, _| step.finish(event)),
+            "file_edit" => self.change(event, |step, cwd| step.edited(event, cwd)),
+            "error" => self.error(if text.is_empty() { "Error" } else { text }),
+            "" => self.user(text),
             "session" | "usage" | "done" => {}
-            _ if !text.is_empty() => self.notice(to, text),
+            _ if !text.is_empty() => self.notice(text),
             _ => {}
         }
     }
 
     /// Nothing more comes for what is still open.
-    pub fn close(&mut self, to: &mut Transcript, why: &str) {
-        (self.text, self.thinking, self.looking) = (None, None, None);
+    pub fn close(&mut self, why: &str) {
+        self.texts.clear();
+        self.looking = None;
         let mut open = Vec::new();
         for (row, item) in &mut self.items {
             if let Item::Steps(steps) = item {
@@ -519,16 +566,34 @@ impl Painter {
             }
         }
         for row in open {
-            self.draw(to, row);
+            self.draw(row);
         }
     }
 
-    pub fn expand(&mut self, to: &mut Transcript, on: bool) {
+    /// Opens or closes one row; false when it has nothing to open.
+    pub fn toggle(&mut self, row: u64) -> bool {
+        if !self.items.contains_key(&row) {
+            return false;
+        }
+        if !self.opened.remove(&row) {
+            self.opened.insert(row);
+        }
+        self.draw(row);
+        true
+    }
+
+    pub fn expand(&mut self, on: bool) {
         self.expanded = on;
-        for row in self.items.keys() {
-            self.draw(to, *row);
+        self.opened.clear();
+        for row in self.items.keys().copied().collect::<Vec<_>>() {
+            self.draw(row);
         }
     }
+}
+
+fn answer_head(who: &str, colour: &'static str) -> Part {
+    let head = vec![(BULLET.into(), colour), (who.to_string(), "TEXT b")];
+    Part::Text { lines: vec![head], hang: 2, wrap: true }
 }
 
 fn thinking(text: &str, expanded: bool) -> Vec<Part> {
@@ -548,16 +613,15 @@ mod tests {
 
     /// What a conversation of these events looks like, in a window of 60 columns.
     fn shown(events: &[Value], expanded: bool) -> Vec<String> {
-        let (mut painter, mut to) =
-            (Painter { cwd: "C:\\work".into(), expanded, ..Default::default() }, Transcript::default());
+        let mut painter = Painter::new("C:\\work", expanded);
         for event in events {
-            painter.paint(&mut to, &serde_json::from_value(event.clone()).unwrap());
+            painter.paint(&serde_json::from_value(event.clone()).unwrap());
         }
         let area = ratatui::layout::Rect::new(0, 0, 60, 30);
         let mut buf = ratatui::buffer::Buffer::empty(area);
         let art = Art { picture: &[], scene: None, scene_rows: 0 };
-        to.layout(60, 30, &Palette::default(), &art);
-        to.draw(&mut buf, area, &Palette::default(), &art);
+        painter.view.layout(60, 30, &Palette::default(), &art);
+        painter.view.draw(&mut buf, area, &Palette::default(), &art);
         let line = |y| (0..60).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_string();
         (0..30).map(line).filter(|l| !l.is_empty()).collect()
     }

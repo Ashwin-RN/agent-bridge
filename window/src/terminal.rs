@@ -1,13 +1,16 @@
 //! The terminal: taken over as the window opens, given back as it found it, and written to in whole frames.
 
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
-use crossterm::{execute, terminal as term};
+use crossterm::clipboard::CopyToClipboard;
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyModifiers, MouseEvent};
+use crossterm::{execute, queue, terminal as term};
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Frame, Terminal};
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 // The alternate screen, with no cursor of the terminal's: the prompt draws its own.
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[2J";
@@ -65,7 +68,12 @@ impl Write for Page {
     }
 }
 
+/// Takes the terminal over, or gives it back when something in that fails.
 pub fn open() -> io::Result<Screen> {
+    take_over().inspect_err(|_| close())
+}
+
+fn take_over() -> io::Result<Screen> {
     let mut out = tty()?;
     #[cfg(windows)]
     {
@@ -93,6 +101,116 @@ pub fn close() {
     let _ = term::disable_raw_mode();
     #[cfg(windows)]
     codepage::restore();
+}
+
+/// What tells the terminal to put `text` in the clipboard.
+pub fn copy(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    queue!(bytes, CopyToClipboard::to_clipboard_from(text)).expect("writing to memory");
+    bytes
+}
+
+// --- what comes from the terminal ---
+
+pub enum Input {
+    Key(KeyEvent),
+    /// Letters that came faster than a hand types. `follows`: close on a key sent just before, the paste's first.
+    Pasted {
+        text: String,
+        follows: bool,
+    },
+    Mouse(MouseEvent),
+    Resized,
+}
+
+/// Keys this close together are a paste.
+const PASTE: Duration = Duration::from_millis(5);
+/// A terminal gives a long paste in pieces: once this many letters came so, the gap between two may be longer.
+const LONG: usize = 8;
+const PASTE_GAP: Duration = Duration::from_millis(60);
+/// Windows gives some 10,000 letters a second: a long paste is shown in pieces this long, as it comes.
+const PIECE: Duration = Duration::from_millis(30);
+
+/// Windows gives a paste as single keys, so it is told from typing by its speed, taken here as the keys arrive: what
+/// the window is busy with does not change it.
+#[derive(Default)]
+struct Pace {
+    last: Option<Instant>,
+    run: usize,
+}
+
+impl Pace {
+    /// Whether letters that came at `now` follow on those before as a paste does.
+    fn follows(&mut self, now: Instant, letters: usize) -> bool {
+        let gap = if self.run >= LONG { PASTE_GAP } else { PASTE };
+        let follows = self.last.is_some_and(|last| now - last < gap);
+        self.run = if follows { self.run + letters } else { letters };
+        self.last = Some(now);
+        follows
+    }
+}
+
+/// What the key writes, when it is plain text.
+fn letter(event: &Event) -> Option<char> {
+    let Event::Key(key) = event else { return None };
+    let (ctrl, alt) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char(c) if !key.modifiers.intersects(ctrl | alt) => Some(c),
+        KeyCode::Enter if key.modifiers.is_empty() => Some('\n'),
+        KeyCode::Tab if key.modifiers.is_empty() => Some('\t'),
+        _ => None,
+    }
+}
+
+/// Reads the terminal until it or the window (`tell` says false) is gone.
+pub fn listen(tell: impl Fn(Input) -> bool) {
+    let released = |event: &Event| matches!(event, Event::Key(key) if key.kind == KeyEventKind::Release);
+    let mut pace = Pace::default();
+    let mut waiting = None;
+    while let Some(event) = waiting.take().or_else(|| event::read().ok()) {
+        let now = Instant::now();
+        let input = match event {
+            _ if released(&event) => continue,
+            Event::Key(key) => {
+                let mut text: String = letter(&event).into_iter().collect();
+                let more = || now.elapsed() < PIECE && event::poll(Duration::ZERO).unwrap_or(false);
+                while !text.is_empty() && waiting.is_none() && more() {
+                    waiting = event::read().ok().filter(|next| !released(next));
+                    if let Some(c) = waiting.as_ref().and_then(letter) {
+                        text.push(c);
+                        waiting = None;
+                    }
+                }
+                let letters = text.chars().count();
+                let follows = letters > 0 && pace.follows(now, letters);
+                pace.last = Some(Instant::now());
+                if follows || letters > 1 { Input::Pasted { text, follows } } else { Input::Key(key) }
+            }
+            Event::Mouse(mouse) => Input::Mouse(mouse),
+            Event::Resize(..) => Input::Resized,
+            _ => continue,
+        };
+        if !tell(input) {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_paste_is_told_from_typing_by_its_speed() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut pace = Pace::default();
+        assert!(!pace.follows(after(0), 1), "the first key");
+        assert!(!pace.follows(after(40), 1), "a fast hand");
+        assert!(pace.follows(after(42), 30), "letters on its heels");
+        assert!(pace.follows(after(80), 1), "a line break after a pause in a long paste");
+        assert!(!pace.follows(after(400), 1), "Enter after it");
+    }
 }
 
 impl Screen {

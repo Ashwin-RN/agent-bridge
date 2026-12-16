@@ -16,6 +16,8 @@ pub struct Themes {
 #[derive(Deserialize)]
 pub struct Theme {
     pub id: String,
+    pub label: String,
+    pub about: String,
     pub colours: HashMap<String, String>,
 }
 
@@ -23,6 +25,10 @@ pub struct Theme {
 #[derive(Deserialize)]
 pub struct Look {
     pub id: String,
+    pub label: String,
+    pub about: String,
+    /// Offered in `/config`; a look only a scene of the day takes is not.
+    pub listed: bool,
     pub family: String,
     pub dark: Shades,
     pub light: Shades,
@@ -31,6 +37,8 @@ pub struct Look {
 #[derive(Deserialize)]
 pub struct Shades {
     pub colours: HashMap<String, String>,
+    /// The working strip's, from its far end to the bright bead.
+    pub strip: Vec<String>,
     /// The header picture's colours, by their letters in it.
     pub picture: HashMap<char, String>,
 }
@@ -39,6 +47,8 @@ pub struct Shades {
 #[derive(Deserialize)]
 pub struct Cycle {
     pub id: String,
+    pub label: String,
+    pub about: String,
     pub hours: Vec<(u32, String)>,
 }
 
@@ -55,13 +65,14 @@ pub struct Family {
 pub struct Skin {
     pub palette: Palette,
     pub glyphs: Vec<String>,
+    pub strip: Vec<Color>,
     /// The look's id and the column its landscape is cut around.
     pub scene: Option<(String, usize)>,
     pictures: Vec<Vec<Ln>>,
 }
 
-const DEFAULT_THEME: &str = "dark";
-const DEFAULT_SCENE: &str = "auto";
+pub const DEFAULT_THEME: &str = "dark";
+pub const DEFAULT_SCENE: &str = "auto";
 pub const NO_SCENE: &str = "off";
 const GLYPHS: [&str; 5] = ["·", "✢", "✶", "✻", "✽"];
 const MARK: [&str; 3] = [" ▄▀▀▀▄ ", "▄█▄▄▄█▄", "▀ ▀ ▀ ▀"];
@@ -91,7 +102,7 @@ impl Themes {
         let Some(look) = self.look(scene, hour) else {
             let mark = MARK.iter().map(|m| Ln::of(palette.fg("BRAND"), format!(" {m}  "))).collect();
             let glyphs = GLYPHS.map(String::from).to_vec();
-            return Skin { palette, glyphs, scene: None, pictures: vec![mark] };
+            return Skin { palette, glyphs, strip: Vec::new(), scene: None, pictures: vec![mark] };
         };
         let shades = if theme.id == "light" { &look.light } else { &look.dark };
         palette.0.extend(shades.colours.iter().filter_map(named));
@@ -111,7 +122,8 @@ impl Themes {
         let pictures =
             family.picture.iter().flat_map(|(times, rows)| std::iter::repeat_n(picture(rows, ink), *times)).collect();
         let scene = Some((look.id.clone(), family.focus));
-        Skin { palette, glyphs: family.glyphs.clone(), scene, pictures }
+        let strip = shades.strip.iter().filter_map(|c| hex(c)).collect();
+        Skin { palette, glyphs: family.glyphs.clone(), strip, scene, pictures }
     }
 
     fn look(&self, scene: Option<&str>, hour: u32) -> Option<&Look> {

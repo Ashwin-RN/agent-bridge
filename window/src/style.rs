@@ -43,12 +43,12 @@ impl Palette {
 }
 
 /// One line of the screen: runs of text with their styles. `fill` is laid behind the whole width. `joined`: the line
-/// goes on from the one above (it was wrapped there), so copying puts no line break between them.
+/// goes on from the one above, which was wrapped there at this blank (or inside a word): copying puts it back.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Ln {
     pub runs: Vec<(Style, String)>,
     pub fill: Option<Style>,
-    pub joined: bool,
+    pub joined: Option<&'static str>,
 }
 
 impl Ln {
@@ -150,8 +150,9 @@ struct Wrap<'a> {
 }
 
 impl Wrap<'_> {
-    fn next_line(&mut self) {
-        let next = Ln { joined: true, ..self.rest.clone() };
+    /// `blank`: what stood at the break.
+    fn next_line(&mut self, blank: &'static str) {
+        let next = Ln { joined: Some(blank), ..self.rest.clone() };
         self.used = next.width();
         self.out.push(std::mem::replace(&mut self.line, next));
         self.bare = true;
@@ -168,7 +169,7 @@ impl Wrap<'_> {
         }
         let gap = std::mem::take(&mut self.gap);
         if !self.bare && self.used + wide(&gap) + wide(&self.word) > self.width {
-            self.next_line();
+            self.next_line(" ");
         } else {
             gap.iter().for_each(|(style, blank)| self.put(*style, blank));
         }
@@ -179,7 +180,7 @@ impl Wrap<'_> {
             }
             for g in text.graphemes(true) {
                 if !self.bare && self.used + g.width() > self.width {
-                    self.next_line();
+                    self.next_line("");
                 }
                 self.put(style, g);
             }

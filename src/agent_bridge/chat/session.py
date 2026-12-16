@@ -1,0 +1,1080 @@
+"""The conversation behind abc's window: one `Session` keeps it, whichever agent runs it, and the window
+(`window.py`, the program in `window/`) only draws and takes keys.
+
+The window calls the `WindowCalls` of `contract.py` and is told `WindowEvent`s, in order, from `events()`. A session
+holds one agent at a time (`Agent`, made by the command line's `Starter`): its events are fed to abc's records, put in
+the window's words and passed on, and every message, command and switch goes through here. Its state is few values:
+`busy` from a message sent until its turn ends, the `queue` of messages waiting for that end, the messages `steering`
+into the running turn, and the `switching` call on its way. A fault in this code ends the window and is raised then;
+only a refusal the user can act on (`OrchestratorError`) goes back to the window as a line."""
+
+from __future__ import annotations
+
+import asyncio
+import bisect
+import dataclasses
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+import agent_bridge
+from agent_bridge.chat import carry as carrying
+from agent_bridge.chat import clipboard, handing, handover, images, job_commands, launches, mcp_edit, models_seen
+from agent_bridge.chat import prompt_keys
+from agent_bridge.chat import trace as tracing
+from agent_bridge.chat.contract import (
+    Activity, AgentColumn, ApprovalRequested, Busy, CallFailed, Choice, Cleared, GivenBack, Hello,
+    ImageAttachment, McpChanged, McpChangeReady, MessageGuess, Notice, OrchestratorError, RateLimit,
+    SessionEnded, SessionHistory, SessionInfo, SessionList, SessionOptions, SessionReady, StateChanged,
+    SteerDelivered, SteerReturned, TaskActivity, TaskUpdated, TurnEnded, TurnStarted, Unsupported, UsageUpdated,
+    UserMessage, Waiting, WindowEvent, Working)
+from agent_bridge.chat.follow import Tasks
+from agent_bridge.chat.fresh import plan_words
+from agent_bridge.chat.mcp_ask import McpAsk
+from agent_bridge.chat.guess import Guesser
+from agent_bridge.chat.history import History
+from agent_bridge.stream_events import StreamEvent
+
+TITLES = {**carrying.ROUTE_NAMES, "nvidia": "Open models"}  # the agents' names, in the picker's order
+CLOSE_SECONDS, FINISH_SECONDS = 10.0, 1.0  # an agent's close; then its records' last rows
+
+STARTING = "The session is starting: send it once it is ready."
+PICK_FIRST = "Pick a session to reopen, or press Esc for a new one."
+ENDED = "The session has ended."
+NOT_SENT_YET = "Stopped before it was sent."
+SWITCHING = "Switching sessions. Send it again once the new one is ready."
+NO_SWITCH = "A turn is running: wait for it, or stop it, then switch sessions."
+ALREADY_HERE = "This window is in session {id} already."
+NO_SESSION_LIST = ("This agent keeps no list of saved sessions abc can show: this is a new session. "
+                   "Give an id with -r ID, or reopen the last one with -c.")
+NO_SESSIONS_START = "There is no saved session in this folder yet, so this is a new session."
+CLEAR_LATER = "A turn is running: /clear once it ends."
+SHELL_RUNNING = "A shell command is running: Esc stops it."
+NO_MOVE_STARTING = "The session is starting"
+NO_MOVE_TURN = "A turn is running: wait for it, or stop it, then pick another agent"
+NO_MOVE_TASKS = "A sub-agent or a bridge job is running, and it would end with this session: wait for it, or stop it"
+NOT_MOVED = "This conversation was not moved to {title}. {why}"
+NO_SWITCH_MODELS, NO_MODELS = "This session cannot switch models", "This session lists no models to pick from"
+CANNOT = "This session cannot switch {what}."
+STALE_EFFORT = "Removed the saved effort {effort}: {model} does not have it."
+SAVED_REFUSED = "The {what} {value} came from the settings file. /config changes it."
+SAVED_TURN_FAILED = ("This session started with the saved {values}. /model and /effort change them for this session, "
+                     "/config the saved ones.")
+NO_FAST, FAST_STARTING = "This session has no faster tier.", "The session is starting. Switch the faster tier once it is ready."
+FAST_TAKES = "/fast takes on or off, or nothing to switch it."
+MCP_SWITCHING = "The window is switching sessions. Add or remove the server once it is done."
+_NOT_SETTINGS = ("path", "problem", "record_unknown", "record_share_unknown")
+
+
+@dataclass
+class Agent:
+    """One agent's session as the command line made it: its route, the options it starts with, abc's own records of
+    it, the conversation it carries on, the values the start took from the settings file, and the lines it opens with."""
+
+    name: str
+    orchestrator: Any
+    options: SessionOptions
+    trace: Any = None
+    trace_off: str | None = None  # why there is no `trace`, for /usage
+    record: Any = None
+    carry: Any = None  # `carry.Carry`: the first message goes with its handover
+    saved: dict[str, str] = field(default_factory=dict)
+    notices: tuple[str, ...] = ()
+    failed_note: str | None = None  # said when it does not start and the settings file chose it
+    ready: SessionReady | None = None  # its session's facts, once it has them
+    ended: bool = False
+
+
+class Starter(Protocol):
+    """The command line's side of a start (`cli.py`)."""
+
+    cwd: str
+    names: tuple[str, ...]  # the agents abc has
+    chosen: bool  # the user chose the first agent: one that does not start goes back to them
+
+    def open(self, agent: str, *, moved: bool = False, model: str | None = None, effort: str | None = None,
+             mode: str | None = None, carry_session: str | None = None) -> Agent:
+        """A start on `agent` as the command line asked, or, `moved`, one the window picked, with what is given
+        (`carry_session`: the session whose conversation it goes on with). Raises `OrchestratorError` with the line to show
+        when it cannot be made."""
+
+    def again(self, failed: Agent, error: str | None) -> Agent:
+        """`failed`'s start once more without what it took from the settings file; raises as `open`."""
+
+    def next_best(self, failed: Sequence[tuple[str, str | None]]) -> tuple[str, str] | None:
+        """The agent to start when nobody chose one and those `failed` did not start, with the line that says so."""
+
+
+def settings_dict(settings: Any) -> dict[str, Any]:
+    """abc's saved settings by their names in the file, what is not saved left out."""
+    return {f.name: getattr(settings, f.name) for f in dataclasses.fields(settings)
+            if f.name not in _NOT_SETTINGS and getattr(settings, f.name) not in (None, {})}
+
+
+class Session:
+    def __init__(self, starter: Starter, agent: str, settings: Any, history: History, state_dir: Path, *,
+                 refresher: Any = None, message: str | None = None, pick: bool = False, hold: bool = False,
+                 clipboard_reader: Callable[[], ImageAttachment | None] = clipboard.read_image) -> None:
+        self.starter, self.settings, self.history, self.state_dir = starter, settings, history, Path(state_dir)
+        self.refresher, self.clipboard_reader, self._first_agent = refresher, clipboard_reader, agent
+        message = message if message and message.strip() else None
+        self.held = message if hold or pick else None  # waits in the prompt box (`Hello.prompt`)
+        self.first = None if hold or pick else message  # sent once the session is open and its history shown
+        self.pick = pick
+        self._chosen = starter.chosen  # the user chose the agent: one that does not start goes back to them
+        self._out: asyncio.Queue[WindowEvent | BaseException] = asyncio.Queue()
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self.agent: Agent | None = None  # the agent whose session the window shows
+        self._coming: Agent | None = None  # one being moved to, until its session is ready
+        self._agents: list[Agent] = []  # those started and not left behind, each closed at the end
+        self._closing: list[asyncio.Task[Any]] = []  # the closes of those left behind
+        self.picked: list[SessionInfo] | None = None  # the saved sessions offered before the start
+        self.busy, self._shown_working = False, False
+        self._preparing = self._stopped = False  # a message being made ready to go, and whether Esc came meanwhile
+        self.turn: str | None = None
+        self.queue: list[str] = []
+        self._front: list[int] = []  # the numbers of the messages steering gave back to the queue's front
+        self.steering: dict[str, tuple[int, str]] = {}
+        self._steered = 0
+        self.notes: list[str] = []  # what `!` commands gave: they go with the next message
+        self._steer_notes: dict[str, list[str]] = {}
+        self._steer_errors: set[str] = set()
+        self.switching: str | None = None
+        self.fresh: handover.Clearing | None = None
+        self._after_history = False
+        self.reopenable = self._reopenable_before = False
+        self.tasks = Tasks(self.state_dir, self.tell, self._spawn)
+        self.mcp = McpAsk(self.tell)
+        self.shell: asyncio.Task[Any] | None = None
+        self._shells = 0
+        self.limits: dict[str, RateLimit] = {}
+        self._asked: set[str] = set()  # of model, effort and mode: those the user asked for here
+        self._saved_said: set[str] = set()
+        self._turns_ended = 0
+        self._refresh_usage = True
+        self._refreshing = False
+        self.guesser: Guesser | None = None
+        self.failed: list[tuple[str, str | None]] = []
+        self.update_wanted: tuple[Any, ...] = ()
+        self.images = images.ImageStore(first=images.first_number(history.entries), recalled=lambda: history.entries)
+
+    # --- the link ---
+
+    def hello(self) -> Hello:
+        path = self.settings.path
+        return Hello(agent_bridge.__version__, self.starter.cwd, str(Path.home()), settings_dict(self.settings),
+                     str(path) if path else None, tuple(Choice(n, TITLES.get(n, n)) for n in self._names()),
+                     tuple(self.history.entries), self.held or "", self.pick)
+
+    async def events(self) -> AsyncIterator[WindowEvent]:
+        while True:
+            event = await self._out.get()
+            if isinstance(event, BaseException):
+                raise event
+            yield event
+
+    def tell(self, event: WindowEvent) -> None:
+        self._out.put_nowait(event)
+
+    def _spawn(self, work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        task = asyncio.create_task(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._done)
+        return task
+
+    def _done(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and (fault := task.exception()) is not None:
+            self._out.put_nowait(fault)
+
+    # --- start, and the agents' events ---
+
+    async def start(self) -> None:
+        agent = await self._open(self._first_agent)
+        if agent is None:
+            return
+        reader = getattr(agent.orchestrator, "saved_sessions", None)
+        if self.pick and reader is not None:  # `abc -r` on a route that lists its sessions only before it starts
+            self.pick = False
+            self._take(agent)
+            sessions = list(await reader(agent.options))
+            if sessions:
+                self.picked = sessions
+                self.tell(SessionList(tuple(sessions)))
+                return
+            self.tell(Notice(NO_SESSIONS_START))
+        await self._run(agent)
+
+    async def _open(self, name: str, notice: str | None = None) -> Agent | None:
+        try:
+            agent = self.starter.open(name)
+        except OrchestratorError as exc:
+            await self._not_started(name, str(exc), None)
+            return None
+        if notice:
+            agent.notices = (*agent.notices, notice)
+        return agent
+
+    async def _run(self, agent: Agent, *, coming: bool = False) -> None:
+        self._agents.append(agent)
+        if coming:
+            self._coming = agent
+        elif agent is not self.agent:
+            self._take(agent)
+        await agent.orchestrator.start(agent.options)
+        self._spawn(self._pump(agent))
+
+    def _take(self, agent: Agent) -> None:
+        """`agent` is the window's from now: what was the old session's goes."""
+        self.agent, self.guesser = agent, Guesser.for_window(agent.orchestrator, agent.options)
+        self._leave_session()
+        self.mcp.gone(ended=False)
+        self.limits.clear()
+        self.reopenable = bool(agent.options.resume)
+
+    async def _not_started(self, name: str, error: str | None, agent: Agent | None) -> None:
+        """A start that ended before its session was ready: once more without the saved values it took, then, when
+        nobody chose the agent, the next best one; else the window is told, and the user picks."""
+        if agent is not None and agent.saved:
+            try:
+                again = self.starter.again(agent, error)
+            except OrchestratorError as exc:
+                error = str(exc)
+            else:
+                await self._run(again, coming=agent is self._coming)
+                return
+        if agent is not None and agent is self._coming:
+            self._coming = None
+            self.tell(CallFailed("move", NOT_MOVED.format(title=TITLES.get(name, name), why=error or "It did not start.")))
+            return
+        if not self._chosen:
+            self.failed.append((name, error))
+            found = self.starter.next_best(self.failed)
+            if found is not None:
+                self._give_first_back()  # it was for the agent asked for
+                if (agent := await self._open(*found)) is not None:
+                    await self._run(agent)
+                return
+        for line in ((agent.failed_note,) if agent and agent.failed_note else ()) + (agent.notices if agent else ()):
+            self.tell(Notice(line))
+        self._give_first_back()
+        self.tell(SessionEnded("failed_to_start", error=error))
+
+    async def _pump(self, agent: Agent) -> None:
+        async for event in agent.orchestrator.events():
+            if agent.trace is not None:
+                agent.trace.event(event)
+            if agent.record is not None:
+                agent.record.event(event)
+            if agent is self._coming:
+                if isinstance(event, SessionEnded):
+                    agent.ended = True
+                    await self._not_started(agent.name, event.error, agent)
+                    continue
+                old = self.agent
+                self._coming = None
+                self._take(agent)
+                if old is not None:
+                    self._agents.remove(old)
+                    self._closing.append(asyncio.create_task(self._finish(old)))  # waited for at the close
+            if agent is not self.agent:
+                continue  # an agent left behind: its records still get its events
+            asked = self.guesser.event(event) if self.guesser is not None else None
+            await self._on(agent, event)
+            for line in agent.record.take_lines() if agent.record is not None else ():
+                self.tell(Notice(line))
+            if asked is not None and not self.busy and not self.queue:
+                self.guesser.start(asked, self._guessed)  # type: ignore[union-attr]
+
+    def _guessed(self, text: str) -> None:
+        if not self.busy and not self.queue:
+            self.tell(MessageGuess(text))
+
+    async def _on(self, agent: Agent, event: Any) -> None:
+        clearing = self.fresh
+        if clearing is not None:  # abc's own `/clear` of a fresh start: its turn is never shown
+            if isinstance(event, SessionReady) and event.session_id != clearing.old_session:
+                clearing.new_session = event.session_id
+            if isinstance(event, (TurnStarted, Activity, TurnEnded)):
+                if isinstance(event, TurnEnded):
+                    clearing.ended.set()
+                return
+        after_history = self._after_history and not isinstance(event, SessionReady)
+        if isinstance(event, SessionReady):
+            self._ready(agent, event)
+        elif isinstance(event, TurnStarted):
+            self.turn, self._reopenable_before, self.reopenable = event.turn_id, self.reopenable, True
+            self.busy = True
+            self._working()
+            self.tell(event)
+        elif isinstance(event, TurnEnded):
+            self._turn_ended(agent, event)
+        elif isinstance(event, Activity):
+            self.tell(Activity(self.tasks.worded(event.event)))
+        elif isinstance(event, TaskActivity):
+            step = event.event
+            self.tell(TaskActivity(event.task_id, self.tasks.worded(step, event.task_id) if isinstance(step, StreamEvent)
+                                   else step))
+        elif isinstance(event, SessionHistory):
+            self.tell(dataclasses.replace(event, turns=tuple(dataclasses.replace(turn, entries=tuple(
+                self.tasks.worded(e) if isinstance(e, StreamEvent) else e for e in turn.entries)) for turn in event.turns)))
+        elif isinstance(event, ApprovalRequested):
+            yes = launches.unasked(event, self._cwd())
+            if yes is None:
+                self.tell(launches.asked(event))
+            else:
+                self._spawn(self._quietly("answer", agent.orchestrator.answer(event.request_id, yes)))
+        elif isinstance(event, TaskUpdated):
+            self.tell(self.tasks.update(event))
+        elif isinstance(event, UsageUpdated):
+            if event.answers == "read_limits":
+                self.limits.clear()  # a read's answer is the whole list (contract rule 15)
+            self.limits.update((limit.name, limit) for limit in event.limits)
+            self.tell(event)
+        elif isinstance(event, StateChanged):
+            facts = {k: v for k in ("model", "effort", "mode", "fast") if (v := getattr(event, k)) is not None}
+            agent.ready = dataclasses.replace(agent.ready, **facts) if agent.ready else None
+            self.tell(event)
+        elif isinstance(event, CallFailed):
+            self._call_failed(agent, event)
+        elif isinstance(event, (McpChangeReady, McpChanged)):
+            if (said := self.mcp.on(event)) is not None:
+                self.tell(said)
+        elif isinstance(event, SteerDelivered):
+            if (entry := self.steering.pop(event.message_id, None)) is not None:
+                self._steer_notes.pop(event.message_id, None)
+                self._waiting()
+                self.tell(UserMessage(entry[1]))
+        elif isinstance(event, SteerReturned):
+            self._steer_returned(event)
+        elif isinstance(event, MessageGuess):
+            self._guessed(event.text)
+        elif isinstance(event, SessionEnded):
+            self._ended(agent, event)
+            if event.reason == "failed_to_start" and agent.ready is None:
+                await self._not_started(agent.name, event.error, agent)
+                return
+            self.tell(event)
+        else:
+            self.tell(event)
+        if after_history:  # the event behind the opening `SessionReady` is shown: the message from the command line goes
+            self._after_history = False
+            self._spawn(self._send_first())
+
+    def _ready(self, agent: Agent, ready: SessionReady) -> None:
+        first = agent.ready is None
+        moved = not first and ready.session_id != agent.ready.session_id  # type: ignore[union-attr]
+        agent.ready = ready
+        if moved:
+            agent.carry = None  # the handover was for the first session only
+            if self.fresh is None:
+                self.notes.clear()  # what `!` gave was for the conversation left
+            if self.switching is not None:
+                self.reopenable = self.switching == "open_session"
+                self.switching = None
+                self._leave_session()
+                self.tell(Cleared())
+            self.mcp.gone(ended=False)
+        self.tell(ready)
+        if agent.name in self._names():
+            models_seen.remember(self.state_dir, agent.name, ready.capabilities.models, ready.capabilities.efforts,
+                                 ready.model, ready.effort, plan_words(tuple(self.limits.values())))
+        if not first:
+            return
+        for line in agent.notices:
+            self.tell(Notice(line))
+        if self.refresher is not None and not self._refreshing:
+            self._refreshing = True
+            self._spawn(self.refresher.run(self._say, lambda: self.agent.name if self.agent else "",
+                                           lambda: self.settings.updates == "always"))
+        if self.pick:  # `abc -r` on a route that lists its sessions while it runs
+            self.pick = False
+            if ready.capabilities.sessions:
+                self._spawn(self._quietly("list_sessions", agent.orchestrator.list_sessions(None)))
+            else:
+                self.tell(Notice(NO_SESSION_LIST))
+        elif self.first is not None:
+            if ready.fresh_instead:
+                self._give_first_back()  # it was meant for the session that was not found
+            elif ready.history_follows:
+                self._after_history = True
+            else:
+                self._spawn(self._send_first())
+
+    async def _say(self, line: str) -> None:
+        self.tell(Notice(line))
+
+    def _leave_session(self) -> None:
+        """What belonged to the session left: its tasks, the transcripts followed, the turn and what waited for it."""
+        self.tasks.clear()
+        if self.queue:
+            self.tell(GivenBack("\n".join(self.queue)))
+            self.queue.clear()
+            self._front.clear()
+            self._waiting()
+        self.busy, self.turn = False, None
+        self._working()
+
+    def _turn_ended(self, agent: Agent, event: TurnEnded) -> None:
+        self.turn = None
+        if not event.taken:
+            self.reopenable = self._reopenable_before  # the agent never took it: no conversation came of it
+        self._steer_errors.clear()
+        self.tell(event)
+        saved = [f"{key} {agent.saved[key]}" for key in ("model", "effort")
+                 if key in agent.saved and key not in self._asked | self._saved_said]
+        if event.status == "failed" and saved and not self._turns_ended:
+            self._saved_said.update(("model", "effort"))  # an agent may take a saved value it lacks and refuse the turn
+            self.tell(Notice(SAVED_TURN_FAILED.format(values=" and ".join(saved))))
+        self._turns_ended += 1
+        if agent.ready and agent.ready.capabilities.context_meter and self._refresh_usage:
+            self._spawn(self._refresh(agent))
+        self._next()
+
+    async def _refresh(self, agent: Agent) -> None:
+        try:
+            await agent.orchestrator.refresh_usage()
+        except Unsupported:
+            self._refresh_usage = False  # a route that only pushes its usage
+
+    def _call_failed(self, agent: Agent, event: CallFailed) -> None:
+        if event.call in (mcp_edit.PREPARE, mcp_edit.APPLY):
+            if self.mcp.on(event) is None:
+                return  # the outcome of a change dropped already
+        elif event.call == "refresh_usage":
+            if not self._refresh_usage:
+                return
+            self._refresh_usage = False  # asked after every turn: said once, then not asked
+        elif event.call in ("new_session", "open_session") and self.switching is not None:
+            self.switching = None
+            if agent.record is not None:
+                agent.record.opening(None)
+        self.tell(event)
+        key = event.call.removeprefix("set_")
+        if key in agent.saved and key in ("model", "effort", "mode") and key not in self._asked | self._saved_said:
+            self._saved_said.add(key)
+            self.tell(Notice(SAVED_REFUSED.format(what=key, value=agent.saved[key])))
+
+    def _steer_returned(self, event: SteerReturned) -> None:
+        entry = self.steering.pop(event.message_id, None)
+        if entry is None:
+            return
+        number, text = entry
+        self.notes[:0] = self._steer_notes.pop(event.message_id, [])  # they go with the message when it goes
+        if event.reason == "no_turn" and self.agent is not None and not self.agent.ended:
+            at = bisect.bisect(self._front, number)  # among those that came back, in sending order
+            self._front.insert(at, number)
+            self.queue.insert(at, text)
+            self._waiting()
+            if not self.busy:
+                self.busy = True
+                self._next()
+            return
+        self._waiting()
+        self.tell(GivenBack(text))
+        line = event.error or "The message did not reach the agent."
+        if event.reason == "failed" and line not in self._steer_errors:  # several that failed with their turn: once
+            self._steer_errors.add(line)
+            self.tell(CallFailed("steer", line))
+
+    def _ended(self, agent: Agent, event: SessionEnded) -> None:
+        agent.ended = True
+        if self.fresh is not None:
+            self.fresh.lost = True
+            self.fresh.ended.set()
+        if agent.ready is None:
+            return
+        self.mcp.gone(ended=True)
+        self._give_first_back()
+        for _, text in self.steering.values():  # rule 10 returns each before this; any a route left goes back too
+            self.tell(GivenBack(text))
+        self.steering.clear()
+        self._waiting()
+        self.busy, self.turn = False, None
+        self._working()
+
+    async def _quietly(self, call: str, work: Coroutine[Any, Any, Any]) -> None:
+        """A call abc makes by itself: a refusal is one line."""
+        try:
+            await work
+        except OrchestratorError as exc:
+            self.tell(CallFailed(call, str(exc)))
+
+    # --- what waits, and what the window shows of it ---
+
+    def _working(self) -> None:
+        on = self.busy or self.shell is not None
+        if on != self._shown_working:
+            self._shown_working = on
+            self.tell(Working(on))
+
+    def _waiting(self) -> None:
+        self.tell(Waiting(tuple(self.queue), tuple(text for _, text in self.steering.values())))
+
+    def _next(self) -> None:
+        """The turn is over: the next queued message goes, else the window is at rest."""
+        if self.queue and self.agent is not None and not self.agent.ended and self.switching is None:
+            self._spawn(self._send_queued())
+        else:
+            self.busy = False
+            self._working()
+
+    async def _send_queued(self) -> None:
+        text = self.queue.pop(0)
+        if self._front:
+            self._front.pop(0)
+        self._waiting()
+        try:
+            await self._send(text)
+        except OrchestratorError as exc:  # it and those behind it go back to the prompt, unsent
+            self.tell(GivenBack("\n".join([text, *self.queue])))
+            self.queue.clear()
+            self._front.clear()
+            self._waiting()
+            self.tell(CallFailed("send", str(exc)))
+
+    def _give_first_back(self) -> None:
+        if self.first is not None:
+            self.tell(GivenBack(self.first))
+        self.first, self._after_history = None, False
+
+    async def _send_first(self) -> None:
+        text, self.first = self.first, None
+        if text is None:
+            return
+        try:
+            if await self.submit(text) is False:
+                return
+        except OrchestratorError as exc:
+            self.tell(GivenBack(text))
+            self.tell(CallFailed("send", str(exc)))
+
+    # --- the window's calls: messages ---
+
+    def _live(self) -> Agent:
+        agent = self.agent
+        if self.picked is not None:
+            raise OrchestratorError(PICK_FIRST)
+        if agent is None or agent.ready is None and not agent.ended:
+            raise OrchestratorError(STARTING)
+        if agent.ended:
+            raise OrchestratorError(ENDED)
+        return agent
+
+    def _cwd(self) -> str:
+        ready = self.agent.ready if self.agent else None
+        return (ready.cwd if ready else "") or self.starter.cwd
+
+    async def submit(self, text: str) -> bool:
+        if (kind := mcp_edit.mcp_kind(text) or mcp_edit.mcp_kind(images.without_marks(text))) is not None:
+            await self._mcp_line(text, kind)  # never kept, queued, steered or sent: it may hold secret values
+            return False
+        self.history.add(text)
+        if text.startswith("!") and text[1:].strip():
+            self._shell(text[1:].strip())
+            return True
+        if text.startswith("/") and await self._command(text):
+            return True
+        self._live()
+        if self.switching is not None:
+            raise OrchestratorError(SWITCHING)
+        if not self.busy:
+            await self._send(text)
+        elif self.turn is not None and self.fresh is None and self.agent.ready.capabilities.steer:  # type: ignore[union-attr]
+            await self._steer(text)
+        else:
+            self.queue.append(text)
+            self._waiting()
+        return True
+
+    async def send_now(self, text: str) -> bool:
+        agent = self.agent
+        if (not self.busy or self.turn is None or self.fresh is not None or text.startswith(("/", "!"))
+                or mcp_edit.mcp_kind(text) or agent is None or agent.ready is None):
+            return await self.submit(text) if text.strip() else True
+        caps = agent.ready.capabilities
+        if text.strip():
+            self.history.add(text)
+            self.queue.append(text)
+        if not (caps.send_now or caps.steer):
+            self._waiting()
+            await agent.orchestrator.interrupt()  # they go when the stopped turn has ended
+            return True
+        waiting, self.queue = self.queue, []
+        self._front.clear()
+        for one in waiting:
+            try:
+                await self._steer(one, now=caps.send_now)
+            except OrchestratorError as exc:
+                self.tell(GivenBack(one))
+                self.tell(CallFailed("send_now", str(exc)))
+        return True
+
+    async def _send(self, text: str, *, shown: bool = True) -> None:
+        agent = self._live()
+        carried = images.for_message(self.images, text, agent.ready.capabilities.images)  # type: ignore[union-attr]
+        if carried.refused:
+            raise OrchestratorError(carried.line or images.NOT_SENT)
+        self.busy = True
+        self._preparing, self._stopped = True, False
+        self._working()  # before anything slow
+        carrying = agent.carry is not None and not text.lstrip().startswith("/")
+        try:
+            sent = text
+            if carrying:
+                sent = await handing.carried(agent, text, self.tell)
+            elif self._fresh_due(agent, text):
+                sent = await handing.fresh_start(agent, text, self.tell, self._hold_clear)
+            sent, notes = self._with_notes(sent)
+            await handing.lines_before_send(agent, self.tell)
+            self._preparing = False
+            if self._stopped:
+                raise OrchestratorError(NOT_SENT_YET)
+            owner = agent.record.owner(text) if agent.record is not None else None  # the owner's words, before its turn
+            guessed = self.guesser.owner(text) if self.guesser is not None else None
+            try:
+                await agent.orchestrator.send(sent, carried.attachments)
+            except BaseException:
+                if agent.record is not None:
+                    agent.record.withdraw(owner)
+                if self.guesser is not None:
+                    self.guesser.withdraw(guessed)
+                raise
+        except Busy:
+            if self.turn is not None:  # a turn the route started that this side has not seen: it waits behind it
+                self.queue.insert(0, text)
+                self._waiting()
+                return
+            self.busy = False
+            self._working()
+            raise
+        except BaseException:
+            self._preparing = False
+            self.busy = self.turn is not None
+            self._working()
+            raise
+        del self.notes[:notes]
+        if carrying:
+            agent.carry = None
+        if shown:
+            self.tell(UserMessage(text))
+        if carried.line:
+            self.tell(Notice(carried.line))
+
+    async def _steer(self, text: str, *, now: bool = False) -> None:
+        agent = self._live()
+        carried = images.for_message(self.images, text, agent.ready.capabilities.images)  # type: ignore[union-attr]
+        if carried.refused:
+            raise OrchestratorError(carried.line or images.NOT_SENT)
+        self._steered += 1
+        message_id = f"steer-{self._steered}"
+        self.steering[message_id] = (self._steered, text)
+        self._waiting()
+        if agent.record is not None:
+            agent.record.steer(message_id, text)  # kept once the agent has it
+        if self.guesser is not None:
+            self.guesser.steer(message_id, text)
+        sent, notes = self._with_notes(text)
+        self._steer_notes[message_id], self.notes[:notes] = self.notes[:notes], []
+        send = agent.orchestrator.send_now if now else agent.orchestrator.steer
+        try:
+            await send(message_id, sent, carried.attachments)
+        except OrchestratorError:
+            self.notes[:0] = self._steer_notes.pop(message_id, [])
+            if agent.record is not None:
+                agent.record.steer_dropped(message_id)
+            if self.guesser is not None:
+                self.guesser.steer_dropped(message_id)
+            if self.steering.pop(message_id, None) is not None:
+                self._waiting()
+                raise
+            return
+        if carried.line:
+            self.tell(Notice(carried.line))
+
+    def _fresh_due(self, agent: Agent, text: str) -> bool:
+        """Claude Code's session may be started again before this message (`handover.py`): nothing else is waiting."""
+        ready = agent.ready
+        return (ready is not None and agent.trace is not None and agent.record is not None
+                and agent.options.fresh_start and ready.orchestrator == handover.ROUTE
+                and not text.lstrip().startswith("/") and not (self.queue or self.steering or self.switching)
+                and self.mcp.stage is None and not self.tasks.running())
+
+    def _hold_clear(self, clearing: handover.Clearing | None) -> None:
+        self.fresh = clearing
+
+    def _with_notes(self, sent: str) -> tuple[str, int]:
+        """The message with what `!` commands gave before it, and how many of them went in."""
+        if not self.notes or sent.lstrip().startswith("/"):
+            return sent, 0
+        return "\n\n".join([*self.notes, sent]), len(self.notes)
+
+    def _shell(self, command: str) -> None:
+        if self.shell is not None:
+            raise OrchestratorError(SHELL_RUNNING)
+        self._shells += 1
+        item = f"shell-{self._shells}"
+        self.tell(Activity(StreamEvent("command", text=command, tool="Shell", item_id=item)))
+        self.shell = self._spawn(self._run_shell(command, item))
+        self._working()
+
+    async def _run_shell(self, command: str, item: str) -> None:
+        """`!`: the owner's own command, in the session's folder with no agent asked. What it gave is shown at once and
+        goes to the agent with the next message."""
+        def result(output: str, status: str, code: int | None = None) -> None:
+            self.tell(Activity(StreamEvent("command_result", text=command, tool="Shell", output=output,
+                                           exit_code=code, item_id=item, status=status)))
+        try:
+            ran = await prompt_keys.run_shell(command, self._cwd())
+        except asyncio.CancelledError:
+            result("Stopped", "stopped")
+            raise
+        except OSError as exc:  # no shell, or the folder is gone
+            result(f"Could not run it: {exc}", "failed")
+            return
+        finally:
+            self.shell = None
+            self._working()
+        result(ran.output, "failed" if ran.stopped or ran.exit_code != 0 else "completed", ran.exit_code)
+        self.notes.append(prompt_keys.note(command, ran))
+
+    async def interrupt(self) -> None:
+        if self.shell is not None:
+            self.shell.cancel()
+        elif self._preparing:  # the agent has nothing to stop yet
+            self._stopped = True
+        elif self.agent is not None and self.agent.ready is not None and not self.agent.ended:
+            await self.agent.orchestrator.interrupt()
+
+    async def answer(self, request_id: str, option_id: str, edited_input: dict[str, Any] | str | None = None,
+                     message: str | None = None, answers: Mapping[str, Sequence[str]] | None = None) -> None:
+        extra = {"answers": answers} if answers is not None else {}
+        await self._live().orchestrator.answer(request_id, option_id, edited_input=edited_input, message=message,
+                                               **extra)
+
+    # --- commands typed with their words ---
+
+    async def _command(self, text: str) -> bool:
+        """A command abc runs, or the agent's own: True when it was one. Anything else goes as a message."""
+        name, _, rest = text[1:].partition(" ")
+        name, arg = name.strip().lower(), rest.strip()
+        if name == "jobs" and self.refresher is not None:
+            self.tell(Notice(await asyncio.to_thread(job_commands.jobs, self.refresher, self.settings, arg.lower())))
+            return True
+        if name == "update" and self.refresher is not None:
+            line, wanted = job_commands.update(self.refresher, self.settings, arg.lower())
+            self.update_wanted = self.update_wanted if wanted is None else wanted
+            self.tell(Notice(line))
+            return True
+        if name == "fast":
+            return await self._fast(arg.lower())
+        agent = self._live()
+        caps = agent.ready.capabilities  # type: ignore[union-attr]
+        if name in ("model", "effort", "mode") and arg:
+            await getattr(self, f"set_{name}")(arg)
+            return True
+        if name == "clear":
+            if caps.sessions:
+                await self._switch("new_session")  # the rows go once the fresh session is confirmed
+            elif self.busy:
+                raise OrchestratorError(CLEAR_LATER)
+            else:
+                self.tell(Cleared())
+                if caps.slash_passthrough:
+                    await self._send(text, shown=False)
+            return True
+        if name == "resume" and caps.sessions and arg:
+            await self.open_session(arg)
+            return True
+        command = next((c for c in agent.ready.slash_commands if c.name.lower() == name), None)  # type: ignore[union-attr]
+        if command is not None and caps.run_command:
+            await agent.orchestrator.run_command(command.name, rest)  # as typed (contract rule 12)
+            return True
+        if command is not None and not caps.slash_passthrough:
+            raise OrchestratorError(f"This session cannot run /{name} from here.")
+        return False
+
+    async def _fast(self, word: str) -> bool:
+        """`/fast` switches the agent's faster tier, `/fast on` and `/fast off` set it; False where the session offers
+        none and lists a command of that name, which is its own."""
+        agent = self.agent
+        ready = agent.ready if agent else None
+        if ready is None or agent.ended:  # type: ignore[union-attr]
+            if agent is not None and agent.ended:
+                raise OrchestratorError(ENDED)
+            raise OrchestratorError(FAST_STARTING)
+        if ready.capabilities.fast is None and not ready.fast:
+            if any(c.name.lower() == "fast" for c in ready.slash_commands):
+                return False
+            raise OrchestratorError(NO_FAST)
+        if word not in ("", "on", "off"):
+            raise OrchestratorError(FAST_TAKES)
+        if ready.capabilities.fast is None and word == "on":
+            raise OrchestratorError(NO_FAST)  # one still on from a model that had it can only be turned off
+        await agent.orchestrator.set_fast(not ready.fast if not word else word == "on")  # type: ignore[union-attr]
+        return True
+
+    def updates_to_install(self) -> tuple[Any, ...]:
+        """What the command line installs once the window has closed."""
+        found = self.refresher.outdated if self.refresher is not None else ()
+        return tuple(found) if self.settings.updates == "always" else self.update_wanted
+
+    async def _mcp_line(self, text: str, kind: str) -> None:
+        agent = self._live()
+        refusal = mcp_edit.MCP_TURN if self.busy else MCP_SWITCHING if self.switching is not None else None
+        await self.mcp.prepare(agent.orchestrator, agent.ready.capabilities, text, kind, refusal)  # type: ignore[union-attr]
+
+    async def apply_mcp_change(self, change_id: str) -> None:
+        await self.mcp.apply(self._live().orchestrator, change_id)
+
+    async def drop_mcp_change(self, change_id: str) -> None:
+        self.mcp.drop(change_id)
+
+    # --- settings of the session ---
+
+    async def _set(self, what: str, flag: str, *args: Any) -> None:
+        agent = self._live()
+        if not getattr(agent.ready.capabilities, flag):  # type: ignore[union-attr]
+            raise OrchestratorError(CANNOT.format(what=what))
+        await getattr(agent.orchestrator, f"set_{what}")(*args)
+
+    async def set_model(self, model: str, effort: str | None = None) -> None:
+        self._asked.update(("model", "effort") if effort is not None else ("model",))
+        await self._set("model", "switch_model", model, effort)
+
+    async def set_effort(self, effort: str) -> None:
+        self._asked.add("effort")
+        await self._set("effort", "switch_effort", effort)
+
+    async def set_mode(self, mode: str) -> None:
+        self._asked.add("mode")
+        await self._set("mode", "switch_mode", mode)
+
+    async def read_limits(self) -> None:
+        await self._live().orchestrator.read_limits()
+
+    async def counts(self) -> tuple[str, ...]:
+        agent = self.agent
+        if agent is None or agent.trace is None:
+            return tuple(tracing.usage_lines(None, None, (), off=agent.trace_off if agent else None))
+        trace = agent.trace
+        return tuple(await asyncio.to_thread(tracing.usage_lines, trace.state_dir, trace.session_id,
+                                             trace.pending_rows(), fold_first=True, also=(trace.results_session,)))
+
+    async def save(self, key: Sequence[str], value: str | bool | None) -> None:
+        key = tuple(key)
+        try:
+            problem = self.settings.save(key, value)
+        except ValueError as exc:
+            raise OrchestratorError(str(exc)) from exc
+        if key == ("guess_nvidia",) and value != "on":
+            self.guesser = None  # nothing more goes to NVIDIA from this window
+        if problem:
+            self.tell(Notice(problem))
+            return
+        if key[0] == "agents" and key[2] == "model" and isinstance(value, str):
+            effort, offered = self.settings.agent(key[1]).get("effort"), self._efforts_of(key[1], value)
+            if effort and offered is not None and effort not in offered:  # the next start is not refused for it
+                self.tell(Notice(self.settings.save((*key[:2], "effort"), None)
+                                 or STALE_EFFORT.format(effort=effort, model=value)))
+
+    def _efforts_of(self, agent: str, model: str) -> tuple[str, ...] | None:
+        """The efforts `agent` lists for `model`, as it was last seen; None when it lists no such model."""
+        here = self.agent is not None and self.agent.name == agent and self.agent.ready is not None
+        caps = self.agent.ready.capabilities if here else None  # type: ignore[union-attr]
+        models, efforts = (caps.models, caps.efforts) if caps else (
+            (seen := models_seen.seen(self.state_dir, agent))["models"], seen["efforts"])
+        return next(((m.efforts or efforts) for m in models if m.id == model), None)
+
+    # --- sessions in this window, and other agents ---
+
+    async def _switch(self, call: str, *args: Any) -> None:
+        agent = self._live()
+        if self.busy:
+            raise OrchestratorError(NO_SWITCH)
+        if self.switching is not None:
+            raise OrchestratorError(SWITCHING)
+        self._give_first_back()  # never sent into a session it was not given for
+        self.switching = call
+        if call == "open_session" and agent.record is not None:
+            agent.record.opening(args[0])  # it goes on in that session's work record
+        try:
+            await getattr(agent.orchestrator, call)(*args)
+        except OrchestratorError:
+            self.switching = None
+            if agent.record is not None:
+                agent.record.opening(None)
+            raise
+
+    async def list_sessions(self, cursor: str | None = None) -> None:
+        if self.picked is not None:
+            self.tell(SessionList(tuple(self.picked)))
+            return
+        await self._live().orchestrator.list_sessions(cursor)
+
+    async def open_session(self, session_id: str | None) -> None:
+        if self.picked is not None:  # the pick before the start
+            agent, picked = self.agent, self.picked
+            if session_id is not None:
+                refusal = await agent.orchestrator.refusal_to_reopen(session_id)  # type: ignore[union-attr]
+                if refusal:
+                    raise OrchestratorError(refusal)
+                # a picked session goes on with its own model and effort: the saved ones are for a new session
+                own = {key: None for key in ("model", "effort") if agent.saved.pop(key, None) is not None}  # type: ignore[union-attr]
+                agent.options = dataclasses.replace(agent.options, resume=session_id, continue_last=False, **own)  # type: ignore[union-attr]
+                self.reopenable = True
+                if agent.record is not None:  # type: ignore[union-attr]
+                    agent.record.opening(session_id)  # type: ignore[union-attr]
+                if agent.trace is not None:  # type: ignore[union-attr]
+                    agent.trace.resumed = True  # type: ignore[union-attr]
+            if self.picked is picked:
+                self.picked = None
+                await self._run(agent)  # type: ignore[arg-type]
+            return
+        if session_id is None:
+            return  # a new session is the one running
+        ready = self._live().ready
+        if session_id == ready.session_id:  # type: ignore[union-attr]
+            self.tell(Notice(ALREADY_HERE.format(id=session_id)))
+            return
+        await self._switch("open_session", session_id)
+
+    def _names(self) -> list[str]:
+        order = list(TITLES)
+        return sorted(self.starter.names, key=lambda n: order.index(n) if n in order else len(order))
+
+    def _no_move(self) -> str:
+        agent = self.agent
+        if self.picked is not None or self.switching or agent is not None and agent.ready is None and not agent.ended:
+            return NO_MOVE_STARTING
+        if self.busy or self.queue or self.steering:
+            return NO_MOVE_TURN
+        return NO_MOVE_TASKS if self.tasks.running() else ""
+
+    async def agents(self) -> tuple[AgentColumn, ...]:
+        agent, why, columns = self.agent, self._no_move(), []
+        for name in self._names():
+            title = TITLES.get(name, name)
+            ready = agent.ready if agent is not None and agent.name == name and not agent.ended else None
+            if ready is not None:
+                caps = ready.capabilities
+                columns.append(AgentColumn(name, title, caps.models, caps.efforts, ready.model, ready.effort,
+                                           plan_words(tuple(self.limits.values())), here=True,
+                                           refused="" if caps.switch_model and caps.models else
+                                           NO_SWITCH_MODELS if caps.models else NO_MODELS))
+            else:
+                seen = await asyncio.to_thread(models_seen.seen, self.state_dir, name)
+                columns.append(AgentColumn(name, title, seen["models"], seen["efforts"], seen["model"],
+                                           seen["effort"], seen["plan"], refused=why))
+        return tuple(columns)
+
+    async def move(self, agent: str, model: str | None = None, effort: str | None = None) -> None:
+        """Another agent in this window: its session starts behind this one, which ends once the new one is ready.
+        The conversation goes with it when it can be carried on."""
+        here, title = self.agent, TITLES.get(agent, agent)
+        if why := self._no_move():
+            raise OrchestratorError(NOT_MOVED.format(title=title, why=why))
+        live = here is not None and here.ready is not None and not here.ended
+        carry_on = mode = None
+        if live:
+            ready = here.ready  # type: ignore[union-attr]
+            if ready.session_id and self.reopenable and {here.name, agent} <= set(carrying.ROUTES):  # type: ignore[union-attr]
+                if here.record is not None:  # type: ignore[union-attr]
+                    await asyncio.to_thread(here.record.writer.flush, handover.JOIN_WAIT_SECONDS)  # type: ignore[union-attr]
+                try:
+                    await asyncio.to_thread(carrying.resolve, self.state_dir, ready.session_id, here.options.cwd,  # type: ignore[union-attr]
+                                            agent, record_on=here.options.record, model=model)  # type: ignore[union-attr]
+                except carrying.Refused as exc:
+                    raise OrchestratorError(NOT_MOVED.format(title=title, why=exc)) from exc
+                carry_on = ready.session_id
+            if ready.mode in models_seen.ASKING and self.settings.agent(agent).get("mode") not in models_seen.ASKING:
+                mode = models_seen.ASK_MODE.get(agent)  # the window asked: so does the agent it goes to
+        opened = self.starter.open(agent, moved=True, model=model, effort=effort, mode=mode, carry_session=carry_on)
+        self._chosen = True
+        await self._run(opened, coming=live)
+
+    def reopen(self) -> tuple[str, str] | None:
+        """The agent and session for the line printed after abc exits: one with a conversation that can be reopened."""
+        agent = self.agent
+        ready = agent.ready if agent else None
+        if ready is None or not ready.session_id or not ready.capabilities.resume or not self.reopenable:
+            return None
+        return agent.name, ready.session_id  # type: ignore[union-attr]
+
+    # --- files, images, tasks ---
+
+    async def files(self) -> tuple[str, ...]:
+        return tuple(await asyncio.to_thread(prompt_keys.files_in, self._cwd()))
+
+    def _takes_images(self) -> None:
+        agent = self.agent
+        if agent is None or agent.ready is None:
+            raise OrchestratorError(images.NOT_READY)
+        if not agent.ready.capabilities.images:
+            raise OrchestratorError(images.NO_IMAGES)
+
+    async def paste_image(self, draft: str) -> str | None:
+        self._takes_images()
+        try:
+            image = await asyncio.to_thread(self.clipboard_reader)
+            if image is not None and image.data is None:  # a copied image file
+                path = image.path or ""
+                if (image := await asyncio.to_thread(images.read_file, path)) is None:
+                    raise images.ImageError(images.GONE.format(path=path))
+            elif image is not None:
+                images.check(image.data, images.FROM_CLIPBOARD)  # type: ignore[arg-type]
+        except (clipboard.ClipboardError, images.ImageError) as exc:
+            raise OrchestratorError(str(exc)) from exc
+        return None if image is None else self._hold(image, draft)
+
+    async def attach_image(self, path: str, draft: str) -> str | None:
+        named = images.pasted_path(path)
+        if named is None:
+            return None
+        try:
+            image = await asyncio.to_thread(images.read_file, named)
+        except images.ImageError as exc:
+            raise OrchestratorError(str(exc)) from exc
+        if image is None:
+            return None
+        self._takes_images()
+        return self._hold(image, draft)
+
+    def _hold(self, image: ImageAttachment, draft: str) -> str:
+        waiting = [draft, *self.queue, *(text for _, text in self.steering.values()), self.first or ""]
+        number = self.images.add(image, waiting)
+        if number is None:
+            raise OrchestratorError(images.NO_ROOM)
+        return images.mark(number)
+
+    async def open_task(self, task_id: str) -> None:
+        self.tasks.open(task_id)
+
+    async def close_task(self, task_id: str) -> None:
+        self.tasks.close(task_id)
+
+    async def stop_task(self, task_id: str) -> None:
+        await self._live().orchestrator.stop_task(task_id)
+
+    # --- the end ---
+
+    async def close(self) -> None:
+        """Nothing left running: every task of this side, then each agent's session and its records' last rows."""
+        for task in list(self._tasks):
+            task.cancel()
+        await asyncio.gather(*self._closing, *(self._finish(agent) for agent in self._agents))
+        self.images.clear()
+
+    @staticmethod
+    async def _finish(agent: Agent) -> None:
+        try:
+            await asyncio.wait_for(agent.orchestrator.close(), CLOSE_SECONDS)
+        except TimeoutError:
+            pass  # leaving anyway: the route ends its process at its own close
+        for record in (agent.trace, agent.record):
+            if record is not None:
+                try:
+                    await asyncio.wait_for(record.finish(), FINISH_SECONDS)
+                except TimeoutError:
+                    pass

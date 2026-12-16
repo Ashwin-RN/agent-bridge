@@ -1,86 +1,177 @@
 //! The link to abc (Python), one JSON-RPC object a line. abc sends the events of `contract.py` by their class names,
-//! and `Hello` first; the window sends the calls of its `Orchestrator`, each answered with nothing or with an error
-//! fit to show. What this window does not know is skipped.
+//! `Hello` first; the window sends the calls of its `WindowCalls`, each answered with its result or with the line that
+//! says why it was refused. A field that says nothing is left out, so every field here has a default.
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
-#[derive(Debug, Deserialize)]
-pub struct Hello {
-    pub version: String,
-    pub cwd: String,
-    pub home: String,
-    pub hour: u32,
-    #[serde(default)]
-    pub settings: Settings,
+/// A struct of the contract, each of its fields with a default.
+macro_rules! said {
+    ($($(#[$about:meta])* $name:ident { $($(#[$on:meta])* $field:ident: $type:ty),* $(,)? })*) => {$(
+        $(#[$about])*
+        #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+        #[serde(default)]
+        pub struct $name { $($(#[$on])* pub $field: $type),* }
+    )*};
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct Settings {
-    pub theme: Option<String>,
-    pub scene: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct Choice {
-    pub id: String,
-    pub label: String,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct Capabilities {
-    pub models: Vec<Choice>,
-    pub modes: Vec<Choice>,
-    pub plan_mode_id: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct SessionReady {
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub mode: Option<String>,
-    pub cwd: String,
-    pub capabilities: Capabilities,
-    pub orchestrator: String,
-    pub version: Option<String>,
-    pub name: Option<String>,
-}
-
-/// One step of the agent's work (`stream_events.StreamEvent`).
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct Step {
-    pub kind: String,
-    pub text: Option<String>,
-    pub tool: Option<String>,
-    pub input: Value,
-    pub output: Option<String>,
-    pub exit_code: Option<i64>,
-    pub path: Option<String>,
-    pub item_id: Option<String>,
-    pub parent_id: Option<String>,
-    pub status: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PastTurn {
-    /// A step, or with no `kind` a message of the user's (`contract.UserMessage`).
-    #[serde(default)]
-    pub entries: Vec<Step>,
-    #[serde(default)]
-    pub status: String,
-    pub error: Option<String>,
+said! {
+    Hello {
+        version: String,
+        cwd: String,
+        home: String,
+        settings: Value,
+        settings_path: Option<String>,
+        agents: Vec<Choice>,
+        history: Vec<String>,
+        prompt: String,
+        pick_session: bool,
+    }
+    Choice { id: String, label: String, description: String }
+    ModelChoice {
+        id: String,
+        label: String,
+        description: String,
+        efforts: Vec<String>,
+        default_effort: Option<String>,
+    }
+    Capabilities {
+        models: Vec<ModelChoice>,
+        efforts: Vec<String>,
+        modes: Vec<Choice>,
+        plan_mode_id: Option<String>,
+        switch_model: bool,
+        switch_effort: bool,
+        switch_mode: bool,
+        images: bool,
+        stop_task: bool,
+        sessions: bool,
+        unattended_modes: Vec<String>,
+        fast: Option<Choice>,
+    }
+    SlashCommand { name: String, description: String, argument_hint: String, source: String }
+    McpServer { name: String, status: String }
+    SessionReady {
+        session_id: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        mode: Option<String>,
+        cwd: String,
+        capabilities: Capabilities,
+        slash_commands: Vec<SlashCommand>,
+        mcp_servers: Vec<McpServer>,
+        orchestrator: String,
+        version: Option<String>,
+        name: Option<String>,
+        fast: Option<bool>,
+    }
+    /// One step of the agent's work (`stream_events.StreamEvent`); with no `kind`, a message of the user's
+    /// (`contract.UserMessage`).
+    Step {
+        kind: String,
+        text: Option<String>,
+        tool: Option<String>,
+        input: Value,
+        output: Option<String>,
+        exit_code: Option<i64>,
+        path: Option<String>,
+        item_id: Option<String>,
+        parent_id: Option<String>,
+        status: Option<String>,
+    }
+    PastTurn { entries: Vec<Step>, status: String, error: Option<String> }
+    ApprovalOption { id: String, label: String, kind: String, description: String, wording: String }
+    QuestionOption { label: String, description: String }
+    Question {
+        id: String,
+        text: String,
+        header: String,
+        options: Vec<QuestionOption>,
+        multi_select: bool,
+        allow_text: bool,
+    }
+    ApprovalRequested {
+        request_id: String,
+        kind: String,
+        title: String,
+        options: Vec<ApprovalOption>,
+        input: Value,
+        detail: Option<String>,
+        can_edit_input: bool,
+        edit_text: Option<String>,
+        questions: Vec<Question>,
+        can_add_message: bool,
+        parent_id: Option<String>,
+        heading: String,
+        about: String,
+        question: String,
+        diff: Option<String>,
+    }
+    TaskUpdated {
+        task_id: String,
+        state: String,
+        kind: String,
+        label: Option<String>,
+        detail: Option<String>,
+        job_id: Option<String>,
+        backend: Option<String>,
+        usage: Option<BTreeMap<String, i64>>,
+        item_id: Option<String>,
+        name: Option<String>,
+        model: Option<String>,
+        activity: bool,
+        ran_on: Option<String>,
+    }
+    TaskAnswer { task_id: String, text: String, name: Option<String>, label: Option<String> }
+    RateLimit {
+        name: String,
+        used_percent: Option<f64>,
+        resets_at: Option<String>,
+        status: Option<String>,
+        label: Option<String>,
+    }
+    UsageUpdated {
+        context_used: Option<f64>,
+        context_size: Option<f64>,
+        tokens: BTreeMap<String, i64>,
+        cost_usd: Option<f64>,
+        limits: Vec<RateLimit>,
+        answers: Option<String>,
+    }
+    StateChanged { model: Option<String>, effort: Option<String>, mode: Option<String>, fast: Option<bool> }
+    SessionInfo {
+        session_id: String,
+        name: Option<String>,
+        preview: String,
+        used_at: Option<f64>,
+        made_by: Option<String>,
+        current: bool,
+    }
+    SessionList { sessions: Vec<SessionInfo>, cursor: Option<String>, next_cursor: Option<String> }
+    McpChangeReady { change_id: String, lines: Vec<String>, replaces: Option<bool>, loads: String }
+    AgentColumn {
+        agent: String,
+        title: String,
+        models: Vec<ModelChoice>,
+        efforts: Vec<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        plan: String,
+        here: bool,
+        refused: String,
+    }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum Event {
-    Hello(Hello),
+    Hello(Box<Hello>),
     SessionReady(Box<SessionReady>),
+    #[serde(rename_all = "snake_case")]
     SessionHistory {
+        #[serde(default)]
         turns: Vec<PastTurn>,
         #[serde(default)]
         older: bool,
@@ -90,6 +181,23 @@ pub enum Event {
         reason: String,
         error: Option<String>,
     },
+    SessionList(SessionList),
+    Cleared {},
+    UserMessage {
+        text: String,
+    },
+    Working {
+        on: bool,
+    },
+    Waiting {
+        #[serde(default)]
+        queued: Vec<String>,
+        #[serde(default)]
+        steering: Vec<String>,
+    },
+    GivenBack {
+        text: String,
+    },
     TurnStarted {},
     Activity {
         event: Box<Step>,
@@ -98,39 +206,89 @@ pub enum Event {
         #[serde(default)]
         status: String,
         error: Option<String>,
+        #[serde(default)]
+        usage: BTreeMap<String, i64>,
     },
-    UsageUpdated {
-        context_used: Option<f64>,
-        context_size: Option<f64>,
+    ApprovalRequested(Box<ApprovalRequested>),
+    ApprovalClosed {
+        request_id: String,
     },
-    StateChanged {
-        model: Option<String>,
-        effort: Option<String>,
-        mode: Option<String>,
+    TaskUpdated(Box<TaskUpdated>),
+    TaskActivity {
+        task_id: String,
+        event: Box<Step>,
+    },
+    TaskAnswer(TaskAnswer),
+    UsageUpdated(UsageUpdated),
+    StateChanged(StateChanged),
+    CommandsChanged {
+        #[serde(default)]
+        slash_commands: Vec<SlashCommand>,
     },
     CallFailed {
         message: String,
     },
+    MessageGuess {
+        text: String,
+    },
     Notice {
         text: String,
     },
+    McpChangeReady(McpChangeReady),
+    McpChanged {
+        #[serde(default)]
+        lines: Vec<String>,
+    },
+    /// Told by `Waiting` and `GivenBack` too, which is all the window needs of them.
+    SteerDelivered {},
+    SteerReturned {},
 }
 
 pub enum Incoming {
     Event(Event),
-    /// A call was refused, with the line that says why.
-    Refused(u64, String),
+    /// The answer to a call, by its number.
+    Answer(u64, Result<Value, String>),
+    /// A line this window cannot read: the two sides do not fit, which the user is to see.
+    Unread(String),
 }
 
-pub fn read(line: &[u8]) -> Option<Incoming> {
-    let value: Value = serde_json::from_slice(line).ok()?;
+pub fn read(line: &[u8]) -> Incoming {
+    let unread = |why: serde_json::Error| {
+        Incoming::Unread(format!("abc's window could not read what abc said: {why}: {}", String::from_utf8_lossy(line)))
+    };
+    let value: Value = match serde_json::from_slice(line) {
+        Ok(value) => value,
+        Err(why) => return unread(why),
+    };
     if let Some(id) = value.get("id").and_then(Value::as_u64) {
-        let said = value.get("error")?.get("message")?.as_str()?.to_string();
-        return Some(Incoming::Refused(id, said));
+        let refused = value.pointer("/error/message").and_then(Value::as_str).map(String::from);
+        return Incoming::Answer(id, refused.map_or_else(|| Ok(value["result"].clone()), Err));
     }
-    serde_json::from_value(value).ok().map(Incoming::Event)
+    serde_json::from_value(value).map_or_else(unread, Incoming::Event)
 }
 
 pub fn call(id: u64, method: &str, params: Value) -> String {
     json!({"id": id, "method": method, "params": params}).to_string() + "\n"
+}
+
+/// A value inside an answer, in the shape the contract gives it.
+pub fn shaped<T: DeserializeOwned + Default>(value: Value) -> T {
+    serde_json::from_value(value).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `tests/test_window.py` keeps the file to what the Python side sends today: every event there is.
+    #[test]
+    fn every_event_abc_sends_is_read() {
+        for line in include_str!("../tests/events.jsonl").lines() {
+            match read(line.as_bytes()) {
+                Incoming::Unread(why) => panic!("{why}"),
+                Incoming::Answer(..) => panic!("an event, not an answer: {line}"),
+                Incoming::Event(_) => {}
+            }
+        }
+    }
 }

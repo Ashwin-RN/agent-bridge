@@ -9,28 +9,31 @@
 mod app;
 mod code;
 mod contract;
+mod dialog;
 mod diff;
 mod editor;
+mod facts;
 mod md;
+mod prompt;
 mod rows;
 mod scene;
+mod settings;
 mod style;
+mod tasks;
 mod terminal;
 mod theme;
 mod transcript;
+mod vim;
 
-use crossterm::event::{Event, KeyCode, KeyEventKind};
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(16);
-/// Keys this close together are a paste: no hand types so fast.
-const PASTE: Duration = Duration::from_millis(5);
 
 enum In {
-    Terminal(Event),
+    Terminal(terminal::Input),
     Abc(contract::Incoming),
     AbcGone,
     Written,
@@ -49,9 +52,7 @@ fn main() -> io::Result<()> {
         let mut stdin = io::stdin().lock();
         let mut line = Vec::new();
         while stdin.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-            if let Some(said) = contract::read(&line) {
-                tell.send(In::Abc(said)).ok()?;
-            }
+            tell.send(In::Abc(contract::read(&line))).ok()?;
             line.clear();
         }
         tell.send(In::AbcGone).ok()
@@ -63,22 +64,18 @@ fn main() -> io::Result<()> {
     let tell = inform.clone();
     code::start(move || _ = tell.send(In::Coloured));
     let tell = inform.clone();
-    thread::spawn(move || {
-        while let Ok(event) = crossterm::event::read() {
-            tell.send(In::Terminal(event)).ok()?;
-        }
-        Some(())
-    });
+    thread::spawn(move || terminal::listen(|input| tell.send(In::Terminal(input)).is_ok()));
     let mut tty = terminal::tty()?;
-    thread::spawn(move || {
-        for frame in to_write {
-            tty.write_all(&frame).ok()?;
-            inform.send(In::Written).ok()?;
-        }
-        Some(())
+    let writer = thread::spawn(move || {
+        to_write.iter().try_for_each(|frame| {
+            tty.write_all(&frame)?;
+            let _ = inform.send(In::Written); // the window may be gone: what it drew is still written
+            io::Result::Ok(())
+        })
     });
 
-    let done = run(app::App::new(link), &inbox, screen, &frames);
+    let done = run(app::App::new(link), &inbox, screen, frames);
+    let _ = writer.join(); // so that no frame comes after the terminal is given back
     terminal::close();
     let _ = caller.join(); // what was said last reaches abc before the window goes
     done
@@ -88,13 +85,12 @@ fn run(
     mut app: app::App,
     inbox: &Receiver<In>,
     mut screen: terminal::Screen,
-    frames: &Sender<Vec<u8>>,
+    frames: Sender<Vec<u8>>,
 ) -> io::Result<()> {
     let mut writing = false; // a frame is on its way to the terminal
     let mut changed = true; // something is not on the screen yet
     let mut urgent = true; // and cannot wait for the next frame: the user did it
     let mut drawn = Instant::now();
-    let mut last_key = drawn;
     loop {
         let draw_at = (changed && !writing).then_some(if urgent { drawn } else { drawn + FRAME });
         let mut next = match draw_at.into_iter().chain(app.next_frame()).min() {
@@ -103,18 +99,15 @@ fn run(
         };
         while let Ok(message) = next {
             match message {
-                In::Terminal(Event::Key(key)) if key.kind != KeyEventKind::Release => {
-                    let burst = last_key.elapsed() < PASTE;
-                    last_key = Instant::now();
-                    app.key(key, burst && key.code == KeyCode::Enter);
+                In::Terminal(input) => {
+                    match input {
+                        terminal::Input::Key(key) => app.key(key),
+                        terminal::Input::Pasted { text, follows } => app.paste(&text, follows),
+                        terminal::Input::Mouse(mouse) => app.mouse(mouse),
+                        terminal::Input::Resized => {}
+                    }
                     (changed, urgent) = (true, true);
                 }
-                In::Terminal(Event::Mouse(mouse)) => {
-                    app.mouse(mouse);
-                    (changed, urgent) = (true, true);
-                }
-                In::Terminal(Event::Resize(..)) => (changed, urgent) = (true, true),
-                In::Terminal(_) => {}
                 In::Abc(said) => {
                     app.hear(said);
                     changed = true;
@@ -137,7 +130,9 @@ fn run(
             changed = true;
         }
         if changed && !writing && (urgent || now >= drawn + FRAME) {
-            writing = frames.send(screen.frame(|frame| app.draw(frame))?).is_ok();
+            let mut bytes = app.copied.take().map(|text| terminal::copy(&text)).unwrap_or_default();
+            bytes.extend(screen.frame(|frame| app.draw(frame))?);
+            writing = frames.send(bytes).is_ok();
             (changed, urgent, drawn) = (false, false, now);
         }
     }

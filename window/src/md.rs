@@ -35,7 +35,7 @@ struct Codes {
     waits: bool, // a block drawn since this was last cleared is to get more of its colours
 }
 
-static BLANK: Ln = Ln { runs: Vec::new(), fill: None, joined: false };
+static BLANK: Ln = Ln { runs: Vec::new(), fill: None, joined: None };
 
 impl Md {
     pub fn new(src: &str) -> Md {
@@ -391,7 +391,8 @@ impl Writer<'_> {
                 self.links.pop();
             }
             TagEnd::TableCell => {
-                let cell = std::mem::take(&mut self.runs);
+                let mut cell = std::mem::take(&mut self.runs);
+                cell.iter_mut().filter(|(_, text)| text == "\n").for_each(|(_, text)| *text = " ".into());
                 if let Some(row) = self.table.as_mut().and_then(|t| t.rows.last_mut()) {
                     row.push(cell);
                 }
@@ -476,7 +477,7 @@ fn wrap_code(runs: &[(Style, String)], width: usize, first: &Ln, rest: &Ln) -> V
         for g in text.graphemes(true) {
             if used + g.width() > room {
                 out.push(std::mem::replace(&mut line, rest.clone()));
-                line.joined = true;
+                line.joined = Some("");
                 used = line.width();
             }
             line.push(*style, g);

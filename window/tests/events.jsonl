@@ -1,0 +1,28 @@
+{"method": "SessionReady", "params": {"session_id": "session_id", "model": "model", "effort": "effort", "mode": "mode", "cwd": "cwd", "capabilities": {"models": [{"id": "id", "label": "label", "description": "description", "efforts": ["efforts"], "default_effort": "default_effort"}], "efforts": ["efforts"], "modes": [{"id": "id", "label": "label", "description": "description"}], "plan_mode_id": "plan_mode_id", "switch_model": true, "switch_effort": true, "switch_mode": true, "images": true, "interrupt": true, "resume": true, "context_meter": true, "slash_passthrough": true, "background_tasks": true, "stop_task": true, "steer": true, "send_now": true, "run_command": true, "sessions": true, "unattended_modes": ["unattended_modes"], "mcp_edit": true, "mcp_scopes": [{"id": "id", "label": "label", "description": "description"}], "fast": {"id": "id", "label": "label", "description": "description"}}, "slash_commands": [{"name": "name", "description": "description", "argument_hint": "argument_hint", "source": "source"}], "mcp_servers": [{"name": "name", "status": "status"}], "tools": ["tools"], "orchestrator": "orchestrator", "version": "version", "name": "name", "history_follows": true, "fresh_instead": true, "fast": true}}
+{"method": "TurnStarted", "params": {"turn_id": "turn_id", "origin": "user"}}
+{"method": "Activity", "params": {"event": {"kind": "kind", "text": "text", "tool": "tool", "input": {"one": "input"}, "output": "output", "exit_code": 7, "path": "path", "item_id": "item_id", "parent_id": "parent_id", "usage": {"one": 7}, "raw_type": "raw_type", "status": "status", "paths": ["paths"]}}}
+{"method": "ApprovalRequested", "params": {"request_id": "request_id", "kind": "command", "title": "title", "options": [{"id": "id", "label": "label", "kind": "allow_once", "description": "description", "wording": "wording"}], "tool": "tool", "input": {"one": "input"}, "detail": "detail", "can_edit_input": true, "edit_text": "edit_text", "questions": [{"id": "id", "text": "text", "header": "header", "options": [{"label": "label", "description": "description"}], "multi_select": true, "allow_text": true}], "can_add_message": true, "item_id": "item_id", "parent_id": "parent_id", "heading": "heading", "about": "about", "question": "question", "diff": "diff"}}
+{"method": "ApprovalClosed", "params": {"request_id": "request_id", "reason": "answered"}}
+{"method": "TaskUpdated", "params": {"task_id": "task_id", "state": "started", "kind": "kind", "label": "label", "detail": "detail", "job_id": "job_id", "backend": "backend", "usage": {"one": 7}, "item_id": "item_id", "name": "name", "model": "model", "activity": true, "ran_on": "ran_on"}}
+{"method": "TaskActivity", "params": {"task_id": "task_id", "event": {"kind": "kind", "text": "text", "tool": "tool", "input": {"one": "input"}, "output": "output", "exit_code": 7, "path": "path", "item_id": "item_id", "parent_id": "parent_id", "usage": {"one": 7}, "raw_type": "raw_type", "status": "status", "paths": ["paths"]}}}
+{"method": "TaskAnswer", "params": {"task_id": "task_id", "text": "text", "name": "name", "label": "label"}}
+{"method": "UsageUpdated", "params": {"context_used": 7, "context_size": 7, "tokens": {"one": 7}, "cost_usd": 1.5, "limits": [{"name": "name", "used_percent": 1.5, "resets_at": "resets_at", "status": "status", "label": "label"}], "answers": "answers"}}
+{"method": "StateChanged", "params": {"model": "model", "effort": "effort", "mode": "mode", "fast": true}}
+{"method": "CommandsChanged", "params": {"slash_commands": [{"name": "name", "description": "description", "argument_hint": "argument_hint", "source": "source"}]}}
+{"method": "CallFailed", "params": {"call": "call", "message": "message"}}
+{"method": "SteerDelivered", "params": {"message_id": "message_id"}}
+{"method": "SteerReturned", "params": {"message_id": "message_id", "reason": "no_turn", "error": "error"}}
+{"method": "MessageGuess", "params": {"text": "text"}}
+{"method": "SessionHistory", "params": {"turns": [{"entries": [{"kind": "kind", "text": "text", "tool": "tool", "input": {"one": "input"}, "output": "output", "exit_code": 7, "path": "path", "item_id": "item_id", "parent_id": "parent_id", "usage": {"one": 7}, "raw_type": "raw_type", "status": "status", "paths": ["paths"]}], "status": "completed", "error": "error"}], "older": true}}
+{"method": "Notice", "params": {"text": "text", "command": "command", "always": true}}
+{"method": "SessionList", "params": {"sessions": [{"session_id": "session_id", "name": "name", "preview": "preview", "used_at": 1.5, "made_by": "made_by", "current": true}], "cursor": "cursor", "next_cursor": "next_cursor"}}
+{"method": "TurnEnded", "params": {"turn_id": "turn_id", "status": "completed", "error": "error", "usage": {"one": 7}, "duration_s": 1.5, "taken": true}}
+{"method": "SessionEnded", "params": {"reason": "reason", "exit_code": 7, "error": "error"}}
+{"method": "McpChangeReady", "params": {"change_id": "change_id", "lines": ["lines"], "replaces": true, "loads": "loads"}}
+{"method": "McpChanged", "params": {"change_id": "change_id", "lines": ["lines"]}}
+{"method": "Hello", "params": {"version": "version", "cwd": "cwd", "home": "home", "settings": {"one": "settings"}, "settings_path": "settings_path", "agents": [{"id": "id", "label": "label", "description": "description"}], "history": ["history"], "prompt": "prompt", "pick_session": true}}
+{"method": "UserMessage", "params": {"text": "text"}}
+{"method": "Working", "params": {"on": true}}
+{"method": "Waiting", "params": {"queued": ["queued"], "steering": ["steering"]}}
+{"method": "GivenBack", "params": {"text": "text"}}
+{"method": "Cleared", "params": {}}

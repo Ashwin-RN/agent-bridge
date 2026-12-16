@@ -32,7 +32,15 @@
     "CODE_INLINE": "#B1B9F9",
     "FOREGROUND": "#E0E0E0",
     "LINK": "#DDDDDD",
-    "LIST_MARK": "#57A5E2"
+    "LIST_MARK": "#57A5E2",
+    "TASK_0": "#6A9BCC",
+    "TASK_1": "#16A34A",
+    "TASK_2": "#CA8A04",
+    "TASK_3": "#827DBD",
+    "TASK_4": "#D97757",
+    "TASK_5": "#C46686",
+    "TASK_6": "#0891B2",
+    "TASK_7": "#EF4444"
    }
   },
   {
@@ -67,7 +75,15 @@
     "CODE_INLINE": "#4650C0",
     "FOREGROUND": "#1F1F1F",
     "LINK": "#2457A6",
-    "LIST_MARK": "#2F5F8F"
+    "LIST_MARK": "#2F5F8F",
+    "TASK_0": "#3A6796",
+    "TASK_1": "#137438",
+    "TASK_2": "#865D00",
+    "TASK_3": "#5D58A6",
+    "TASK_4": "#A84728",
+    "TASK_5": "#A33C63",
+    "TASK_6": "#0D6D88",
+    "TASK_7": "#B91C1C"
    }
   }
  ],

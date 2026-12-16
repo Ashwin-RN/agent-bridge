@@ -17,13 +17,15 @@ struct Past {
 pub struct Editor {
     pub text: String,
     pub at: usize,
-    pub from: Option<usize>, // where a selection started
+    pub from: Option<usize>,          // where a selection started
+    pub held: Option<(usize, usize)>, // a span drawn as selected wherever the cursor is: vim's visual modes
     undo: Vec<Past>,
     redo: Vec<Past>,
     typing: bool,          // the last change was typing: the next letter joins its undo step
     column: Option<usize>, // the cell Up and Down keep to
     top: usize,            // the first line in view
     width: usize,          // the width it was last laid out at
+    group: Option<bool>,   // the changes are one undo step until it ends; true once that step is kept
 }
 
 pub struct Seg {
@@ -36,11 +38,14 @@ const UNDO_MOST: usize = 200;
 
 impl Editor {
     fn keep(&mut self, typing: bool) {
-        if !(typing && self.typing) {
+        if !(typing && self.typing) && self.group != Some(true) {
             self.undo.push(Past { text: self.text.clone(), at: self.at });
             if self.undo.len() > UNDO_MOST {
                 self.undo.remove(0);
             }
+        }
+        if self.group.is_some() {
+            self.group = Some(true);
         }
         self.redo.clear();
         self.typing = typing;
@@ -50,7 +55,7 @@ impl Editor {
         self.keep(false);
         self.text = text.to_string();
         self.at = self.text.len();
-        self.from = None;
+        (self.from, self.held) = (None, None);
     }
     pub fn take(&mut self) -> String {
         let text = std::mem::take(&mut self.text);
@@ -58,6 +63,10 @@ impl Editor {
         text
     }
     pub fn selection(&self) -> Option<(usize, usize)> {
+        self.held.or(self.picked())
+    }
+    /// What is selected with Shift.
+    fn picked(&self) -> Option<(usize, usize)> {
         self.from.filter(|f| *f != self.at).map(|f| (f.min(self.at), f.max(self.at)))
     }
     fn cut_range(&mut self, a: usize, b: usize) {
@@ -67,8 +76,10 @@ impl Editor {
     }
 
     pub fn insert(&mut self, s: &str) {
+        let s: String = s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+        let s = s.as_str();
         let one = s.chars().count() == 1 && s != "\n" && s != " ";
-        let picked = self.selection();
+        let picked = self.picked();
         self.keep(one && picked.is_none());
         if let Some((a, b)) = picked {
             self.cut_range(a, b);
@@ -76,6 +87,20 @@ impl Editor {
         self.from = None;
         self.text.insert_str(self.at, s);
         self.at += s.len();
+    }
+
+    /// Puts `with` in place of the text from `a` to `b`; the cursor goes after it.
+    pub fn splice(&mut self, a: usize, b: usize, with: &str) {
+        if a == b && with.is_empty() {
+            return;
+        }
+        self.keep(false);
+        self.text.replace_range(a..b, with);
+        (self.at, self.from) = (a + with.len(), None);
+    }
+    /// While on, the changes made are one undo step; turning it off says whether any was made.
+    pub fn one_step(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.group, on.then_some(false)) == Some(true)
     }
 
     pub fn left(&self, at: usize) -> usize {
@@ -89,14 +114,14 @@ impl Editor {
             .unwrap_or(self.text.len())
     }
     pub fn word_left(&self, at: usize) -> usize {
-        let before = &self.text[..at];
-        let end = before.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_').len();
-        before[..end].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').len()
+        let mut letters = self.text[..at].graphemes(true).rev().peekable();
+        let skipped = std::iter::from_fn(|| letters.next_if(|g| !in_word(g))).map(str::len).sum::<usize>();
+        at - skipped - letters.take_while(|g| in_word(g)).map(str::len).sum::<usize>()
     }
     pub fn word_right(&self, at: usize) -> usize {
-        let after = &self.text[at..];
-        let skipped = after.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_');
-        self.text.len() - skipped.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').len()
+        let mut letters = self.text[at..].graphemes(true).peekable();
+        let skipped = std::iter::from_fn(|| letters.next_if(|g| !in_word(g))).map(str::len).sum::<usize>();
+        at + skipped + letters.take_while(|g| in_word(g)).map(str::len).sum::<usize>()
     }
     pub fn line_start(&self, at: usize) -> usize {
         self.text[..at].rfind('\n').map_or(0, |n| n + 1)
@@ -113,7 +138,7 @@ impl Editor {
     }
     /// Deletes from the cursor to `to`, or the selection when there is one.
     pub fn delete_to(&mut self, to: usize) {
-        let (a, b) = self.selection().unwrap_or((self.at.min(to), self.at.max(to)));
+        let (a, b) = self.picked().unwrap_or((self.at.min(to), self.at.max(to)));
         if a == b {
             return;
         }
@@ -193,15 +218,24 @@ impl Editor {
         }
         if seg.hard || seg.end == seg.start { seg.end } else { self.left(seg.end) }
     }
-    /// Lays the text out at `width`; returns how many lines of it are shown.
+    /// The cursor goes to a cell of the text as drawn.
+    pub fn click(&mut self, x: usize, y: usize) {
+        let segs = self.segs(self.width);
+        let seg = &segs[(self.top + y).min(segs.len() - 1)];
+        self.go(self.at_cell(seg, x), false);
+    }
+    /// Lays the text out at `width`, its last cell left for the cursor after a full line; returns how many lines of it are shown.
     pub fn layout(&mut self, width: usize, most: usize) -> usize {
-        self.width = width;
-        self.segs(width).len().clamp(1, most)
+        self.width = width.saturating_sub(1);
+        self.segs(self.width).len().clamp(1, most)
     }
 
     /// Draws the text with a block for the cursor; returns where the cursor is.
     pub fn draw(&mut self, buf: &mut Buffer, area: Rect, palette: &Palette) -> (u16, u16) {
-        let segs = self.segs(area.width as usize);
+        if area.is_empty() {
+            return (area.x, area.y);
+        }
+        let segs = self.segs(self.width);
         let here = self.seg_of(&segs, self.at);
         let h = area.height.max(1) as usize;
         self.top = self.top.min(here).max((here + 1).saturating_sub(h)).min(segs.len().saturating_sub(h));
@@ -241,7 +275,12 @@ impl Editor {
     }
 }
 
-fn cells(g: &str) -> usize {
+/// Whether a letter is one of a word's.
+fn in_word(g: &str) -> bool {
+    g.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+}
+
+pub fn cells(g: &str) -> usize {
     if g == "\t" { 4 } else { g.width() }
 }
 

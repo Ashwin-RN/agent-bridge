@@ -1,7 +1,7 @@
 //! The conversation: rows laid out once and kept, so a frame costs only what is in view and a piece of an answer only
 //! the paragraph it is in.
 
-use crate::code::{Coloured, Line};
+use crate::code::{Coloured, Line, lang_of};
 use crate::diff::Line as DiffLine;
 use crate::md::Md;
 use crate::scene::Scene;
@@ -42,6 +42,10 @@ pub struct Art<'a> {
 }
 
 impl Part {
+    /// `path`: the file, whose ending names its language.
+    pub fn diff(lines: Vec<DiffLine>, path: &str) -> Part {
+        Part::Diff { lines, code: Coloured::new(lang_of(path)) }
+    }
     pub fn answer() -> Part {
         Part::Answer(Box::default())
     }
@@ -75,7 +79,8 @@ pub struct Transcript {
     height: u16,
     top: usize,
     scene_rows: usize,
-    pub away: bool, // scrolled up: new text does not move what is in view
+    pub away: bool,                    // scrolled up: new text does not move what is in view
+    picked: Option<[(usize, u16); 2]>, // the selected text: the lines and cells where it starts and where it is now
 }
 
 pub const WHEEL: i64 = 3;
@@ -101,6 +106,12 @@ impl Transcript {
     pub fn set(&mut self, id: u64, parts: Vec<Part>) {
         if let Some(row) = self.touch(id) {
             row.parts = parts;
+        }
+    }
+    /// Other words for the first lines of a row.
+    pub fn set_first(&mut self, id: u64, first: Part) {
+        if let Some(part) = self.touch(id).and_then(|r| r.parts.first_mut()) {
+            *part = first;
         }
     }
     /// The words of the header.
@@ -208,9 +219,76 @@ impl Transcript {
     pub fn page(&mut self, way: i64) {
         self.scroll(way * (self.height as i64 - 2).max(1));
     }
-    pub fn to_end(&mut self) {
+    pub fn follow(&mut self) {
         self.away = false;
         self.top = self.most();
+    }
+
+    // --- the mouse: cells are counted from the view's corner ---
+
+    /// The row the button went down and up on, with nothing selected in between.
+    pub fn clicked(&self, y: u16) -> Option<u64> {
+        let still = self.picked.is_some() && self.selection().is_none();
+        self.at(self.top + y as usize).filter(|_| still).map(|(n, _)| self.rows[n].id)
+    }
+    /// The button went down here.
+    pub fn press(&mut self, x: u16, y: u16) {
+        self.picked = Some([(self.top + y as usize, x); 2]);
+    }
+    /// The mouse was dragged here; at an edge the text scrolls on.
+    pub fn drag(&mut self, x: u16, y: u16) {
+        if y == 0 || y + 1 >= self.height {
+            self.scroll(if y == 0 { -1 } else { 1 });
+        }
+        let here = (self.top + y as usize, x);
+        if let Some(picked) = &mut self.picked {
+            picked[1] = here;
+        }
+    }
+    pub fn unpick(&mut self) {
+        self.picked = None;
+    }
+    /// The selection from its first cell to its last; None when the mouse was not moved.
+    fn selection(&self) -> Option<[(usize, u16); 2]> {
+        self.picked.filter(|[a, b]| a != b).map(|[a, b]| if a <= b { [a, b] } else { [b, a] })
+    }
+    /// The cells of a line that are selected.
+    fn picked_cells(&self, line: usize) -> Option<(u16, u16)> {
+        let [(first, from), (last, to)] = self.selection()?;
+        let from = if line == first { from } else { 0 };
+        let to = if line == last { to + 1 } else { self.width };
+        (first..=last).contains(&line).then_some((from, to))
+    }
+    /// The selected text, with no break where a line was only wrapped.
+    pub fn picked_text(&self, palette: &Palette, art: &Art) -> Option<String> {
+        let [(first, _), (last, _)] = self.selection()?;
+        let mut text = String::new();
+        for line in first..=last {
+            let Some((n, at)) = self.at(line) else { break };
+            let (row, area) = (&self.rows[n], Rect::new(0, 0, self.width, 1));
+            let mut buf = Buffer::empty(area);
+            let drawn = at.checked_sub(row.top);
+            if let Some(at) = drawn {
+                row.draw_line(&mut buf, 0, 0, self.width, at, palette, art);
+            }
+            let joined = drawn.and_then(|at| row.line(at)).and_then(|l| l.joined).filter(|_| line > first);
+            let (from, to) = self.picked_cells(line)?;
+            let mut x = from;
+            let mut said = String::new();
+            while x < to.min(self.width) {
+                let symbol = buf[(x, 0)].symbol();
+                said.push_str(symbol);
+                x += (symbol.width() as u16).max(1);
+            }
+            match joined {
+                Some(blank) => text.extend([blank, said.trim()]),
+                None => {
+                    text.push_str(if line > first { "\n" } else { "" });
+                    text.push_str(said.trim_end());
+                }
+            }
+        }
+        Some(text)
     }
 
     pub fn draw(&self, buf: &mut Buffer, area: Rect, palette: &Palette, art: &Art) {
@@ -222,6 +300,10 @@ impl Transcript {
                 if let Some(line) = line.checked_sub(row.top) {
                     row.draw_line(buf, area.x, y, self.width, line, palette, art);
                 }
+                if let Some((from, to)) = self.picked_cells(self.top + (y - area.y) as usize) {
+                    let cells = Rect::new(area.x + from, y, to.saturating_sub(from), 1).intersection(area);
+                    buf.set_style(cells, Style::new().bg(palette.get("SELECTION_BG")));
+                }
                 line += 1;
                 y += 1;
             }
@@ -229,7 +311,7 @@ impl Transcript {
             line = 0;
         }
         let h = area.height as usize;
-        if self.total > h && h > 0 {
+        if self.total > h && !area.is_empty() {
             let size = (h * h / self.total).clamp(1, h);
             let at = (h - size) * self.top / self.most().max(1);
             for k in at..at + size {
@@ -240,6 +322,18 @@ impl Transcript {
 }
 
 impl Row {
+    /// Its lines, for a part that is drawn outside the conversation.
+    pub fn lines(&mut self, width: u16, palette: &Palette) -> Vec<Ln> {
+        if self.width != width || self.waits {
+            self.lay(width, palette, 0);
+        }
+        let answer = |part: &Part| match part {
+            Part::Answer(md) => (0..md.len()).filter_map(|n| md.line(n)).cloned().collect(),
+            _ => Vec::new(),
+        };
+        self.parts.iter().zip(&self.laid).flat_map(|(p, laid)| laid.iter().cloned().chain(answer(p))).collect()
+    }
+
     fn lay(&mut self, width: u16, palette: &Palette, scene_rows: usize) {
         let room = width.saturating_sub(self.indent + 1).max(4) as usize; // a cell is left for the scrollbar
         self.laid.clear();
@@ -269,45 +363,53 @@ impl Row {
         self.width = width;
     }
 
+    /// The part a line of the row is in, and the line within it.
+    fn part_at(&self, mut at: usize) -> Option<(&Part, &[Ln], usize)> {
+        for (part, lines) in self.parts.iter().zip(&self.laid) {
+            let len = if let Part::Answer(md) = part { md.len().max(1) } else { lines.len() };
+            if at < len {
+                return Some((part, lines, at));
+            }
+            at -= len;
+        }
+        None
+    }
+    fn line(&self, at: usize) -> Option<&Ln> {
+        let (part, lines, at) = self.part_at(at)?;
+        if let Part::Answer(md) = part { md.line(at) } else { lines.get(at) }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn draw_line(&self, buf: &mut Buffer, x: u16, y: u16, width: u16, mut at: usize, palette: &Palette, art: &Art) {
+    fn draw_line(&self, buf: &mut Buffer, x: u16, y: u16, width: u16, at: usize, palette: &Palette, art: &Art) {
         let x = x + self.indent;
         let width = width.saturating_sub(self.indent + 1);
         if let Some(bg) = self.bg {
             buf.set_style(Rect::new(x, y, width, 1).intersection(buf.area), Style::new().bg(palette.get(bg)));
         }
-        for (part, lines) in self.parts.iter().zip(&self.laid) {
-            let len = if let Part::Answer(md) = part { md.len().max(1) } else { lines.len() };
-            if at >= len {
-                at -= len;
-                continue;
-            }
-            let mut before = 0;
-            match part {
-                Part::Head(_) => {
-                    if let Some(mark) = art.picture.get(at) {
-                        mark.draw(buf, x, y, width);
-                        before = mark.width() as u16;
-                    }
+        let Some((part, _, within)) = self.part_at(at) else { return };
+        let mut before = 0;
+        match part {
+            Part::Head(_) => {
+                if let Some(mark) = art.picture.get(within) {
+                    mark.draw(buf, x, y, width);
+                    before = mark.width() as u16;
                 }
-                Part::Answer(_) => {
-                    if at == 0 {
-                        Ln::of(palette.fg("TEXT"), GUTTER).draw(buf, x, y, width);
-                    }
-                    before = GUTTER.width() as u16;
-                }
-                Part::Scene => {
-                    if let Some(scene) = art.scene {
-                        scene.draw_line(buf, x, y, width + 1, at);
-                    }
-                }
-                Part::Text { .. } | Part::Diff { .. } => {}
             }
-            let line = if let Part::Answer(md) = part { md.line(at) } else { lines.get(at) };
-            if let Some(line) = line {
-                line.draw(buf, x + before, y, width.saturating_sub(before));
+            Part::Answer(_) => {
+                if within == 0 {
+                    Ln::of(palette.fg("TEXT"), GUTTER).draw(buf, x, y, width);
+                }
+                before = GUTTER.width() as u16;
             }
-            return;
+            Part::Scene => {
+                if let Some(scene) = art.scene {
+                    scene.draw_line(buf, x, y, width + 1, within);
+                }
+            }
+            Part::Text { .. } | Part::Diff { .. } => {}
+        }
+        if let Some(line) = self.line(at) {
+            line.draw(buf, x + before, y, width.saturating_sub(before));
         }
     }
 }
@@ -383,7 +485,7 @@ mod tests {
         t.add(9, " and more of it, over two lines");
         t.layout(20, 5, &p, &NONE);
         assert_eq!(screen(&t, 20, 5), seen);
-        t.to_end();
+        t.follow();
         assert_eq!(screen(&t, 20, 5).last().unwrap(), "● new");
     }
 
@@ -400,6 +502,18 @@ mod tests {
         t.put_after(1, row(50, "one more above"));
         t.layout(20, 5, &p, &NONE);
         assert_eq!(screen(&t, 20, 5), seen);
+    }
+
+    #[test]
+    fn dragged_over_text_is_copied_without_the_breaks_of_wrapping() {
+        let p = Palette::default();
+        let mut t = Transcript::default();
+        t.put(row(1, "one two three four\n\nlast"));
+        t.layout(12, 9, &p, &NONE);
+        assert_eq!(t.picked_text(&p, &NONE), None);
+        t.press(2, 1);
+        t.drag(5, 5);
+        assert_eq!(t.picked_text(&p, &NONE).unwrap(), "one two three four\n\n  last");
     }
 
     #[test]
