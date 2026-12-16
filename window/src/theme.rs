@@ -1,0 +1,183 @@
+//! The colours, the scenes' looks and the glyphs that go with them, all read from `assets/themes.json`.
+
+use crate::style::{Ln, Palette, hex};
+use ratatui::style::{Color, Style};
+use serde::Deserialize;
+use std::collections::HashMap;
+
+#[derive(Deserialize)]
+pub struct Themes {
+    pub themes: Vec<Theme>,
+    pub looks: Vec<Look>,
+    pub cycles: Vec<Cycle>,
+    pub families: HashMap<String, Family>,
+}
+
+#[derive(Deserialize)]
+pub struct Theme {
+    pub id: String,
+    pub colours: HashMap<String, String>,
+}
+
+/// A scene's own colours, over the dark or the light theme's.
+#[derive(Deserialize)]
+pub struct Look {
+    pub id: String,
+    pub family: String,
+    pub dark: Shades,
+    pub light: Shades,
+}
+
+#[derive(Deserialize)]
+pub struct Shades {
+    pub colours: HashMap<String, String>,
+    /// The header picture's colours, by their letters in it.
+    pub picture: HashMap<char, String>,
+}
+
+/// A scene that follows the time of day: the look from each hour on.
+#[derive(Deserialize)]
+pub struct Cycle {
+    pub id: String,
+    pub hours: Vec<(u32, String)>,
+}
+
+#[derive(Deserialize)]
+pub struct Family {
+    pub glyphs: Vec<String>,
+    /// The column of the landscape a narrow window is cut around.
+    pub focus: usize,
+    /// The header's picture: nine pixels by six, each with how many frames it stands.
+    pub picture: Vec<(usize, Vec<String>)>,
+}
+
+/// What is in use: one theme, with one look over it or none.
+pub struct Skin {
+    pub palette: Palette,
+    pub glyphs: Vec<String>,
+    /// The look's id and the column its landscape is cut around.
+    pub scene: Option<(String, usize)>,
+    pictures: Vec<Vec<Ln>>,
+}
+
+const DEFAULT_THEME: &str = "dark";
+const DEFAULT_SCENE: &str = "auto";
+pub const NO_SCENE: &str = "off";
+const GLYPHS: [&str; 5] = ["·", "✢", "✶", "✻", "✽"];
+const MARK: [&str; 3] = [" ▄▀▀▀▄ ", "▄█▄▄▄█▄", "▀ ▀ ▀ ▀"];
+/// Names that take one of the look's own colours, so the whole window is in them.
+const FOLLOW: [(&str, &str); 6] = [
+    ("METER_FILL", "ACCENT"),
+    ("SCROLLBAR", "SUBTLE"),
+    ("BYPASS", "ERROR"),
+    ("CODE_INLINE", "ACCENT"),
+    ("PROMPT_BORDER", "BRAND"),
+    ("CURSOR", "BRAND"),
+];
+
+impl Themes {
+    pub fn read() -> Themes {
+        serde_json::from_str(include_str!("../assets/themes.json")).expect("assets/themes.json is part of the program")
+    }
+
+    /// The skin of a saved theme and scene; a name there is none of takes the default.
+    pub fn skin(&self, theme: Option<&str>, scene: Option<&str>, hour: u32) -> Skin {
+        let by = |id: &str| self.themes.iter().find(|t| t.id == id);
+        let theme = theme.and_then(by).or_else(|| by(DEFAULT_THEME)).expect("a default theme");
+        let mut palette = Palette::default();
+        let named = |(name, c): (&String, &String)| Some((name.clone(), hex(c)?));
+        palette.0.extend(theme.colours.iter().filter_map(named));
+        palette.0.insert("CURSOR".into(), palette.get("TEXT"));
+        let Some(look) = self.look(scene, hour) else {
+            let mark = MARK.iter().map(|m| Ln::of(palette.fg("BRAND"), format!(" {m}  "))).collect();
+            let glyphs = GLYPHS.map(String::from).to_vec();
+            return Skin { palette, glyphs, scene: None, pictures: vec![mark] };
+        };
+        let shades = if theme.id == "light" { &look.light } else { &look.dark };
+        palette.0.extend(shades.colours.iter().filter_map(named));
+        for (name, from) in FOLLOW {
+            palette.0.insert(name.into(), palette.get(from));
+        }
+        let family = &self.families[&look.family];
+        let ink = |letter: char| match letter {
+            '.' => None,
+            't' => Some(palette.get("TEXT")),
+            'd' => Some(palette.get("DIM")),
+            c => Some(shades.picture.get(&c).and_then(|c| hex(c)).unwrap_or(match c {
+                'b' => palette.get("BRAND_SHIMMER"),
+                _ => palette.get("BRAND"),
+            })),
+        };
+        let pictures =
+            family.picture.iter().flat_map(|(times, rows)| std::iter::repeat_n(picture(rows, ink), *times)).collect();
+        let scene = Some((look.id.clone(), family.focus));
+        Skin { palette, glyphs: family.glyphs.clone(), scene, pictures }
+    }
+
+    fn look(&self, scene: Option<&str>, hour: u32) -> Option<&Look> {
+        let find = |id: &str| {
+            let cycle = self.cycles.iter().find(|c| c.id == id);
+            let id = cycle.and_then(|c| c.hours.iter().rev().find(|(from, _)| hour >= *from)).map_or(id, |(_, l)| l);
+            self.looks.iter().find(|l| l.id == id)
+        };
+        let scene = scene.unwrap_or(DEFAULT_SCENE);
+        if scene == NO_SCENE { None } else { find(scene).or_else(|| find(DEFAULT_SCENE)) }
+    }
+}
+
+/// Pixel rows as lines, two pixels a cell, with a blank cell on the left and two on the right.
+fn picture(rows: &[String], ink: impl Fn(char) -> Option<Color>) -> Vec<Ln> {
+    rows.chunks(2)
+        .map(|pair| {
+            let mut line = Ln::of(Style::new(), " ");
+            for (top, bottom) in pair[0].chars().zip(pair[1].chars()) {
+                match (ink(top), ink(bottom)) {
+                    (Some(a), Some(b)) => line.push(Style::new().fg(a).bg(b), "▀"),
+                    (Some(a), None) => line.push(Style::new().fg(a), "▀"),
+                    (None, Some(b)) => line.push(Style::new().fg(b), "▄"),
+                    (None, None) => line.push(Style::new(), " "),
+                }
+            }
+            line.push(Style::new(), "  ");
+            line
+        })
+        .collect()
+}
+
+impl Skin {
+    pub fn picture(&self, frame: usize) -> &[Ln] {
+        &self.pictures[frame % self.pictures.len()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_look_gives_a_whole_skin_on_both_themes() {
+        let themes = Themes::read();
+        for theme in &themes.themes {
+            for look in &themes.looks {
+                let skin = themes.skin(Some(&theme.id), Some(&look.id), 0);
+                assert_eq!(skin.scene.as_ref().unwrap().0, look.id);
+                assert!(!skin.glyphs.is_empty());
+                for frame in 0..32 {
+                    assert_eq!(skin.picture(frame).len(), 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_scene_of_the_day_changes_with_the_hour_and_an_unknown_one_is_the_default() {
+        let themes = Themes::read();
+        let at = |scene, hour| themes.skin(None, scene, hour).scene.map(|s| s.0);
+        for cycle in &themes.cycles {
+            let seen: std::collections::HashSet<_> = (0..24).map(|h| at(Some(cycle.id.as_str()), h)).collect();
+            assert!(seen.len() > 1, "{}", cycle.id);
+        }
+        assert_eq!(at(Some("no such scene"), 9), at(None, 9));
+        assert_eq!(at(Some(NO_SCENE), 9), None);
+    }
+}

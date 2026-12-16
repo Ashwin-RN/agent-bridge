@@ -1,0 +1,2348 @@
+{
+ "themes": [
+  {
+   "id": "dark",
+   "label": "Dark",
+   "about": "For a dark terminal background",
+   "colours": {
+    "BRAND": "#D77757",
+    "BRAND_SHIMMER": "#EB9F7F",
+    "TEXT": "#FFFFFF",
+    "DIM": "#999999",
+    "SUBTLE": "#505050",
+    "PROMPT_BORDER": "#888888",
+    "ACCENT": "#B1B9F9",
+    "PLAN": "#48968C",
+    "ACCEPT_EDITS": "#AF87FF",
+    "SHELL": "#FD5DB1",
+    "SUCCESS": "#4EBA65",
+    "ERROR": "#FF6B80",
+    "WARNING": "#FFC107",
+    "BYPASS": "#FF6B80",
+    "DIFF_ADDED_BG": "#022800",
+    "DIFF_REMOVED_BG": "#3D0100",
+    "DIFF_ADDED_WORD": "#38A660",
+    "DIFF_REMOVED_WORD": "#B3596B",
+    "USER_BG": "#373737",
+    "SELECTION_BG": "#264F78",
+    "METER_FILL": "#B1B9F9",
+    "METER_EMPTY": "#505370",
+    "SCROLLBAR": "#505050",
+    "CODE": "#D2D2D2",
+    "CODE_INLINE": "#B1B9F9",
+    "FOREGROUND": "#E0E0E0",
+    "LINK": "#DDDDDD",
+    "LIST_MARK": "#57A5E2"
+   }
+  },
+  {
+   "id": "light",
+   "label": "Light",
+   "about": "For a white or pale terminal background",
+   "colours": {
+    "BRAND": "#A44A2B",
+    "BRAND_SHIMMER": "#C9633F",
+    "TEXT": "#1F1F1F",
+    "DIM": "#666666",
+    "SUBTLE": "#8F8F8F",
+    "PROMPT_BORDER": "#7A7A7A",
+    "ACCENT": "#4650C0",
+    "PLAN": "#2B6F66",
+    "ACCEPT_EDITS": "#7445CF",
+    "SHELL": "#B8236F",
+    "SUCCESS": "#287338",
+    "ERROR": "#C2253D",
+    "WARNING": "#875D00",
+    "BYPASS": "#C2253D",
+    "DIFF_ADDED_BG": "#EAF7EB",
+    "DIFF_REMOVED_BG": "#FCF1F3",
+    "DIFF_ADDED_WORD": "#CFEDD4",
+    "DIFF_REMOVED_WORD": "#FADFE4",
+    "USER_BG": "#EBEBEB",
+    "SELECTION_BG": "#D7E7FA",
+    "METER_FILL": "#4650C0",
+    "METER_EMPTY": "#868AAB",
+    "SCROLLBAR": "#8F8F8F",
+    "CODE": "#333333",
+    "CODE_INLINE": "#4650C0",
+    "FOREGROUND": "#1F1F1F",
+    "LINK": "#2457A6",
+    "LIST_MARK": "#2F5F8F"
+   }
+  }
+ ],
+ "looks": [
+  {
+   "id": "sakura",
+   "label": "Sakura",
+   "about": "Blossom by a river, a clear day",
+   "family": "blossom",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#FF8FB8",
+     "BRAND_SHIMMER": "#FFD6E6",
+     "ACCENT": "#86BEE4",
+     "TEXT": "#F4F6FA",
+     "DIM": "#9AA3B5",
+     "SUBTLE": "#3A4050",
+     "USER_BG": "#2B2430",
+     "SUCCESS": "#8CC45A",
+     "ERROR": "#FF6B8E",
+     "DIFF_ADDED_BG": "#123018",
+     "DIFF_REMOVED_BG": "#3A1420",
+     "DIFF_ADDED_WORD": "#2E6A3A",
+     "DIFF_REMOVED_WORD": "#7A2A40"
+    },
+    "strip": [
+     "#62A8DA",
+     "#86BEE4",
+     "#AED4EE",
+     "#F7A0C0",
+     "#FFD0E2"
+    ],
+    "picture": {
+     "c": "#8A5A4A"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#B8245F",
+     "BRAND_SHIMMER": "#D4588A",
+     "ACCENT": "#1F659C",
+     "TEXT": "#1A1D24",
+     "DIM": "#5A6270",
+     "SUBTLE": "#8A93A3",
+     "USER_BG": "#F3E8EE",
+     "SUCCESS": "#2A6E2A",
+     "ERROR": "#B8213F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#2A7CC4",
+     "#62A8DA",
+     "#86BEE4",
+     "#E8709E",
+     "#C42A6E"
+    ],
+    "picture": {
+     "c": "#6A3A2A"
+    }
+   }
+  },
+  {
+   "id": "mint",
+   "label": "Mint lagoon",
+   "about": "Blossom by a river, in teal",
+   "family": "blossom",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#3EBCA8",
+     "BRAND_SHIMMER": "#C4F4E4",
+     "ACCENT": "#FF94AE",
+     "TEXT": "#F0F8F8",
+     "DIM": "#92A8AE",
+     "SUBTLE": "#2E4048",
+     "USER_BG": "#18282C",
+     "SUCCESS": "#8CD47A",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#10301E",
+     "DIFF_REMOVED_BG": "#3A1424",
+     "DIFF_ADDED_WORD": "#2A6A44",
+     "DIFF_REMOVED_WORD": "#7A2A44"
+    },
+    "strip": [
+     "#1E5E7E",
+     "#2E7E96",
+     "#56A6B4",
+     "#7EDCC4",
+     "#C4F4E4"
+    ],
+    "picture": {
+     "c": "#8A5A4A"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#0E6A70",
+     "BRAND_SHIMMER": "#1A8A86",
+     "ACCENT": "#A8325C",
+     "TEXT": "#14201F",
+     "DIM": "#556866",
+     "SUBTLE": "#7E9496",
+     "USER_BG": "#E6F2F0",
+     "SUCCESS": "#2A6E2A",
+     "ERROR": "#B8213F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#1E5E7E",
+     "#2E7E96",
+     "#56A6B4",
+     "#18948E",
+     "#0E6A70"
+    ],
+    "picture": {
+     "c": "#6A3A2A"
+    }
+   }
+  },
+  {
+   "id": "autumn",
+   "label": "Autumn",
+   "about": "Blossom by a river, in autumn",
+   "family": "blossom",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#F8A040",
+     "BRAND_SHIMMER": "#FFD070",
+     "ACCENT": "#8AB4E8",
+     "TEXT": "#FAF6F0",
+     "DIM": "#A8A098",
+     "SUBTLE": "#403A36",
+     "USER_BG": "#2E2620",
+     "SUCCESS": "#B4C860",
+     "ERROR": "#FF7A6A",
+     "DIFF_ADDED_BG": "#1E2E10",
+     "DIFF_REMOVED_BG": "#3A1810",
+     "DIFF_ADDED_WORD": "#4A6A20",
+     "DIFF_REMOVED_WORD": "#7A3020"
+    },
+    "strip": [
+     "#5A72A0",
+     "#C0A0A0",
+     "#E8B890",
+     "#F8A040",
+     "#FFD070"
+    ],
+    "picture": {
+     "c": "#8A5A4A"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#A2461A",
+     "BRAND_SHIMMER": "#C2622A",
+     "ACCENT": "#2A5C98",
+     "TEXT": "#211A14",
+     "DIM": "#665B51",
+     "SUBTLE": "#988A7E",
+     "USER_BG": "#F5EEE6",
+     "SUCCESS": "#4A6E0E",
+     "ERROR": "#B0301C",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#3A5A8A",
+     "#8A8AA8",
+     "#C0A0A0",
+     "#E8702A",
+     "#A2461A"
+    ],
+    "picture": {
+     "c": "#6A3A2A"
+    }
+   }
+  },
+  {
+   "id": "golden",
+   "label": "Golden hour",
+   "about": "A meadow at sunset",
+   "family": "meadow",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#FFB45A",
+     "BRAND_SHIMMER": "#FFE9A8",
+     "ACCENT": "#C9A6F0",
+     "TEXT": "#FAF6F0",
+     "DIM": "#A8A098",
+     "SUBTLE": "#403A36",
+     "USER_BG": "#2E2722",
+     "SUCCESS": "#A8C850",
+     "ERROR": "#FF7A6A",
+     "DIFF_ADDED_BG": "#1E2E10",
+     "DIFF_REMOVED_BG": "#3A1810",
+     "DIFF_ADDED_WORD": "#4A6A20",
+     "DIFF_REMOVED_WORD": "#7A3020"
+    },
+    "strip": [
+     "#7B5878",
+     "#B0647A",
+     "#DA7A62",
+     "#F0A256",
+     "#FFD07A"
+    ],
+    "picture": {}
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#9A4E08",
+     "BRAND_SHIMMER": "#C27A20",
+     "ACCENT": "#6E40BC",
+     "TEXT": "#211A14",
+     "DIM": "#665B51",
+     "SUBTLE": "#988A7E",
+     "USER_BG": "#F5EEE6",
+     "SUCCESS": "#4A6E0E",
+     "ERROR": "#B0301C",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#7B5878",
+     "#B0647A",
+     "#DA7A62",
+     "#F0A256",
+     "#9A4E08"
+    ],
+    "picture": {}
+   }
+  },
+  {
+   "id": "navy",
+   "label": "Navy tide",
+   "about": "A meadow at sunset, in navy and coral",
+   "family": "meadow",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#FF8FA3",
+     "BRAND_SHIMMER": "#FFD0C0",
+     "ACCENT": "#4FDCEE",
+     "TEXT": "#F0F6FA",
+     "DIM": "#93A3B8",
+     "SUBTLE": "#23344A",
+     "USER_BG": "#142236",
+     "SUCCESS": "#7FE0C8",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#0E2E28",
+     "DIFF_REMOVED_BG": "#3A1424",
+     "DIFF_ADDED_WORD": "#1F6A5A",
+     "DIFF_REMOVED_WORD": "#7A2A44"
+    },
+    "strip": [
+     "#14345E",
+     "#1E4F80",
+     "#2E78A4",
+     "#FF9AA8",
+     "#FFD6C2"
+    ],
+    "picture": {}
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#B02E5A",
+     "BRAND_SHIMMER": "#D45A7E",
+     "ACCENT": "#0B6680",
+     "TEXT": "#141C28",
+     "DIM": "#566478",
+     "SUBTLE": "#8290A6",
+     "USER_BG": "#E8EEF6",
+     "SUCCESS": "#1E6E5A",
+     "ERROR": "#B8213F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#0D2240",
+     "#1E4F80",
+     "#2E78A4",
+     "#FF8FA3",
+     "#B02E5A"
+    ],
+    "picture": {}
+   }
+  },
+  {
+   "id": "lavender",
+   "label": "Lavender dusk",
+   "about": "A meadow at sunset, in lavender",
+   "family": "meadow",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#F08AB8",
+     "BRAND_SHIMMER": "#FFD0DC",
+     "ACCENT": "#C88AE0",
+     "TEXT": "#F6F2FA",
+     "DIM": "#A49CB4",
+     "SUBTLE": "#3A3048",
+     "USER_BG": "#2A2236",
+     "SUCCESS": "#9AD4A0",
+     "ERROR": "#FF7A9A",
+     "DIFF_ADDED_BG": "#14301E",
+     "DIFF_REMOVED_BG": "#3A1428",
+     "DIFF_ADDED_WORD": "#2E6A40",
+     "DIFF_REMOVED_WORD": "#7A2A4E"
+    },
+    "strip": [
+     "#48307A",
+     "#6A4294",
+     "#9458A8",
+     "#EE9AB4",
+     "#FFD2C4"
+    ],
+    "picture": {}
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#A42E68",
+     "BRAND_SHIMMER": "#C85A90",
+     "ACCENT": "#6A3BAE",
+     "TEXT": "#1E1828",
+     "DIM": "#605872",
+     "SUBTLE": "#958CA8",
+     "USER_BG": "#F1EAF6",
+     "SUCCESS": "#2A6E3A",
+     "ERROR": "#B8213F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#2E2058",
+     "#6A4294",
+     "#9458A8",
+     "#C474B0",
+     "#A42E68"
+    ],
+    "picture": {}
+   }
+  },
+  {
+   "id": "violet",
+   "label": "Violet",
+   "about": "The Milky Way over hills",
+   "family": "night",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#A890F0",
+     "BRAND_SHIMMER": "#EAD2FA",
+     "ACCENT": "#7FB0FF",
+     "TEXT": "#F0F0FA",
+     "DIM": "#9A9CB8",
+     "SUBTLE": "#30324A",
+     "USER_BG": "#1E1F36",
+     "SUCCESS": "#6FD0A0",
+     "ERROR": "#FF7A9A",
+     "DIFF_ADDED_BG": "#102A22",
+     "DIFF_REMOVED_BG": "#36142A",
+     "DIFF_ADDED_WORD": "#20604A",
+     "DIFF_REMOVED_WORD": "#70284E"
+    },
+    "strip": [
+     "#121A56",
+     "#30348C",
+     "#7A52AA",
+     "#C89AEC",
+     "#FFFFFF"
+    ],
+    "picture": {}
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#5B3FC4",
+     "BRAND_SHIMMER": "#8C72E8",
+     "ACCENT": "#2A5CBC",
+     "TEXT": "#16162A",
+     "DIM": "#5A5C7C",
+     "SUBTLE": "#8A8CB0",
+     "USER_BG": "#ECEBF8",
+     "SUCCESS": "#1E7050",
+     "ERROR": "#B8264F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#C8C4EC",
+     "#9A80F0",
+     "#7A52AA",
+     "#5B3FC4",
+     "#121A56"
+    ],
+    "picture": {}
+   }
+  },
+  {
+   "id": "aurora",
+   "label": "Aurora",
+   "about": "The Milky Way over hills, in teal",
+   "family": "night",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#3CC296",
+     "BRAND_SHIMMER": "#C4F6DC",
+     "ACCENT": "#7EB0FF",
+     "TEXT": "#EEF8F6",
+     "DIM": "#8EAAA6",
+     "SUBTLE": "#24383A",
+     "USER_BG": "#14262A",
+     "SUCCESS": "#7EE0B4",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#0E2E24",
+     "DIFF_REMOVED_BG": "#36142A",
+     "DIFF_ADDED_WORD": "#1E6A50",
+     "DIFF_REMOVED_WORD": "#70284E"
+    },
+    "strip": [
+     "#06202E",
+     "#125054",
+     "#1E9C80",
+     "#7EE0B4",
+     "#FFFFFF"
+    ],
+    "picture": {}
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#0E6E52",
+     "BRAND_SHIMMER": "#1E9C80",
+     "ACCENT": "#2A5CBC",
+     "TEXT": "#132220",
+     "DIM": "#526866",
+     "SUBTLE": "#7E9896",
+     "USER_BG": "#E6F2EF",
+     "SUCCESS": "#1E7050",
+     "ERROR": "#B8264F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#A8DCCB",
+     "#3CC296",
+     "#1E9C80",
+     "#0E6E52",
+     "#06202E"
+    ],
+    "picture": {}
+   }
+  },
+  {
+   "id": "rose",
+   "label": "Rose",
+   "about": "The Milky Way over hills, in rose",
+   "family": "night",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#F2A2C0",
+     "BRAND_SHIMMER": "#FFD4E0",
+     "ACCENT": "#A0B4FF",
+     "TEXT": "#FAF0F4",
+     "DIM": "#B09AAA",
+     "SUBTLE": "#3E2A3A",
+     "USER_BG": "#2E1A2A",
+     "SUCCESS": "#8CD4A8",
+     "ERROR": "#FF7A8E",
+     "DIFF_ADDED_BG": "#10301E",
+     "DIFF_REMOVED_BG": "#3A1422",
+     "DIFF_ADDED_WORD": "#2A6A44",
+     "DIFF_REMOVED_WORD": "#7A2A40"
+    },
+    "strip": [
+     "#2E1036",
+     "#5E1E5A",
+     "#A03C6E",
+     "#F2A2C0",
+     "#FFFFFF"
+    ],
+    "picture": {}
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#A42E62",
+     "BRAND_SHIMMER": "#C85A8C",
+     "ACCENT": "#4A50C0",
+     "TEXT": "#22141C",
+     "DIM": "#6A5664",
+     "SUBTLE": "#9C8696",
+     "USER_BG": "#F6EAF0",
+     "SUCCESS": "#2A6E3A",
+     "ERROR": "#B8213F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#F2C4D6",
+     "#D878A8",
+     "#A03C6E",
+     "#A42E62",
+     "#2E1036"
+    ],
+    "picture": {}
+   }
+  },
+  {
+   "id": "lighthouse",
+   "label": "Lighthouse",
+   "about": "A lighthouse on a cliff under the Milky Way",
+   "family": "lighthouse",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#E8C872",
+     "BRAND_SHIMMER": "#FFF2B8",
+     "ACCENT": "#8AB0B4",
+     "TEXT": "#EEF8F6",
+     "DIM": "#8EAAA6",
+     "SUBTLE": "#24383A",
+     "USER_BG": "#14262A",
+     "SUCCESS": "#7EE0B4",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#0E2E24",
+     "DIFF_REMOVED_BG": "#36142A",
+     "DIFF_ADDED_WORD": "#1E6A50",
+     "DIFF_REMOVED_WORD": "#70284E"
+    },
+    "strip": [
+     "#24464E",
+     "#36606A",
+     "#58848C",
+     "#8AB0B4",
+     "#C6E0E0"
+    ],
+    "picture": {
+     "a": "#F4F6F0",
+     "b": "#FFF2B8",
+     "c": "#C0584A"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#7A5A10",
+     "BRAND_SHIMMER": "#A8821E",
+     "ACCENT": "#2E5058",
+     "TEXT": "#132220",
+     "DIM": "#526866",
+     "SUBTLE": "#7E9896",
+     "USER_BG": "#E6F2EF",
+     "SUCCESS": "#1E7050",
+     "ERROR": "#B8264F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#8AB0B4",
+     "#58848C",
+     "#36606A",
+     "#24464E",
+     "#142C32"
+    ],
+    "picture": {
+     "a": "#6A7A80",
+     "b": "#C89A1E",
+     "c": "#94463A"
+    }
+   }
+  },
+  {
+   "id": "fjord",
+   "label": "Aurora fjord",
+   "about": "The northern lights over snowy peaks and a lake",
+   "family": "fjord",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#2AC67E",
+     "BRAND_SHIMMER": "#9CF6C8",
+     "ACCENT": "#C89AEC",
+     "TEXT": "#F0F6FA",
+     "DIM": "#93A3B8",
+     "SUBTLE": "#23344A",
+     "USER_BG": "#142236",
+     "SUCCESS": "#7FE0C8",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#0E2E28",
+     "DIFF_REMOVED_BG": "#3A1424",
+     "DIFF_ADDED_WORD": "#1F6A5A",
+     "DIFF_REMOVED_WORD": "#7A2A44"
+    },
+    "strip": [
+     "#10584A",
+     "#137A58",
+     "#19A068",
+     "#2AC67E",
+     "#9CF6C8"
+    ],
+    "picture": {
+     "a": "#2AC67E",
+     "b": "#9CF6C8",
+     "c": "#DEE8F4"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#0F6A4C",
+     "BRAND_SHIMMER": "#19A068",
+     "ACCENT": "#7A3FB0",
+     "TEXT": "#141C28",
+     "DIM": "#566478",
+     "SUBTLE": "#8290A6",
+     "USER_BG": "#E8EEF6",
+     "SUCCESS": "#1E6E5A",
+     "ERROR": "#B8213F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#9CF6C8",
+     "#52E49C",
+     "#2AC67E",
+     "#137A58",
+     "#0E3E3C"
+    ],
+    "picture": {
+     "a": "#137A58",
+     "b": "#2AC67E",
+     "c": "#6A7C94"
+    }
+   }
+  },
+  {
+   "id": "rain",
+   "label": "Rain city",
+   "about": "A wet street at night under a neon sign",
+   "family": "rain",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#38B4F0",
+     "BRAND_SHIMMER": "#B4F0FF",
+     "ACCENT": "#F2A84C",
+     "TEXT": "#F0F6FA",
+     "DIM": "#93A3B8",
+     "SUBTLE": "#23344A",
+     "USER_BG": "#142236",
+     "SUCCESS": "#7FE0C8",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#0E2E28",
+     "DIFF_REMOVED_BG": "#3A1424",
+     "DIFF_ADDED_WORD": "#1F6A5A",
+     "DIFF_REMOVED_WORD": "#7A2A44"
+    },
+    "strip": [
+     "#090D17",
+     "#164070",
+     "#2E86C0",
+     "#62C2EA",
+     "#B8F2FF"
+    ],
+    "picture": {
+     "a": "#38B4F0",
+     "b": "#B4F0FF",
+     "c": "#F2A84C"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#1A5890",
+     "BRAND_SHIMMER": "#2A7EB8",
+     "ACCENT": "#8A5008",
+     "TEXT": "#141C28",
+     "DIM": "#566478",
+     "SUBTLE": "#8290A6",
+     "USER_BG": "#E8EEF6",
+     "SUCCESS": "#1E6E5A",
+     "ERROR": "#B8213F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#A8F0FF",
+     "#62C2EA",
+     "#38B4F0",
+     "#1E5E96",
+     "#0E2A4C"
+    ],
+    "picture": {
+     "a": "#1A5890",
+     "b": "#38B4F0",
+     "c": "#C0781C"
+    }
+   }
+  },
+  {
+   "id": "alien",
+   "label": "Alien world",
+   "about": "Violet badlands under a spiral galaxy",
+   "family": "alien",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#A27ED6",
+     "BRAND_SHIMMER": "#F0B8FF",
+     "ACCENT": "#7FB0FF",
+     "TEXT": "#F0F0FA",
+     "DIM": "#9A9CB8",
+     "SUBTLE": "#30324A",
+     "USER_BG": "#1E1F36",
+     "SUCCESS": "#6FD0A0",
+     "ERROR": "#FF7A9A",
+     "DIFF_ADDED_BG": "#102A22",
+     "DIFF_REMOVED_BG": "#36142A",
+     "DIFF_ADDED_WORD": "#20604A",
+     "DIFF_REMOVED_WORD": "#70284E"
+    },
+    "strip": [
+     "#1E1044",
+     "#482E80",
+     "#8460C0",
+     "#C2A0E8",
+     "#F4E8FF"
+    ],
+    "picture": {
+     "a": "#A27ED6",
+     "b": "#FFF4FF",
+     "c": "#4A3480"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#8040C0",
+     "BRAND_SHIMMER": "#BC70F0",
+     "ACCENT": "#2A5CBC",
+     "TEXT": "#16162A",
+     "DIM": "#5A5C7C",
+     "SUBTLE": "#8A8CB0",
+     "USER_BG": "#ECEBF8",
+     "SUCCESS": "#1E7050",
+     "ERROR": "#B8264F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#DEC4F6",
+     "#C2A0E8",
+     "#BC70F0",
+     "#8040C0",
+     "#2A1858"
+    ],
+    "picture": {
+     "a": "#8040C0",
+     "b": "#BC70F0",
+     "c": "#2A1858"
+    }
+   }
+  },
+  {
+   "id": "fireflies",
+   "label": "Fireflies",
+   "about": "Fireflies over a fern-lit path in a misty wood",
+   "family": "fireflies",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#7AA82A",
+     "BRAND_SHIMMER": "#E8F46A",
+     "ACCENT": "#C8B46A",
+     "TEXT": "#F0F6EA",
+     "DIM": "#98A88E",
+     "SUBTLE": "#2A3A26",
+     "USER_BG": "#18261A",
+     "SUCCESS": "#7FE0B4",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#0E2E24",
+     "DIFF_REMOVED_BG": "#36142A",
+     "DIFF_ADDED_WORD": "#1E6A50",
+     "DIFF_REMOVED_WORD": "#70284E"
+    },
+    "strip": [
+     "#163C2A",
+     "#2A5A1E",
+     "#7AA82A",
+     "#B4D23A",
+     "#FCFFB8"
+    ],
+    "picture": {
+     "a": "#2A5A1E",
+     "b": "#E8F46A",
+     "c": "#B4D23A"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#2A5A1E",
+     "BRAND_SHIMMER": "#4A7C22",
+     "ACCENT": "#7A5A10",
+     "TEXT": "#16200F",
+     "DIM": "#56664A",
+     "SUBTLE": "#869A78",
+     "USER_BG": "#EEF4E6",
+     "SUCCESS": "#1E6E4A",
+     "ERROR": "#B8264F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#E8F46A",
+     "#B4D23A",
+     "#7AA82A",
+     "#4A7C22",
+     "#163C2A"
+    ],
+    "picture": {
+     "a": "#2A5A1E",
+     "b": "#8AA81A",
+     "c": "#4A7C22"
+    }
+   }
+  },
+  {
+   "id": "deer",
+   "label": "Deer in mist",
+   "about": "A stag in golden morning mist under the trees",
+   "family": "deer",
+   "listed": true,
+   "dark": {
+    "colours": {
+     "BRAND": "#E0AC34",
+     "BRAND_SHIMMER": "#FFD668",
+     "ACCENT": "#9CC8E8",
+     "TEXT": "#F6F0E4",
+     "DIM": "#A8A08C",
+     "SUBTLE": "#3A3222",
+     "USER_BG": "#241F14",
+     "SUCCESS": "#7FE0B4",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#0E2E24",
+     "DIFF_REMOVED_BG": "#36142A",
+     "DIFF_ADDED_WORD": "#1E6A50",
+     "DIFF_REMOVED_WORD": "#70284E"
+    },
+    "strip": [
+     "#3E3014",
+     "#715626",
+     "#AC863E",
+     "#E0AC34",
+     "#FFF0CC"
+    ],
+    "picture": {
+     "a": "#AC863E",
+     "b": "#FFD668",
+     "c": "#715626"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#7A5A14",
+     "BRAND_SHIMMER": "#A8781C",
+     "ACCENT": "#2E5C8A",
+     "TEXT": "#20190C",
+     "DIM": "#635A46",
+     "SUBTLE": "#9A8E72",
+     "USER_BG": "#F6F0E2",
+     "SUCCESS": "#1E6E4A",
+     "ERROR": "#B8264F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#F8E0A4",
+     "#DEB866",
+     "#A8781C",
+     "#715626",
+     "#2A200E"
+    ],
+    "picture": {
+     "a": "#715626",
+     "b": "#C8901C",
+     "c": "#A8781C"
+    }
+   }
+  },
+  {
+   "id": "cabin-dawn",
+   "label": "Snow cabin, dawn",
+   "about": "A log cabin in snowy pines at first light",
+   "family": "cabin",
+   "listed": false,
+   "dark": {
+    "colours": {
+     "BRAND": "#BCA6C8",
+     "BRAND_SHIMMER": "#FCE6CC",
+     "ACCENT": "#86BEE4",
+     "TEXT": "#F6F4FA",
+     "DIM": "#A6A2B6",
+     "SUBTLE": "#34303E",
+     "USER_BG": "#221F2C",
+     "SUCCESS": "#7FE0B4",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#0E2E24",
+     "DIFF_REMOVED_BG": "#36142A",
+     "DIFF_ADDED_WORD": "#1E6A50",
+     "DIFF_REMOVED_WORD": "#70284E"
+    },
+    "strip": [
+     "#7E7EA4",
+     "#A39CC4",
+     "#D4B0C4",
+     "#F4C8B4",
+     "#FFFAF8"
+    ],
+    "picture": {
+     "a": "#8A5A3A",
+     "b": "#F4F2FA",
+     "c": "#FCE6CC"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#5C4E8A",
+     "BRAND_SHIMMER": "#B0506A",
+     "ACCENT": "#1F659C",
+     "TEXT": "#1A1828",
+     "DIM": "#5E5A70",
+     "SUBTLE": "#8E8AA2",
+     "USER_BG": "#F0ECF6",
+     "SUCCESS": "#1E6E4A",
+     "ERROR": "#B8264F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#FCE6CC",
+     "#E8BCBC",
+     "#BCA6C8",
+     "#8C90BC",
+     "#22383C"
+    ],
+    "picture": {
+     "a": "#6A3A2A",
+     "b": "#8C90BC",
+     "c": "#B0506A"
+    }
+   }
+  },
+  {
+   "id": "cabin-day",
+   "label": "Snow cabin, day",
+   "about": "A log cabin in snowy pines on a clear day",
+   "family": "cabin",
+   "listed": false,
+   "dark": {
+    "colours": {
+     "BRAND": "#6AA8DA",
+     "BRAND_SHIMMER": "#C4DEF2",
+     "ACCENT": "#F2B85A",
+     "TEXT": "#F4F8FC",
+     "DIM": "#9AA8BA",
+     "SUBTLE": "#26364A",
+     "USER_BG": "#16243A",
+     "SUCCESS": "#7FE0B4",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#0E2E24",
+     "DIFF_REMOVED_BG": "#36142A",
+     "DIFF_ADDED_WORD": "#1E6A50",
+     "DIFF_REMOVED_WORD": "#70284E"
+    },
+    "strip": [
+     "#2A64B0",
+     "#4284C6",
+     "#84BAE2",
+     "#D6E4F4",
+     "#FFFFFF"
+    ],
+    "picture": {
+     "a": "#8A5A3A",
+     "b": "#F4F8FC",
+     "c": "#C4DEF2"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#2A64B0",
+     "BRAND_SHIMMER": "#4284C6",
+     "ACCENT": "#8A5008",
+     "TEXT": "#121C28",
+     "DIM": "#566478",
+     "SUBTLE": "#8290A6",
+     "USER_BG": "#E8EEF6",
+     "SUCCESS": "#1E6E4A",
+     "ERROR": "#B8264F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#C4DEF2",
+     "#84BAE2",
+     "#4284C6",
+     "#2A64B0",
+     "#122A26"
+    ],
+    "picture": {
+     "a": "#6A3A2A",
+     "b": "#84BAE2",
+     "c": "#2A64B0"
+    }
+   }
+  },
+  {
+   "id": "cabin-night",
+   "label": "Snow cabin, night",
+   "about": "A log cabin in snowy pines under the moon",
+   "family": "cabin",
+   "listed": false,
+   "dark": {
+    "colours": {
+     "BRAND": "#7C92C0",
+     "BRAND_SHIMMER": "#FFC46A",
+     "ACCENT": "#FFC46A",
+     "TEXT": "#F0F2F8",
+     "DIM": "#98A0B8",
+     "SUBTLE": "#262E44",
+     "USER_BG": "#161C30",
+     "SUCCESS": "#7FE0B4",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#0E2E24",
+     "DIFF_REMOVED_BG": "#36142A",
+     "DIFF_ADDED_WORD": "#1E6A50",
+     "DIFF_REMOVED_WORD": "#70284E"
+    },
+    "strip": [
+     "#0B1630",
+     "#2E426C",
+     "#5E76A2",
+     "#8AA0C8",
+     "#FFC46A"
+    ],
+    "picture": {
+     "a": "#5A3A2A",
+     "b": "#C8D4EC",
+     "c": "#FFC46A"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#2E426C",
+     "BRAND_SHIMMER": "#A8620E",
+     "ACCENT": "#8A5008",
+     "TEXT": "#141828",
+     "DIM": "#565E78",
+     "SUBTLE": "#848CA8",
+     "USER_BG": "#E8ECF6",
+     "SUCCESS": "#1E6E4A",
+     "ERROR": "#B8264F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#FFE6A0",
+     "#8AA0C8",
+     "#4A628E",
+     "#2E426C",
+     "#0B1630"
+    ],
+    "picture": {
+     "a": "#4A2A1A",
+     "b": "#8AA0C8",
+     "c": "#A8620E"
+    }
+   }
+  },
+  {
+   "id": "desert-day",
+   "label": "Desert, day",
+   "about": "Sculpted dunes under the sun",
+   "family": "desert",
+   "listed": false,
+   "dark": {
+    "colours": {
+     "BRAND": "#D69238",
+     "BRAND_SHIMMER": "#FCE49E",
+     "ACCENT": "#7FB0E8",
+     "TEXT": "#FAF6EE",
+     "DIM": "#AEA28C",
+     "SUBTLE": "#3A3020",
+     "USER_BG": "#261F14",
+     "SUCCESS": "#7FE0B4",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#0E2E24",
+     "DIFF_REMOVED_BG": "#36142A",
+     "DIFF_ADDED_WORD": "#1E6A50",
+     "DIFF_REMOVED_WORD": "#70284E"
+    },
+    "strip": [
+     "#94501E",
+     "#C47A2C",
+     "#E4A848",
+     "#F6D27A",
+     "#FFF2C8"
+    ],
+    "picture": {
+     "a": "#D69238",
+     "b": "#FFF2C8",
+     "c": "#94501E"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#94501E",
+     "BRAND_SHIMMER": "#C47A2C",
+     "ACCENT": "#2A5CA0",
+     "TEXT": "#22180C",
+     "DIM": "#665A46",
+     "SUBTLE": "#9C8E72",
+     "USER_BG": "#F8F0E2",
+     "SUCCESS": "#1E6E4A",
+     "ERROR": "#B8264F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#FCE49E",
+     "#EEBE5E",
+     "#D69238",
+     "#AE6424",
+     "#4A88C6"
+    ],
+    "picture": {
+     "a": "#C47A2C",
+     "b": "#D69238",
+     "c": "#94501E"
+    }
+   }
+  },
+  {
+   "id": "desert-twilight",
+   "label": "Desert, twilight",
+   "about": "Dunes under a bright star at dusk",
+   "family": "desert",
+   "listed": false,
+   "dark": {
+    "colours": {
+     "BRAND": "#C8704E",
+     "BRAND_SHIMMER": "#F8A848",
+     "ACCENT": "#8AA0E0",
+     "TEXT": "#F8F2F0",
+     "DIM": "#AA9CA0",
+     "SUBTLE": "#3A2A2C",
+     "USER_BG": "#26191C",
+     "SUCCESS": "#7FE0B4",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#0E2E24",
+     "DIFF_REMOVED_BG": "#36142A",
+     "DIFF_ADDED_WORD": "#1E6A50",
+     "DIFF_REMOVED_WORD": "#70284E"
+    },
+    "strip": [
+     "#0F1A42",
+     "#433F74",
+     "#824230",
+     "#C8704E",
+     "#F8A848"
+    ],
+    "picture": {
+     "a": "#C8704E",
+     "b": "#F4F2FF",
+     "c": "#824230"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#9A5238",
+     "BRAND_SHIMMER": "#C8704E",
+     "ACCENT": "#2C3A90",
+     "TEXT": "#22140F",
+     "DIM": "#68544E",
+     "SUBTLE": "#9E8880",
+     "USER_BG": "#F6EEEA",
+     "SUCCESS": "#1E6E4A",
+     "ERROR": "#B8264F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#C4D0F4",
+     "#A8B6EC",
+     "#D89466",
+     "#9A5238",
+     "#2C3A70"
+    ],
+    "picture": {
+     "a": "#C8704E",
+     "b": "#2C3A70",
+     "c": "#9A5238"
+    }
+   }
+  },
+  {
+   "id": "desert-night",
+   "label": "Desert, night",
+   "about": "Dunes under the Milky Way and a crescent moon",
+   "family": "desert",
+   "listed": false,
+   "dark": {
+    "colours": {
+     "BRAND": "#7E90AA",
+     "BRAND_SHIMMER": "#D0DAF8",
+     "ACCENT": "#F4D08A",
+     "TEXT": "#F2F4F8",
+     "DIM": "#98A0B4",
+     "SUBTLE": "#262C3C",
+     "USER_BG": "#161A28",
+     "SUCCESS": "#7FE0B4",
+     "ERROR": "#FF7A90",
+     "DIFF_ADDED_BG": "#0E2E24",
+     "DIFF_REMOVED_BG": "#36142A",
+     "DIFF_ADDED_WORD": "#1E6A50",
+     "DIFF_REMOVED_WORD": "#70284E"
+    },
+    "strip": [
+     "#0C1430",
+     "#223056",
+     "#46547E",
+     "#7E90AA",
+     "#F4F2E4"
+    ],
+    "picture": {
+     "a": "#7E90AA",
+     "b": "#F4F2E4",
+     "c": "#46547E"
+    }
+   },
+   "light": {
+    "colours": {
+     "BRAND": "#526380",
+     "BRAND_SHIMMER": "#7C8AB8",
+     "ACCENT": "#8A5008",
+     "TEXT": "#141824",
+     "DIM": "#566074",
+     "SUBTLE": "#848EA4",
+     "USER_BG": "#E8ECF4",
+     "SUCCESS": "#1E6E4A",
+     "ERROR": "#B8264F",
+     "DIFF_ADDED_BG": "#EAF7EB",
+     "DIFF_REMOVED_BG": "#FCF1F3",
+     "DIFF_ADDED_WORD": "#CFEDD4",
+     "DIFF_REMOVED_WORD": "#FADFE4"
+    },
+    "strip": [
+     "#B8C4EC",
+     "#7E90AA",
+     "#526380",
+     "#28344E",
+     "#0C1430"
+    ],
+    "picture": {
+     "a": "#7C8AB8",
+     "b": "#28344E",
+     "c": "#526380"
+    }
+   }
+  }
+ ],
+ "cycles": [
+  {
+   "id": "auto",
+   "label": "Auto",
+   "about": "By the time of day: blossom by day, the meadow in the evening, the Milky Way at night",
+   "hours": [
+    [
+     0,
+     "violet"
+    ],
+    [
+     6,
+     "sakura"
+    ],
+    [
+     17,
+     "golden"
+    ],
+    [
+     20,
+     "violet"
+    ]
+   ]
+  },
+  {
+   "id": "cabin",
+   "label": "Snow cabin",
+   "about": "A log cabin in snowy pines: dawn, then day, and the moon from 6 in the evening",
+   "hours": [
+    [
+     0,
+     "cabin-night"
+    ],
+    [
+     6,
+     "cabin-dawn"
+    ],
+    [
+     9,
+     "cabin-day"
+    ],
+    [
+     18,
+     "cabin-night"
+    ]
+   ]
+  },
+  {
+   "id": "desert",
+   "label": "Desert",
+   "about": "Dunes: the sun by day, a bright star at dusk, the Milky Way at night",
+   "hours": [
+    [
+     0,
+     "desert-night"
+    ],
+    [
+     7,
+     "desert-day"
+    ],
+    [
+     17,
+     "desert-twilight"
+    ],
+    [
+     20,
+     "desert-night"
+    ]
+   ]
+  }
+ ],
+ "families": {
+  "blossom": {
+   "glyphs": [
+    "·",
+    "✿",
+    "❀",
+    "✿"
+   ],
+   "focus": 50,
+   "picture": [
+    [
+     3,
+     [
+      "..aaaa...",
+      ".aabaaaa.",
+      "aabaaabaa",
+      ".aaaaaaa.",
+      "....c....",
+      "...cc...."
+     ]
+    ],
+    [
+     1,
+     [
+      "..aaaa...",
+      ".aabaaaa.",
+      "aabaaabaa",
+      ".aaaaaaa.",
+      "....c..b.",
+      "...cc...."
+     ]
+    ],
+    [
+     2,
+     [
+      "..aaaa...",
+      ".aabaaaa.",
+      "aabaaabaa",
+      ".aaaaaaa.",
+      "....c...b",
+      "...cc...."
+     ]
+    ],
+    [
+     2,
+     [
+      "..aaaa...",
+      ".aabaaaa.",
+      "aabaaabaa",
+      ".aaaaaaa.",
+      "....c....",
+      "...cc...b"
+     ]
+    ],
+    [
+     1,
+     [
+      "..aaaa...",
+      ".aabaaaa.",
+      "aabaaabaa",
+      ".aaaaaaa.",
+      "....c....",
+      "...cc..b."
+     ]
+    ],
+    [
+     3,
+     [
+      "..aaaa...",
+      ".aabaaaa.",
+      "aabaaabaa",
+      ".aaaaaaa.",
+      "....c....",
+      "...cc...."
+     ]
+    ],
+    [
+     3,
+     [
+      "..aaaa...",
+      ".aabaaaa.",
+      "aabaaabaa",
+      ".aaaaaaa.",
+      "....c...b",
+      "...cc...."
+     ]
+    ],
+    [
+     1,
+     [
+      "..aaaa...",
+      ".aabaaaa.",
+      "aabaaabaa",
+      ".aaaaaaa.",
+      "....c....",
+      "...cc...b"
+     ]
+    ]
+   ]
+  },
+  "meadow": {
+   "glyphs": [
+    "·",
+    "✢",
+    "✶",
+    "✸",
+    "✹",
+    "✺",
+    "✹",
+    "✸",
+    "✶",
+    "✢"
+   ],
+   "focus": 46,
+   "picture": [
+    [
+     4,
+     [
+      "c...c...c",
+      ".c.aaa.c.",
+      "c.abbaa.c",
+      "c.abaaa.c",
+      ".c.aaa.c.",
+      "c...c...c"
+     ]
+    ],
+    [
+     4,
+     [
+      "..c...c..",
+      "c..aaa..c",
+      "..abbaa..",
+      "..abaaa..",
+      "c..aaa..c",
+      "..c...c.."
+     ]
+    ],
+    [
+     4,
+     [
+      "c...c...c",
+      ".c.aaa.c.",
+      "c.abbaa.c",
+      "c.abaaa.c",
+      ".c.aaa.c.",
+      "c...c...c"
+     ]
+    ],
+    [
+     4,
+     [
+      "..c...c..",
+      "c..aaa..c",
+      "..abbaa..",
+      "..abaaa..",
+      "c..aaa..c",
+      "..c...c.."
+     ]
+    ]
+   ]
+  },
+  "night": {
+   "glyphs": [
+    "·",
+    "+",
+    "✦",
+    "✧",
+    "✦",
+    "+"
+   ],
+   "focus": 52,
+   "picture": [
+    [
+     2,
+     [
+      "..bbbb...",
+      ".bba.....",
+      "bba......",
+      "bba..d...",
+      ".bba.....",
+      "..bbbb..."
+     ]
+    ],
+    [
+     6,
+     [
+      "..bbbb...",
+      ".bba...d.",
+      "bba......",
+      "bba..t...",
+      ".bba.....",
+      "..bbbb..."
+     ]
+    ],
+    [
+     2,
+     [
+      "..bbbb...",
+      ".bba...d.",
+      "bba......",
+      "bba......",
+      ".bba.....",
+      "..bbbb..."
+     ]
+    ],
+    [
+     6,
+     [
+      "..bbbb...",
+      ".bba...t.",
+      "bba......",
+      "bba..d...",
+      ".bba.....",
+      "..bbbb..."
+     ]
+    ]
+   ]
+  },
+  "lighthouse": {
+   "glyphs": [
+    "·",
+    "∗",
+    "✶",
+    "✺",
+    "✶",
+    "∗"
+   ],
+   "focus": 66,
+   "picture": [
+    [
+     6,
+     [
+      "b....c...",
+      ".bbbbb...",
+      ".....a...",
+      ".....a.cc",
+      ".....a.aa",
+      "....aaaaa"
+     ]
+    ],
+    [
+     2,
+     [
+      ".....c...",
+      "...bbb...",
+      ".....a...",
+      ".....a.cc",
+      ".....a.aa",
+      "....aaaaa"
+     ]
+    ],
+    [
+     1,
+     [
+      "....bcb..",
+      "...bbbbb.",
+      ".....a...",
+      ".....a.cc",
+      ".....a.aa",
+      "....aaaaa"
+     ]
+    ],
+    [
+     3,
+     [
+      ".....c...",
+      ".....b...",
+      ".....a...",
+      ".....a.cc",
+      ".....a.aa",
+      "....aaaaa"
+     ]
+    ],
+    [
+     2,
+     [
+      ".....c...",
+      "...bbb...",
+      ".....a...",
+      ".....a.cc",
+      ".....a.aa",
+      "....aaaaa"
+     ]
+    ],
+    [
+     2,
+     [
+      "b....c...",
+      ".bbbbb...",
+      ".....a...",
+      ".....a.cc",
+      ".....a.aa",
+      "....aaaaa"
+     ]
+    ]
+   ]
+  },
+  "fjord": {
+   "glyphs": [
+    "·",
+    "⋆",
+    "✧",
+    "✦",
+    "✧",
+    "⋆"
+   ],
+   "focus": 52,
+   "picture": [
+    [
+     4,
+     [
+      "a.ab.a..a",
+      "aabbaa.aa",
+      ".a.b..a..",
+      "....c....",
+      "...ccc.c.",
+      "..ccccccc"
+     ]
+    ],
+    [
+     4,
+     [
+      "aa.ab.a..",
+      "aaabbaa.a",
+      "..a.b..a.",
+      "....c....",
+      "...ccc.c.",
+      "..ccccccc"
+     ]
+    ],
+    [
+     4,
+     [
+      "a.ab.a..a",
+      "aabbaa.aa",
+      ".a.b..a..",
+      "....c....",
+      "...ccc.c.",
+      "..ccccccc"
+     ]
+    ],
+    [
+     4,
+     [
+      ".ab.a..aa",
+      "abbaa.aaa",
+      "a.b..a...",
+      "....c....",
+      "...ccc.c.",
+      "..ccccccc"
+     ]
+    ]
+   ]
+  },
+  "rain": {
+   "glyphs": [
+    "╱",
+    "╱",
+    "·",
+    "∘",
+    "◌"
+   ],
+   "focus": 44,
+   "picture": [
+    [
+     4,
+     [
+      ".c..c.c..",
+      "aaaaaaaaa",
+      "abbabbaba",
+      "aaaaaaaaa",
+      ".a.b.a.b.",
+      "..a.b.a.."
+     ]
+    ],
+    [
+     1,
+     [
+      ".c..c.c..",
+      "aaaaaaaaa",
+      "abbabbaba",
+      "aaaaaaaaa",
+      "..a.b.a.b",
+      ".a.b.a..."
+     ]
+    ],
+    [
+     2,
+     [
+      ".c..c.c..",
+      "aaaaaaaaa",
+      "abbabaaba",
+      "aaaaaaaaa",
+      "..a.b.a.b",
+      ".a.b.a..."
+     ]
+    ],
+    [
+     1,
+     [
+      ".c..c.c..",
+      "aaaaaaaaa",
+      "abbabbaba",
+      "aaaaaaaaa",
+      "..a.b.a.b",
+      ".a.b.a..."
+     ]
+    ],
+    [
+     1,
+     [
+      ".c..c....",
+      "aaaaaaaaa",
+      "abbabbaba",
+      "aaaaaaaaa",
+      ".a.b.a.b.",
+      "..a.b.a.."
+     ]
+    ],
+    [
+     3,
+     [
+      ".c..c.c..",
+      "aaaaaaaaa",
+      "abbabbaba",
+      "aaaaaaaaa",
+      ".a.b.a.b.",
+      "..a.b.a.."
+     ]
+    ],
+    [
+     4,
+     [
+      ".c..c.c..",
+      "aaaaaaaaa",
+      "abbabbaba",
+      "aaaaaaaaa",
+      "..a.b.a.b",
+      ".a.b.a..."
+     ]
+    ]
+   ]
+  },
+  "alien": {
+   "glyphs": [
+    "·",
+    "∗",
+    "✦",
+    "✧",
+    "✶",
+    "✧",
+    "✦",
+    "∗"
+   ],
+   "focus": 50,
+   "picture": [
+    [
+     4,
+     [
+      "...aba...",
+      "..abbba..",
+      "...aba...",
+      ".c.....c.",
+      "cc..b..cc",
+      "ccccccccc"
+     ]
+    ],
+    [
+     4,
+     [
+      "..a...a..",
+      "..abbba..",
+      "..a...a..",
+      ".c.....c.",
+      "cc..b..cc",
+      "ccccccccc"
+     ]
+    ],
+    [
+     4,
+     [
+      "...aba...",
+      "..abbba..",
+      "...aba...",
+      ".c.....c.",
+      "cc..b..cc",
+      "ccccccccc"
+     ]
+    ],
+    [
+     4,
+     [
+      "..a...a..",
+      "..abbba..",
+      "..a...a..",
+      ".c.....c.",
+      "cc.....cc",
+      "ccccccccc"
+     ]
+    ]
+   ]
+  },
+  "fireflies": {
+   "glyphs": [
+    "·",
+    "⋆",
+    "✧",
+    "✦",
+    "✧",
+    "⋆"
+   ],
+   "focus": 48,
+   "picture": [
+    [
+     1,
+     [
+      "a..b....a",
+      "a.....c.a",
+      "a.c.b...a",
+      "a.......a",
+      "a.c.....a",
+      "aa.....aa"
+     ]
+    ],
+    [
+     1,
+     [
+      "a..b....a",
+      "a.....c.a",
+      "a...b...a",
+      "a.......a",
+      "a.c.....a",
+      "aa.....aa"
+     ]
+    ],
+    [
+     1,
+     [
+      "a..b....a",
+      "a.....c.a",
+      "a...c...a",
+      "a.......a",
+      "a.c.....a",
+      "aa.....aa"
+     ]
+    ],
+    [
+     1,
+     [
+      "a..b....a",
+      "a.....c.a",
+      "a...c...a",
+      "a.......a",
+      "a.......a",
+      "aa.....aa"
+     ]
+    ],
+    [
+     1,
+     [
+      "a..b....a",
+      "a.....c.a",
+      "a...c...a",
+      "a....b..a",
+      "a.......a",
+      "aa.....aa"
+     ]
+    ],
+    [
+     2,
+     [
+      "a..c....a",
+      "a.......a",
+      "a...c...a",
+      "a....b..a",
+      "a.......a",
+      "aa.....aa"
+     ]
+    ],
+    [
+     2,
+     [
+      "a..c....a",
+      "a.......a",
+      "a.b.....a",
+      "a....b..a",
+      "a.......a",
+      "aa.....aa"
+     ]
+    ],
+    [
+     1,
+     [
+      "a..c....a",
+      "a.......a",
+      "a.b.....a",
+      "a....c..a",
+      "a.b.....a",
+      "aa.....aa"
+     ]
+    ],
+    [
+     1,
+     [
+      "a.......a",
+      "a.......a",
+      "a.b.....a",
+      "a....c..a",
+      "a.b.....a",
+      "aa.....aa"
+     ]
+    ],
+    [
+     1,
+     [
+      "a.....b.a",
+      "a.......a",
+      "a.b.....a",
+      "a....c..a",
+      "a.b.....a",
+      "aa.....aa"
+     ]
+    ],
+    [
+     1,
+     [
+      "a.....b.a",
+      "a.......a",
+      "a.c.....a",
+      "a....c..a",
+      "a.b.....a",
+      "aa.....aa"
+     ]
+    ],
+    [
+     1,
+     [
+      "a.....b.a",
+      "a.......a",
+      "a.c.b...a",
+      "a....c..a",
+      "a.b.....a",
+      "aa.....aa"
+     ]
+    ],
+    [
+     2,
+     [
+      "a.....b.a",
+      "a.......a",
+      "a.c.b...a",
+      "a.......a",
+      "a.c.....a",
+      "aa.....aa"
+     ]
+    ]
+   ]
+  },
+  "deer": {
+   "glyphs": [
+    "·",
+    "∗",
+    "✻",
+    "❋",
+    "✻",
+    "∗"
+   ],
+   "focus": 62,
+   "picture": [
+    [
+     4,
+     [
+      "a.a...a.a",
+      ".aa...aa.",
+      "..aa.aa..",
+      "...aaa..b",
+      "..caaac..",
+      "....a...."
+     ]
+    ],
+    [
+     2,
+     [
+      "a.a...a.a",
+      ".aa...aa.",
+      "..aa.aa..",
+      "...aaa.b.",
+      "..caaac..",
+      "....a...."
+     ]
+    ],
+    [
+     2,
+     [
+      "a.a...a.a",
+      ".aa...aa.",
+      ".aaa.aaa.",
+      "...aaa...",
+      "...aaa...",
+      "....a...."
+     ]
+    ],
+    [
+     4,
+     [
+      "a.a...a.a",
+      ".aa...aa.",
+      "..aa.aa..",
+      "...aaa...",
+      "..caaac..",
+      "....a...."
+     ]
+    ],
+    [
+     4,
+     [
+      "a.a...a.a",
+      ".aa...aab",
+      "..aa.aa..",
+      "...aaa...",
+      "..caaac..",
+      "....a...."
+     ]
+    ]
+   ]
+  },
+  "cabin": {
+   "glyphs": [
+    "·",
+    "∗",
+    "❅",
+    "❆",
+    "❅",
+    "∗"
+   ],
+   "focus": 42,
+   "picture": [
+    [
+     6,
+     [
+      "......b..",
+      "....bba..",
+      "..bbbbbb.",
+      "..acaaca.",
+      "..aaaaaa.",
+      "bbbbbbbbb"
+     ]
+    ],
+    [
+     1,
+     [
+      ".......b.",
+      "....bba..",
+      "..bbbbbb.",
+      "..acaaca.",
+      "..aaaaaa.",
+      "bbbbbbbbb"
+     ]
+    ],
+    [
+     1,
+     [
+      ".......b.",
+      "....bba..",
+      "..bbbbbb.",
+      "..aaaaaa.",
+      "..aaaaaa.",
+      "bbbbbbbbb"
+     ]
+    ],
+    [
+     4,
+     [
+      ".......b.",
+      "....bba..",
+      "..bbbbbb.",
+      "..acaaca.",
+      "..aaaaaa.",
+      "bbbbbbbbb"
+     ]
+    ],
+    [
+     1,
+     [
+      ".........",
+      "....bba..",
+      "..bbbbbb.",
+      "..acaaca.",
+      "..aaaaaa.",
+      "bbbbbbbbb"
+     ]
+    ],
+    [
+     1,
+     [
+      ".........",
+      "....bba..",
+      "..bbbbbb.",
+      "..aaaaaa.",
+      "..aaaaaa.",
+      "bbbbbbbbb"
+     ]
+    ],
+    [
+     2,
+     [
+      ".........",
+      "....bba..",
+      "..bbbbbb.",
+      "..acaaca.",
+      "..aaaaaa.",
+      "bbbbbbbbb"
+     ]
+    ]
+   ]
+  },
+  "desert": {
+   "glyphs": [
+    "·",
+    "+",
+    "✢",
+    "✦",
+    "✢",
+    "+"
+   ],
+   "focus": 50,
+   "picture": [
+    [
+     4,
+     [
+      "......b..",
+      ".....bbb.",
+      "....c.b..",
+      "....cca..",
+      "..ccaaaa.",
+      "ccaaaaaaa"
+     ]
+    ],
+    [
+     2,
+     [
+      "......b..",
+      ".....bbb.",
+      "...c..b..",
+      "....cca..",
+      "..ccaaaa.",
+      "ccaaaaaaa"
+     ]
+    ],
+    [
+     2,
+     [
+      ".........",
+      "......b..",
+      "...c.....",
+      "....cca..",
+      "..ccaaaa.",
+      "ccaaaaaaa"
+     ]
+    ],
+    [
+     4,
+     [
+      "......b..",
+      ".....bbb.",
+      "..c...b..",
+      "....cca..",
+      "..ccaaaa.",
+      "ccaaaaaaa"
+     ]
+    ],
+    [
+     2,
+     [
+      "......b..",
+      ".....bbb.",
+      ".c....b..",
+      "....cca..",
+      "..ccaaaa.",
+      "ccaaaaaaa"
+     ]
+    ],
+    [
+     2,
+     [
+      ".........",
+      "......b..",
+      ".c.......",
+      "....cca..",
+      "..ccaaaa.",
+      "ccaaaaaaa"
+     ]
+    ]
+   ]
+  }
+ }
+}

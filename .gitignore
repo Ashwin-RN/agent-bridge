@@ -7,3 +7,5 @@ build/
 *.egg-info/
 .agent-bridge/
 .env
+
+/window/target/
