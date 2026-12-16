@@ -315,6 +315,7 @@ async def test_a_lead_kept_off_the_loopback_reaches_the_window_through_files_in_
     ("abc agent read a*", False),
     ("cmd /c abc agent list", False),
     ("abc agent page x", False),
+    ('abc agent start --kind look-up --size small --name n --files ".e*" --brief "x"', False),  # a pattern: .env
     ("abc agent list" + " " * 5000 + ";", False),  # read once over: no line takes long
     ('abc agent start --kind look-up --size small --name n --files .env:1-50 --brief "x"', False),
     ('abc agent start --kind look-up --size small --name n --files C:secret.txt --brief "x"', False),

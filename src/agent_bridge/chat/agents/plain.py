@@ -18,6 +18,7 @@ inside that wrapper, only when it is exactly that.
 from __future__ import annotations
 
 import contextlib
+import glob
 import io
 import os
 import re
@@ -92,7 +93,8 @@ def plain(line: object, folder: str, pages: Path) -> bool:
     if args.op != "start":  # list, read, tell, stop
         return True
     given_files = [*args.files, *([args.brief_file] if args.brief_file else [])]
-    return args.mode == "read" and all(inside(path, folder) for path in given_files)
+    return args.mode == "read" and not any(map(glob.has_magic, given_files)) and all(
+        inside(path, folder) for path in given_files)  # what a pattern names is not told by its text
 
 
 def unasked(request: Any, folder: str, pages: Path) -> str | None:

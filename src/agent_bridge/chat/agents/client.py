@@ -15,6 +15,7 @@ module imports nothing beyond the standard library and starts fast. Output is sh
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import sys
@@ -94,7 +95,7 @@ def _request_args(args: argparse.Namespace, stdin: Any) -> tuple[dict[str, Any] 
             brief = _stdin_text(stdin)
         if not brief.strip():
             return None, NO_BRIEF
-        return {"kind": args.kind, "size": args.size, "name": args.name, "files": [_absolute(p) for p in args.files],
+        return {"kind": args.kind, "size": args.size, "name": args.name, "files": [path for entry in args.files for path in _paths(entry)],
                 "mode": args.mode, "model": args.model, "whole": args.whole, "brief": brief}, None
     if args.op == "list":
         return {}, None
@@ -107,6 +108,13 @@ def _request_args(args: argparse.Namespace, stdin: Any) -> tuple[dict[str, Any] 
             return None, NO_TEXT
         return {"id": args.id, "text": text}, None
     return {"id": args.id}, None
+
+
+def _paths(entry: str) -> list[str]:
+    """The paths an entry of --files names: PowerShell and cmd hand over a pattern such as `src/*.py` as it was typed.
+    One that matches nothing stays, to be told as not found."""
+    found = [] if os.path.exists(entry) else sorted(glob.glob(entry, recursive=True))
+    return [_absolute(path) for path in found or [entry]]
 
 
 def _absolute(entry: str) -> str:

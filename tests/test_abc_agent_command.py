@@ -168,3 +168,18 @@ def test_an_address_abc_does_not_give_is_refused_as_such() -> None:
         with pytest.raises(wire.WireError, match="not one abc gives"):
             wire.parse_address(address)
     assert wire.parse_address("tcp:127.0.0.1:8765") == ("127.0.0.1", 8765)
+
+
+async def test_a_pattern_the_shell_hands_over_as_typed_names_its_files(tmp_path: Path) -> None:
+    files(tmp_path, a=12, b=7)
+    (tmp_path / "notes.txt").write_text("not asked for\n", encoding="utf-8")
+    manager = make_manager(tmp_path, Routes(claude=[ScriptedOrchestrator(ready("dontAsk"), [turn("t1", "Done.")])]), [])
+    await manager.open()
+    start = ("start", "--kind", "read", "--size", "small", "--name", "n", "--model", "claude:opus", "--brief", "Read.")
+    try:
+        code, out, err = await abc_agent(shell_env(manager), tmp_path, *start, "--files", "*.py")
+        assert code == 0 and "Given: 2 files, 19 lines." in out, err
+        code, _, err = await abc_agent(shell_env(manager), tmp_path, *start, "--files", "*.rs")
+        assert code != 0 and "not found: *.rs" in err
+    finally:
+        await manager.close()
