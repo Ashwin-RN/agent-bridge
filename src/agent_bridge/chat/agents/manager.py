@@ -690,7 +690,7 @@ class AgentManager:
             return (f"Kept for {job.id}: its turn ended before the message went in, so it goes as the next "
                     "message."), False
         if outcome is not None:
-            return f"Not delivered to {job.id}: {outcome}.", False
+            raise AgentError(f"abc agent: not delivered to {job.id}: {outcome}.")
         return (f"Sent into {job.id}'s running turn; not yet confirmed. If the turn ends before it goes in, it goes as "
                 "the next message."), False
 

@@ -126,8 +126,8 @@ async def test_a_message_steered_into_a_session_that_ends_is_told_as_not_deliver
     told = asyncio.ensure_future(manager.tell(job.id, "Also b."))
     await asyncio.sleep(0.05)
     route.push(SessionEnded("crashed", error="the CLI exited"))
-    line, went = await asyncio.wait_for(told, 2)
-    assert line == f"Not delivered to {job.id}: its session ended first." and not went
+    with pytest.raises(AgentError, match=f"not delivered to {job.id}: its session ended first"):
+        await asyncio.wait_for(told, 2)
     await manager.close()
 
 
@@ -139,8 +139,9 @@ async def test_a_message_given_back_as_its_job_is_stopped_is_not_promised_a_next
     told = asyncio.ensure_future(manager.tell(job.id, "Also b."))
     await asyncio.sleep(0.05)
     await manager.stop(job.id)
-    line, went = await told
-    assert line.startswith(f"Not delivered to {job.id}") and not went and job.next_messages == []
+    with pytest.raises(AgentError, match=f"not delivered to {job.id}"):
+        await told
+    assert job.next_messages == []
     await manager.close()
 
 

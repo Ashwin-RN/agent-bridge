@@ -64,7 +64,7 @@ const RESUME: (&str, &str) = ("resume", "Open a saved session of this folder");
 enum Asked {
     /// The message comes back to the prompt when it is refused.
     Message(String),
-    /// One for this task, shown under its conversation until it has gone.
+    /// One for this task (`Task::waiting`).
     ToTask(String, String),
     Agents(&'static str),
     Files,
@@ -208,7 +208,11 @@ impl App {
     fn refused(&mut self, why: Option<Asked>, line: &str) {
         self.painter.error(line);
         match why {
-            Some(Asked::Message(text) | Asked::ToTask(_, text) | Asked::Note(text)) => self.prompt.give_back(&text),
+            Some(Asked::ToTask(id, text)) => {
+                self.tasks.went(&id, &text);
+                self.prompt.give_back(&text);
+            }
+            Some(Asked::Message(text) | Asked::Note(text)) => self.prompt.give_back(&text),
             Some(Asked::Limits) => self.facts.reading = false,
             _ => {}
         }
@@ -575,10 +579,12 @@ impl App {
     }
     /// A message goes to whose conversation is on the screen; a task that takes none gives way to the main one.
     fn submit(&mut self, text: String) {
-        if let Some(task) = self.tasks.open.map(|n| &self.tasks.list[n].told) {
+        if let Some(n) = self.tasks.open {
+            let task = &self.tasks.list[n].told;
             if task.messages && !text.starts_with(['/', '!']) {
                 let params = json!({"task_id": task.task_id, "text": text});
-                let told = Asked::ToTask(task.task_id.clone(), text);
+                let told = Asked::ToTask(task.task_id.clone(), text.clone());
+                self.tasks.list[n].waiting.push(text);
                 self.view().follow();
                 return self.ask("tell_task", params, told);
             }

@@ -18,6 +18,8 @@ pub struct Task {
     started: Instant,
     ended: Option<Instant>,
     pub painter: Painter,
+    /// What the user wrote to it that is not in its conversation yet.
+    pub waiting: Vec<String>,
 }
 
 impl Task {
@@ -79,7 +81,7 @@ impl Tasks {
             let painter = Painter::new(cwd, false);
             // running until told otherwise: what is first heard of as ended ends here
             let told = TaskUpdated { state: "started".into(), ..Default::default() };
-            self.list.push(Task { told, colour, started: Instant::now(), ended: None, painter });
+            self.list.push(Task { told, colour, started: Instant::now(), ended: None, painter, waiting: Vec::new() });
             self.list.len() - 1
         });
         let task = &mut self.list[n];
@@ -105,6 +107,9 @@ impl Tasks {
             (true, false) => {
                 task.ended = Some(Instant::now());
                 task.painter.close("Ended");
+                if !task.told.messages {
+                    task.waiting.clear();
+                }
             }
             (false, true) => {
                 (task.started, task.ended) = (Instant::now(), None);
@@ -114,7 +119,19 @@ impl Tasks {
         }
     }
 
+    /// A message to a task is in its conversation, or was refused: it waits no longer.
+    pub fn went(&mut self, id: &str, text: &str) {
+        if let Some(task) = self.find(id).map(|n| &mut self.list[n])
+            && let Some(at) = task.waiting.iter().position(|t| t == text)
+        {
+            task.waiting.remove(at);
+        }
+    }
+
     pub fn did(&mut self, id: &str, step: &Step) {
+        if let (true, Some(text)) = (step.kind.is_empty(), &step.text) {
+            self.went(id, text);
+        }
         if let Some(n) = self.find(id) {
             self.list[n].painter.paint(step);
         }

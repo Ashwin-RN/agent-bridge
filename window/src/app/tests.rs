@@ -211,7 +211,9 @@ fn what_is_written_under_an_open_sub_agent_goes_to_it() {
     );
     assert!(w.shows("look at the tests too · on its way"));
     w.answer(json!({"id": id, "result": null}));
+    assert!(w.shows("look at the tests too · on its way"), "until its conversation has it: it may wait for the turn");
     w.say("TaskActivity", json!({"task_id": "listens", "event": {"text": "look at the tests too"}}));
+    assert!(!w.shows("on its way"));
     assert!(w.shows("❯ look at the tests too"), "said in the sub-agent's own conversation");
     w.press(KeyCode::Esc);
     assert!(!w.shows("look at the tests too"));
