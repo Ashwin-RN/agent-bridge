@@ -257,7 +257,7 @@ def unwrap_shell_command(command: str) -> str:
 
 class _CodexParser:
     def feed(self, obj: dict[str, Any]) -> list[StreamEvent]:
-        etype = obj.get("type")
+        etype = _str_or_none(obj.get("type"))  # a list or an object here is an unknown kind, never a crash
         if etype == "thread.started":
             return [StreamEvent("session", text=_str_or_none(obj.get("thread_id")), raw_type=etype)]
         if etype in {"turn.started", "item.updated"}:
@@ -283,7 +283,7 @@ class _CodexParser:
         return [StreamEvent("notice", text=f"unrecognised codex event {etype!r}", raw_type=_str_or_none(etype))]
 
     def _item(self, item: dict[str, Any], *, completed: bool, raw_type: str) -> list[StreamEvent]:
-        itype = item.get("type")
+        itype = _str_or_none(item.get("type"))
         item_id = _str_or_none(item.get("id"))
         status = _str_or_none(item.get("status"))
         raw = f"{raw_type}:{itype}"
@@ -394,7 +394,7 @@ class _ClaudeParser:
         self._seen: dict[str, int] = {}  # message id -> blocks seen in assistant lines
 
     def feed(self, obj: dict[str, Any]) -> list[StreamEvent]:
-        etype = obj.get("type")
+        etype = _str_or_none(obj.get("type"))  # a list or an object here is an unknown kind, never a crash
         parent = _str_or_none(obj.get("parent_tool_use_id"))
         if etype == "stream_event":
             event = obj.get("event")
@@ -426,7 +426,7 @@ class _ClaudeParser:
         return [StreamEvent("notice", text=f"unrecognised claude event {etype!r}", raw_type=_str_or_none(etype))]
 
     def _system(self, obj: dict[str, Any]) -> list[StreamEvent]:
-        sub = obj.get("subtype")
+        sub = _str_or_none(obj.get("subtype"))
         raw = f"system/{sub}"
         if sub == "init":
             return [StreamEvent("session", text=_str_or_none(obj.get("session_id")), raw_type=raw)]
@@ -447,7 +447,7 @@ class _ClaudeParser:
         return [StreamEvent("notice", text=f"claude system {sub}", raw_type=raw)]
 
     def _stream(self, event: dict[str, Any], parent: str | None) -> list[StreamEvent]:
-        etype = event.get("type")
+        etype = _str_or_none(event.get("type"))
         raw = f"stream_event/{etype}"
         if etype == "message_start":
             message = event.get("message")
@@ -617,7 +617,7 @@ class _AgyParser:
         self._deltas: dict[str, list[str]] = {}
 
     def feed(self, obj: dict[str, Any]) -> list[StreamEvent]:
-        event = obj.get("event")
+        event = _str_or_none(obj.get("event"))
         if event == "init":
             return [StreamEvent("session", text=_str_or_none(obj.get("conversation_id")), raw_type=event)]
         if event == "step_update":
@@ -641,7 +641,7 @@ class _AgyParser:
         return [StreamEvent("notice", text=f"unrecognised agy event {event!r}", raw_type=_str_or_none(event))]
 
     def _step(self, su: dict[str, Any]) -> list[StreamEvent]:
-        stype = su.get("step_type")
+        stype = _str_or_none(su.get("step_type"))
         state = _str_or_none(su.get("state"))
         step = _str_or_none(su.get("step_index"))
         raw = f"step_update/{stype}"

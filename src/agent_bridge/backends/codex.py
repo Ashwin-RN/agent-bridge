@@ -267,6 +267,8 @@ def parse_codex_jsonl_events(lines: list[str], *, backend: str = "codex") -> dic
             continue
 
         etype = event.get("type")
+        if not isinstance(etype, str):  # a list or an object here is an unknown kind, never a crash
+            continue
         if etype == "thread.started":
             tid = event.get("thread_id")
             if isinstance(tid, str) and tid:

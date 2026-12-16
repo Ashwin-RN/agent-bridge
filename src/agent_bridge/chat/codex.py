@@ -1123,7 +1123,7 @@ def item_events(method: str, item: dict[str, Any]) -> list[StreamEvent]:
     """The stream events of one `item/started` or `item/completed` line, in the shapes `stream_events` gives
     `codex exec --json` for the same things."""
     completed = method == "item/completed"
-    itype = item.get("type")
+    itype = _str(item.get("type"))  # a list or an object here is an unknown kind, never a crash
     item_id = _str(item.get("id"))
     status = _str(item.get("status"))
     raw = f"{method}:{itype}"
@@ -3854,7 +3854,7 @@ class CodexOrchestrator:
         """A completed item of a review turn: the exit item's text is held, and shown before a message that is
         not the same text (see `ReviewText`); the message itself is shown as any message is."""
         assert self._review is not None
-        itype = item.get("type")
+        itype = _str(item.get("type"))  # a list or an object here is an unknown kind, never a crash
         if itype == "exitedReviewMode":
             self._review.exited(_str(item.get("review")) or "", _str(item.get("id")))
         elif itype == "agentMessage":

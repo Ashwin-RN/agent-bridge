@@ -406,7 +406,8 @@ def _line_width(explicit: int | None) -> int:
 def _table_width(explicit: int | None) -> int | None:
     if explicit is not None:
         return max(1, explicit)
-    if os.environ.get("COLUMNS", "").strip().isdigit():
+    columns = os.environ.get("COLUMNS", "").strip()
+    if columns.isascii() and columns.isdigit():  # `0` to `9` only: `int` reads no `²`
         return max(1, int(os.environ["COLUMNS"]))
     if sys.stdout.isatty():
         import shutil

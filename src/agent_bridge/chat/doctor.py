@@ -81,6 +81,17 @@ def safe_url(url: str) -> str:
         parts = urlsplit(url)
     except ValueError:
         return "(not a URL)"
+    after = url.split("//", 1)[1] if parts.netloc and "//" in url else ""
+    if "@" in after[len(parts.netloc):]:
+        # A password with a `/`, `?` or `#` in it, not escaped (`https://user:12/secret@host/x`), puts the rest of it
+        # in the path, the query or the fragment: what comes before the last `@` may be a credential, so the host is
+        # taken from after it. A URL with an `@` in its own path or query is then shown with the wrong host, never
+        # with a credential.
+        rest = after.rpartition("@")[2]
+        try:
+            parts = urlsplit(f"{parts.scheme}://{rest}")
+        except ValueError:
+            return "(not a URL)"
     host = parts.hostname or ""
     try:
         port = parts.port

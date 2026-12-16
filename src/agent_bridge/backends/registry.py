@@ -22,15 +22,15 @@ class BackendRegistry:
             raise ValueError(f"Invalid backend name {adapter.name!r}.")
         if canonical in self._adapters and not replace:
             raise ValueError(f"Backend {canonical!r} is already registered.")
-        if canonical in self._adapters:
-            self.unregister(canonical)
         alias_keys = adapter.all_alias_keys()
-        for key in alias_keys:
+        for key in alias_keys:  # checked before the old one is taken out: a refused register leaves it in place
             owner = self._aliases.get(key)
             if owner is not None and owner != canonical:
                 raise ValueError(
                     f"Alias {key!r} for backend {canonical!r} conflicts with backend {owner!r}."
                 )
+        if canonical in self._adapters:
+            self.unregister(canonical)
         self._adapters[canonical] = adapter
         for key in alias_keys:
             self._aliases[key] = canonical

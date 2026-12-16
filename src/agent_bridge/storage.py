@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 import time
 from collections.abc import Callable, Iterator
@@ -322,7 +323,7 @@ def _insert_usage_event_row_cur(
 
     def _opt_int(key: str) -> int | None:
         v = u.get(key)
-        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
     conflict = "ON CONFLICT(job_id, attempt_number) DO NOTHING" if keep_existing else ""
     cur.execute(
@@ -1167,7 +1168,7 @@ class BridgeStore:
 
             def _opt_int(key: str) -> int | None:
                 v = usage.get(key)
-                return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+                return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
             has_numeric_usage = any(
                 _opt_int(k) is not None

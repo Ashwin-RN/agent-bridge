@@ -326,6 +326,12 @@ def _select_from_catalog(
     else:
         best = max(candidates, key=_sort_key)
 
+    # A model of another family or provider than the one asked for is a fallback, however it was found: a family
+    # matched only in part (`neon` for `neon-lite`), or one of another provider (`claude-neon` for `neon`).
+    if (family and best.family != family and req_lower not in {"claude", "gpt", "agy-claude", "agy-gpt"}) \
+            or (desired_provider and best.provider != desired_provider):
+        used_family_fallback = True
+
     notices: list[str] = []
     if used_family_fallback and req_lower not in DEFAULT_INTENT_TOKENS:
         notices.append(

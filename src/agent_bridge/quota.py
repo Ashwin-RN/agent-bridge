@@ -29,6 +29,9 @@ logger = logging.getLogger("agent_bridge.quota")
 _FIVE_HOUR_MAX_MINS = 6 * 60
 _WEEKLY_MIN_MINS = 6 * 1440
 _REASON_LIMIT = 160
+# A 5 or a 7 counts only as a whole number: "15h" and "15-hour" are not the 5-hour window, nor "17d" the week.
+_FIVE_HOUR_WORDS = re.compile(r"(?<![\d.])5h|five hour|(?<![\d.])5-hour")
+_SEVEN_DAY_WORDS = re.compile(r"(?<![\d.])7d")
 
 
 def _iso_now() -> str:
@@ -79,7 +82,7 @@ def _window_duration_seconds(label: str | None) -> int | None:
     low = label.strip().lower()
     if low in {"weekly", "week", "7d"} or "week" in low:
         return 7 * 86_400
-    if low in {"5h", "five_hour", "five hour"} or "five hour" in low or "5-hour" in low:
+    if low in {"5h", "five_hour", "five hour"} or _FIVE_HOUR_WORDS.search(low):
         return 5 * 3_600
     m = re.fullmatch(r"(\d+)\s*([dhm])", low)
     if not m:
@@ -95,9 +98,9 @@ def _window_duration_seconds(label: str | None) -> int | None:
 
 def _canonical_window_kind(label: str | None, bucket_id: str | None = None) -> str:
     combined = f"{label or ''} {bucket_id or ''}".lower()
-    if "week" in combined or "7d" in combined:
+    if "week" in combined or _SEVEN_DAY_WORDS.search(combined):
         return "weekly"
-    if "5h" in combined or "five hour" in combined or "5-hour" in combined:
+    if _FIVE_HOUR_WORDS.search(combined):
         return "5h"
     dur = _window_duration_seconds(label)
     if dur is not None and dur > 0:

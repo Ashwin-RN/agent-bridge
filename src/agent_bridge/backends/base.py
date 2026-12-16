@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping
@@ -29,6 +30,8 @@ logger = logging.getLogger("agent_bridge.backends.base")
 
 def to_int(raw: Mapping[str, Any], key: str) -> int:
     val = raw.get(key)
+    if isinstance(val, float) and not math.isfinite(val):  # NaN, or a figure too big for JSON (`1e400`)
+        return 0
     return int(val) if isinstance(val, (int, float)) else 0
 
 

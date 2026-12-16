@@ -376,7 +376,10 @@ def secret_path(path: Any) -> bool:
     if not isinstance(path, str) or not path.strip():
         return False
     parts = _parts(path)
-    return bool(parts) and _maybe_secret(parts) and is_secret(parts)
+    if not parts:
+        return False
+    # also by the path it names, `.` and `..` taken out: `.env/.` is `.env`, as Windows opens it
+    return (_maybe_secret(parts) and is_secret(parts)) or _named_secret(_joined(path.strip().strip("'\"")))
 
 
 def secret_file_there(word: str, folders: Sequence[str] | None) -> bool:

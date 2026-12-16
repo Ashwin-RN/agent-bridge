@@ -328,13 +328,15 @@ as pieces, and each tool call once in its final state; no thoughts, usage, stop 
 message sent in plan mode replays as `/plan` and then ` <the message>`, and a stopped steer as a user message of its
 own with no answer. No image is replayed (`images_load`, agy 1.5.27): a message of text and images comes back as its
 text alone, and a message of images alone does not come back at all, its answer joined to the answer before it as
-one text. abc shows what agy replays and guesses nothing, so a reopened session cannot show that a past message had
-an image. So each user message opens a past turn (a one-word `/...` message is joined with the next when
-that starts with a space, and is a message of its own when another user message, or any text or tool call of the
-agent, comes first), the pieces that follow one another are one message (or thinking), and each call is its start
-and result events at the place it first came in its own turn, as a live turn shows them. A turn is `interrupted`
-when it ends on a command whose output starts `Command was terminated by signal or canceled.` with no text after it,
-else `completed`. The newest whole turns are
+one text. abc puts them back from agy's own record of the conversation (`agy_past_images`, read before the load):
+`[Image]` once per image after a message's text, and a message of images alone as a user message of its own that
+opens a turn at its answer where the record tells it; a record that is missing, cannot be read or does not match
+the replay leaves the replay as it is. So each user message opens a past turn (a one-word `/...` message is joined
+with the next when that starts with a space, and is a message of its own when another user message, or any text or
+tool call of the agent, comes first), the pieces that follow one another are one message (or thinking), and each
+call is its start and result events at the place it first came in its own turn, as a live turn shows them. A turn
+is `interrupted` when it ends on a command whose output starts `Command was terminated by signal or canceled.` with
+no text after it, else `completed`. The newest whole turns are
 kept as the Codex route keeps them (`codex_history._newest`: their entries add up to at most `HISTORY_ENTRIES`, at
 most `HISTORY_TURNS` of them, and the newest is cut when it alone is over), chosen by counting each turn's entries
 before any is built, so no diff is made for a turn left out, nor for the steps the cut leaves out of the newest.
@@ -405,7 +407,7 @@ a request is left `STOP_LEFT_SECONDS` more for the bridge to take, then taken ba
 Not built yet: agy's own slash commands and agy's own sub-agents. `refresh_usage` (the screen takes
 that quietly) and `run_command` raise `Unsupported`, and `stop_task` does for anything but a bridge job (see Bridge
 jobs as rows). Not done at all: audio and embedded context, which
-agy offers and abc has no attachment for, and images in a reopened session's history, which agy does not replay.
+agy offers and abc has no attachment for.
 """
 
 from __future__ import annotations
@@ -429,7 +431,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from agent_bridge import stop_requests
-from agent_bridge.chat import mcp_edit
+from agent_bridge.chat import agy_past_images, mcp_edit
 from agent_bridge.chat.bridge_tasks import BridgeTasks
 from agent_bridge.chat.codex import (
     BRIDGE_SERVER,
@@ -624,6 +626,7 @@ JOBS_QUERY = ("SELECT j.session_id, j.requested_session_id, j.status, j.label, j
               "ORDER BY j.created_at DESC, j.rowid DESC")
 COPY_TRIES = 4  # copies of bridge.db made before it counts as unknown, while a bridge keeps writing it
 COPY_PAUSE = 0.05  # seconds between two copies
+RECORD_WAIT = 3.0  # seconds agy's own record of a session being reopened is waited for (`agy_past_images`)
 JOBS_UNKNOWN = "abc could not check whether a bridge job is running in agy session {id}, so it did not reopen it."
 JOB_ORPHANED = ("The bridge that ran job {job} ended while the job was running, so its turn may still be running in "
                 "agy session {id}, and abc did not reopen it. Once that turn has ended, resume the session with a "
@@ -721,7 +724,8 @@ class _Switch:
     loading: bool = False  # a `session/load` whose reply has not come: its replayed updates are kept in `replay`
     opened: bool = False  # agy has the session open (its `session/new` or `session/load` was answered)
     replay: list[dict[str, Any]] = field(default_factory=list)
-    history: SessionHistory | None = None  # built from `replay` as soon as the load is answered
+    record: agy_past_images.Record | None = None  # agy's own record of it, read before the load: its past images
+    history: SessionHistory | None = None  # built from `replay` (and `record`) as soon as the load is answered
     held: list[dict[str, Any]] = field(default_factory=list)  # its updates after the reply, applied once it is ready
     early: list[tuple[str, dict[str, Any]]] = field(default_factory=list)  # updates before agy named a new session
     folder: str | None = None  # the folder agy keeps it in, when a list already said (as agy writes it)
@@ -1189,11 +1193,16 @@ class AgyOrchestrator:
         """The bridge's jobs, read off the event loop right before the load, for `open_session` and `--resume`
         (whose jobs were read before agy was started too): a session one of them holds, one the bridge would not
         resume, or one abc cannot tell about, is refused with nothing written (the start fails). With `list_too`
-        the list that tells the session's folder is written beside the load."""
+        the list that tells the session's folder is written beside the load. agy's own record of the session (its
+        past images) is read first, so that the jobs stay the last thing read before the load."""
+        assert switch.target is not None
+        record = await self._past_images(switch.target)
+        if self._ended or self._closing or (switch.call != "start" and self._switch is not switch):
+            return
+        switch.record = record
         jobs = await self._jobs()
         if self._ended or self._closing or (switch.call != "start" and self._switch is not switch):
             return
-        assert switch.target is not None
         problem = _job_problem(jobs, switch.target)
         if problem is not None:
             if switch.call == "start":
@@ -1530,7 +1539,11 @@ class AgyOrchestrator:
             if not rows:
                 self._start_new([Notice(CONTINUE_NONE)])
                 return
-            self._load(_Switch("start", rows[0].session_id, name=rows[0].name))  # in this folder: no list after
+            record = await self._past_images(rows[0].session_id)
+            if self._ended or self._closing:
+                return
+            # in this folder: no list after
+            self._load(_Switch("start", rows[0].session_id, name=rows[0].name, record=record))
         except Exception as exc:  # nothing else would end the start
             self._fail_start(f"agy start-up failed at {LIST_SESSIONS}: {type(exc).__name__}: {exc}")
 
@@ -1543,7 +1556,8 @@ class AgyOrchestrator:
 
         def loaded(reply: Reply) -> None:
             switch.loading, switch.opened = False, True
-            switch.history = _history(switch.replay)  # first: a replay that cannot be read refuses the switch
+            # first: a replay that cannot be read refuses the switch
+            switch.history = _history(_with_images(switch.replay, switch.record))
             self._switch_started(switch, reply)
 
         def refused(error: RpcError) -> None:
@@ -1992,6 +2006,24 @@ class AgyOrchestrator:
         """This folder: the window's, which abc gives agy on every call that takes one."""
         assert self._options is not None
         return self._options.cwd
+
+    async def _past_images(self, session_id: str) -> agy_past_images.Record | None:
+        """agy's own record of the session `session_id`, for the images its replay drops (`agy_past_images`): read in
+        a thread, for at most `RECORD_WAIT` seconds. None, with no thread started, when there is no such file, and
+        None when it cannot be used: the history is then the replay's alone."""
+        try:
+            assert self._options is not None
+            folder = agy_past_images.agy_folder((*self._agy_args, *self._options.extra_args), self._options.cwd,
+                                                self._child_env)
+            database = agy_past_images.record_file(folder, session_id)
+            if database is None or not database.is_file():
+                return None
+            return await asyncio.wait_for(asyncio.to_thread(
+                agy_past_images.read_record, folder, session_id, _copy_settled, COPY_TRIES, COPY_PAUSE), RECORD_WAIT)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - whatever went wrong, the replay is shown as it is
+            return None
 
     async def _jobs(self) -> dict[str, _JobSession] | None:
         """The bridge's agy jobs (see Bridge jobs), read in a thread so that the event loop never waits on the
@@ -3466,6 +3498,17 @@ def _job_name(label: Any, preview: Any) -> str | None:
     lines = preview.strip().splitlines() if isinstance(preview, str) else []
     first = lines[0].strip() if lines else ""
     return first[:JOB_NAME_CHARS] or None
+
+
+def _with_images(updates: list[dict[str, Any]], record: agy_past_images.Record | None) -> list[dict[str, Any]]:
+    """A replay with the images of agy's own `record` of the session laid on it (`agy_past_images.restore`), for
+    `_history`; the replay as it is with no record, or with one that does not fit."""
+    if not record:
+        return updates
+    try:
+        return agy_past_images.restore(updates, record, _SLASH_RE)
+    except Exception:  # noqa: BLE001 - a record abc cannot lay on the replay: the replay alone
+        return updates
 
 
 def _history(updates: list[dict[str, Any]]) -> SessionHistory | None:

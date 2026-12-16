@@ -76,8 +76,12 @@ def numbers_in(text: str) -> list[int]:
 
 
 def without_marks(text: str) -> str:
-    """`text` with every mark taken out, with one space that follows it."""
-    return _MARK_AND_SPACE.sub("", text)
+    """`text` with every mark taken out, with one space that follows it; a mark that the pieces left around one
+    make up (`[Image [Image #1]#2]`) is taken out too."""
+    while True:
+        text, taken = _MARK_AND_SPACE.subn("", text)
+        if not taken:
+            return text
 
 
 def first_number(recalled: Iterable[str]) -> int:

@@ -14,6 +14,7 @@ the screen or start a line of their own.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -69,7 +70,7 @@ def truncate(text: str, width: int) -> str:
 
 def format_duration(seconds: float | None) -> str:
     """`12s`, `2m10s`, `1h03m`."""
-    if seconds is None:
+    if seconds is None or not math.isfinite(seconds):
         return ""
     total = max(0, int(seconds))
     if total < 60:

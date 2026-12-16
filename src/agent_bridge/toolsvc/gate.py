@@ -294,6 +294,8 @@ class DenyRules:
 
 
 def _translate(pattern: str) -> str:
+    # A trailing `/` names a folder, as the suffix below does: without it, a root (`/`, `C:/`) would match only itself.
+    pattern = pattern.rstrip("/")
     out: list[str] = []
     i = 0
     while i < len(pattern):
@@ -346,9 +348,15 @@ def load_deny(state_dir: Path, given: str) -> DenyRules:
         if os.name == "nt":
             pattern = pattern.replace("\\", "/")
         pattern = pattern.rstrip("/") or "/"
+        if re.fullmatch(r"[A-Za-z]:", pattern):  # a drive's root, `C:/`, is a folder named in full
+            pattern += "/"
         absolute = pattern.startswith(("/", "**")) or bool(re.match(r"^[A-Za-z]:/", pattern))
         if not absolute:
             raise Refused(DENY_UNREADABLE.format(why="a rule is not an absolute path"))
+        if os.name == "nt" and pattern.startswith("/") and not pattern.startswith("//"):
+            # Windows reads `/x` on the current drive; a real path here always names its drive (`C:/x`), so the
+            # rule is held for every drive, never for none.
+            pattern = "**" if pattern == "/" else "?:" + pattern  # `/` alone: every path, a network one too
         patterns.append(pattern)
     return DenyRules(patterns, off, frozenset(refuse))
 

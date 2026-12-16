@@ -260,7 +260,10 @@ class Matcher:
             line_start = text.rfind("\n", 0, at) + 1
             line_end = text.find("\n", at)
             line_end = len(text) if line_end < 0 else line_end
-            if at + len(needle) <= line_start + SCAN_CHARS:
+            # A line is read without the `\r` that ends it (`iter_lines`), as `scan` reads it: a match that takes it
+            # in is no match, nor is any later one on the line, which would end later still.
+            content_end = line_end - 1 if line_end > line_start and text[line_end - 1] == "\r" else line_end
+            if at + len(needle) <= min(content_end, line_start + SCAN_CHARS):
                 total += 1
                 if len(hits) < limit:
                     hits.append(line_no)
@@ -294,7 +297,8 @@ def blocks(lines: Iterable[str], hits: list[int], context: int, width: int | Non
             out.append("--")
         cut = width if room is None else min(room, width if width is not None else room)
         col = (columns or {}).get(n, 1) if n in hit_set else 1
-        if cut is not None and col + 80 > cut:  # the match would not be seen: show it, from a little before
+        # a match that would not be seen: shown from a little before it. A line of context holds no match.
+        if n in hit_set and cut is not None and col + 80 > cut:
             start = max(1, col - 100)
             out.append(f"{n}: {from_col(n, line, start, cut)}")
             out.append(f"[line {n}: match at character {col:,}]")

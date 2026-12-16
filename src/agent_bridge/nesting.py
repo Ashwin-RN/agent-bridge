@@ -367,11 +367,11 @@ def parse_etime(text: str) -> float | None:
     rest = text.strip()
     if "-" in rest:
         day_part, _, rest = rest.partition("-")
-        if not day_part.isdigit():
+        if not (day_part.isascii() and day_part.isdigit()):  # `0` to `9` only: `int` reads no `²`
             return None
         days = int(day_part)
     parts = rest.split(":")
-    if not 2 <= len(parts) <= 3 or not all(p.isdigit() for p in parts):
+    if not 2 <= len(parts) <= 3 or not all(p.isascii() and p.isdigit() for p in parts):
         return None
     seconds = 0
     for part in parts:

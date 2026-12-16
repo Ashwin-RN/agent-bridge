@@ -45,12 +45,20 @@ _STDERR_LINES = 20
 _DRAIN_WAIT_SECONDS = 10.0  # how long the readers get to finish what an exited process had written
 METHOD_NOT_FOUND = -32601
 
+# Terminal escape sequences, in their 7-bit (ESC ...) and 8-bit (C1) forms: a control sequence (CSI), cut short or
+# not; an operating system command (OSC, such as a hyperlink or a title) up to BEL or the string terminator; a device
+# control, SOS, PM or APC string up to the terminator (or, left unended, the line's end); and the short escapes
+# (ESC ( B, ESC 7, ESC c, ...). Each text is read alone: give it whole lines, since a sequence cut between two
+# pieces leaves its second half as text.
 _ANSI_RE = re.compile(
-    r"\x1b\[[0-?]*[ -/]*[@-~]"
-    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"
-    r"|\x1b[PX^_][^\x1b]*(?:\x1b\\)?"
-    r"|\x1b[@-Z\\-_]"
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?"
+    r"|(?:\x1b\]|\x9d)[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c)?"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c\n]*(?:\x1b\\|\x9c)?"
+    r"|\x1b[ -/]*[0-~]"
 )
+# What is left of the controls once the sequences are gone: a lone ESC, the other C0 and C1 controls and DEL. A tab,
+# a line break and a carriage return are kept for `strip_ansi` to read.
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f]")
 
 RequestId = int | str
 NotificationHandler = Callable[[str, Any], Awaitable[None]]
@@ -97,7 +105,19 @@ class _Pending:
 
 
 def strip_ansi(text: str) -> str:
-    return _ANSI_RE.sub("", text)
+    """`text` as plain text, safe to draw: every escape sequence and every other control is taken out, so no ESC,
+    C1 control or carriage return is left, however the pieces fall (`x\\x1b\\x1b[0m[31my` is `x[31my`, never a live
+    colour). A tab and a line break stay. A carriage return inside a line starts it again, so a progress line shows
+    what it last said (`10%\\r50%` is `50%`; a piece left empty by a trailing `\\r` changes nothing, and the rest of a
+    longer piece before it is not kept, as its erase-line code would have cleared it); `\\r\\n` is a line break."""
+    plain = _CONTROL_RE.sub("", _ANSI_RE.sub("", text))
+    if "\r" not in plain:
+        return plain
+    return "\n".join(_last_said(line) for line in plain.replace("\r\n", "\n").split("\n"))
+
+
+def _last_said(line: str) -> str:
+    return next((piece for piece in reversed(line.split("\r")) if piece), "")
 
 
 def _retrieve(future: asyncio.Future[Any]) -> None:

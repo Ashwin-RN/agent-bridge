@@ -259,7 +259,7 @@ def _entries(items: list[dict[str, Any]], after_plan: bool,
     spawned = {} if spawned is None else spawned
     first_user = True
     for item in items:
-        itype = item.get("type")
+        itype = _text(item.get("type"))  # a list or an object here is an unknown kind, never a crash
         if itype == "userMessage":
             text = _user_text(item.get("content"))
             if first_user and after_plan and text.strip() == IMPLEMENT_PLAN:
@@ -303,7 +303,7 @@ def _user_text(content: Any) -> str:
             continue
         if part.get("type") == "text" and isinstance(part.get("text"), str):
             pieces.append((False, part["text"]))
-        elif part.get("type") in _IMAGE_PARTS:
+        elif _text(part.get("type")) in _IMAGE_PARTS:
             pieces.append((True, IMAGE))
     texts = "\n".join(piece for image, piece in pieces if not image)
     if not any(image for image, _ in pieces) or MARK_RE.search(texts):
