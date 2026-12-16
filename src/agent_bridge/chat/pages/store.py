@@ -321,14 +321,15 @@ def show_outline(kept: Kept) -> str:
         return "\n".join(out)
     room = _room(kept, [*out, "Headings to level 6, with the line each starts at:",
                         f"{len(doc.heads):,} more headings are not shown; read on with `--lines`.", ASK_PART])
-    deepest = max(level for _, level, _ in doc.heads)
+    levels = {level for _, level, _ in doc.heads}
+    deepest = max(levels)
     while True:
         rows = [f"{'  ' * (level - 1)}{heading[:HEADING_MOST]} · {place_of_line(doc, start)}"
                 for start, level, heading in doc.heads if level <= deepest]
-        if sum(len(r) + 1 for r in rows) <= room or deepest == 1:
+        if sum(len(r) + 1 for r in rows) <= room or deepest == min(levels):
             break
         deepest -= 1
-    told = f"Headings{' to level ' + str(deepest) if deepest < max(level for _, level, _ in doc.heads) else ''}"
+    told = f"Headings{' to level ' + str(deepest) if deepest < max(levels) else ''}"
     kept_rows: list[str] = []
     size = 0
     for row in rows:

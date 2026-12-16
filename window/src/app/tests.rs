@@ -267,6 +267,18 @@ fn a_paste_never_sends_and_a_typed_enter_after_it_does() {
 }
 
 #[test]
+fn what_a_job_asks_stays_when_the_session_of_the_windows_agent_ends() {
+    let mut w = Window::new();
+    w.approval("own");
+    w.say(
+        "ApprovalRequested",
+        json!({"request_id": "a1:q", "kind": "command", "title": "Run the job's?", "task_id": "a1", "options": []}),
+    );
+    w.say("SessionEnded", json!({"reason": "crashed"}));
+    assert!(w.shows("Run the job's?") && !w.shows("Run own?"));
+}
+
+#[test]
 fn a_session_that_did_not_start_offers_another_agent() {
     let mut w = Window::new();
     w.say("SessionEnded", json!({"reason": "failed_to_start", "error": "no login"}));

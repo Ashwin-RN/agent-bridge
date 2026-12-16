@@ -23,7 +23,7 @@ can. Every run waits for a place among `max_running`, a follow-up's and a reopen
 Each run's answer is kept in `<state>/chat/agents/<window>/<job>-<run>.md`, with what the job was given and how much
 of it the job had before it (`reads.py`), for `KEEP_DAYS`.
 
-The window's session: `AgentManager(emit=..., cwd=..., on_approval=..., on_ended=...)`, `await open()`, `lead_env()`
+The window's session: `AgentManager(emit=..., cwd=..., on_approval=..., on_ended=...)`, `await open()`, `lead_env(route)`
 into each lead's `SessionOptions.env` (the only way the address and token reach a lead), `base_options` set to the
 lead's, `forget()` when its conversation is left, and `await close()`.
 """
@@ -176,9 +176,9 @@ class AgentManager:
             except OSError:
                 pass  # not empty, or not a folder
 
-    def lead_env(self) -> dict[str, str]:
-        """The window's address and token, for the lead's `SessionOptions.env`. Empty before `open()`."""
-        return self._server.env() if self._server is not None else {}
+    def lead_env(self, route: str) -> dict[str, str]:
+        """How a lead on `route` reaches the window, for its `SessionOptions.env`. Empty before `open()`."""
+        return self._server.env(by_files=route in routes.BY_FILES) if self._server is not None else {}
 
     # --- starting ---
 
@@ -729,7 +729,13 @@ class AgentManager:
         left = list(self.jobs.values())
         self.jobs.clear()
         self._left += left
-        return self._stop_all(left)
+        return self._stop_left(left)
+
+    async def _stop_left(self, left: list[Job]) -> list[BaseException | None]:
+        try:
+            return await self._stop_all(left)
+        finally:
+            self._left = [job for job in self._left if not job.session_over]
 
     async def _stop_all(self, jobs: list[Job]) -> list[BaseException | None]:
         for job in jobs:

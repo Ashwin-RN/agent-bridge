@@ -39,6 +39,7 @@ from agent_bridge.chat.contract import SessionOptions
 from agent_bridge.config import Settings
 
 READ, EDIT = "read", "edit"
+BY_FILES = ("nvidia",)  # the routes whose shell is kept off the loopback: a lead there asks by files (`wire.DROP_ENV`)
 WINDOW_ENV = (wire.ADDR_ENV, wire.TOKEN_ENV, wire.DROP_ENV)  # how a lead reaches its window: blank in a job's
 # A lead's standing line (`SessionOptions.agents_note`): sent with every session, so as short as it can be.
 PAGE_NOTE = ('Web pages, PDFs and long documents: `abc page URL-or-FILE "question"` gives the passages that answer; '

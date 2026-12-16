@@ -236,3 +236,13 @@ def test_firecrawl_is_not_followed_through_a_redirect_with_the_key(site: tuple[S
     with pytest.raises(PageError, match="Firecrawl could not read it either"):
         work.read_url("http://public.example/app", getter, "fc-key")
     assert [path for _, path, _, _ in held.seen] == ["/app", "/v2/scrape"]
+
+
+@pytest.mark.parametrize("gzipped", [False, True])
+def test_a_page_that_breaks_off_is_not_taken_for_a_whole_one(site: tuple[Site, int], gzipped: bool) -> None:
+    held, port = site
+    body = gzip.compress(ARTICLE.encode())[:-20] if gzipped else ARTICLE.encode()
+    headers = {"Content-Encoding": "gzip"} if gzipped else {"Content-Length": str(len(body) + 500)}
+    held.pages["/cut"] = (200, {"Content-Type": "text/html", **headers}, body)
+    with pytest.raises(PageError, match="broke off"):
+        fetcher(port)[0].get("http://example.org/cut")

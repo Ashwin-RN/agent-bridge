@@ -5,6 +5,7 @@ import asyncio
 import dataclasses
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -846,4 +847,37 @@ async def test_the_close_of_an_agent_left_by_a_move_is_not_kept_once_it_is_over(
     await until_true(lambda: "close" in [c.name for c in old.calls])
     await asyncio.sleep(0.1)
     assert not one._closing
+    await one.close()
+
+
+async def test_a_message_queued_in_a_turn_that_ends_with_its_session_comes_back(make, tmp_path):
+    agent = ScriptedOrchestrator(READY, [turn()], delay=0.1)
+    one, window = await make(Starter(tmp_path, claude=[agent]))
+    await window.until(SessionReady)
+    await one.submit("first")
+    await window.until(TurnStarted)
+    await one.submit("second")
+    agent._queue.put_nowait(TurnEnded("t", "failed"))
+    agent._queue.put_nowait(SessionEnded("crashed", error="gone"))
+    assert (await window.until(GivenBack)).text == "second"
+    await asyncio.sleep(0.05)
+    assert not window.reader.done() and sent(agent) == ["first"]
+    await one.close()
+
+
+async def test_a_message_typed_while_the_conversation_is_made_ready_to_move_does_not_go_to_the_old_agent(
+        make, tmp_path, monkeypatch):
+    old, waits = ScriptedOrchestrator(READY, [turn()]), threading.Event()
+    monkeypatch.setattr(session_mod.carrying, "resolve", lambda *_args, **_more: waits.wait(5))
+    starter = Starter(tmp_path, claude=[old], codex=[ScriptedOrchestrator(READY)])
+    one, window = await make(starter)
+    await window.until(SessionReady)
+    one.reopenable = True  # a conversation there is to carry on
+    moving = asyncio.create_task(one.move("codex"))
+    await until_true(lambda: one.switching is not None)
+    with pytest.raises(OrchestratorError):
+        await one.submit("hello")
+    waits.set()
+    await moving
+    assert sent(old) == [] and one.switching is None
     await one.close()

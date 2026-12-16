@@ -33,8 +33,8 @@ from agent_bridge.chat.settings import Settings
 def make(tmp_path):
     made = []
 
-    async def start(starter, **asked):
-        one = Session(starter, "claude", Settings(path=None), History(tmp_path / "history.jsonl"), tmp_path / "state",
+    async def start(starter, agent="claude", **asked):
+        one = Session(starter, agent, Settings(path=None), History(tmp_path / "history.jsonl"), tmp_path / "state",
                       **asked)
         window = Window(one)
         await one.start()
@@ -68,7 +68,7 @@ async def until(test, seconds: float = 3.0) -> None:
 
 async def test_the_lead_gets_the_windows_address_and_it_answers_until_the_session_closes(make, tmp_path):
     lead = ScriptedOrchestrator(READY)
-    one, window = await make(Starter(tmp_path, claude=[lead]))
+    one, window = await make(Starter(tmp_path, nvidia=[lead]), "nvidia")
     await window.until(SessionReady)
     env = lead.calls[0].args[0].env
     reply = await asyncio.to_thread(wire.request, env[wire.ADDR_ENV], env[wire.TOKEN_ENV], "list", {}, cwd=str(tmp_path),
@@ -267,7 +267,7 @@ async def test_agy_as_a_lead_is_told_of_abc_agent_in_its_sessions_instructions(t
 
 async def test_a_lead_kept_off_the_loopback_reaches_the_window_through_files_in_its_working_folder(make, tmp_path):
     lead = ScriptedOrchestrator(READY)
-    one, window = await make(Starter(tmp_path, claude=[lead]))
+    one, window = await make(Starter(tmp_path, nvidia=[lead]), "nvidia")
     await window.until(SessionReady)
     env = lead.calls[0].args[0].env
     drop = Path(env[wire.DROP_ENV])
@@ -361,7 +361,7 @@ async def test_a_window_clears_the_drop_folders_of_windows_that_ended_and_leaves
         folder.mkdir(parents=True)
         (folder / "x.req").write_text("{}", encoding="utf-8")
     lead = ScriptedOrchestrator(READY)
-    one, window = await make(Starter(tmp_path, claude=[lead]))
+    one, window = await make(Starter(tmp_path, nvidia=[lead]), "nvidia")
     await window.until(SessionReady)
     mine = Path(lead.calls[0].args[0].env[wire.DROP_ENV])
     assert not dead.exists() and live.exists() and mine.parent == root and mine.is_dir()
@@ -439,7 +439,7 @@ async def test_a_leads_abc_page_is_read_by_the_window(make, tmp_path):
     (tmp_path / "guide.md").write_text("# Retries\n\nRetries are limited to five, then the upload stops.\n",
                                        encoding="utf-8")
     lead = ScriptedOrchestrator(READY)
-    one, window = await make(Starter(tmp_path, claude=[lead]))
+    one, window = await make(Starter(tmp_path, nvidia=[lead]), "nvidia")
     await window.until(SessionReady)
     env = lead.calls[0].args[0].env
     sent = {"source": str(tmp_path / "guide.md"), "question": "how are retries limited", "outline": False,
@@ -475,3 +475,25 @@ async def test_agy_that_takes_no_standing_lines_says_a_lead_is_not_told_of_abc_a
     said = await s.until(lambda e: isinstance(e, Notice))
     assert said[-1] == Notice(NO_LEAD_LINE.format(recall=""))
     await s.close()
+
+
+async def test_a_window_whose_agent_reaches_the_loopback_leaves_no_folder_in_the_project(make, tmp_path):
+    one, window = await make(Starter(tmp_path, claude=[ScriptedOrchestrator(READY)]))
+    await window.until(SessionReady)
+    assert not (tmp_path / wire.DROP_FOLDER).exists()
+    await one.close()
+
+
+async def test_a_run_whose_follow_up_has_started_is_told_when_that_one_ends(make, tmp_path):
+    job = ScriptedOrchestrator(job_ready("dontAsk"), [job_turn("t1", "One."), job_turn("t2", "Two.")], delay=0.02)
+    one, window = await make(Starter(tmp_path, claude=[ScriptedOrchestrator(READY)]))
+    await window.until(SessionReady)
+    jobs_on(one, tmp_path, claude=[job])
+    started = await one.jobs.start(request(tmp_path))
+    one.jobs.on_ended = lambda ended: one._runs_ended.append(ended.id)  # its line is asked for by hand below
+    await until(lambda: started.turn_open)
+    await one.jobs.tell(started.id, "And two?")
+    await until(lambda: started.run == 2 and started.run_open)
+    one._tell_lead()
+    assert one._lead_notes == [] and not window.of(Notice)
+    await one.close()

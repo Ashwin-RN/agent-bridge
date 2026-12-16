@@ -248,7 +248,7 @@ class Session:
             self._coming = agent
         elif agent is not self.agent:
             self._take(agent)
-        agent.options = dataclasses.replace(agent.options, env={**(agent.options.env or {}), **self.jobs.lead_env()})
+        agent.options = dataclasses.replace(agent.options, env={**(agent.options.env or {}), **self.jobs.lead_env(agent.name)})
         self.jobs.base_options = agent.options
         try:
             await agent.orchestrator.start(agent.options)
@@ -581,7 +581,7 @@ class Session:
         """The turn is over: the next queued message goes, else a line for the lead, else the window is at rest."""
         live = self.agent is not None and not self.agent.ended and self.switching is None and self._coming is None
         if self.queue and live:
-            self._spawn(self._send_queued())
+            self._spawn(self._send_queued(self.queue.pop(0)))
         elif self._lead_notes and live and self.fresh is None:
             self._spawn(self._send_note())
         else:
@@ -594,8 +594,7 @@ class Session:
         self._working()
         self._next()
 
-    async def _send_queued(self) -> None:
-        text = self.queue.pop(0)
+    async def _send_queued(self, text: str) -> None:
         if self._front:
             self._front.pop(0)
         self._waiting()
@@ -1097,13 +1096,16 @@ class Session:
         if live:
             ready = here.ready  # type: ignore[union-attr]
             if ready.session_id and self.reopenable and {here.name, agent} <= set(carrying.ROUTES):  # type: ignore[union-attr]
-                if here.record is not None:  # type: ignore[union-attr]
-                    await asyncio.to_thread(here.record.writer.flush, handover.JOIN_WAIT_SECONDS)  # type: ignore[union-attr]
+                self.switching = "move"  # until then a message is refused: it is for the agent moved to
                 try:
+                    if here.record is not None:  # type: ignore[union-attr]
+                        await asyncio.to_thread(here.record.writer.flush, handover.JOIN_WAIT_SECONDS)  # type: ignore[union-attr]
                     await asyncio.to_thread(carrying.resolve, self.state_dir, ready.session_id, here.options.cwd,  # type: ignore[union-attr]
                                             agent, record_on=here.options.record, model=model)  # type: ignore[union-attr]
                 except carrying.Refused as exc:
                     raise OrchestratorError(NOT_MOVED.format(title=title, why=exc)) from exc
+                finally:
+                    self.switching = None
                 carry_on = ready.session_id
             if ready.mode in models_seen.ASKING and self.settings.agent(agent).get("mode") not in models_seen.ASKING:
                 mode = models_seen.ASK_MODE.get(agent)  # the window asked: so does the agent it goes to
@@ -1223,7 +1225,7 @@ class Session:
             return
         self._asks[request_id] = (job_id, event.request_id)
         name = self.jobs.jobs[job_id].name
-        self.tell(dataclasses.replace(event, request_id=request_id,
+        self.tell(dataclasses.replace(event, request_id=request_id, task_id=job_id,
                                       heading=f"{name} ({job_id}): {event.heading or event.title}"))
 
     def _job_ended(self, job: Job) -> None:
@@ -1235,7 +1237,8 @@ class Session:
         """The jobs whose runs ended, in one line for the lead, unless it is reading them already."""
         self._telling = None
         ids, self._runs_ended = list(dict.fromkeys(self._runs_ended)), []
-        jobs = [job for i in ids if (job := self.jobs.jobs.get(i)) is not None and not job.lead_has_it()]
+        jobs = [job for i in ids if (job := self.jobs.jobs.get(i)) is not None
+                and not job.run_open and not job.lead_has_it()]  # one at work again is told when that run ends
         if not jobs:
             return
         self._lead_notes.append(job_replies.ended(jobs))

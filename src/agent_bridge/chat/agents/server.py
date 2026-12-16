@@ -6,8 +6,8 @@ the server's side). A shell sandbox decides what reaches it. Claude Code on Wind
 lead reaches it as any program of the owner's does. A sandbox that cuts the network may cut the loopback too; one that
 runs the shell as another user (as Codex's Windows sandbox can) may also be kept off a pipe made with default rights,
 so a pipe is not plainly better there. Seen on Windows (2026-12-16): Claude Code's, Codex's and agy's leads reach it;
-NVIDIA's, whose shell runs in Windows' container sandbox, does not, and goes by the drop folder. On Linux, where Codex's sandbox is said to let Unix sockets through and
-not TCP, a Unix socket may serve better: the address is tagged (`tcp:`), so one can be added beside it later without
+NVIDIA's, whose shell runs in Windows' container sandbox, does not, and goes by the drop folder. On Linux, where
+Codex's sandbox is said to let Unix sockets through and not TCP, a Unix socket may serve better: the address is tagged (`tcp:`), so one can be added beside it later without
 changing what the lead is given.
 
 Rules kept here:
@@ -16,9 +16,9 @@ Rules kept here:
   but a refusal, and nothing of the request is acted on;
 - one request line of at most `wire.MAX_REQUEST` bytes, read within `wire.READ_SECONDS`; one reply;
 - the same requests as files in the drop folder (`wire.DROP_ENV`): `.abc-agent/<the window's process id>` in the
-  window's folder, ignored by Git, for a lead whose sandbox keeps it off the loopback; looked in every `DROP_POLL`,
-  and gone at the close. A window that ended without its close leaves its folder: the next window opened in that
-  folder removes each one whose process is no longer running;
+  window's folder, ignored by Git, only for a lead whose sandbox keeps it off the loopback (`routes.BY_FILES`); looked
+  in every `DROP_POLL`, and gone at the close. A window that ended without its close leaves its folder: the next one
+  that needs its own there removes each one whose process is no longer running;
 - the address and the token go to the lead only through `env()`; nothing here logs or writes either;
 - what a client sends wrong is answered with a line (`AgentError`); a client that goes away is let go.
 """
@@ -53,26 +53,34 @@ class AgentServer:
         self._server: asyncio.base_events.Server | None = None
         self._port: int | None = None
         self._clients: set[asyncio.Task[Any]] = set()
+        self._watched = False  # whether the drop folder is there
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._client, HOST, 0, limit=wire.MAX_REQUEST + 2)
         self._port = self._server.sockets[0].getsockname()[1]
+
+    @property
+    def address(self) -> str:
+        return f"tcp:{HOST}:{self._port}"
+
+    def env(self, by_files: bool = False) -> dict[str, str]:
+        """What a lead's shell needs to reach this server; `by_files` for one kept off the loopback."""
+        if by_files and not self._watched:
+            try:
+                self._open_drop()
+            except OSError:  # a folder that cannot be written: the command says that it does not reach the window
+                by_files = False
+        return {wire.ADDR_ENV: self.address, wire.TOKEN_ENV: self._token, wire.DROP_ENV: str(self.drop) if by_files else ""}
+
+    def _open_drop(self) -> None:
         self.root.mkdir(exist_ok=True)
         (self.root / IGNORED).write_text("*\n", encoding="utf-8")
         for left in self.root.iterdir():  # those of windows that ended without their close
             if left.name.isdigit() and left != self.drop and not is_pid_alive(int(left.name)):
                 shutil.rmtree(left, ignore_errors=True)
         self.drop.mkdir(exist_ok=True)
+        self._watched = True
         self._own(self._watch())
-
-    @property
-    def address(self) -> str:
-        return f"tcp:{HOST}:{self._port}"
-
-    def env(self) -> dict[str, str]:
-        if self._port is None:
-            return {}
-        return {wire.ADDR_ENV: self.address, wire.TOKEN_ENV: self._token, wire.DROP_ENV: str(self.drop)}
 
     async def close(self) -> None:
         if self._server is not None:
@@ -84,6 +92,8 @@ class AgentServer:
             except TimeoutError:
                 pass  # a client still writing: its task was cancelled above
             self._server = None
+            if not self._watched:
+                return
             shutil.rmtree(self.drop, ignore_errors=True)
             try:
                 if [path.name for path in self.root.iterdir()] == [IGNORED]:  # no other window's

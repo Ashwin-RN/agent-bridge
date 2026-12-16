@@ -50,7 +50,7 @@ def test_files_read_by_any_command_are_found_by_what_it_printed(tmp_path: Path, 
     assert said(tmp_path, scope, out) == ("given 3 files, 315 lines; all of it came up in what its tools showed it.")
 
 
-@pytest.mark.parametrize("form", ["{n}: {line}", "{n:>6}\t{line}", "{n:>6}→{line}", "a.py:{n}:{line}",
+@pytest.mark.parametrize("form", ["{n}: {line}", "{n:>6}\t{line}", "{n:>6}→{line}", "a.py:{n}:{line}", "v2-x/a.py-{n}-{line}",
                                   r"C:\work\a.py:{n}: {line}", "{line}\r"])
 def test_the_numbers_and_names_that_tools_write_before_a_line_do_not_count(tmp_path: Path, form: str) -> None:
     scope = given(tmp_path, a=4, b=4)
@@ -90,7 +90,7 @@ def test_a_copy_of_another_file_is_counted_when_all_of_it_is_shown(tmp_path: Pat
         (tmp_path / name).write_text(text_of("a", 3), encoding="utf-8")
     scope = scoping.count(["one.py", "two.py"], str(tmp_path))
     assert "all of it came up" in said(tmp_path, scope, text_of("a", 3))
-    assert "Not at all: one.py, two.py" in said(tmp_path, scope, "\n".join(text_of("a", 3).splitlines()[:12]))
+    assert "Cannot be told, having no plain line that is only theirs: one.py, two.py." in said(tmp_path, scope, "\n".join(text_of("a", 3).splitlines()[:12]))
 
 
 def test_only_the_part_given_is_asked_for(tmp_path: Path) -> None:
@@ -122,5 +122,25 @@ def test_only_an_edit_that_was_made_is_a_change(tmp_path: Path) -> None:
         StreamEvent("file_edit", path=str(tmp_path / "declined.py"), status="declined"),
     ):
         record.note(event)
-    assert record.summary() == ("given no files, so there is nothing to compare with. "
+    assert record.summary() == ("given no files by --files, so what it read was not checked. "
                                 "Changed: claude.py, agy.py, codex.py.")
+
+
+@pytest.mark.skipif(shutil.which("powershell") is None, reason="Windows PowerShell only")
+def test_lines_that_the_shell_garbles_are_judged_by_those_around_them(tmp_path: Path) -> None:
+    (tmp_path / "mixed.txt").write_text("".join(f"größe {n} → café\nplain line {n}\n" for n in range(30)), encoding="utf-8")
+    (tmp_path / "other.txt").write_text("größe → naïve café\n" * 30, encoding="utf-8")
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Content mixed.txt,other.txt"], cwd=tmp_path,
+                         capture_output=True, check=True).stdout.decode("utf-8", errors="replace")
+    assert "größe" not in out
+    text = said(tmp_path, scoping.count(["mixed.txt", "other.txt"], str(tmp_path)), out)
+    assert "Not at all" not in text and "In part" not in text
+    assert text.endswith("Cannot be told, having no plain line that is only theirs: other.txt.")
+
+
+def test_a_line_seen_before_still_leads_to_the_lines_around_it(tmp_path: Path) -> None:
+    for name in "ab":  # all but one line is the same in both
+        (tmp_path / f"{name}.py").write_text("\n".join([*LICENCE, f"NAME = 'module {name}'", *LICENCE]), encoding="utf-8")
+    scope = scoping.count(["a.py", "b.py"], str(tmp_path))
+    text = said(tmp_path, scope, "a.py:6:NAME = 'module a'", (tmp_path / "a.py").read_text(encoding="utf-8"))
+    assert "In part" not in text and "Not at all: b.py." in text

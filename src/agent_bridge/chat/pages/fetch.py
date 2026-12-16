@@ -162,6 +162,8 @@ def _body(reply: http.client.HTTPResponse, deadline: float) -> bytes:
         if size > MAX_BYTES:
             raise PageError(f"the page is more than {MAX_BYTES // (1024 * 1024)} MB")
         chunks.append(chunk)
+    if reply.length or (undo is not None and not undo.eof):
+        raise PageError("the page broke off before its end")
     return b"".join(chunks)
 
 

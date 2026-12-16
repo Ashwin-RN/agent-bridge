@@ -108,6 +108,7 @@ said! {
         about: String,
         question: String,
         diff: Option<String>,
+        task_id: Option<String>,
     }
     TaskUpdated {
         task_id: String,

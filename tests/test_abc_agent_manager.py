@@ -331,7 +331,7 @@ async def test_a_job_gets_no_way_back_to_the_window(tmp_path: Path) -> None:
     route = ScriptedOrchestrator(ready("dontAsk"), [turn("t1", "ok")])
     manager = make_manager(tmp_path, Routes(claude=[route]), [])
     await manager.open()
-    lead = manager.lead_env()
+    lead = manager.lead_env("claude")
     assert lead[wire.ADDR_ENV].startswith("tcp:127.0.0.1:") and len(lead[wire.TOKEN_ENV]) >= 32
     job = await manager.start(request(tmp_path))
     await settle(manager, job.id)

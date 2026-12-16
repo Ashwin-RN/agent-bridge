@@ -260,7 +260,8 @@ impl App {
             }
             Event::SessionEnded { reason, error } => {
                 (self.facts.ended, self.working, self.turn) = (true, None, None);
-                self.asks.clear();
+                self.asks.retain(|a| a.request.task_id.is_some()); // a job's question stays
+                self.hits.clear();
                 self.painter.close("The session ended");
                 if let Some(error) = error {
                     self.painter.error(&error);

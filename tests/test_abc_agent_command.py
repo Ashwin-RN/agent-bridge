@@ -36,7 +36,7 @@ async def abc_agent(env: dict[str, str], cwd: Path, *args: str, stdin: str | Non
 def shell_env(manager: AgentManager | None) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if key not in (wire.ADDR_ENV, wire.TOKEN_ENV, wire.JOB_ENV)}
     if manager is not None:
-        env.update(manager.lead_env())
+        env.update(manager.lead_env("claude"))
     return env
 
 
@@ -120,8 +120,8 @@ async def test_the_command_reaches_nothing_without_the_window_or_its_token(tmp_p
 async def test_bad_input_never_reaches_the_jobs_nor_stops_the_server(tmp_path: Path) -> None:
     manager = make_manager(tmp_path, Routes(), [])
     await manager.open()
-    host, port = wire.parse_address(manager.lead_env()[wire.ADDR_ENV])
-    token = manager.lead_env()[wire.TOKEN_ENV]
+    host, port = wire.parse_address(manager.lead_env("claude")[wire.ADDR_ENV])
+    token = manager.lead_env("claude")[wire.TOKEN_ENV]
 
     async def send(raw: bytes) -> dict[str, Any]:
         reader, writer = await asyncio.open_connection(host, port)

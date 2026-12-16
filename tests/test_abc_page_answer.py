@@ -300,3 +300,10 @@ async def test_a_passage_runs_on_to_the_end_of_its_last_sentence(tmp_path: Path,
     write_doc(reply, doc)
     text = await ask(tmp_path, question="zebra model rate")
     assert "we use a rate of\nPdrop = 0.1." in text
+
+
+async def test_headings_that_all_lie_deep_are_listed_even_when_long(tmp_path: Path, worker: tuple[Path, Path]) -> None:
+    _, reply = worker
+    text = "\n".join(f"## Chapter {n} of a long book about many things\n\nText of it." for n in range(400))
+    write_doc(reply, extract.from_markdown(text, "", "markdown"))
+    assert "Chapter 3 of a long book" in await ask(tmp_path, outline=True)

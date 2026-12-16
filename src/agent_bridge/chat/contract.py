@@ -447,6 +447,7 @@ class ApprovalRequested:
     about: str = ""
     question: str = ""
     diff: str | None = None
+    task_id: str | None = None  # a job of `abc agent` asks: it stays open when the session of the window's agent ends
 
 
 @dataclass(frozen=True)
