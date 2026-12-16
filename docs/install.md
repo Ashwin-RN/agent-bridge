@@ -500,7 +500,7 @@ In abc's new window the agent you talk to can give work to another agent, on any
 
 ### Web pages and documents: `abc page`
 
-The agent in abc's new window reads a web page, a PDF, a Word file or a long text with `abc page SOURCE "what you want to know"`. It gets the passages that answer, each with its place, in place of the whole text. `--outline` gives the headings and `--lines START-END` any lines. abc fetches the page itself, finds the passages without a model, and keeps the text in its state folder for  days. A page that refuses a plain fetch is asked of Firecrawl only when `FIRECRAWL_API_KEY` is set.
+The agent in abc's new window reads a web page, a PDF, a Word file or a long text with `abc page SOURCE "what you want to know"`. It gets the passages that answer, each with its place, in place of the whole text. `--outline` gives the headings and `--lines START-END` any lines. abc fetches the page itself, finds the passages without a model, and keeps the text in its state folder for 7 days. A page that refuses a plain fetch is asked of Firecrawl only when `FIRECRAWL_API_KEY` is set.
 
 ### MCP servers: /mcp add and /mcp remove
 
