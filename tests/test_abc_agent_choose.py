@@ -129,3 +129,21 @@ def test_the_nvidia_key_named_in_lower_case_still_reaches_nvidia_jobs(tmp_path: 
     codex = routes.job_env(None, "a1", route="codex", settings=settings, environ=outer)
     assert "NVIDIA_API_KEY" not in nvidia and nvidia["CODEX_API_KEY"] == ""
     assert codex["NVIDIA_API_KEY"] == ""
+
+
+async def test_a_codex_family_picked_before_the_plans_lists_are_read_runs_as_the_id_codex_lists(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No list of the plans' models yet (a new install): the picker has Codex's families by their bare names, which
+    Codex refuses on a ChatGPT plan ("The 'luna' model is not supported"), so the job gets the id Codex lists."""
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    (home / "models_cache.json").write_text(json.dumps({"models": [{"slug": "gpt-6-luna", "visibility": "list"},
+                                                                    {"slug": "gpt-5-luna", "visibility": "list"}]}),
+                                            encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    routes = routes_for_all()
+    manager = make_manager(tmp_path, routes, [])
+    job = await manager.start(request(tmp_path, kind="look-up", size="small", model=None))
+    await settle(manager, job.id)
+    assert routes.made[0][0] == "codex" and routes.made[0][1].called("start")[0].args[0].model == "gpt-6-luna"
+    await manager.close()

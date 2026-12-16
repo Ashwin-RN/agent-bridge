@@ -26,6 +26,25 @@ def token_words(tokens: dict[str, int]) -> str:
     return ", ".join(f"{key} {value:,}" for key, value in list(tokens.items())[:4])
 
 
+# Where each route's usage keeps the cache's part. Codex's `inputTokens` holds `cachedInputTokens` and its
+# `totalTokens` is input and output; agy's `totalTokens` holds `cachedReadTokens` beside `inputTokens`; Claude Code's
+# `input_tokens` leaves out the cache's reads and writes, and it gives no total.
+CACHED_KEYS = ("cachedInputTokens", "cachedReadTokens", "cache_read_input_tokens")
+CLAUDE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+
+
+def token_count(tokens: dict[str, int]) -> str:
+    """One figure for the tokens of a job, and how many of them came from the cache when the route says so."""
+    if "totalTokens" in tokens:
+        total = tokens["totalTokens"]
+    elif "input_tokens" in tokens or "output_tokens" in tokens:
+        total = sum(tokens.get(key, 0) for key in CLAUDE_KEYS)
+    else:  # a shape abc does not know: as the route gave it
+        return token_words(tokens)
+    cached = next((tokens[key] for key in CACHED_KEYS if key in tokens), 0)
+    return f"{total:,}" + (f", {cached:,} of them from the cache" if 0 < cached <= total else "")
+
+
 def model_words(job: Job) -> str:
     chosen = job.chosen
     return " ".join(part for part in (job.route_name(), chosen.label, chosen.effort) if part) + f" ({chosen.why})"
@@ -83,7 +102,7 @@ def read(job: Job, *, full: bool = False, offset: int | None = None) -> tuple[st
     if job.state != ENDED and job.detail:
         lines.append(f"Step: {job.detail}")
     if tokens := job.tokens():
-        lines.append(f"Tokens: {token_words(tokens)}")
+        lines.append(f"Tokens: {token_count(tokens)}.")
     if job.state == WAITING:
         lines.append(f"Waiting for the owner to answer: {', '.join(e.title or e.kind for e in job.approvals.values())}.")
     if job.refused:

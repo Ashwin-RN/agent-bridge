@@ -1,0 +1,98 @@
+"""A lead's own `abc agent` and `abc page` commands that need no question to the user (`unasked`): those that only
+read or manage this window's jobs, and `start` of a job that only reads, as a bridge job that only reads started
+unasked before (`launches.unasked`). `start --mode edit` is always asked, and so is a `start` given a file (`--files`,
+`--brief-file`) outside the window's folder or one that holds secrets (`toolsvc.gate.is_secret`). `abc page` goes out
+to the network, so it is asked, but for a page this window has kept already (`pages/store.py`), which is read from
+what is kept.
+
+The line is read strictly, so that Bash, PowerShell and cmd all run it as the same one command: `abc agent`, then words
+of letters, digits and `_ . / : = + -`, each either bare or with one double-quoted part at its end that holds nothing a
+shell expands, escapes or reads as a quote (no `$`, backtick, `%`, `!`, `^`, curly quote, control character, or
+backslash before the closing quote; a Windows path's backslashes are kept by every shell there, or doubled by Bash,
+which comes to the same path). No single quotes (cmd does not read them as quotes), no second command, redirect, pipe, glob or
+substitution. Whatever does not match, or does not parse as one of the command's own forms, is asked. A route
+that wraps the command in a shell of its own (Codex: `powershell.exe -Command '...'`, `bash -lc '...'`) is read
+inside that wrapper, only when it is exactly that.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import re
+from pathlib import Path, PureWindowsPath
+from typing import Any
+
+from agent_bridge.toolsvc.gate import is_secret
+
+_CURLY = "‘’‚‛“”„‟"
+_WORD = r'[A-Za-z0-9_./:=+-]*(?:"(?:[^"$`\\%!^\x00-\x1f\x7f' + _CURLY + r']|\\(?!"))*")?'
+_LINE = re.compile(f" *(?:{_WORD})(?: +(?:{_WORD}))* *")
+_WRAPPED = (re.compile(r'(?:"[^"\']*[\\/](?:powershell|pwsh)(?:\.exe)?"|(?:[^\s"\']*[\\/])?(?:powershell|pwsh)(?:\.exe)?)'
+                       r' -Command \'([^\']*)\'', re.I),
+            re.compile(r'(?:/usr)?/bin/(?:ba|z)?sh -lc \'([^\']*)\''))
+
+
+def words(line: str) -> list[str] | None:
+    """The words of `line` as every shell gives them to the command, or None when it is not that plain."""
+    if not _LINE.fullmatch(line):
+        return None
+    return [word.replace('"', "") for word in re.findall(_WORD, line) if word]
+
+
+def unwrapped(line: str) -> str:
+    """The command inside a route's own shell wrapper, when the line is exactly that; else the line."""
+    for wrapper in _WRAPPED:
+        if (found := wrapper.fullmatch(line.strip())) is not None:
+            return found.group(1)
+    return line
+
+
+def _inside(path: str, folder: str) -> bool:
+    """Whether `path` lies in `folder` and holds no secrets, by its text only: no disk is read."""
+    home = os.path.normcase(os.path.abspath(folder))
+    there = os.path.normcase(os.path.abspath(os.path.join(home, path)))
+    if there != home and not there.startswith(home.rstrip(os.sep) + os.sep):
+        return False
+    return not is_secret(PureWindowsPath(os.path.relpath(there, home)).parts)
+
+
+def plain(line: object, folder: str, pages: Path) -> bool:
+    """Whether `line` is one command of the window's that needs no question: a `--help`; `abc agent` list, read,
+    tell, stop, or start of a job that only reads, given only files in `folder`; `abc page` of a page kept in
+    `pages`."""
+    if not isinstance(line, str):
+        return False
+    given = words(unwrapped(line))
+    if not given or given[0] != "abc" or given[1:2] not in (["agent"], ["page"]):
+        return False
+    if given[1] == "agent":
+        from agent_bridge.chat.agents.client import build_parser
+    else:
+        from agent_bridge.chat.pages.command import build_parser
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            args = build_parser().parse_args(given[2:])
+    except SystemExit as exc:
+        return exc.code == 0  # argparse ends with 0 only after printing a help
+    if given[1] == "page":
+        from agent_bridge.chat.pages.answer import is_url
+        from agent_bridge.chat.pages.store import place_file
+
+        source = args.source.split("#", 1)[0]
+        return is_url(source) and place_file(pages, source).is_file()
+    if args.op != "start":  # list, read, tell, stop
+        return True
+    given_files = [*args.files, *([args.brief_file] if args.brief_file else [])]
+    return args.mode == "read" and all(_inside(path, folder) for path in given_files)
+
+
+def unasked(request: Any, folder: str, pages: Path) -> str | None:
+    """The answer for a lead's command that needs no question, or None to ask: a command approval whose line is
+    `plain` for the window's `folder` and its kept `pages`."""
+    given = request.input if isinstance(request.input, dict) else {}
+    line = given.get("command") or given.get("CommandLine")
+    if request.kind != "command" or request.parent_id is not None or not plain(line, folder, pages):
+        return None
+    return next((option.id for option in request.options if option.kind == "allow_once"), None)

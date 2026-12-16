@@ -819,3 +819,31 @@ async def test_a_long_job_log_with_one_event_too_many_for_its_prompt_is_shown_wh
     told = []
     await follow.follow(tmp_path, "t", "job-1", lambda: False, told.append)
     assert [e.event for e in told] == [UserMessage("Do it."), *steps]
+
+
+async def test_the_queue_shown_after_every_steer_failed_is_empty(make, tmp_path, monkeypatch):
+    monkeypatch.setattr(images, "MAX_MESSAGE_IMAGE_BYTES", 10)
+    png = tmp_path / "big.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 64)
+    agent = ScriptedOrchestrator(ready(steer=True, images=True), [turn("a")], delay=0.5)
+    one, window = await make(Starter(tmp_path, claude=[agent]))
+    await window.until(SessionReady)
+    mark = await one.attach_image(str(png), "")
+    await one.submit("first")
+    await one.submit(f"{mark} look")
+    await window.until(Waiting((f"{mark} look",), ()))
+    await one.send_now("")
+    await window.until(GivenBack(f"{mark} look"))
+    assert window.of(Waiting)[-1] == Waiting((), ())
+    await one.close()
+
+
+async def test_the_close_of_an_agent_left_by_a_move_is_not_kept_once_it_is_over(make, tmp_path):
+    old, new = ScriptedOrchestrator(READY), ScriptedOrchestrator(READY)
+    one, window = await make(Starter(tmp_path, claude=[old], codex=[new]))
+    await window.until(SessionReady)
+    await one.move("codex")
+    await until_true(lambda: "close" in [c.name for c in old.calls])
+    await asyncio.sleep(0.1)
+    assert not one._closing
+    await one.close()

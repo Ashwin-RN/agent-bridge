@@ -336,7 +336,7 @@ async def test_a_job_gets_no_way_back_to_the_window(tmp_path: Path) -> None:
     options = route.called("start")[0].args[0]
     # abc's own environment holding the lead's (abc started from a lead's shell): the job's process still has none
     child = codex_route.child_env({**os.environ, **lead}, options.env)
-    assert child[wire.ADDR_ENV] == "" and child[wire.TOKEN_ENV] == "" and child[wire.JOB_ENV] == job.id
+    assert child[wire.ADDR_ENV] == "" and child[wire.TOKEN_ENV] == "" and child[wire.JOB_ENV] == manager.job_key(job)
     out: list[str] = []
 
     class Sink:
@@ -637,4 +637,26 @@ async def test_a_session_that_does_not_reopen_fails_the_message_s_run(
     text, _ = replies.read(job)
     assert "run 2" in text and "Claude Code could not reopen its session: not signed in" in text
     check_rule_14(events, job.id)
+    await manager.close()
+
+
+@pytest.mark.parametrize(("usage", "line"), [
+    # Codex (and NVIDIA through it): `inputTokens` holds the cached ones, `totalTokens` is input and output
+    ({"totalTokens": 17229, "inputTokens": 17139, "cachedInputTokens": 13952, "cacheWriteInputTokens": 0,
+      "outputTokens": 90, "reasoningOutputTokens": 0}, "Tokens: 17,229, 13,952 of them from the cache."),
+    # Claude Code: `input_tokens` leaves out the cache's reads and writes, and there is no total
+    ({"input_tokens": 12, "cache_creation_input_tokens": 3000, "cache_read_input_tokens": 31200, "output_tokens": 600},
+     "Tokens: 34,812, 31,200 of them from the cache."),
+    # agy: `totalTokens` holds `cachedReadTokens` beside `inputTokens`
+    ({"inputTokens": 12498, "outputTokens": 130, "cachedReadTokens": 8265, "cachedWriteTokens": 0, "thoughtTokens": 72,
+      "totalTokens": 20893}, "Tokens: 20,893, 8,265 of them from the cache."),
+    ({"input_tokens": 1200, "output_tokens": 80}, "Tokens: 1,280."),  # nothing from the cache: not said
+])
+async def test_read_gives_the_tokens_as_one_figure_and_the_cache_s_part(tmp_path: Path, usage: dict[str, int],
+                                                                         line: str) -> None:
+    route = ScriptedOrchestrator(ready("dontAsk"), [turn("t1", "Done.", tokens=usage)])
+    manager = make_manager(tmp_path, Routes(claude=[route]), [])
+    job = await manager.start(request(tmp_path))
+    text = await settle(manager, job.id)
+    assert [one for one in text.splitlines() if one.startswith("Tokens:")] == [line]
     await manager.close()

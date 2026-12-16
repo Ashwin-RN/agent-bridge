@@ -5,6 +5,7 @@ CLI is started."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 from pathlib import Path
 from typing import Any
@@ -270,9 +271,207 @@ async def test_a_lead_kept_off_the_loopback_reaches_the_window_through_files_in_
     await window.until(SessionReady)
     env = lead.calls[0].args[0].env
     drop = Path(env[wire.DROP_ENV])
-    assert drop.parent == tmp_path and (drop / ".gitignore").read_text(encoding="utf-8") == "*\n"
+    assert drop.parent == tmp_path / ".abc-agent" and (drop.parent / ".gitignore").read_text(encoding="utf-8") == "*\n"
     reply = await asyncio.to_thread(wire.request, "tcp:127.0.0.1:1", env[wire.TOKEN_ENV], "list", {}, cwd=str(tmp_path),
                                     timeout=5, drop=str(drop))
-    assert reply["ok"] and "No jobs" in reply["text"] and list(drop.iterdir()) == [drop / ".gitignore"]
+    assert reply["ok"] and "No jobs" in reply["text"] and list(drop.iterdir()) == []
     await one.close()
-    assert not drop.exists()
+    assert not drop.parent.exists()  # the last window in the folder leaves nothing
+
+
+# --- the lead's own commands that need no question ---
+
+
+@pytest.mark.parametrize(("line", "unasked"), [
+    ("abc agent list", True),
+    ("abc agent read a1 --wait 300", True),
+    ('abc agent tell a1 --text "Look at b.py too, it\'s short."', True),
+    ("abc agent stop a1", True),
+    ("abc agent --help", True),
+    ("abc agent start --help", True),
+    ('abc agent start --kind look-up --size small --name n --files a.py sub/b.py --brief "Find X (and Y)."', True),
+    ('abc agent start --kind look-up --size small --name n --brief="two words"', True),
+    ('"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command \'abc agent list\'', True),
+    ("/bin/bash -lc 'abc agent stop a1'", True),
+    ('abc agent start --kind look-up --size small --name n --files "sub\\b.py" "sub\\\\c.py" --brief "x"', True),
+    ('abc agent start --kind look-up --size small --name n --files sub\\b.py --brief "x"', False),  # Bash drops it
+    ('abc agent tell a1 --text "ends in a backslash\\" --text "x"', False),  # Bash reads \" as a quote
+    ('abc agent start --kind build --size small --name n --mode edit --brief "x"', False),
+    ('abc agent start --kind build --size small --name n --mo edit --brief "x"', False),  # argparse's abbreviation
+    ('abc agent start --kind look-up --size small --name n --brief "x" -- --mode edit', False),
+    ('abc agent start --kind look-up --size small --name n --files ../elsewhere.py --brief "x"', False),
+    ('abc agent start --kind look-up --size small --name n --files .env --brief "x"', False),
+    ("abc agent start --kind look-up --size small --name n --brief-file C:/Users/me/.ssh/id_rsa", False),
+    ("abc agent tell a1 --text 'single quotes: cmd splits them'", False),
+    ('abc agent tell a1 --text "$HOME"', False),
+    ('abc agent tell a1 --text "a`b"', False),
+    ('abc agent tell a1 --text "%PATH%"', False),
+    ("abc agent list; rm -rf build", False),
+    ("abc agent list && del x", False),
+    ("abc agent list | more", False),
+    ("abc agent list > out.txt", False),
+    ("abc agent list\nrm x", False),
+    ("abc agent read $(whoami)", False),
+    ("abc agent read a*", False),
+    ("cmd /c abc agent list", False),
+    ("abc agent page x", False),
+    ("abc page https://example.org/guide \"how are retries limited\"", False),  # out to the network
+])
+def test_the_leads_plain_abc_agent_commands_need_no_question_and_anything_else_is_asked(tmp_path, line, unasked):
+    from agent_bridge.chat.agents.plain import plain
+
+    assert plain(line, str(tmp_path), tmp_path / "pages") is unasked
+
+
+def test_abc_page_of_a_page_the_window_has_kept_needs_no_question(tmp_path):
+    from agent_bridge.chat.agents.plain import plain
+    from agent_bridge.chat.pages.store import place_file
+
+    pages = tmp_path / "pages"
+    line = 'abc page https://example.org/guide "how are retries limited"'
+    assert not plain(line, str(tmp_path), pages)
+    pages.mkdir()
+    place_file(pages, "https://example.org/guide").write_bytes(b"")
+    assert plain(line, str(tmp_path), pages) and plain("abc page https://example.org/guide --outline", str(tmp_path),
+                                                       pages)
+
+
+async def test_the_window_answers_a_leads_plain_command_itself_and_asks_the_user_of_any_other(make, tmp_path):
+    lead = ScriptedOrchestrator(dataclasses.replace(READY, cwd=str(tmp_path)))
+    one, window = await make(Starter(tmp_path, claude=[lead]))
+    await window.until(SessionReady)
+    options = (ALLOW, DENY)
+    lead.push(ApprovalRequested("q1", "command", "Run it?", options, tool="Bash", input={"command": "abc agent list"}))
+    await until(lambda: [c.args[:2] for c in lead.calls if c.name == "answer"] == [("q1", "yes")])
+    asked = ApprovalRequested("q2", "command", "Run it?", options, tool="PowerShell",
+                              input={"command": "abc agent list; Remove-Item x"})
+    lead.push(asked)
+    assert (await window.until(ApprovalRequested)).request_id == "q2"
+    assert not [e for e in window.of(ApprovalRequested) if e.request_id == "q1"]
+    await one.close()
+
+
+# --- the drop folder of a window that ended without its close ---
+
+
+async def test_a_window_clears_the_drop_folders_of_windows_that_ended_and_leaves_a_live_ones(make, tmp_path):
+    root = tmp_path / ".abc-agent"
+    dead, live = root / "999999999", root / str(os.getppid())  # no such process; the test's parent, running
+    for folder in (dead, live):
+        folder.mkdir(parents=True)
+        (folder / "x.req").write_text("{}", encoding="utf-8")
+    lead = ScriptedOrchestrator(READY)
+    one, window = await make(Starter(tmp_path, claude=[lead]))
+    await window.until(SessionReady)
+    mine = Path(lead.calls[0].args[0].env[wire.DROP_ENV])
+    assert not dead.exists() and live.exists() and mine.parent == root and mine.is_dir()
+    await one.close()
+    assert not mine.exists() and live.exists() and (root / ".gitignore").exists()
+
+
+# --- jobs that edit ---
+
+
+async def test_jobs_that_edit_one_folder_run_one_at_a_time(tmp_path):
+    from test_abc_agent_manager import make_manager
+
+    class Starts(list):
+        """The state of the first job as each other job starts."""
+
+        def append(self, event):
+            if isinstance(event, TaskUpdated) and event.detail == "starting" and event.task_id != "a1":
+                super().append((event.task_id, manager.jobs["a1"].state))
+
+    routes = [ScriptedOrchestrator(job_ready("acceptEdits"), [job_turn("t1", "Done.")], delay=0.3), job_route(),
+              ScriptedOrchestrator(job_ready("acceptEdits"), [job_turn("t1", "Done.")])]  # in the order they start
+    starts = Starts()
+    manager = make_manager(tmp_path, Routes(claude=routes), starts)
+    one = await manager.start(request(tmp_path, mode="edit", kind="build", name="one"))
+    two = await manager.start(request(tmp_path, mode="edit", kind="build", name="two"))
+    three = await manager.start(request(tmp_path, name="reads"))
+    await until(lambda: all(manager.jobs[job.id].state == "ended" for job in (one, two, three)), seconds=8)
+    assert [manager.jobs[job.id].outcome for job in (one, two, three)] == ["finished"] * 3
+    assert sorted(starts) == [(two.id, "ended"), (three.id, "running")]  # one that only reads does not wait
+    await manager.close()
+
+
+# --- the work record ---
+
+
+async def test_a_jobs_shell_recalls_the_conversation_of_the_lead_that_started_it(tmp_path, monkeypatch, capsys):
+    from test_chat_fresh_start import S1, seed_record, settle_record
+    from test_chat_record_share import JOBS_OWN, _recall
+
+    from agent_bridge.chat import record
+    from agent_bridge.nesting import ENV_PARENT_JOB
+
+    state = tmp_path / "state"
+    monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
+    monkeypatch.setattr(cli, "textual_available", lambda: False)
+    assert cli.main(["migrate", "--apply"]) == 0
+    folder = tmp_path / "project"
+    folder.mkdir()
+    seed_record(state, folder)
+    lead = ScriptedOrchestrator(dataclasses.replace(READY, session_id=S1, cwd=str(folder)))
+    one = Session(Starter(folder, claude=[lead]), "claude", Settings(path=None), History(tmp_path / "h.jsonl"), state)
+    window = Window(one)
+    await one.start()
+    await window.until(SessionReady)
+    work = record.SessionRecord.open(state, route="claude",
+                                     options=SessionOptions(cwd=str(folder), resume=S1, record_share=True))
+    work.event(window.of(SessionReady)[0])
+    one.agent.record = work
+    route = job_route()
+    jobs_on(one, tmp_path, claude=[route])
+    job = await one.jobs.start(request(folder))
+    await until(lambda: one.jobs.jobs[job.id].state == "ended")
+    settle_record(state)
+    marker = route.calls[0].args[0].env[ENV_PARENT_JOB]  # what the job's processes carry
+    code, out = _recall(monkeypatch, capsys, **{record_cli.JOB_ENV: marker, "CLAUDE_CODE_SESSION_ID": JOBS_OWN})
+    assert code == 0 and "retry limit of five" in out
+    await one.close()
+
+
+# --- abc page ---
+
+
+async def test_a_leads_abc_page_is_read_by_the_window(make, tmp_path):
+    (tmp_path / "guide.md").write_text("# Retries\n\nRetries are limited to five, then the upload stops.\n",
+                                       encoding="utf-8")
+    lead = ScriptedOrchestrator(READY)
+    one, window = await make(Starter(tmp_path, claude=[lead]))
+    await window.until(SessionReady)
+    env = lead.calls[0].args[0].env
+    sent = {"source": str(tmp_path / "guide.md"), "question": "how are retries limited", "outline": False,
+            "lines": None}
+    reply = await asyncio.to_thread(wire.request, env[wire.ADDR_ENV], env[wire.TOKEN_ENV], "page", sent,
+                                    cwd=str(tmp_path), timeout=60)
+    assert reply["ok"] and "limited to five" in reply["text"]
+    await one.close()
+
+
+def test_a_lead_and_the_jobs_that_can_reach_the_network_are_told_of_abc_page(tmp_path):
+    from agent_bridge.chat.agents import routes
+
+    assert routes.PAGE_NOTE in LEAD_NOTE
+    told = {(route, mode) for route in ("claude", "agy", "codex", "nvidia") for mode in ("read", "edit")
+            if routes.job_options(None, route=route, mode=mode, cwd=str(tmp_path), model=None, effort=None,
+                                  job_id="a1", settings=_settings(tmp_path)).agents_note == routes.PAGE_NOTE}
+    assert told == {("claude", "edit"), ("agy", "edit")}
+
+
+async def test_agy_that_takes_no_standing_lines_says_a_lead_is_not_told_of_abc_agent(tmp_path):
+    from test_chat_agy import AgySession, _steps
+
+    from agent_bridge.chat.agy import NO_LEAD_LINE
+
+    steps = _steps("new_session")
+    for step in steps:
+        result = step.get("msg", {}).get("result") if step.get("dir") == "in" else None
+        if isinstance(result, dict) and isinstance(result.get("agentCapabilities"), dict):
+            result["agentCapabilities"].pop("_meta", None)
+    s = AgySession(tmp_path, steps)
+    await s.ready(agents_note="NOTE", share_note=False)
+    said = await s.until(lambda e: isinstance(e, Notice))
+    assert said[-1] == Notice(NO_LEAD_LINE.format(recall=""))
+    await s.close()

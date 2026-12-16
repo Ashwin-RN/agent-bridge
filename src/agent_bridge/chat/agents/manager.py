@@ -87,6 +87,10 @@ def _default_make(route: str) -> Any:
     return orchestrator
 
 
+def _folder(job: Job) -> str:
+    return os.path.normcase(os.path.abspath(job.cwd))
+
+
 class AgentManager:
     def __init__(
         self,
@@ -134,6 +138,14 @@ class AgentManager:
         if self._settings is None:
             self._settings = Settings.from_env()
         return self._settings
+
+    def job_key(self, job: Job) -> str:
+        """The job's id among every window's: what its environment carries (`routes.job_env`)."""
+        return f"{self.window_id}-{job.id}"
+
+    def pages(self) -> Path:
+        """Where this window keeps the pages `abc page` read (`pages/answer.py`)."""
+        return self.state_dir / "chat" / "pages" / self.window_id
 
     def answers_root(self) -> Path:
         return self.state_dir / "chat" / "agents"
@@ -208,14 +220,18 @@ class AgentManager:
 
     def _launch_waiting(self) -> None:
         """Give each free place to the next queued run, in the order the jobs were started: a job's first, one on a
-        session to reopen, or a message to its open session. Every run starts here, so `max_running` holds for all."""
-        running = sum(1 for job in self.jobs.values() if job.state in (STARTING, RUNNING, WAITING))
+        session to reopen, or a message to its open session. Every run starts here, so `max_running` holds for all. A
+        job that edits runs in the owner's folder itself, so one at a time edits a folder: the next waits for it."""
+        busy = [job for job in self.jobs.values() if job.state in (STARTING, RUNNING, WAITING)]
+        running, editing = len(busy), {_folder(job) for job in busy if job.mode == routes.EDIT}
         for job in self.jobs.values():
             if self._closed or running >= self.max_running:
                 return
-            if job.state != QUEUED or job.stopping:
+            if job.state != QUEUED or job.stopping or job.mode == routes.EDIT and _folder(job) in editing:
                 continue
             running += 1
+            if job.mode == routes.EDIT:
+                editing.add(_folder(job))
             if job.pump is None or job.pump.done():
                 job.state, job.detail = STARTING, "reopening its session" if job.reopen else "starting"
                 self._emit_task(job, "progress")
@@ -297,7 +313,7 @@ class AgentManager:
         except AgentError as exc:
             return str(exc)
         options = routes.job_options(self.base_options, route=job.chosen.route, mode=job.mode, cwd=job.cwd,
-                                     model=job.chosen.model, effort=job.chosen.effort, job_id=job.id,
+                                     model=job.chosen.model, effort=job.chosen.effort, job_id=self.job_key(job),
                                      settings=self.settings, resume=job.session_id if job.reopen else None)
         try:
             await job.orchestrator.start(options)

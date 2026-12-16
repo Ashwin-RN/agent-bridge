@@ -597,6 +597,9 @@ HELD_FOR_FOLDER = "Your message goes once agy says which folder this session wor
 # The work record on, but agy does not offer to take more instructions (`_standing`): the session is not told of it
 NO_STANDING_LINE = ("This agy does not take abc's line about the work record, so the model is not told of abc recall: "
                     "ask it to run abc recall when earlier work matters.")
+# The same, for a lead of abc's window, whose line says how to start sub-agents (`SessionOptions.agents_note`)
+NO_LEAD_LINE = ("This agy does not take abc's standing lines, so the model is not told to start sub-agents with abc "
+                "agent{recall}: ask it to when it matters.")
 HELD_FOR_MODE = "agy did not switch to {mode} mode, so your message waits. Pick a mode with /mode."
 FOLDER_UNCONFIRMED = "agy did not say which folder this session works in, so your message went without it."
 FOLDER_UNKNOWN = "agy did not say which folder this session works in."  # the same, with no message waiting
@@ -1594,7 +1597,8 @@ class AgyOrchestrator:
         if not (isinstance(prompt, dict) and prompt.get("append") is True):
             if not self._standing_told:
                 self._standing_told = True
-                switch.after.append(Notice(NO_STANDING_LINE))
+                switch.after.append(Notice(NO_STANDING_LINE if not options.agents_note else NO_LEAD_LINE.format(
+                    recall=" nor of abc recall" if options.share_note else "")))
             return {}
         return {"_meta": {"antigravity": {"systemPrompt": {"append": "\n\n".join(standing)}}}}
 

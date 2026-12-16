@@ -625,6 +625,10 @@ def record_reach(options: Any, agent: str) -> Any:
         return options
 
 
+# The commands a lead of abc's window runs in its shell, which ask the window (`agents/server.py`), by their modules
+WINDOW_COMMANDS = {"agent": "agent_bridge.chat.agents.client", "page": "agent_bridge.chat.pages.command"}
+
+
 def lead_options(options: Any) -> Any:
     """A lead of abc's own window: `abc agent` reachable from its shell (the launchers first on its PATH) and named in
     its standing instructions, and the other ways to start sub-agents off: the bridge's server and the agent's own."""
@@ -699,18 +703,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         from agent_bridge.chat.trace import migrate_main
 
         return migrate_main(argv[1:])
-    if argv[:1] and (argv[0] in RECORD_COMMANDS or argv[0] == "agent"):
-        # As doctor: before the Textual check and the parser. `recall` and `agent` (abc's own sub-agents,
-        # `agents/client.py`) are run by a model in its own shell: written in UTF-8, as `abc -p` writes, so no
-        # character can fail the command.
+    if argv[:1] and (argv[0] in RECORD_COMMANDS or argv[0] in WINDOW_COMMANDS):
+        # As doctor: before the Textual check and the parser. `recall`, `agent` (abc's own sub-agents,
+        # `agents/client.py`) and `page` (`pages/command.py`) are run by a model in its own shell: written in UTF-8, as
+        # `abc -p` writes, so no character can fail the command.
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
         except Exception:  # noqa: BLE001
             pass
-        if argv[0] == "agent":
-            from agent_bridge.chat.agents import client
-
-            return client.main(argv[1:])
+        if argv[0] in WINDOW_COMMANDS:
+            return importlib.import_module(WINDOW_COMMANDS[argv[0]]).main(argv[1:])
         from agent_bridge.chat import record_cli
 
         return (record_cli.recall_main if argv[0] == "recall" else record_cli.record_main)(argv[1:])

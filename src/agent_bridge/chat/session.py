@@ -31,6 +31,8 @@ from agent_bridge.chat import clipboard, handing, handover, images, job_commands
 from agent_bridge.chat import prompt_keys
 from agent_bridge.chat import trace as tracing
 from agent_bridge.chat.agents import replies as job_replies
+from agent_bridge.chat.agents.plain import unasked as job_commands_unasked
+from agent_bridge.chat.agents.routes import parent_job
 from agent_bridge.chat.agents.job import Job
 from agent_bridge.chat.agents.manager import AgentManager
 from agent_bridge.chat.contract import (
@@ -362,7 +364,7 @@ class Session:
             self.tell(dataclasses.replace(event, turns=tuple(dataclasses.replace(turn, entries=tuple(
                 self.tasks.worded(e) if isinstance(e, StreamEvent) else e for e in turn.entries)) for turn in event.turns)))
         elif isinstance(event, ApprovalRequested):
-            yes = launches.unasked(event, self._cwd())
+            yes = launches.unasked(event, self._cwd()) or job_commands_unasked(event, self._cwd(), self.jobs.pages())
             if yes is None:
                 self.tell(launches.asked(event))
             else:
@@ -1186,6 +1188,22 @@ class Session:
     def _job_event(self, event: Any) -> None:
         if event.task_id in self.jobs.jobs:  # not one of a conversation left, being stopped: its row is gone
             self._task(event)
+            self._file_job(event)
+
+    def _file_job(self, event: Any) -> None:
+        """A job's work in the lead's work record, as a sub-agent's: its steps and answer, and its row told as a bridge
+        job's, by the marker its processes carry (`routes.parent_job`), so that its shell's `abc recall` reads the
+        lead's conversation."""
+        record = self.agent.record if self.agent is not None else None
+        if record is None or isinstance(event, TaskActivity) and not isinstance(event.event, StreamEvent):
+            return  # the brief and the user's messages to the job are not its work
+        if isinstance(event, TaskUpdated):
+            job = self.jobs.jobs[event.task_id]
+            event = dataclasses.replace(event, kind="bridge", job_id=parent_job(self.jobs.job_key(job)),
+                                        backend=job.chosen.route, model=job.chosen.model)
+        record.event(event)
+        for line in record.take_lines():
+            self.tell(Notice(line))
 
     def _task(self, event: Any) -> None:
         """A task's event, the lead's or a job's, as the window is told it."""

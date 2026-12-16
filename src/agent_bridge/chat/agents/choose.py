@@ -9,6 +9,7 @@ Read the files here off the event loop (`asyncio.to_thread`): the plans' lists a
 from __future__ import annotations
 
 from collections.abc import Collection
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -63,7 +64,19 @@ def _named(model: str, state_dir: Path, settings: Settings, routes: Collection[s
 
 def choose(kind: str, size: str, *, model: str | None, state_dir: Path, settings: Settings, routes: Collection[str],
            exclude: Collection[str] = ()) -> Chosen:
-    """The model for a job. Raises `ChooseError` with a line fit to show."""
+    """The model for a job. Raises `ChooseError` with a line fit to show. Codex on a ChatGPT plan takes no family's
+    bare name ("luna", as the picker has it before the plans' lists are read): it gets the id Codex lists for it, as
+    the bridge's Codex jobs do (`codex_family_model`)."""
+    chosen = _choose(kind, size, model=model, state_dir=state_dir, settings=settings, routes=routes, exclude=exclude)
+    if chosen.route != "codex" or not chosen.model:
+        return chosen
+    from agent_bridge.backends.codex import codex_family_model
+
+    return dataclasses.replace(chosen, model=codex_family_model(chosen.model))
+
+
+def _choose(kind: str, size: str, *, model: str | None, state_dir: Path, settings: Settings, routes: Collection[str],
+            exclude: Collection[str]) -> Chosen:
     if kind not in pick.KINDS:
         raise ChooseError(f"abc agent: --kind is one of {', '.join(pick.KINDS)}, not {kind!r}.")
     if size not in pick.SIZES:

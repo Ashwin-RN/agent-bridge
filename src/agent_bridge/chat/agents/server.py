@@ -5,8 +5,8 @@ macOS and Linux alike (this Python has no AF_UNIX on Windows; a named pipe needs
 the server's side). A shell sandbox decides what reaches it. Claude Code on Windows has no shell sandbox, so its
 lead reaches it as any program of the owner's does. A sandbox that cuts the network may cut the loopback too; one that
 runs the shell as another user (as Codex's Windows sandbox can) may also be kept off a pipe made with default rights,
-so a pipe is not plainly better there. NOT CHECKED on any route's sandbox yet: whether Codex's, agy's and Claude
-Code's sandboxes let a lead reach the window. On Linux, where Codex's sandbox is said to let Unix sockets through and
+so a pipe is not plainly better there. Seen on Windows (2026-12-16): Claude Code's, Codex's and agy's leads reach it;
+NVIDIA's, whose shell runs in Windows' container sandbox, does not, and goes by the drop folder. On Linux, where Codex's sandbox is said to let Unix sockets through and
 not TCP, a Unix socket may serve better: the address is tagged (`tcp:`), so one can be added beside it later without
 changing what the lead is given.
 
@@ -15,8 +15,10 @@ Rules kept here:
 - a random token per window (`secrets.token_urlsafe`), compared in constant time; a request without it gets nothing
   but a refusal, and nothing of the request is acted on;
 - one request line of at most `wire.MAX_REQUEST` bytes, read within `wire.READ_SECONDS`; one reply;
-- the same requests as files in the drop folder (`wire.DROP_ENV`, `.abc-agent` in the window's folder, ignored by
-  Git), for a lead whose sandbox keeps it off the loopback; looked for every `DROP_POLL`, and gone at the close;
+- the same requests as files in the drop folder (`wire.DROP_ENV`): `.abc-agent/<the window's process id>` in the
+  window's folder, ignored by Git, for a lead whose sandbox keeps it off the loopback; looked in every `DROP_POLL`,
+  and gone at the close. A window that ended without its close leaves its folder: the next window opened in that
+  folder removes each one whose process is no longer running;
 - the address and the token go to the lead only through `env()`; nothing here logs or writes either;
 - what a client sends wrong is answered with a line (`AgentError`); a client that goes away is let go.
 """
@@ -28,24 +30,26 @@ import hmac
 import json
 import os
 import secrets
+import shutil
 from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat.agents import replies, wire
 from agent_bridge.chat.agents.job import AgentError, StartRequest
 from agent_bridge.chat.agents.manager import AgentManager
+from agent_bridge.process_control import is_pid_alive
 
 HOST = "127.0.0.1"
 DROP_FOLDER = ".abc-agent"
 DROP_POLL = 0.1
 IGNORED = ".gitignore"
-OPS = frozenset({"start", "list", "read", "tell", "stop"})
+OPS = frozenset({"start", "list", "read", "tell", "stop", "page"})  # `page`: `abc page` (`chat/pages`)
 NO_TOKEN = "abc agent: refused: the request did not carry this window's token."
 
 
 class AgentServer:
-    def __init__(self, manager: AgentManager, drop: Path) -> None:
-        self.manager, self.drop = manager, drop
+    def __init__(self, manager: AgentManager, root: Path) -> None:
+        self.manager, self.root, self.drop = manager, root, root / str(os.getpid())
         self._token = secrets.token_urlsafe(32)
         self._server: asyncio.base_events.Server | None = None
         self._port: int | None = None
@@ -54,8 +58,12 @@ class AgentServer:
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._client, HOST, 0, limit=wire.MAX_REQUEST + 2)
         self._port = self._server.sockets[0].getsockname()[1]
+        self.root.mkdir(exist_ok=True)
+        (self.root / IGNORED).write_text("*\n", encoding="utf-8")
+        for left in self.root.iterdir():  # those of windows that ended without their close
+            if left.name.isdigit() and left != self.drop and not is_pid_alive(int(left.name)):
+                shutil.rmtree(left, ignore_errors=True)
         self.drop.mkdir(exist_ok=True)
-        (self.drop / IGNORED).write_text("*\n", encoding="utf-8")
         self._own(self._watch())
 
     @property
@@ -77,11 +85,13 @@ class AgentServer:
             except TimeoutError:
                 pass  # a client still writing: its task was cancelled above
             self._server = None
+            shutil.rmtree(self.drop, ignore_errors=True)
             try:
-                (self.drop / IGNORED).unlink()
-                self.drop.rmdir()
+                if [path.name for path in self.root.iterdir()] == [IGNORED]:  # no other window's
+                    (self.root / IGNORED).unlink()
+                    self.root.rmdir()
             except OSError:
-                pass  # a request dropped since, or a file of someone else's: the folder stays
+                pass  # another window made its folder meanwhile, or the folder is gone
 
     def _own(self, work: Any) -> None:
         task = asyncio.get_running_loop().create_task(work)
@@ -157,6 +167,10 @@ class AgentServer:
 
     async def _do(self, op: str, args: dict[str, Any], cwd: str) -> tuple[str, dict[str, Any]]:
         manager = self.manager
+        if op == "page":
+            from agent_bridge.chat.pages.answer import answer
+
+            return await answer(args, root=manager.cwd, state_dir=manager.state_dir, window=manager.window_id)
         if op == "start":
             files = args.get("files") or []
             if not isinstance(files, list) or not all(isinstance(one, str) for one in files):

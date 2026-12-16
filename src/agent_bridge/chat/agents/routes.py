@@ -41,9 +41,16 @@ from agent_bridge.config import Settings
 READ, EDIT = "read", "edit"
 WINDOW_ENV = (wire.ADDR_ENV, wire.TOKEN_ENV, wire.DROP_ENV)  # how a lead reaches its window: blank in a job's
 # A lead's standing line (`SessionOptions.agents_note`): sent with every session, so as short as it can be.
-LEAD_NOTE = (f"For sub-agents run `abc agent` in the shell, not other sub-agent tools: `abc agent start --kind "
-             f"{'|'.join(KINDS)} --size {'|'.join(SIZES)} --name NAME --brief TEXT [--files PATH...]`. You are told "
-             "when a job ends; `abc agent read ID` gives its answer. `abc agent --help` for more.")
+PAGE_NOTE = ('Web pages, PDFs and long documents: `abc page URL-or-FILE "question"` gives the passages that answer; '
+             "ask again in the page's own words when they do not. Never fetch them whole.")
+LEAD_NOTE = ("Sub-agents: in the shell, `abc agent start --kind " + "|".join(KINDS) + " --size " + "|".join(SIZES)
+             + ' --name NAME --brief "TEXT" [--files PATH...] [--mode edit] [--model ROUTE:MODEL, only one the owner '
+             "named]`. Here it stands in for agent-bridge's `run` tool and its skill. It returns at once; you are told "
+             "when the job ends, then `abc agent read ID`. Also `list`, `tell ID --text`, `stop ID`. " + PAGE_NOTE)
+# The routes whose jobs can run `abc page`: a job is kept off the window, so the command reads the page in the job's
+# own shell. A job that edits asks the user before it runs a command, and on Claude Code and agy that shell reaches
+# the network; Codex's and NVIDIA's sandboxes keep it off, and a job that only reads runs no command it is not let.
+PAGE_ROUTES = ("claude", "agy")
 
 
 @dataclass(frozen=True)
@@ -82,6 +89,12 @@ def route_mode(route: str, mode: str) -> RouteMode | None:
     return make().get(mode) if make is not None else None
 
 
+def parent_job(job_id: str) -> str:
+    """The bridge's nesting marker a job is given (`nesting.ENV_PARENT_JOB`), which is also how the work record finds
+    the lead's conversation from the job's shell (`record_cli.JOB_ENV`), as it finds a bridge job's."""
+    return f"abc-{job_id}"
+
+
 def job_env(base: Mapping[str, str] | None, job_id: str, *, route: str, settings: Settings,
             environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """A job's own environment additions. A route adds `SessionOptions.env` over abc's own environment, so a variable
@@ -110,7 +123,7 @@ def job_env(base: Mapping[str, str] | None, job_id: str, *, route: str, settings
 
         blank += [name for name in {**source, **env} if name.upper() in CLAUDE_API_CREDENTIAL_ENV]
     env.update({name: "" for name in blank})
-    env.update({**dict.fromkeys(WINDOW_ENV, ""), wire.JOB_ENV: job_id, ENV_PARENT_JOB: f"abc-{job_id}"})
+    env.update({**dict.fromkeys(WINDOW_ENV, ""), wire.JOB_ENV: job_id, ENV_PARENT_JOB: parent_job(job_id)})
     return env
 
 
@@ -119,7 +132,7 @@ def job_options(base: SessionOptions | None, *, route: str, mode: str, cwd: str,
     """The session options of a job: abc's own start options (`base`, as the window started the lead) with the job's
     folder, model, effort and mode, its flags, and its environment. Nothing of the lead's own session carries over (its
     flags, a session to reopen, the next-message guess, a fresh start, the bridge's MCP server, its own sub-agents, the
-    lead's line about `abc agent`)."""
+    lead's line about `abc agent`). A job that can run `abc page` (`PAGE_ROUTES`) is told of it."""
     chosen = route_mode(route, mode)
     if chosen is None:
         raise ValueError(f"abc has no {mode} mode for {route} jobs.")
@@ -127,5 +140,6 @@ def job_options(base: SessionOptions | None, *, route: str, mode: str, cwd: str,
               "continue_last": False, "skip_permissions": False, "chrome": False, "extra_args": chosen.extra_args,
               "env": job_env(base.env if base is not None else None, job_id, route=route, settings=settings),
               "guess": False, "guess_nvidia": False, "fresh_start": False, "fresh_start_warm": False,
-              "bridge_server": False, "own_agents": False, "agents_note": None}
+              "bridge_server": False, "own_agents": False,
+              "agents_note": PAGE_NOTE if mode == EDIT and route in PAGE_ROUTES else None}
     return dataclasses.replace(base, **fields) if base is not None else SessionOptions(**fields)

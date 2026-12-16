@@ -81,11 +81,11 @@ def test_what_a_job_opened_is_counted_from_its_steps(tmp_path: Path) -> None:
         record.note(event)
     (tmp_path / "other.txt").write_text("1\n2\n3\n4\n", encoding="utf-8")
     text = record.summary(scoping.count(given, str(tmp_path)))
-    # a: 1-2000 and 1500-2499, once each line; b: 5-19; c: 1-4; d only searched
-    assert text.startswith("given 4 files, 3,058 lines; opened 3 of them, 2,518 lines; also opened 1 file not given, "
-                           "2 lines: other.txt.")
-    assert "Not opened: d.py." in text and "Searched 2 times." in text
-    assert "1 shell command ran that abc cannot read for files (such as `python tools/scan.py`)" in text
+    # a: 1-2000 and 1500-2499, once each line; b: 5-19; c: 1-4; d only searched; the script may have read any file
+    assert text.startswith("given 4 files, 3,058 lines; opened 3 of them for certain, 2,518 lines; also opened 1 file "
+                           "not given, 2 lines: other.txt.")
+    assert "Not opened" not in text and "Searched 2 times." in text
+    assert "May have read more: `python tools/scan.py`." in text
 
 
 def test_a_read_job_that_changed_a_file_says_so(tmp_path: Path) -> None:
@@ -110,8 +110,8 @@ def test_a_read_that_failed_opened_nothing_and_any_other_command_makes_the_count
     ):
         record.note(event)
     text = record.summary(scoping.count(given, str(tmp_path)))
-    assert text.startswith("given 3 files, 30 lines; opened 1 of them, 10 lines.") and "Not opened: a.py, b.py." in text
-    assert "1 shell command ran that abc cannot read for files (such as `cd src && python scan.py`)" in text
+    assert text.startswith("given 3 files, 30 lines; opened 1 of them for certain, 10 lines.")
+    assert "Not opened" not in text and "May have read more: `cd src && python scan.py`." in text
 
 
 def test_an_edit_that_was_refused_is_not_reported_as_a_change(tmp_path: Path) -> None:
@@ -144,9 +144,9 @@ def test_a_command_whose_lines_abc_cannot_place_is_said_and_not_counted(tmp_path
                               "cat e.py | wc -l", "sed -n '1,5p;10,20p' f.py")):
         record.note(StreamEvent("command", text=line, item_id=f"k{n}"))
     text = record.summary(scoping.count(given, str(tmp_path)))
-    assert text.startswith("given 6 files, 300 lines; opened 0 of them, 0 lines. Not opened: a.py, b.py, c.py, d.py, "
-                           "e.py, f.py.")
-    assert "5 shell commands ran that abc cannot read for files (such as `tail -n 20 a.py`)" in text
+    # f.py: 1-5 and 10-20; the others may have been read, so none is said not to be opened
+    assert text == ("given 6 files, 300 lines; opened 1 of them for certain, 16 lines. Searched 1 time. May have read "
+                    "more: `tail -n 20 a.py` and 3 other commands.")
 
 
 def test_the_files_of_a_command_after_a_cd_are_counted_from_where_it_moved(tmp_path: Path) -> None:
