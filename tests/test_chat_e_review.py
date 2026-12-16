@@ -20,13 +20,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import SIZE, make, started, wait_until
-from test_chat_images import IMAGES, TURN, _marks, last_send, picture
-from textual import events
 
 from agent_bridge.chat import cli, clipboard, images, mcp_edit
 from agent_bridge.chat import settings as settings_mod
-from agent_bridge.chat.history import History, default_history_path
 from agent_bridge.chat.settings import load_settings
 
 
@@ -51,85 +47,13 @@ def test_a_mark_with_more_digits_than_abc_gives_is_plain_text() -> None:
     assert images.first_number([HUGE, "[Image #4]"]) == 5
     ten = "[Image #1234567890]"
     assert images.numbers_in(ten) == [] and images.without_marks(f"x {ten} y") == f"x {ten} y"
-    assert images.MARK_BEFORE.search(ten) is None and images.MARK_AFTER.search(ten) is None
     nine = "[Image #123456789]"
     assert images.numbers_in(nine) == [123456789] and images.without_marks(f"x {nine} y") == "x y"
-    assert images.MARK_BEFORE.search(nine) is not None and images.MARK_AFTER.search(nine) is not None
-
-
-async def test_a_window_starts_and_sends_with_a_history_that_holds_a_mark_of_thousands_of_digits() -> None:
-    History(default_history_path()).add(f"look {HUGE}")
-    app, orch = make([TURN], caps=IMAGES)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        app.clipboard_reader = lambda: picture(1)
-        await pilot.press("alt+v")
-        await wait_until(pilot, lambda: len(_marks(app)) == 1)
-        assert app.prompt.text == "[Image #1]"
-        await pilot.press("ctrl+u", "up")
-        assert app.prompt.text == f"look {HUGE}"
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: bool(orch.called("send")))
-        assert last_send(orch) == (f"look {HUGE}", ())
-
-
-@pytest.mark.parametrize("earlier", [
-    ["see [Image #999998]"],
-    ["see [Image #999999]"],
-    ["see [Image #999999]", "and [Image #1000000]"],  # the window after one that gave 1000000
-    ["see [Image #999999]", "and [Image #1000000] [Image #1000001]", "[Image #1000003]"],
-    ["[Image #1] [Image #2]", "one typed by hand: [Image #3000000]"],
-])
-async def test_a_number_given_to_an_image_stands_in_no_text_the_window_can_recall(earlier: list[str]) -> None:
-    history = History(default_history_path())
-    for text in earlier:
-        history.add(text)
-    recalled = {number for text in earlier for number in images.numbers_in(text)}
-    app, orch = make([TURN], caps=IMAGES)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        app.clipboard_reader = lambda: picture(1)
-        await pilot.press("alt+v")
-        await wait_until(pilot, lambda: len(_marks(app)) == 1)
-        (number,) = images.numbers_in(app.prompt.text)
-        assert number not in recalled
-        assert app.image_store.get(number) is not None  # the mark in the box is read back as the one given
-        await pilot.press("backspace")  # the picture is taken out again
-        for _ in earlier:
-            await pilot.press("up")
-            assert not app.image_store.resolve(app.prompt.text)  # no recalled message carries it
-
-
-async def test_a_mark_typed_by_hand_and_sent_is_not_the_number_of_a_later_image() -> None:
-    app, orch = make([TURN, TURN], caps=IMAGES)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        app.clipboard_reader = lambda: picture(1)
-        app.prompt.insert("as in [Image #1] and [Image #2]")
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: bool(orch.called("send")) and app.turn_id is None)
-        assert last_send(orch) == ("as in [Image #1] and [Image #2]", ())
-        await pilot.press("alt+v")
-        await wait_until(pilot, lambda: len(_marks(app)) == 1)
-        assert app.prompt.text == "[Image #3]"
-        await pilot.press("backspace", "up")
-        assert app.prompt.text == "as in [Image #1] and [Image #2]" and not app.image_store.resolve(app.prompt.text)
 
 
 def test_a_file_url_that_does_not_parse_names_no_path() -> None:
     assert images.pasted_path("file://[broken/a.png") is None
     assert images.pasted_path("file:///C:/shots/a.png") is not None
-
-
-async def test_a_pasted_file_url_that_does_not_parse_stays_text() -> None:
-    app, _ = make([TURN], caps=IMAGES)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        app.post_message(events.Paste("file://[broken/a.png"))
-        await wait_until(pilot, lambda: bool(app.prompt.text))
-        assert app.prompt.text == "file://[broken/a.png" and app.event_errors == 0
-        await pilot.press("x")
-        assert app.prompt.text == "file://[broken/a.pngx"
 
 
 # --- the /mcp guard: characters that show nothing, more than one of them ---------------------------------------------
@@ -163,7 +87,7 @@ def test_no_placing_of_up_to_three_unseen_characters_hides_an_mcp_line() -> None
                if mcp_edit.mcp_kind(text) is None]
     assert missed == []
     for text in (_placed(spaced, (2, 4)), _placed(joined, (2, 4)), _placed(joined, (1, 3, 4))):
-        assert mcp_edit.is_mcp_edit(f"see this\n{text}") and mcp_edit.mcp_kind(f"see this\n{text}") == mcp_edit.MIXED
+        assert mcp_edit.mcp_kind(f"see this\n{text}") == mcp_edit.MIXED
 
 
 def test_unseen_characters_hide_no_mcp_line_that_runs_over_a_line_break() -> None:
@@ -233,33 +157,6 @@ def test_the_modes_saved_for_agy_are_the_ones_its_adapter_knows_to_ask() -> None
     assert settings_mod.SAVED_MODES_ONLY == {"agy": ASKING_MODES}
 
 
-# --- the /mcp question and the command menu ---------------------------------------------------------------------------
-
-
-async def test_the_command_menu_open_when_the_agent_answers_is_never_answered_as_the_mcp_question() -> None:
-    """Down and Enter, meant for the menu a `/` had opened, moved the question from No to Yes and made the change."""
-    from test_chat_mcp_command import _make, _notices, _type
-
-    from agent_bridge.chat.app import MCP_CHANGE, MCP_PICKER
-    from agent_bridge.chat.contract import McpChangeReady
-
-    app, orch = _make(mcp_hold=True)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await _type(pilot, "/mcp remove probe")
-        await wait_until(pilot, lambda: orch.called("prepare_mcp_change"))
-        await pilot.press("/")
-        await wait_until(pilot, lambda: app.menu.is_open)
-        orch.push(McpChangeReady("mcp-1", ("line",)))
-        await wait_until(pilot, lambda: app._mcp_stage != "preparing")
-        assert MCP_PICKER in _notices(app) and not app.choice.is_open
-        assert app.menu.is_open and app.prompt.text == "/"  # the menu is as it was, for the keys meant for it
-        await pilot.press("down", "enter")
-        await pilot.pause(0.2)
-        assert not orch.called("apply_mcp_change")
-        assert not (app.choice.is_open and app.choice.purpose == MCP_CHANGE)
-
-
 # --- Codex: the line about another tier, and a reopened session's history ---------------------------------------------
 
 
@@ -294,7 +191,7 @@ async def test_a_session_started_with_resume_on_another_tier_gets_its_history_ri
 async def test_a_session_opened_in_the_window_on_another_tier_gets_its_history_right_after_session_ready(
         tmp_path: Path) -> None:
     """Composed: `picker` with the reopened session's `thread/resume` reply on `flex`."""
-    from test_chat_codex import Session, _of
+    from test_chat_codex import Session
     from test_chat_codex_sessions import SAVED, _open_steps
 
     from agent_bridge.chat.codex import FAST_OTHER_TIER
@@ -442,30 +339,6 @@ def test_a_file_url_windows_cannot_turn_into_a_path_names_no_path(url: str) -> N
     assert images.pasted_path(url) is None
 
 
-async def test_a_pasted_file_url_windows_cannot_turn_into_a_path_stays_text() -> None:
-    app, _ = make([TURN], caps=IMAGES)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        app.post_message(events.Paste("file:///1:/a.png"))
-        await wait_until(pilot, lambda: bool(app.prompt.text))
-        assert app.prompt.text == "file:///1:/a.png" and app.event_errors == 0
-
-
-async def test_an_image_pasted_while_the_message_from_the_command_line_waits_gets_no_number_that_stands_in_it(
-) -> None:
-    """The message waits for a reopened session's history to be drawn, and goes by itself: with `[Image #1]` written
-    in it, a picture pasted meanwhile was numbered 1 and went with it."""
-    app, orch = make([TURN], caps=IMAGES)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        app._first_message = "look at [Image #1] and [Image #2]"  # still waiting for the history
-        app.clipboard_reader = lambda: picture(1)
-        await pilot.press("alt+v")
-        await wait_until(pilot, lambda: len(_marks(app)) == 1)
-        assert app.prompt.text == "[Image #3]"
-        assert not app.image_store.resolve(app._first_message)
-
-
 async def test_the_other_tier_is_named_after_the_last_of_two_fast_calls_when_that_one_fails(tmp_path: Path) -> None:
     """Composed: on and off written for gpt-6.2-sol, then a switch to gpt-6.1-terra made to list `turbo`, answered
     first; on is confirmed (the thread is on `priority`, not the tier the model in force offers) and off refused.
@@ -523,19 +396,6 @@ def test_a_pasted_path_on_another_machine_written_with_both_slashes_names_no_pat
     assert images.pasted_path(text) is None
     assert images.pasted_path("\\shots\\x.png") == "\\shots\\x.png"  # one slash: this machine's own drive
     assert images.pasted_path("/home/me/x.png") == "/home/me/x.png"
-
-
-async def test_a_pasted_path_with_both_slashes_stays_text_and_no_file_is_looked_for(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    looked: list[str] = []
-    monkeypatch.setattr(images, "read_file", lambda path: looked.append(path))
-    app, _ = make([TURN], caps=IMAGES)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        app.post_message(events.Paste("\\/server/share/x.png"))
-        await wait_until(pilot, lambda: bool(app.prompt.text))
-        await pilot.pause(0.1)
-        assert app.prompt.text == "\\/server/share/x.png" and looked == []
 
 
 async def test_another_tier_codex_reports_before_the_session_is_ready_is_still_named_once_it_is(

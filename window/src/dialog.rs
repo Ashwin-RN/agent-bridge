@@ -21,9 +21,9 @@ const POINTER: &str = "❯ ";
 /// Rows of a list in view.
 const LIST_ROWS: usize = 10;
 const EDITOR_ROWS: usize = 10;
-/// Letters typed within this long of one another are one word in the model picker.
 /// How long a question is on the screen before it takes an answer.
 const SEEN: Duration = Duration::from_millis(400);
+/// Letters typed within this long of one another are one word in the model picker.
 const WORD: Duration = Duration::from_millis(1200);
 /// A window narrower than this shows the model picker's agents one at a time.
 const NARROW: usize = 100;
@@ -96,7 +96,6 @@ pub enum What {
     /// `abc -r`: before any session has started.
     FirstSession,
     Settings,
-    /// The values of one setting, by its place in the settings list.
     /// A setting, by its key as its row has it.
     Setting(String),
     Mcp(String),
@@ -132,10 +131,16 @@ impl List {
         None
     }
 
-    fn draw(&self, width: usize, palette: &Palette) -> Sheet {
+    /// In `most` lines: a long note gives way to what there is to pick.
+    fn draw(&self, width: usize, most: usize, palette: &Palette) -> Sheet {
         let mut sheet = Sheet::default();
         sheet.say(palette, &[(self.title.clone(), "ACCENT b")]);
         sheet.words(palette, &self.note, "DIM", 0, width);
+        let room = most.saturating_sub(self.items.len().min(LIST_ROWS) + 5).max(1);
+        if sheet.lines.len() > room {
+            sheet.lines.truncate(room);
+            sheet.say(palette, &[("… a taller window shows the rest".into(), "DIM")]);
+        }
         sheet.say(palette, &[]);
         let view = in_view(self.at, self.items.len(), LIST_ROWS);
         let name = |n: usize, item: &Item| format!("{}. {}", n + 1, item.label).width();
@@ -212,7 +217,8 @@ fn family(label: &str) -> (String, Vec<u32>) {
     (names.join(" "), version.unwrap_or_default())
 }
 
-/// The models to show, and the ones a newer version or their own description puts behind "More models".
+/// The models to show, pairs of them (agy's Orchestrators) last, and the ones a newer version or their own description
+/// puts behind "More models".
 fn arrange(models: Vec<ModelChoice>) -> (Vec<ModelChoice>, Vec<ModelChoice>) {
     let mut newest: HashMap<String, Vec<u32>> = HashMap::new();
     for (name, version) in models.iter().map(|m| family(&m.label)) {
@@ -220,12 +226,14 @@ fn arrange(models: Vec<ModelChoice>) -> (Vec<ModelChoice>, Vec<ModelChoice>) {
         *best = version.max(std::mem::take(best));
     }
     let first = models.first().map(|m| m.id.clone());
-    models.into_iter().partition(|m| {
+    let (mut now, older): (Vec<_>, Vec<_>) = models.into_iter().partition(|m| {
         let (name, version) = family(&m.label);
         let about = m.description.to_lowercase();
         let old = ["previous generation", "legacy", "deprecated"].iter().any(|w| about.contains(w));
         Some(&m.id) == first.as_ref() || !(old || version < newest[&name])
-    })
+    });
+    now.sort_by_key(|m| Some(&m.id) != first.as_ref() && m.label.to_lowercase().contains("orchestrator"));
+    (now, older)
 }
 
 /// What was picked: the agent, the model (None: the agent's own choice), and the level.
@@ -591,8 +599,8 @@ impl Ask {
     /// reach a sub-agent.
     fn takes_note(&self, n: usize) -> bool {
         let option = self.request.options.get(n);
-        self.request.can_add_message
-            && option.is_some_and(|o| o.kind == "deny" || (o.allows() && self.request.parent_id.is_none()))
+        let of_sub_agent = self.request.parent_id.is_some() || self.request.task_id.is_some();
+        self.request.can_add_message && option.is_some_and(|o| o.kind == "deny" || (o.allows() && !of_sub_agent))
     }
 
     fn type_line(&mut self, stage: Stage, text: &str) {
@@ -918,7 +926,7 @@ impl Dialog {
     }
     pub fn draw(&mut self, width: usize, most: usize, palette: &Palette, facts: &Facts) -> Sheet {
         match self {
-            Dialog::List(list) => list.draw(width, palette),
+            Dialog::List(list) => list.draw(width, most, palette),
             Dialog::Models(title, models) => models.draw(title, width, palette),
             Dialog::Panel(panel, scroll) => {
                 let lines = crate::transcript::text_lines(&facts.panel(*panel), width, 4, true, palette);
@@ -1066,5 +1074,13 @@ mod tests {
         let (line, _, spot) = sheet.spots[1].clone();
         assert!(sheet.lines[line].text().contains("B"));
         assert!(matches!(dialog.click(spot), Some(Done::Item(What::Mode, item)) if item.id == "b"));
+    }
+
+    #[test]
+    fn pairs_of_models_come_last_and_the_default_first() {
+        let model = |id: &str, label: &str| ModelChoice { id: id.into(), label: label.into(), ..Default::default() };
+        let (now, _) =
+            arrange(vec![model("d", "Neon"), model("o", "Orchestrator: Neon, Carbon"), model("c", "Carbon")]);
+        assert_eq!(now.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["d", "c", "o"]);
     }
 }

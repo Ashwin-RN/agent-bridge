@@ -200,7 +200,10 @@ pub enum Event {
     GivenBack {
         text: String,
     },
-    TurnStarted {},
+    TurnStarted {
+        #[serde(default)]
+        origin: String,
+    },
     Activity {
         event: Box<Step>,
     },
@@ -228,6 +231,8 @@ pub enum Event {
         slash_commands: Vec<SlashCommand>,
     },
     CallFailed {
+        #[serde(default)]
+        call: String,
         message: String,
     },
     MessageGuess {

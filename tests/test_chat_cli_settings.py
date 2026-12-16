@@ -10,22 +10,14 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 import pytest
+from headless import Headless, Scripted, answered, headless
 
-from agent_bridge.chat import app as app_module
 from agent_bridge.chat import cli, doctor
-from agent_bridge.chat.contract import (
-    Activity,
-    Call,
-    Capabilities,
-    SessionEnded,
-    SessionOptions,
-    SessionReady,
-    TurnEnded,
-    TurnStarted,
-)
+from agent_bridge.chat.contract import (Activity, Capabilities, SessionEnded, SessionOptions, SessionReady, TurnEnded,
+    TurnStarted)
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.stream_events import StreamEvent
 
@@ -46,117 +38,97 @@ def _save(state: Path, content: Any) -> Path:
     return path
 
 
-class _App:
-    """Stands in for `ChatApp`: runs nothing. `fail_first` makes the first one end as a start that never was ready
-    would, with `start_failed` set."""
-
-    made: ClassVar[list[_App]] = []
-    fail_first = False
-    reopen: str | None = None
-
-    def __init__(self, orchestrator: Any, options: SessionOptions, **asks: Any) -> None:
-        self.orchestrator, self.options, self.asks = orchestrator, options, asks
-        self.return_code = 0
-        self.start_failed = False
-        self.start_error: str | None = None
-        _App.made.append(self)
-
-    def run(self) -> None:
-        if _App.fail_first and len(_App.made) == 1:
-            self.start_failed, self.start_error = True, "the model is not available"
-
-    def session_to_reopen(self) -> str | None:
-        return _App.reopen
-
-
 @pytest.fixture
-def screen(monkeypatch: pytest.MonkeyPatch, state: Path) -> list[str]:
-    """The stand-in screen; gives the names `load_orchestrator` was called with."""
-    _App.made, _App.fail_first, _App.reopen = [], False, None
-    loaded: list[str] = []
+def opened(monkeypatch: pytest.MonkeyPatch, state: Path) -> list[Scripted]:
+    """The agents' stand-ins `abc` loaded, in order. Codex's first does not start when its model is `broken`."""
+    headless(monkeypatch)
+    loaded: list[Scripted] = []
 
-    def load(name: str) -> tuple[object, None]:
-        loaded.append(name)
-        return object(), None
+    def load(name: str) -> tuple[Scripted, None]:
+        saved = cli.load_saved().agent(name).get("model")
+        loaded.append(Scripted(name, [answered()], session_id=SESSION,
+                               fails="the model is not available" if saved == "broken" and not loaded else None))
+        return loaded[-1], None
 
-    monkeypatch.setattr(app_module, "ChatApp", _App)
     monkeypatch.setattr(cli, "load_orchestrator", load)
     return loaded
+
+
+def _names(opened: list[Scripted]) -> list[str]:
+    return [one.ready.orchestrator for one in opened]
 
 
 # --- where each start value comes from --------------------------------------------------------------------------
 
 
 def test_the_agent_is_the_flag_else_the_saved_default_else_claude(
-        screen: list[str], state: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        opened: list[Scripted], state: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main([]) == 0
     _save(state, {"default_agent": "codex"})
     assert cli.main([]) == 0
     assert cli.main(["--orchestrator", "agy"]) == 0
-    assert screen == ["claude", "codex", "agy"]
+    assert _names(opened) == ["claude", "codex", "agy"]
     assert capsys.readouterr().err == ""
 
 
 def test_a_saved_default_agent_abc_does_not_have_starts_claude_with_one_line(
-        screen: list[str], state: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        opened: list[Scripted], state: Path, capsys: pytest.CaptureFixture[str]) -> None:
     path = _save(state, {"default_agent": "nope"})
     assert cli.main([]) == 0
-    assert screen == ["claude"]
+    assert _names(opened) == ["claude"]
     line = f"abc has no agent called 'nope', the default agent saved in {path}. It starts claude."
     assert capsys.readouterr().err == line + "\n"
-    assert _App.made[0].start_notices == (line,)
+    assert Headless.made[0].lines == [line]
 
 
 @pytest.mark.parametrize("key", ["model", "effort", "mode"])
 def test_each_start_value_is_the_flag_else_the_saved_value_of_the_agent_used_else_none(
-        screen: list[str], state: Path, key: str) -> None:
-    _save(state, {"default_agent": "codex", "agents": {"codex": {"model": "m1", "effort": "e1", "mode": "ask"},
-                                                       "claude": {"model": "m2"}}})
-    saved = {"model": "m1", "effort": "e1", "mode": "ask"}[key]
+        opened: list[Scripted], state: Path, key: str) -> None:
+    values = {"model": "m1", "effort": "e1", "mode": "ask"}
+    _save(state, {"default_agent": "codex", "agents": {"codex": values, "claude": {"model": "m2"}}})
     assert cli.main([]) == 0
-    assert getattr(_App.made[-1].options, key) == saved
-    assert _App.made[-1].saved_start == {"model": "m1", "effort": "e1", "mode": "ask"}
+    assert getattr(_start_options(opened[-1]), key) == values[key]
+    assert Headless.made[-1].agents[-1].saved == values
     assert cli.main([f"--{key}", "typed"]) == 0
-    assert getattr(_App.made[-1].options, key) == "typed"  # the flag wins
-    assert key not in _App.made[-1].saved_start
+    assert getattr(_start_options(opened[-1]), key) == "typed"  # the flag wins
+    assert key not in Headless.made[-1].agents[-1].saved
     assert cli.main(["--orchestrator", "agy"]) == 0
-    assert getattr(_App.made[-1].options, key) is None  # nothing saved for agy: the built-in default
+    assert getattr(_start_options(opened[-1]), key) is None  # nothing saved for agy: the built-in default
 
 
 def test_a_saved_mode_that_asks_nothing_is_never_started_in_and_gets_one_line(
-        screen: list[str], state: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        opened: list[Scripted], state: Path, capsys: pytest.CaptureFixture[str]) -> None:
     path = _save(state, {"agents": {"claude": {"mode": "bypassPermissions", "model": "opus"}}})
     assert cli.main([]) == 0
-    app = _App.made[-1]
-    assert app.options.mode is None and app.options.model == "opus" and not app.options.skip_permissions
+    options = _start_options(opened[-1])
+    assert options.mode is None and options.model == "opus" and not options.skip_permissions
     line = (f"abc left out the mode bypassPermissions saved for claude in {path}. That mode asks nothing, so abc "
             "never starts in it from the settings file.")
     assert capsys.readouterr().err == line + "\n"
-    assert app.start_notices == (line,)  # and on the screen once it is ready
+    assert Headless.made[-1].lines == [line]  # and in the window once the session is ready
 
 
-def test_the_screen_is_handed_the_settings_and_the_agent_names(screen: list[str], state: Path) -> None:
+def test_the_window_is_handed_the_settings_and_the_agent_names(opened: list[Scripted], state: Path) -> None:
     path = _save(state, {"theme": "dark"})
     assert cli.main([]) == 0
-    app = _App.made[-1]
-    assert app.settings.path == path and app.settings.theme == "dark"
-    assert app.agent_names == tuple(sorted(cli.ORCHESTRATORS))
+    hello = Headless.made[-1].hello
+    assert hello.settings_path == str(path) and hello.settings == {"theme": "dark"}
+    assert {agent.id for agent in hello.agents} == set(cli.ORCHESTRATORS)
 
 
 # --- the reopen line --------------------------------------------------------------------------------------------
 
 
 def test_the_reopen_line_names_the_agent_whenever_a_default_agent_is_saved(
-        screen: list[str], state: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        opened: list[Scripted], state: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.reopen_line("claude", SESSION, default_saved=True) == (
         f"To reopen this session: abc --orchestrator claude --resume {SESSION}")
     assert cli.reopen_line("claude", SESSION) == f"To reopen this session: abc --resume {SESSION}"
-    _App.reopen = SESSION
     _save(state, {"default_agent": "claude"})
-    assert cli.main([]) == 0
+    assert cli.main(["hello"]) == 0
     assert capsys.readouterr().out == f"To reopen this session: abc --orchestrator claude --resume {SESSION}\n"
     _save(state, {"default_agent": "codex"})
-    assert cli.main([]) == 0
+    assert cli.main(["hello"]) == 0
     assert capsys.readouterr().out == f"To reopen this session: abc --orchestrator codex --resume {SESSION}\n"
 
 
@@ -164,25 +136,24 @@ def test_the_reopen_line_names_the_agent_whenever_a_default_agent_is_saved(
 
 
 def test_a_start_with_saved_values_that_never_was_ready_starts_once_more_without_them(
-        screen: list[str], state: Path) -> None:
-    _save(state, {"default_agent": "codex", "agents": {"codex": {"model": "m1", "effort": "e1", "mode": "ask"}}})
-    _App.fail_first = True
+        opened: list[Scripted], state: Path) -> None:
+    _save(state, {"default_agent": "codex", "agents": {"codex": {"model": "broken", "effort": "e1", "mode": "ask"}}})
     assert cli.main(["--effort", "low", "hello there"]) == 0
-    first, second = _App.made
-    assert screen == ["codex", "codex"] and second.orchestrator is not first.orchestrator  # a fresh orchestrator
-    assert (first.options.model, first.options.effort, first.options.mode) == ("m1", "low", "ask")
-    assert (second.options.model, second.options.effort, second.options.mode) == (None, "low", None)
-    assert second.saved_start == {} and second.asks == {"first_message": "hello there"}
-    assert second.start_notices[-1] == (
-        "The session did not start with the saved model m1 and mode ask, so abc started it without them. /config "
+    first, second = opened
+    assert _names(opened) == ["codex", "codex"]  # a fresh orchestrator
+    before, after = _start_options(first), _start_options(second)
+    assert (before.model, before.effort, before.mode) == ("broken", "low", "ask")
+    assert (after.model, after.effort, after.mode) == (None, "low", None)
+    assert Headless.made[0].agents[-1].saved == {} and second.sent == ["hello there"] and first.sent == []
+    assert Headless.made[0].lines[-1] == (
+        "The session did not start with the saved model broken and mode ask, so abc started it without them. /config "
         "changes them. The first start ended with: the model is not available")
 
 
-def test_no_second_start_without_saved_values(screen: list[str], state: Path) -> None:
-    _save(state, {"agents": {"codex": {"model": "m1"}}})
-    _App.fail_first = True
+def test_no_second_start_without_saved_values(opened: list[Scripted], state: Path) -> None:
+    _save(state, {"agents": {"codex": {"model": "broken"}}})
     assert cli.main(["--orchestrator", "codex", "--model", "typed"]) == 0
-    assert len(_App.made) == 1 and screen == ["codex"]
+    assert _names(opened) == ["codex"] and Headless.made[0].error == "the model is not available"
 
 
 # --- print mode -------------------------------------------------------------------------------------------------
@@ -210,7 +181,6 @@ def printing(monkeypatch: pytest.MonkeyPatch, state: Path) -> dict[str, Scripted
 
     monkeypatch.setattr(cli, "load_orchestrator", load)
     monkeypatch.setattr(sys, "stdin", _Stdin())
-    monkeypatch.setattr(cli, "textual_available", lambda: False)
     return made
 
 
@@ -288,7 +258,7 @@ def test_doctor_shows_the_settings_row_in_its_run(tmp_path: Path, monkeypatch: p
                runner=lambda argv: (_ for _ in ()).throw(FileNotFoundError(argv[0])),
                resolvers={name: (lambda configured=None: (_ for _ in ()).throw(FileNotFoundError("no")))
                           for name in ("claude", "codex", "agy")},
-               path_lookup=lambda name: None, lookup_all=lambda name: [], textual_version=lambda: "8.2.8",
+               path_lookup=lambda name: None, lookup_all=lambda name: [],
                terminal=(True, None, "utf-8"), out=lines.append)
     rows = {c["name"]: c for c in json.loads("\n".join(lines))["checks"]}
     assert rows["settings"]["status"] == "warn" and "vim" in rows["settings"]["detail"]
@@ -313,47 +283,3 @@ def test_print_mode_says_what_it_could_not_read_in_the_settings_file(
     assert cli.main(["-p", "hi"]) == 0
     assert f"abc could not read its settings file {path}. It starts with its own defaults." in capsys.readouterr().err
     assert _start_options(printing["claude"]).model is None
-
-
-# --- two real screens in one run --------------------------------------------------------------------------------
-
-
-def test_a_refused_start_with_saved_values_runs_a_second_real_screen(
-        monkeypatch: pytest.MonkeyPatch, state: Path) -> None:
-    """The whole path with the real screen, headless: the first session never is ready, the screen leaves, and a
-    second screen opens on a fresh session without the saved values and shows the line about them."""
-    from agent_bridge.chat.app import ChatApp
-    from agent_bridge.chat.transcript import NoticeRow
-
-    _save(state, {"agents": {"codex": {"model": "m1"}}})
-    made: list[ChatApp] = []
-    shown: list[str] = []
-
-    class _NoStart(ScriptedOrchestrator):
-        async def start(self, options: SessionOptions) -> None:
-            self.calls.append(Call("start", (options,)))
-            self._queue.put_nowait(SessionEnded("failed_to_start", None, "no model m1"))
-
-    orchestrators = [_NoStart(_scripted("codex").ready), _scripted("codex")]
-
-    class _Headless(ChatApp):
-        def run(self, *args: Any, **kwargs: Any) -> Any:  # as the command line calls it, with no terminal
-            made.append(self)
-            return super().run(headless=True)
-
-        async def on_mount(self) -> None:
-            await super().on_mount()
-            self.set_interval(0.02, self._leave_when_shown)
-
-        def _leave_when_shown(self) -> None:
-            if self.ready is not None and self.query(NoticeRow):
-                shown.extend(str(row.render()) for row in self.query(NoticeRow))
-                self.exit(0)
-
-    monkeypatch.setattr(app_module, "ChatApp", _Headless)
-    monkeypatch.setattr(cli, "load_orchestrator", lambda name: (orchestrators.pop(0), None))
-    assert cli.main(["--orchestrator", "codex"]) == 0
-    assert len(made) == 2 and made[0].start_failed and not made[1].start_failed
-    assert made[0].orchestrator.called("start")[0].args[0].model == "m1"
-    assert made[1].orchestrator.called("start")[0].args[0].model is None
-    assert any("The session did not start with the saved model m1" in text for text in shown)

@@ -22,13 +22,10 @@ from typing import Any
 import pytest
 from test_chat_agy import AgySession, _allow, _clean_env, _deny, _prompt_steps, _prompt_text, _steps
 from test_chat_codex import STANDIN
-from test_chat_record import ready
-from test_chat_record_cli import run
 
-from agent_bridge.chat import carry, cli, record, record_cli
+from agent_bridge.chat import cli, record
 from agent_bridge.chat.agy import AgyOrchestrator
 from agent_bridge.chat.contract import SessionOptions
-from agent_bridge.chat.scripted import ScriptedOrchestrator
 
 S1 = "00000000-0000-4000-8000-000000000001"  # `record_delegated` and `record_moved`
 S2 = "00000000-0000-4000-8000-000000000002"  # `record_reads`
@@ -45,7 +42,6 @@ class _Stdin:
 def state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     state = tmp_path / "state"
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
-    monkeypatch.setattr(cli, "textual_available", lambda: False)
     monkeypatch.setattr(sys, "stdin", _Stdin())
     assert cli.main(["migrate", "--apply"]) == 0
     return state

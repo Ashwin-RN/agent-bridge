@@ -18,7 +18,7 @@ impl Window {
         let mut window = Window { app: App::new(link), calls, size: (80, 30) };
         window.say(
             "Hello",
-            json!({"version": "1", "cwd": "C:\\work", "home": "C:\\", "settings": {"scene": "none"},
+            json!({"version": "1", "cwd": "C:\\work", "home": "C:\\", "settings": {"scene": "off"},
             "agents": [{"id": "codex", "label": "Codex"}], "history": []}),
         );
         window.say("SessionReady", json!({"backend": "codex", "session_id": "s", "cwd": "C:\\work", "mode": "ask",
@@ -466,4 +466,392 @@ fn a_question_with_no_answers_to_pick_is_answered_in_words() {
     w.write("8080");
     w.press(KeyCode::Enter);
     assert_eq!(w.only_call().2["answers"], json!({"q": ["8080"]}));
+}
+
+fn chord(code: KeyCode, held: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, held)
+}
+
+#[test]
+fn escape_stops_the_turn_when_its_question_has_no_refusal_and_not_for_a_jobs() {
+    let mut w = Window::new();
+    w.say("Working", json!({"on": true}));
+    let only_yes = json!([{"id": "yes", "label": "Yes", "kind": "allow_once"}]);
+    w.say(
+        "ApprovalRequested",
+        json!({"request_id": "j", "kind": "command", "title": "Job?", "task_id": "a", "options": only_yes}),
+    );
+    w.press(KeyCode::Esc);
+    assert!(w.calls().is_empty());
+    w.say("ApprovalClosed", json!({"request_id": "j", "reason": "answered"}));
+    w.say("ApprovalRequested", json!({"request_id": "r", "kind": "command", "title": "Run?", "options": only_yes}));
+    w.press(KeyCode::Esc);
+    assert_eq!(w.only_call().1, "interrupt");
+}
+
+#[test]
+fn escape_closes_the_menu_before_it_stops_the_turn() {
+    let mut w = Window::new();
+    w.say("Working", json!({"on": true}));
+    w.write("/mo");
+    assert!(w.shows("model"));
+    w.press(KeyCode::Esc);
+    assert!(w.calls().is_empty(), "the menu closed, the turn goes on");
+    w.press(KeyCode::Esc);
+    assert_eq!(w.only_call().1, "interrupt");
+}
+
+#[test]
+fn a_line_break_by_the_keys_of_a_terminal_sends_nothing() {
+    let mut w = Window::new();
+    w.write("a");
+    w.app.key(chord(KeyCode::Enter, KeyModifiers::SHIFT));
+    w.write("b");
+    w.app.key(chord(KeyCode::Char('j'), KeyModifiers::CONTROL));
+    w.write("c");
+    assert_eq!(w.app.prompt.editor.text, "a\nb\nc");
+    assert!(w.calls().is_empty());
+    let (top, bottom) = (w.find("❯ a"), w.find("  c"));
+    assert_eq!(bottom.1 - top.1, 2, "the box has grown");
+}
+
+#[test]
+fn the_mode_goes_round_by_shift_tab_and_alt_m() {
+    let mut w = Window::new();
+    w.press(KeyCode::BackTab);
+    assert_eq!(w.only_call().2, json!({"mode": "plan"}));
+    w.say("StateChanged", json!({"mode": "plan"}));
+    w.app.key(chord(KeyCode::Char('m'), KeyModifiers::ALT));
+    assert_eq!(w.only_call().2, json!({"mode": "ask"}));
+}
+
+#[test]
+fn work_shows_its_time_and_the_key_that_stops_it_until_it_ends() {
+    let mut w = Window::new();
+    w.say("Working", json!({"on": true}));
+    w.app.working = Instant::now().checked_sub(Duration::from_secs(5));
+    let line = w.screen().into_iter().find(|l| l.contains("esc")).unwrap();
+    assert!(line.contains("5s"), "{line}");
+    w.say("Working", json!({"on": false}));
+    assert!(!w.shows("5s") && w.app.next_frame().is_none(), "nothing moves any more");
+}
+
+#[test]
+fn a_turn_the_agent_starts_says_so_and_one_of_the_users_does_not() {
+    let mut w = Window::new();
+    w.say("TurnStarted", json!({"turn_id": "1", "origin": "user"}));
+    assert!(!w.shows("on its own"));
+    w.say("TurnStarted", json!({"turn_id": "2", "origin": "agent"}));
+    assert!(w.shows("The agent started this turn on its own"));
+}
+
+#[test]
+fn the_footer_tells_the_mode_the_model_and_the_context_left() {
+    let mut w = Window::new();
+    w.say("UsageUpdated", json!({"context_used": 60, "context_size": 100}));
+    let foot = w.screen().pop().unwrap();
+    assert!(["M", "low", "40%"].iter().all(|word| foot.contains(word)), "{foot}");
+}
+
+#[test]
+fn a_saved_look_abc_does_not_have_is_said_once() {
+    let mut w = Window::new();
+    w.say("Hello", json!({"version": "1", "cwd": "C:\\work", "settings": {"scene": "moon base", "theme": "dark"}, "agents": [], "history": []}));
+    let said = |w: &mut Window| w.screen().iter().filter(|l| l.contains("is not one abc has")).count();
+    w.size = (80, 60);
+    assert!(w.shows("The saved scene moon base") && said(&mut w) == 1);
+}
+
+#[test]
+fn the_keyboard_goes_to_the_tasks_and_escape_gives_it_back() {
+    let mut w = Window::new();
+    for id in ["a", "b"] {
+        w.say("TaskUpdated", json!({"task_id": id, "state": "started", "kind": "agent", "name": id, "activity": true}));
+    }
+    w.app.key(chord(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    assert!(w.shows("❯ a"));
+    w.press(KeyCode::Down);
+    assert!(w.shows("❯ b"));
+    w.press(KeyCode::Esc);
+    w.write("x");
+    assert_eq!(w.app.prompt.editor.text, "x");
+    assert!(!w.shows("❯ b") && w.calls().is_empty());
+}
+
+#[test]
+fn x_stops_a_task_and_one_that_ended_says_so_and_is_no_error() {
+    let mut w = Window::new();
+    let task = |state: &str| json!({"task_id": "a", "state": state, "kind": "agent", "name": "Ada", "activity": true});
+    w.say("TaskUpdated", task("started"));
+    w.say("SessionReady", json!({"backend": "agy", "capabilities": {}})); // its route stops no task; abc stops its own
+    w.app.command("tasks");
+    w.press(KeyCode::Char('x'));
+    let (id, method, _) = w.only_call();
+    assert_eq!(method, "stop_task");
+    w.say("TaskUpdated", task("finished"));
+    w.answer(json!({"id": id, "error": {"code": 1, "message": "no such task"}}));
+    assert!(w.shows("Ada has already ended") && !w.shows("no such task"));
+}
+
+#[test]
+fn a_question_over_an_open_sub_agent_is_answered_and_leaves_it_open() {
+    let mut w = Window::new();
+    w.say("TaskUpdated", json!({"task_id": "a", "state": "started", "kind": "agent", "name": "Ada", "activity": true}));
+    w.say("TaskActivity", json!({"task_id": "a", "event": {"kind": "message", "text": "its own words"}}));
+    w.app.open_task(Some(0));
+    w.say("UserMessage", json!({"text": "sent from the queue"}));
+    w.approval("one");
+    assert!(w.shows("Run one?") && w.shows("its own words"));
+    w.look();
+    w.press(KeyCode::Enter);
+    assert_eq!(w.only_call().2["request_id"], "one");
+    assert!(w.shows("its own words") && !w.shows("sent from the queue"));
+    w.press(KeyCode::Esc);
+    assert!(w.shows("sent from the queue"));
+}
+
+#[test]
+fn a_change_of_mcp_servers_starts_on_no_and_fits_a_small_window() {
+    let mut w = Window::new();
+    w.size = (60, 16);
+    let lines: Vec<String> = (0..30).map(|n| format!("a line of the change {n}")).collect();
+    w.say("McpChangeReady", json!({"change_id": "c", "lines": lines, "loads": ""}));
+    assert!(w.shows("❯ 1. No") && w.shows("2. Yes, do it") && w.shows("a taller window shows the rest"));
+    w.press(KeyCode::Esc);
+    assert_eq!(w.only_call().1, "drop_mcp_change");
+}
+
+#[test]
+fn the_limits_that_cannot_be_read_are_not_waited_for() {
+    let mut w = Window::new();
+    w.app.command("usage");
+    assert!(w.shows("reading…"));
+    w.say("CallFailed", json!({"call": "read_limits", "message": "the plan did not answer"}));
+    assert!(!w.shows("reading…") && w.shows("the plan did not answer"));
+}
+
+#[test]
+fn the_agents_own_commands_are_in_the_menu_and_the_help_and_the_windows_come_first() {
+    let mut w = Window::new();
+    w.size = (80, 80);
+    w.say("CommandsChanged", json!({"slash_commands": [{"name": "review", "description": "Reviews the change"}, {"name": "usage", "description": "theirs"}]}));
+    w.app.command("help");
+    assert!(w.shows("/review  Reviews the change"));
+    w.press(KeyCode::Esc);
+    w.write("/review");
+    assert!(w.shows("Reviews the change"));
+    let all = &w.app.prompt.commands;
+    let usage: Vec<_> = all.iter().filter(|c| c.id == "usage").collect();
+    assert!(usage.len() == 1 && usage[0].description != "theirs");
+}
+
+#[test]
+fn the_draft_behind_the_history_is_told_when_an_image_comes() {
+    let mut w = Window::new();
+    w.app.prompt.history = vec!["earlier".into()];
+    w.write("see [Image #1]");
+    w.screen();
+    w.press(KeyCode::Up);
+    assert_eq!(w.app.prompt.editor.text, "earlier");
+    w.app.key(chord(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    assert!(w.only_call().2["draft"].as_str().unwrap().contains("[Image #1]"), "abc keeps the image it names");
+}
+
+#[test]
+fn a_history_ends_at_rest_and_opens_nothing() {
+    let mut w = Window::new();
+    w.say(
+        "SessionHistory",
+        json!({"older": true, "turns": [
+        {"status": "completed", "entries": [{"text": "what I asked"}, {"kind": "message", "text": "what it said"}]},
+        {"status": "interrupted", "entries": [{"text": "then this"}]}]}),
+    );
+    let (older, asked, said, then) =
+        (w.find("Older turns"), w.find("what I asked"), w.find("what it said"), w.find("then this"));
+    assert!(older.1 < asked.1 && asked.1 < said.1 && said.1 < then.1);
+    assert!(w.shows("Interrupted") && w.app.working.is_none() && w.app.dialog.is_none());
+}
+
+#[test]
+fn abcs_guess_shows_only_at_rest_and_is_never_sent_by_itself() {
+    let mut w = Window::new();
+    w.say("Working", json!({"on": true}));
+    w.say("MessageGuess", json!({"text": "run the tests"}));
+    assert!(!w.shows("run the tests"));
+    w.say("Working", json!({"on": false}));
+    w.say("MessageGuess", json!({"text": "run the tests"}));
+    assert!(w.shows("run the tests"));
+    w.press(KeyCode::Enter);
+    assert!(w.calls().is_empty());
+    w.press(KeyCode::Right);
+    w.press(KeyCode::Enter);
+    assert_eq!(w.only_call().2, json!({"text": "run the tests"}));
+}
+
+#[test]
+fn a_note_goes_after_a_yes_and_none_is_offered_for_a_sub_agent() {
+    let mut w = Window::new();
+    let ask = |id: &str, task: Value| {
+        json!({"request_id": id, "kind": "command", "title": "Run?", "task_id": task, "can_add_message": true,
+        "options": [{"id": "yes", "label": "Yes", "kind": "allow_once"}]})
+    };
+    w.say("ApprovalRequested", ask("job", json!("a")));
+    w.look();
+    w.press(KeyCode::Tab);
+    assert!(!w.app.asks[0].typing(), "it would reach the wrong agent");
+    w.say("ApprovalClosed", json!({"request_id": "job", "reason": "answered"}));
+    w.say("ApprovalRequested", ask("own", Value::Null));
+    w.look();
+    w.press(KeyCode::Tab);
+    w.write("and the docs");
+    w.press(KeyCode::Enter);
+    let (id, method, _) = w.only_call();
+    assert_eq!(method, "answer");
+    w.answer(json!({"id": id, "result": null}));
+    assert_eq!(w.only_call().2, json!({"text": "and the docs"}));
+}
+
+#[test]
+fn a_model_and_its_level_go_in_one_call() {
+    let mut w = Window::new();
+    w.app.command("model");
+    let (id, ..) = w.only_call();
+    w.answer(json!({"id": id, "result": [{"agent": "codex", "title": "Codex", "here": true, "model": "m",
+        "models": [{"id": "m", "label": "M", "efforts": ["low", "high"]}, {"id": "n", "label": "N", "efforts": ["low", "high"]}]}]}));
+    w.press(KeyCode::Down);
+    w.press(KeyCode::Right);
+    w.press(KeyCode::Right);
+    w.press(KeyCode::Enter);
+    let (_, method, params) = w.only_call();
+    assert!(method == "set_model" && params["model"] == "n" && params["effort"] == "high", "{method} {params}");
+}
+
+#[test]
+fn the_first_key_stops_the_scene() {
+    let mut w = Window::new();
+    w.size = (120, 50);
+    w.say(
+        "Hello",
+        json!({"version": "1", "cwd": "C:\\work", "settings": {"scene": "aurora"}, "agents": [], "history": []}),
+    );
+    w.screen();
+    assert!(w.app.scene_plays());
+    w.write("h");
+    assert!(!w.app.scene_plays() && w.app.scene.is_some(), "it stays as a still picture");
+}
+
+#[test]
+fn a_look_is_put_on_as_soon_as_it_is_saved() {
+    let mut w = Window::new();
+    let before = w.app.skin.palette.get("TEXT");
+    w.app.ask("save", json!({}), Asked::Saved("theme".into()));
+    let (id, ..) = w.only_call();
+    w.answer(json!({"id": id, "result": {"theme": "light", "scene": "off"}}));
+    assert_ne!(w.app.skin.palette.get("TEXT"), before);
+}
+
+#[test]
+fn messages_given_back_stand_in_the_order_they_were_sent_ahead_of_the_draft() {
+    let mut w = Window::new();
+    w.write("typed since");
+    for text in ["first", "second", "third"] {
+        w.say("GivenBack", json!({"text": text}));
+    }
+    assert_eq!(w.app.prompt.editor.text, "first\nsecond\nthird\ntyped since");
+    w.write("!");
+    w.press(KeyCode::Enter);
+    w.say("GivenBack", json!({"text": "fourth"}));
+    assert_eq!(w.app.prompt.editor.text, "fourth");
+}
+
+#[test]
+fn the_last_turns_tokens_are_shown_whenever_they_come_and_a_turn_with_none_keeps_them() {
+    let mut w = Window::new();
+    let shows = |w: &mut Window, text: &str| {
+        w.app.open(Dialog::Panel(Panel::Usage, 0));
+        assert!(w.shows(text));
+        w.press(KeyCode::Esc);
+    };
+    let end = |w: &mut Window, n: i64| {
+        w.say("TurnStarted", json!({"turn_id": "t", "origin": "user"}));
+        w.say("TurnEnded", json!({"turn_id": "t", "status": "completed", "usage": {"output_tokens": n}}));
+    };
+    end(&mut w, 11);
+    shows(&mut w, "output 11");
+    end(&mut w, 22); // the next turn's, from an agent that counts only at the end
+    shows(&mut w, "output 22");
+    end(&mut w, 0); // a command that ran no model
+    w.say("UsageUpdated", json!({"tokens": {"output_tokens": 0}}));
+    shows(&mut w, "output 22");
+    w.say("UsageUpdated", json!({"tokens": {"output_tokens": 33}}));
+    end(&mut w, 44); // its own count came first
+    shows(&mut w, "output 33");
+}
+
+#[test]
+fn saved_sessions_that_come_late_do_not_cover_what_was_opened_since() {
+    let mut w = Window::new();
+    let one = json!({"sessions": [{"session_id": "a", "preview": "an old talk"}]});
+    w.app.command("config");
+    w.say("SessionList", one.clone());
+    assert!(w.shows("Settings") && !w.shows("an old talk"));
+    w.press(KeyCode::Esc);
+    w.say("SessionList", one);
+    assert!(w.shows("an old talk"));
+}
+
+#[test]
+fn a_reopened_conversation_is_drawn_whole_and_its_steps_open() {
+    let mut w = Window::new();
+    let step = |id: &str, out: &str| {
+        [
+            json!({"kind": "command", "item_id": id, "command": "make"}),
+            json!({"kind": "command_result", "item_id": id, "output": out, "status": "ok"}),
+        ]
+    };
+    let [run, ran] = step("c1", "all\nof\nits\nmany\nlines\nto\nthe\nlast");
+    w.say("SessionHistory", json!({"turns": [
+        {"status": "completed", "entries": [{"text": "build it"}, run, ran, {"kind": "message", "item_id": "m", "text": "It is built."}]},
+        {"status": "completed", "entries": [{"text": "again"}, {"kind": "message", "item_id": "m", "text": "Built twice."}]}]}));
+    // two turns may name their messages the same: each has its own row
+    let (first, second) = (w.find("It is built."), w.find("Built twice."));
+    assert!(w.find("build it").1 < first.1 && first.1 < w.find("again").1 && w.find("again").1 < second.1);
+    assert!(!w.shows("last"));
+    w.app.key(chord(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert!(w.shows("last"));
+    // and so has a new one
+    w.say("Activity", json!({"event": {"kind": "message_delta", "item_id": "m", "text": "A third."}}));
+    assert!(w.shows("It is built.") && w.shows("Built twice.") && w.shows("A third."));
+}
+
+#[test]
+fn a_window_starts_in_the_saved_look_and_in_the_dark_one_without() {
+    let dark = Window::new().app.skin.palette.get("TEXT");
+    let mut w = Window::new();
+    let hello = |settings: Value| json!({"version": "1", "cwd": "C:\\work", "home": "C:\\", "settings": settings, "agents": [], "history": []});
+    w.say("Hello", hello(json!({"scene": "off", "theme": "light"})));
+    assert_ne!(w.app.skin.palette.get("TEXT"), dark);
+    w.say("Hello", hello(json!({"scene": "off"})));
+    assert_eq!(w.app.skin.palette.get("TEXT"), dark);
+}
+
+#[test]
+fn the_faster_tier_is_told_in_the_agents_own_words() {
+    let mut w = Window::new();
+    let fast = |about: &str| {
+        json!({"backend": "codex", "session_id": "s", "cwd": "C:\\work", "fast": false,
+        "capabilities": {"fast": {"id": "f", "label": "Fast", "description": about}}})
+    };
+    w.say("SessionReady", fast("twice the speed"));
+    w.say("StateChanged", json!({"fast": true}));
+    assert!(w.shows("Fast is on: twice the speed"));
+    w.app.open(Dialog::Panel(Panel::Status, 0));
+    assert!(w.shows("on (twice the speed)"));
+    w.press(KeyCode::Esc);
+    w.say("StateChanged", json!({"fast": false}));
+    assert!(w.shows("Fast is off"));
+    w.say("SessionReady", fast(""));
+    w.say("StateChanged", json!({"fast": true}));
+    w.app.open(Dialog::Panel(Panel::Status, 0));
+    assert!(!w.shows("on ("), "no brackets with nothing in them");
 }

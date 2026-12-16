@@ -21,20 +21,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_agy import (
-    SIZE,
-    START,
-    AgySession,
-    _allow,
-    _at,
-    _kind,
-    _method,
-    _prompt_steps,
-    _prompt_text,
-    _reply_to,
-    _steps,
-)
-from test_chat_app import FakeClock, rows, screen_text, started, wait_until
+from test_chat_agy import (SIZE, AgySession, _allow, _at, _kind, _method, _prompt_steps, _prompt_text, _reply_to,
+                           _steps)
 from test_chat_codex import _of, until
 
 from agent_bridge.chat import agy as agy_module
@@ -53,28 +41,11 @@ from agent_bridge.chat.agy import (
     _history,
     read_bridge_jobs,
 )
-from agent_bridge.chat.app import ChatApp
 from agent_bridge.chat.codex import SWITCH_TURN, SWITCHING
 from agent_bridge.chat.codex_history import HISTORY_ENTRIES, HISTORY_TURNS, STEPS_LEFT_OUT
-from agent_bridge.chat.contract import (
-    ApprovalRequested,
-    Busy,
-    CallFailed,
-    Notice,
-    OrchestratorError,
-    SessionEnded,
-    SessionHistory,
-    SessionList,
-    SessionOptions,
-    SessionReady,
-    StateChanged,
-    SteerDelivered,
-    TurnEnded,
-    Unsupported,
-    UsageUpdated,
-    UserMessage,
-)
-from agent_bridge.chat.transcript import AssistantRow, UserRow
+from agent_bridge.chat.contract import (ApprovalRequested, Busy, CallFailed, Notice, OrchestratorError, SessionEnded,
+    SessionHistory, SessionList, SessionReady, StateChanged, SteerDelivered, TurnEnded, Unsupported, UsageUpdated,
+    UserMessage)
 from agent_bridge.config import state_dir_from_env
 from agent_bridge.models import JobRecord
 from agent_bridge.storage import BridgeStore
@@ -941,36 +912,6 @@ async def test_the_exit_line_reopens_the_session_with_resume(tmp_path: Path) -> 
     await s.close()
 
 
-# --- on the screen ------------------------------------------------------------------------------------------------
-
-
-async def test_resume_on_the_screen_over_the_adapter(tmp_path: Path) -> None:
-    """`open_session` played through the adapter and drawn by the chat screen: a turn in B, `/resume` with both
-    sessions in the picker, A chosen, its history and name, and a turn in A."""
-    steps = _in_folder(_steps("open_session"), tmp_path)
-    s = AgySession(tmp_path, steps)
-    app = ChatApp(s.orch, SessionOptions(cwd=str(tmp_path), **START), clock=FakeClock(), tick=0.02)
-    async with app.run_test(size=(120, 40)) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"remember saffron", "enter")
-        await wait_until(pilot, lambda: app.turns_started == 1 and not app.busy, timeout=30.0)
-        await pilot.press(*"/resume", "enter")
-        await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == "sessions")
-        await wait_until(pilot, lambda: "Remembering Secret Word Saffron-8830 ✔" in screen_text(app)
-                         and "Remember the word cobalt-5521 and reply: noted." in screen_text(app))
-        await pilot.press("1")
-        await wait_until(pilot, lambda: app.ready is not None and app.ready.session_id == S2)
-        await wait_until(pilot, lambda: [r.text for r in rows(app, UserRow)] == [
-            "Remember the word cobalt-5521 and reply: noted."])
-        assert app.ready.name == "Remember the word cobalt-5521 and reply: noted."
-        assert [r.text for r in rows(app, AssistantRow)] == ["noted."]
-        await pilot.press(*"what word", "enter")
-        await wait_until(pilot, lambda: [r.text for r in rows(app, AssistantRow)] == ["noted.", "cobalt-5521"],
-                         timeout=30.0)
-    assert s.params("session/load")[0]["sessionId"] == S2 and s.params("session/close") == [{"sessionId": S1}]
-    assert s.records("mismatch") == []
-
-
 # --- review fixes: the bridge's database (G1) -------------------------------------------------------------------
 
 GARBAGE = b"this is not a database " * 64
@@ -1209,12 +1150,6 @@ def _ask(request_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]
 
 def _answer(request_id: int, result: Any) -> dict[str, Any]:
     return {"dir": "in", "msg": {"jsonrpc": "2.0", "id": request_id, "result": result}}
-
-
-async def _reply_in(s: AgySession, method: str) -> None:
-    """Waits until the reply to abc's last `method` request has come."""
-    ask = [m["id"] for way, m in s.wire if way == "out" and m.get("method") == method][-1]
-    await until(lambda: any(way == "in" and m.get("id") == ask and "method" not in m for way, m in list(s.wire)))
 
 
 def _switch_state(events: list[Any]) -> list[Any]:

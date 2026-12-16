@@ -1,32 +1,20 @@
-"""What the prompt's extra keys need beside the screen: the folder's files for `@`, a command run for `!`, the search
-of earlier messages for Ctrl+R, and the panel of shortcuts for `?`."""
+"""What the owner asks of the window's folder: its files for `@`, and a command run for `!`."""
 
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import sys
-from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from agent_bridge.process_control import communicate_managed, spawn_managed_process
 
 MOST_FILES = 50_000
-MOST_SHOWN = 50
 SKIPPED = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv"})
-TOKEN = re.compile(r"(?:^|(?<=\s))@(\S*)$")
 SHELL_SECONDS = 120.0
 NOTE_CHARS = 20_000  # of a command's output given to the agent: the start and the end
 NOTE = "[The owner ran this command here, in abc's shell mode; it is given for context.]\n$ {command}\n{result}"
-SHORTCUTS = (
-    ("! run a shell command", "shift+tab permission mode", "ctrl+r search messages"),
-    ("@ name a file", "alt+p model and agent", "ctrl+o show every step"),
-    ("/ commands", "ctrl+t sub-agents", "pageup/pagedown scroll"),
-    ("esc esc clear the prompt", "shift+enter new line", "ctrl+c twice exit"),
-    ("ctrl+enter send now", "click any row or choice", ""),
-)
 
 
 def files_in(folder: str) -> list[str]:
@@ -47,28 +35,6 @@ def files_in(folder: str) -> list[str]:
         if len(found) >= MOST_FILES:
             break
     return found[:MOST_FILES]
-
-
-def matching(files: Sequence[str], typed: str) -> list[str]:
-    """The files `typed` names: those whose name starts with it first, then whose name, then whose path holds it."""
-    typed = typed.lower()
-
-    def rank(path: str) -> int | None:
-        name = path.lower().rsplit("/", 1)[-1]
-        return 0 if name.startswith(typed) else 1 if typed in name else 2 if typed in path.lower() else None
-
-    ranked = [(place, len(path), path) for path in files if (place := rank(path)) is not None]
-    return [path for _, _, path in sorted(ranked)[:MOST_SHOWN]]
-
-
-def as_typed(path: str) -> str:
-    return f'@"{path}" ' if " " in path else f"@{path} "
-
-
-def earlier(entries: Sequence[str], typed: str) -> list[str]:
-    """The earlier messages that hold `typed`, newest first, each once."""
-    typed = typed.lower()
-    return list(dict.fromkeys(text for text in reversed(entries) if typed in text.lower()))[:MOST_SHOWN]
 
 
 def shell_argv(command: str) -> list[str]:

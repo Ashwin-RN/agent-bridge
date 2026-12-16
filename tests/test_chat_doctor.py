@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from agent_bridge import install_cmd
-from agent_bridge.chat import cli, doctor
+from agent_bridge.chat import cli, doctor, window
 from agent_bridge.config import Settings
 
 REAL_HOME = Path(os.path.expanduser("~")).resolve()
@@ -38,6 +38,13 @@ def _never_the_real_home(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pyte
             raise AssertionError(f"doctor touched a path under the real home: {path}")
 
     monkeypatch.setattr(install_cmd, "AUDIT", [guard])
+
+
+@pytest.fixture(autouse=True)
+def _a_window(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    program = tmp_path / "abc-window.exe"
+    program.write_bytes(b"")
+    monkeypatch.setattr(window, "program", lambda: [str(program)])
 
 
 class Runner:
@@ -85,14 +92,14 @@ def _settings(home: Path, **fields: Any) -> Settings:
 
 def _doctor(home: Path, *, env: dict[str, str] | None = None, runner: Runner | None = None,
             missing: Sequence[str] = (), json_out: bool = True, settings: Settings | None = None,
-            on_path: Sequence[str] = ("C:/tools/abc.exe",), textual: str | None = "8.2.8",
+            on_path: Sequence[str] = ("C:/tools/abc.exe",),
             terminal: tuple[bool, os.terminal_size | None, str] = (True, os.terminal_size((120, 40)), "utf-8"),
             ) -> tuple[int, list[str]]:
     lines: list[str] = []
     env = {"AGENT_BRIDGE_STATE_DIR": str(home / "state"), "NVIDIA_API_KEY": KEY, **(env or {})}
     code = doctor.run(
         ["--json"] if json_out else [], env=env, home=home, runner=runner or Runner(), resolvers=_resolvers(missing),
-        path_lookup=lambda name: None, lookup_all=lambda name: list(on_path), textual_version=lambda: textual,
+        path_lookup=lambda name: None, lookup_all=lambda name: list(on_path),
         settings_from_env=lambda: settings or _settings(home), terminal=terminal, out=lines.append,
     )
     return code, lines
@@ -116,7 +123,7 @@ def test_a_good_setup_passes_with_a_row_for_each_part(home: Path) -> None:
     code, lines = _doctor(home)
     rows = _rows(lines)
     assert code == 0 and json.loads("\n".join(lines))["ok"] is True
-    for name in ("abc", "installed from", "python", "textual", "abc on PATH", "terminal", "Claude Code",
+    for name in ("abc", "installed from", "python", "window", "abc on PATH", "terminal", "Claude Code",
                  "Claude Code: signed in", "Codex", "Codex: signed in", "agy", "NVIDIA: key", "NVIDIA: endpoint",
                  "NVIDIA: Codex home", "NVIDIA: bridge", "state folder", "nesting"):
         assert name in rows, name
@@ -182,9 +189,11 @@ def test_the_route_is_asked_for_the_cli_its_setting_names(home: Path) -> None:
     assert "C:/pinned/claude.exe" in _rows(lines)["Claude Code"]["detail"]
 
 
-def test_textual_missing_fails(home: Path) -> None:
-    code, lines = _doctor(home, textual=None)
-    assert code == 1 and _rows(lines)["textual"]["status"] == "fail"
+def test_an_install_without_the_windows_program_fails(home: Path, tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(window, "program", lambda: [str(tmp_path / "no-window.exe")])
+    code, lines = _doctor(home)
+    assert code == 1 and _rows(lines)["window"]["status"] == "fail"
 
 
 def test_abc_on_path_none_or_several_is_a_warning(home: Path) -> None:
@@ -287,13 +296,12 @@ def test_doctor_changes_nothing(home: Path, tmp_path: Path, monkeypatch: pytest.
     assert not (home / ".codex-nvidia").exists()
 
 
-def test_abc_doctor_runs_before_the_textual_check_and_a_message_doctor_goes_after_two_dashes(
+def test_abc_doctor_runs_where_abc_has_no_window_and_a_message_doctor_goes_after_two_dashes(
         monkeypatch: pytest.MonkeyPatch) -> None:
     asked: list[list[str]] = []
-    monkeypatch.setattr(cli, "textual_available", lambda: False)
     monkeypatch.setattr(doctor, "run", lambda argv: asked.append(list(argv)) or 0)
     assert cli.main(["doctor", "--json"]) == 0 and asked == [["--json"]]
-    assert cli.start_asks(cli.build_parser().parse_args(["--", "doctor"]))["first_message"] == "doctor"
+    assert cli.build_parser().parse_args(["--", "doctor"]).message == "doctor"
 
 
 def test_the_text_output_lists_fixes_and_the_json_is_ascii(home: Path) -> None:
@@ -318,7 +326,7 @@ def test_a_setting_that_does_not_load_shows_no_value_and_only_warns(home: Path) 
     lines: list[str] = []
     code = doctor.run(["--json"], env={"AGENT_BRIDGE_STATE_DIR": str(home / "state")}, home=home, runner=Runner(),
                       resolvers=_resolvers(), path_lookup=lambda name: None, lookup_all=lambda name: ["C:/a/abc.exe"],
-                      textual_version=lambda: "8.2.8", settings_from_env=broken,
+                      settings_from_env=broken,
                       terminal=(True, os.terminal_size((120, 40)), "utf-8"), out=lines.append)
     assert code == 0 and KEY not in "\n".join(lines) and _rows(lines)["bridge settings"]["status"] == "warn"
 
@@ -377,12 +385,12 @@ def test_a_database_left_in_wal_mode_gets_no_side_files(home: Path) -> None:
 def test_abc_doctor_with_a_chat_option_is_a_message(monkeypatch: pytest.MonkeyPatch,
                                                     capsys: pytest.CaptureFixture[str]) -> None:
     asked: list[list[str]] = []
-    monkeypatch.setattr(cli, "textual_available", lambda: False)
     monkeypatch.setattr(doctor, "run", lambda argv: asked.append(list(argv)) or 0)
-    assert cli.main(["doctor", "-c"]) == 1 and asked == []  # on to the chat, which has no Textual here
-    assert cli.INSTALL_HINT in capsys.readouterr().err
+    monkeypatch.setattr(window, "program", lambda: ["no-window"])
+    assert cli.main(["doctor", "-c"]) == 1 and asked == []  # on to the chat, which has no window here
+    assert cli.NO_WINDOW in capsys.readouterr().err
     args = cli.build_parser().parse_args(["doctor", "-c"])
-    assert args.continue_last and cli.start_asks(args)["first_message"] == "doctor"
+    assert args.continue_last and args.message == "doctor"
 
 
 def test_each_cli_is_asked_in_the_environment_the_routes_give_their_child(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -489,7 +497,7 @@ def test_a_shell_shim_rows_fix_is_its_own_detail_s_action(home: Path, tmp_path: 
     doctor.run(["--json"], env={"AGENT_BRIDGE_STATE_DIR": str(home / "state"), "NVIDIA_API_KEY": KEY,
                                 "AGENT_BRIDGE_CLAUDE_BIN": str(shim)},
                home=home, runner=Runner(), resolvers=resolvers, path_lookup=lambda name: None,
-               lookup_all=lambda name: ["C:/tools/abc.exe"], textual_version=lambda: "8.2.8",
+               lookup_all=lambda name: ["C:/tools/abc.exe"],
                settings_from_env=lambda: _settings(home), terminal=(True, os.terminal_size((120, 40)), "utf-8"),
                out=lines.append)
     row = _rows(lines)["Claude Code"]
@@ -512,10 +520,12 @@ def test_claude_codes_own_not_found_message_gets_the_install_fix(home: Path, tmp
         "set AGENT_BRIDGE_CLAUDE_BIN to the claude program, or unset it"
 
 
-def test_the_install_fix_gives_the_one_line_install_and_no_file_the_install_does_not_have(home: Path) -> None:
-    row = _rows(_doctor(home, textual=None)[1])["textual"]
+def test_the_install_fix_gives_the_one_line_install_and_no_file_the_install_does_not_have(
+        home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(window, "program", lambda: [str(tmp_path / "no-window.exe")])
+    row = _rows(_doctor(home)[1])["window"]
     assert "docs/install.md says" not in row["fix"]
-    assert row["fix"] == ("install abc with its chat extra: run abc's one-line install again "
+    assert row["fix"] == ("run abc's one-line install again "
                           "(https://github.com/Ashwin-RN/agent-bridge/blob/main/docs/install.md"
                           "#install-abc-with-one-line)")
 
@@ -788,7 +798,7 @@ def _run_doctor(home: Path, **overrides: Any) -> tuple[int, dict[str, dict[str, 
     kwargs: dict[str, Any] = dict(
         env={"AGENT_BRIDGE_STATE_DIR": str(home / "state"), "NVIDIA_API_KEY": KEY}, home=home, runner=Runner(),
         resolvers=_resolvers(), path_lookup=lambda name: None, lookup_all=lambda name: ["C:/tools/abc.exe"],
-        textual_version=lambda: "8.2.8", settings_from_env=lambda: _settings(home),
+        settings_from_env=lambda: _settings(home),
         terminal=(True, os.terminal_size((120, 40)), "utf-8"), out=lines.append)
     kwargs.update(overrides)
     code = doctor.run(["--json"], **kwargs)

@@ -3,6 +3,7 @@
 use crate::contract::{Hello, ModelChoice, RateLimit, SessionReady, StateChanged, UsageUpdated};
 use crate::style::Run;
 use chrono::{DateTime, Local, TimeDelta};
+use std::collections::BTreeMap;
 use unicode_width::UnicodeWidthStr;
 
 const BAR: usize = 20;
@@ -42,6 +43,7 @@ pub struct Facts {
     pub started: bool, // a session has been ready
     pub ended: bool,
     pub reading: bool, // the limits are being read
+    pub counted: bool, // the turn's tokens came before its end
     pub counts: Vec<String>,
     pub usage: UsageUpdated,
 }
@@ -117,8 +119,8 @@ impl Facts {
         usage.context_used = now.context_used.or(usage.context_used);
         usage.context_size = now.context_size.or(usage.context_size);
         usage.cost_usd = now.cost_usd.or(usage.cost_usd);
-        if !now.tokens.is_empty() {
-            usage.tokens = now.tokens;
+        if now.tokens.values().any(|n| *n > 0) {
+            (usage.tokens, self.counted) = (now.tokens, true);
         }
         if now.answers.as_deref() == Some("read_limits") {
             usage.limits.clear(); // it gives all there are
@@ -128,6 +130,13 @@ impl Facts {
                 Some(old) => *old = limit,
                 None => usage.limits.push(limit),
             }
+        }
+    }
+
+    /// A turn ended: its tokens, unless they came before; a turn that ran no model has none, and the last ones stay.
+    pub fn turn_ended(&mut self, tokens: BTreeMap<String, i64>) {
+        if !std::mem::take(&mut self.counted) && tokens.values().any(|n| *n > 0) {
+            self.usage.tokens = tokens;
         }
     }
 
@@ -184,7 +193,11 @@ impl Facts {
         rows.push(("Effort", ready.effort.clone().unwrap_or_else(|| "not reported".into())));
         rows.push(("Mode", named(&self.mode().1, &ready.mode)));
         if let Some(fast) = &ready.capabilities.fast {
-            let on = if ready.fast == Some(true) { format!("on ({})", fast.description) } else { "off".into() };
+            let on = match fast.description.as_str() {
+                _ if ready.fast != Some(true) => "off".into(),
+                "" => "on".into(),
+                about => format!("on ({about})"),
+            };
             rows.push(("Fast", on));
         }
         rows.push(("Context", self.context()));
@@ -230,7 +243,13 @@ impl Facts {
 
     fn help(&self) -> Vec<Vec<Run>> {
         let style = |line: &str| if line.starts_with(' ') { "TEXT" } else { "ACCENT b" };
-        HELP.lines().map(|line| vec![(line.to_string(), style(line))]).collect()
+        let mut lines: Vec<Vec<Run>> = HELP.lines().map(|line| vec![(line.to_string(), style(line))]).collect();
+        let theirs = &self.ready.slash_commands;
+        if !theirs.is_empty() {
+            lines.push(vec![(format!("{}'s own commands", self.title()), "ACCENT b")]);
+        }
+        lines.extend(theirs.iter().map(|c| vec![(format!("  /{}  {}", c.name, c.description), "TEXT")]));
+        lines
     }
 }
 

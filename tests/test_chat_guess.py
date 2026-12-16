@@ -4,13 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 
-from agent_bridge.chat.app import PROMPT_HINT
 from agent_bridge.chat.cli import build_parser, session_options
-from agent_bridge.chat.contract import MessageGuess, TurnStarted
+from agent_bridge.chat.contract import MessageGuess
 from agent_bridge.chat.settings import Settings, load_settings
-from test_chat_app import SIZE, make, plain, screen_text, started, wait_until
 from test_chat_claude import Session, _of, _ready, _steps
 
 
@@ -32,48 +29,6 @@ async def test_claude_code_is_asked_for_guesses_and_one_after_a_turn_is_passed_o
     assert _of(s.events, MessageGuess) == [MessageGuess("fix the empty list")]
     assert "--prompt-suggestions" in s.records("start")[0]["argv"]
     await s.close()
-
-
-@pytest.mark.parametrize("key", ["right", "tab"])
-async def test_the_guess_fills_the_empty_prompt_and_is_not_sent_by_itself(key: str) -> None:
-    app, orch = make()
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        orch.push(MessageGuess("fix the empty list"))
-        await wait_until(pilot, lambda: "fix the empty list" in screen_text(app))
-        await pilot.press("enter", "x", key)
-        assert app.prompt.text.strip() == "x"  # something typed: the key does what it did
-        await pilot.press("ctrl+u", key)
-        await wait_until(pilot, lambda: app.prompt.text == "fix the empty list")
-        assert not orch.called("send")
-
-
-async def test_a_guess_goes_when_a_turn_starts_and_one_that_comes_in_it_is_not_shown() -> None:
-    app, orch = make()
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        orch.push(MessageGuess("fix the empty list"))
-        await wait_until(pilot, lambda: "fix the empty list" in screen_text(app))
-        orch.push(TurnStarted("t1", origin="agent"), MessageGuess("another"))
-        await wait_until(pilot, lambda: app.busy and app.prompt.placeholder == PROMPT_HINT)
-        await pilot.pause(0.1)
-        assert "another" not in screen_text(app) and not app.take_guess()
-
-
-@pytest.mark.parametrize(("mode", "named"), [("default", "manual"), ("plan", "plan")])
-async def test_a_waiting_message_leaves_the_mode_in_sight_and_says_how_to_send_it_now(mode: str, named: str) -> None:
-    import dataclasses
-
-    from test_chat_app import CAPS
-
-    app, _ = make([[TurnStarted("t1")]], caps=dataclasses.replace(CAPS, steer=False), mode=mode)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"go", "enter")
-        await wait_until(pilot, lambda: app.turn_id == "t1")
-        await pilot.press(*"next", "enter")
-        await wait_until(pilot, lambda: "ctrl+enter" in plain(app.footer_left))
-        assert f"{named} mode on" in plain(app.footer_left).lower()
 
 
 def test_a_window_asks_for_guesses_print_mode_and_a_saved_off_do_not(tmp_path: Path) -> None:

@@ -1,12 +1,12 @@
 """`abc doctor`: checks what abc needs, one row each, and writes nothing itself (Codex, asked for its version and
 sign-in, keeps its own helper files under its home, as any `codex` command does).
 
-It never imports Textual at the top, so it runs where abc itself cannot start. It spends no quota: each CLI is asked
+It spends no quota: each CLI is asked
 for its version, and Claude Code and Codex whether they are signed in (`claude auth status --json`, of which only
 `loggedIn` is read, and `codex login status`, of which only the exit code is read). No output of a command is ever
 shown: it can hold an email or an organisation. The NVIDIA key is named by its variable, set or not set, never shown.
 
-Rows, in order: abc itself (version, the code it runs from, Python, Textual, every `abc` on PATH), the terminal,
+Rows, in order: abc itself (version, the code it runs from, Python, the window's program, every `abc` on PATH), the terminal,
 each route (the CLI the route would start, found by the route's own lookup, its version against the floor and the
 version abc was checked on, sign-in), the bridge each route's agent starts (the host registrations the bridge's own
 `agent-bridge doctor` checks, and whether each runs the same code as abc), the bridge's state folder, abc's own
@@ -20,7 +20,7 @@ setting, or not made yet, and one on the fresh start on Claude Code (`handover.d
 A route that is not set up, a bridge registration that does not work, a bridge setting that does not load, a
 state folder that does not read and a settings file with something abc could not read are warnings, never
 failures, so an install with one agent passes. It fails when
-abc cannot start (Textual missing, Python too old), when no agent CLI is found that runs, or when a CLI is older
+abc cannot start (its window's program missing, Python too old), when no agent CLI is found that runs, or when a CLI is older
 than the oldest version abc works with. Exit 1 on a failure.
 """
 
@@ -114,8 +114,7 @@ def safe_origin(url: str) -> str:
 # --- abc itself -------------------------------------------------------------------------------------------------
 
 
-def check_abc(env: Mapping[str, str], path_lookup_all: Callable[[str], list[str]],
-              textual_version: Callable[[], str | None]) -> list[Check]:
+def check_abc(env: Mapping[str, str], path_lookup_all: Callable[[str], list[str]]) -> list[Check]:
     from agent_bridge import __version__
 
     checks = [Check("abc", "ok", f"{__version__}, running from {Path(__file__).resolve().parents[1]}")]
@@ -126,12 +125,11 @@ def check_abc(env: Mapping[str, str], path_lookup_all: Callable[[str], list[str]
         checks.append(Check("python", "fail", f"{shown}, older than {_version_text(need)}", INSTALL_FIX))
     else:
         checks.append(Check("python", "ok", f"{shown} ({sys.executable})"))
-    textual = textual_version()
-    if textual is None:
-        checks.append(Check("textual", "fail", "not installed: abc cannot open its screen",
-                            "install abc with its chat extra: " + INSTALL_FIX))
-    else:
-        checks.append(Check("textual", "ok", textual))
+    from agent_bridge.chat.window import program
+
+    window = program()[0]
+    checks.append(Check("window", "ok", window) if os.path.exists(window) else
+                  Check("window", "fail", "not in this install: abc cannot open its window (abc -p works)", INSTALL_FIX))
     found = path_lookup_all("abc")
     if not found:
         checks.append(Check("abc on PATH", "warn", "not found: abc runs only by its full path",
@@ -173,13 +171,6 @@ def _requires_python() -> tuple[int, ...] | None:
         return None
     floor = parse_version(spec + ".0.0") if spec.count(".") < 2 else parse_version(spec)
     return floor[:2] if floor else None
-
-
-def _textual_version() -> str | None:
-    try:
-        return importlib.metadata.version("textual")
-    except importlib.metadata.PackageNotFoundError:
-        return None
 
 
 def path_lookup_all(name: str, env: Mapping[str, str] | None = None) -> list[str]:
@@ -798,7 +789,6 @@ def run(
     resolvers: Mapping[str, Resolver] | None = None,
     path_lookup: Callable[[str], str | None] = shutil.which,
     lookup_all: Callable[[str], list[str]] | None = None,
-    textual_version: Callable[[], str | None] = _textual_version,
     settings_from_env: Callable[[], Any] | None = None,
     terminal: tuple[bool, os.terminal_size | None, str] | None = None,
     out: Callable[[str], None] = _print,
@@ -895,7 +885,7 @@ def run(
     step("folders", set_roots)
     step("terminal size", set_terminal)
     step("abc check", lambda: checks.extend(check_abc(
-        ctx["env"], lookup_all or (lambda name: path_lookup_all(name, ctx["env"])), textual_version)))
+        ctx["env"], lookup_all or (lambda name: path_lookup_all(name, ctx["env"])))))
     step("terminal check", lambda: checks.extend(check_terminal(ctx["env"], *ctx["terminal"])))
     step("Claude Code check", route("claude", check_claude))
     step("Codex check", route("codex", check_codex))

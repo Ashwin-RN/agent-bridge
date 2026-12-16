@@ -57,9 +57,6 @@ def _wrote(s: Session, method: str) -> list[dict[str, Any]]:
     return [m for d, m in s.wire if d == "out" and m.get("method") == method]
 
 
-# --- 1. a start given up on is never taken for a later turn ---------------------------------------------------------
-
-
 # --- 2 and 5. a picker page: whatever comes first, one outcome ------------------------------------------------------
 
 

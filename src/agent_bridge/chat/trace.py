@@ -760,7 +760,8 @@ CLAUDE_AHEAD_MOST = 2000  # Claude Code's counting lines kept for a session befo
 
 
 class SessionTrace:
-    """One window's or one `abc -p` run's counts, session by session. Made only when abc's table is there (`open`).
+    """One window's, one `abc -p` run's or one `abc agent` job's counts, session by session; a job's rows carry its
+    lead's session (`parent`), and the limits are not read for it. Made only when abc's table is there (`open`).
 
     It is fed the contract's events (`event`) and the raw lines its route hands it (`claude_line`,
     `subagent_instructed`, `codex_turn`, `codex_usage`), on the event loop, and gives its rows to the writer thread.
@@ -771,11 +772,12 @@ class SessionTrace:
     a reading that comes after a switch or the end is let go; the end's reading is the last one the session's events
     gave, so closing asks nothing. `finish` ends the session and waits a short, bounded time for its rows."""
 
-    def __init__(self, state_dir: Path, *, route: str | None, options: Any = None,
+    def __init__(self, state_dir: Path, *, route: str | None, options: Any = None, parent: str | None = None,
                  writer: Writer | None = None, clock: Callable[[], float] = time.time,
                  monotonic: Callable[[], float] = time.monotonic, limits_seconds: float = LIMITS_SECONDS) -> None:
         self.state_dir = Path(state_dir)
         self.route = route if route in ROUTES else None
+        self.parent = safe_id(parent)
         self.writer = writer or writer_for(self.state_dir)
         self.left_out = frozenset(getattr(options, "left_out", ()) or ())
         self.resumed = bool(getattr(options, "resume", None) or getattr(options, "continue_last", False))
@@ -855,7 +857,8 @@ class SessionTrace:
     def _row(self, kind: str, name: str, counts: Mapping[str, Any]) -> Row:
         launch = self.launch
         return Row(kind, name, {**counts, "run": self._run, **({"launch": launch} if launch is not None else {})},
-                   session_id=self.session_id, project=self.project, route=self.route, model=self.model,
+                   session_id=self.session_id, parent_session_id=self.parent, project=self.project, route=self.route,
+                   model=self.model,
                    effort=self.effort, ts=self._clock())
 
     def _emit(self, kind: str, name: str, counts: Mapping[str, Any], *, into: list[Row] | None = None) -> None:
@@ -1261,7 +1264,7 @@ class SessionTrace:
 
     def _read_limits_later(self) -> None:
         reader = getattr(self.orchestrator, "read_limits_quietly", None)
-        if not callable(reader):
+        if not callable(reader) or self.parent is not None:
             return
         try:
             self._start_read = asyncio.get_running_loop().create_task(self._read_start(reader, self._run))
@@ -1587,11 +1590,24 @@ def off_line(state_dir: Path | None) -> str:
     return f"  Tracing  {NOT_RECORDING}"
 
 
-def usage_lines(state_dir: Path | None, session_id: str | None, rows: Sequence[Row], *,
+def jobs_sentence(rows: Sequence[Row]) -> str:
+    """What the jobs abc started (`abc agent`) used, all together: their rows, one run a job's session."""
+    usage = [row for row in rows if row.kind == "usage"]
+    ran = {_run_of(row): row.route or "other" for row in rows}
+    routes: dict[str, int] = {}
+    for route in ran.values():
+        routes[route] = routes.get(route, 0) + 1
+    calls, cached, fresh = _sum(usage, "calls"), _sum(usage, "cached_read"), _sum(usage, "new_input") + _sum(usage, "cache_write")
+    return (f"Sub-agents abc started: {', '.join(f'{route} {count}' for route, count in sorted(routes.items()))}; "
+            f"{_n(calls)} model call{'' if calls == 1 else 's'}, {_n(fresh)} tokens in, {_n(cached)} read from cache, "
+            f"{_n(_sum(usage, 'output'))} written. They are not in the counts above.")
+
+
+def usage_lines(state_dir: Path | None, session_id: str | None, rows: Sequence[Row], *, jobs: Sequence[Row] = (),
                 fold_first: bool = False, off: str | None = None, also: Sequence[str | None] = ()) -> list[str]:
     """The lines the /usage panel adds: this run's counts (`rows`, the trace's own, taken on the event loop) with
     the count files' for its session from the database (and for the ids in `also`: the window's results id, under
-    which the tool server counts), and what each mechanism did. Of the count files' rows only those of this window
+    which the tool server counts), what each mechanism did, and what the jobs abc started used (`jobs`, their rows). Of the count files' rows only those of this window
     are taken: those that carry the launch number `rows` carry (`SessionTrace.launch`), from this run's start on, so
     another window open on the same session, and an earlier run, are left out; a row with no launch number is no
     window's, and `rows` with none take no count file's row. With `fold_first`, the new count lines are folded in
@@ -1600,8 +1616,9 @@ def usage_lines(state_dir: Path | None, session_id: str | None, rows: Sequence[R
     if state_dir is None:
         return [off or f"  Tracing  {NOT_RECORDING}"]
     head = "  Tracing  this session, counts only; savings are estimates"
+    ran = [jobs_sentence(jobs)] if jobs else []
     if not rows:
-        return [head, "    nothing counted yet"]
+        return [head, *wrap(ran or ["nothing counted yet"], indent="    ", width=WIDTH)]
     ids = list(dict.fromkeys(i for i in (session_id, *also) if i is not None))
     if fold_first and ids:
         fold(state_dir)
@@ -1620,7 +1637,7 @@ def usage_lines(state_dir: Path | None, session_id: str | None, rows: Sequence[R
 
     folded = (read_rows(state_dir, session_ids=ids, names=FOLDED_NAMES) or []) if ids and launch is not None else []
     every = [*rows, *(row for row in folded if ours(row))]
-    return [head, *wrap(summary_sentences(every, whole_record=False), indent="    ", width=WIDTH)]
+    return [head, *wrap([*summary_sentences(every, whole_record=False), *ran], indent="    ", width=WIDTH)]
 
 
 def doctor_lines(state_dir: Path, *, off: bool = False) -> list[str]:

@@ -240,8 +240,8 @@ impl Step {
     /// What is said under the head line, and how many lines more there are.
     fn result(&self, expanded: bool) -> (Vec<String>, usize) {
         let most = if expanded { MANY } else { FEW };
-        if matches!(self.state, State::Running | State::Stopped) && !self.output.trim().is_empty() {
-            let so_far = printed(&self.output);
+        let so_far = printed(&self.output);
+        if matches!(self.state, State::Running | State::Stopped) && !so_far.trim().is_empty() {
             let mut shown: Vec<String> =
                 so_far.lines().rev().filter(|l| !l.trim().is_empty()).take(most).map(String::from).collect();
             shown.reverse();
@@ -688,5 +688,51 @@ mod tests {
         ];
         let heads: Vec<String> = shown(&events, false).into_iter().filter(|l| l.contains('●')).collect();
         assert_eq!(heads, ["● Task(look around)", "  ● Bash(first)", "  ● Bash(second)", "● after"]);
+    }
+
+    #[test]
+    fn a_running_command_shows_its_newest_lines_once_there_is_something_to_see() {
+        let more = |text: &str| json!({"kind": "command_output", "item_id": "1", "text": text});
+        let mut events =
+            vec![json!({"kind": "command", "tool": "Bash", "item_id": "1", "text": "build"}), more("\u{1b}[2K \r")];
+        assert!(shown(&events, false).iter().any(|l| l.contains("Running…")), "colours and blanks are nothing to see");
+        events.push(more("one\ntwo\nthree\nfour\nfive\nsix\n"));
+        let now = shown(&events, false);
+        assert!(
+            now.iter().any(|l| l.contains("six")) && !now.iter().any(|l| l.contains("Running…") || l.contains("one"))
+        );
+        assert!(shown(&events, true).iter().any(|l| l.contains("one")));
+        events.push(json!({"kind": "command_result", "item_id": "1", "output": "built", "status": "ok"}));
+        events.push(more("late"));
+        let now = shown(&events, false);
+        assert!(
+            now.iter().any(|l| l.contains("built")) && !now.iter().any(|l| l.contains("six") || l.contains("late"))
+        );
+    }
+
+    #[test]
+    fn a_lookup_that_failed_is_counted_in_the_line_it_shares() {
+        let failed = json!({"kind": "tool_result", "item_id": "2", "output": "no such file", "status": "error"});
+        let events = [
+            call("1", "Read", json!({"file_path": "a"})),
+            result("1", "x"),
+            call("2", "Read", json!({"file_path": "b"})),
+            failed,
+        ];
+        assert!(shown(&events, false)[0].contains("1 failed"));
+    }
+
+    #[test]
+    fn what_was_running_says_why_it_stopped_under_its_last_output() {
+        let mut painter = Painter::new("", false);
+        for event in [
+            json!({"kind": "command", "tool": "Bash", "item_id": "1", "text": "build"}),
+            json!({"kind": "command_output", "item_id": "1", "text": "half way\n"}),
+        ] {
+            painter.paint(&serde_json::from_value(event).unwrap());
+        }
+        painter.close("Interrupted");
+        let Some(Item::Steps(steps)) = painter.items.values().next() else { panic!() };
+        assert_eq!(steps[0].result(false).0, ["half way", "Interrupted"]);
     }
 }

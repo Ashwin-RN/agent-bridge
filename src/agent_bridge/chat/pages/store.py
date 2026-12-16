@@ -4,7 +4,7 @@ Each page is one SQLite file, `<state>/chat/pages/<window>/<hash of its address>
 headings and pages, and, from the first question about it, the text cut into passages in an FTS5 table (Porter
 stems, so `limits` finds `limit`). A file of the project is read again at every ask, so it is not kept: its passages
 are put in a table in memory. A question is ranked by BM25 over a passage's heading path (weighted up) and its
-text; no model is asked. Files not kept again for `KEEP_DAYS` are deleted (`drop_old`) before a page is kept.
+text; no model is asked. Files not kept again for `KEEP_DAYS` are deleted (`kept.drop_old`) before a page is kept.
 
 Every answer stays under abc's own hook's limit (`big_results.LIMIT`), so the hook never cuts it in the middle, and
 says how much of the whole it shows and how to see the rest. The page's text, its title too, is put between two marks
@@ -36,7 +36,7 @@ SENTENCE_LINES = 3  # lines a passage may run on to end its last sentence
 _ENDED = re.compile(r"[.!?:;)\]\"'\u201d]\s*$|^\s*$")
 BACK_MATTER = frozenset({"references", "notes", "citations", "sources", "footnotes", "bibliography", "external links",
                          "see also", "further reading"})
-_KEPT_NAME = re.compile(r"[0-9a-f]{24}\.(?:db|[0-9a-f]{8}\.tmp)")  # what `keep` writes: `place_file`, its temp file
+KEPT_NAME = re.compile(r"[0-9a-f]{24}\.(?:db|[0-9a-f]{8}\.tmp)")  # what `keep` writes: `place_file`, its temp file
 STOP = frozenset("""a an and are as at be been but by can could did do does for from had has have how i if in into is it
 its me my of on or our should so than that the their them then there these they this those to was we were what when
 where which who whom why will with would you your about any all also more most much many tell give find show
@@ -99,27 +99,6 @@ def _indexed(db: sqlite3.Connection, doc: Doc) -> None:
                        [(" > ".join(path_at(doc, first)), _body(doc, first, last), first, last)
                         for first, last in cut(doc)])
     db.commit()
-
-
-def drop_old(root: Path) -> None:
-    """Delete the kept pages under `root` (`<state>/chat/pages`) not kept again for `KEEP_DAYS`, and the window
-    folders left empty. Only files of the names `keep` gives are touched."""
-    if not root.is_dir():
-        return
-    cutoff = time.time() - KEEP_DAYS * 86_400
-    for window in root.iterdir():
-        if not window.is_dir():
-            continue
-        for path in window.iterdir():
-            try:
-                if _KEPT_NAME.fullmatch(path.name) and path.stat().st_mtime < cutoff:
-                    path.unlink()
-            except OSError:
-                pass  # gone already, or open in another window
-        try:
-            window.rmdir()
-        except OSError:
-            pass  # not empty
 
 
 def cut(doc: Doc) -> list[tuple[int, int]]:

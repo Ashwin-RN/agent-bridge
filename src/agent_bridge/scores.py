@@ -160,7 +160,7 @@ def refresh(state_dir: Path, *, now: float | None = None, get: Callable[[str], l
     except Exception:  # noqa: BLE001 - no network, another shape: the table held stays
         found = None
     day, rows = found or held
-    from agent_bridge.chat.model_grid import write_json
+    from agent_bridge.chat.models_seen import write_json
 
     try:
         write_json(path, {**CREDIT, "published": day, "asked_at": now, "models": [asdict(row) for row in rows]})

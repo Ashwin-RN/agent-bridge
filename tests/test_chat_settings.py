@@ -6,7 +6,6 @@ Every test hands the module its own path under `tmp_path`, so none depends on th
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -152,16 +151,6 @@ def test_save_refuses_a_mode_that_asks_nothing_a_wrong_type_and_an_unknown_key(
     with pytest.raises(ValueError):
         loaded.save(key, value)  # type: ignore[arg-type]
     assert not path.exists()
-
-
-def test_the_module_imports_without_textual() -> None:
-    import subprocess
-    import sys
-
-    code = "import sys\nsys.modules['textual'] = None\nimport agent_bridge.chat.settings\nprint('ok')\n"
-    done = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True, timeout=60,
-                          env={**os.environ})
-    assert done.returncode == 0 and done.stdout.strip() == "ok"
 
 
 # --- the modes that ask nothing, as each route lists them (Capabilities.unattended_modes) --------------------------

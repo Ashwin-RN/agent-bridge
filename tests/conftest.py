@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import os
-from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
 
@@ -54,30 +51,8 @@ def _own_claude_config(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest
 
 
 @pytest.fixture(autouse=True)
-def _colours_back_to_default() -> Iterator[None]:
-    """Put abc's colours back to its default theme after every test: a window opened with a scene lays the scene's
-    colours over the theme's for the whole process, and a later test would read them."""
-    yield
-    from agent_bridge.chat import theme
+def _no_real_window(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """No test opens abc's window on this terminal, and the agent behind it: one that needs a window names its own."""
+    from agent_bridge.chat import window
 
-    theme.use_look(None)
-    theme.use(theme.DEFAULT_THEME)
-
-
-@pytest.fixture
-def plain_host_env(tmp_path: Path, _external_bridge_pids: set[int]) -> dict[str, str]:
-    """For stdio tests that need a plain host, mask only bridges above the test process."""
-    env = dict(os.environ)
-    if _external_bridge_pids:
-        (tmp_path / "sitecustomize.py").write_text(
-            "from agent_bridge import nesting\n"
-            "command_line = nesting._process_command_line\n"
-            f"external_pids = {_external_bridge_pids!r}\n"
-            "nesting._process_command_line = lambda pid: [] if pid in external_pids else command_line(pid)\n",
-            encoding="utf-8",
-        )
-        search_path = [str(tmp_path)]
-        if env.get("PYTHONPATH"):
-            search_path.append(env["PYTHONPATH"])
-        env["PYTHONPATH"] = os.pathsep.join(search_path)
-    return env
+    monkeypatch.setattr(window, "program", lambda: [str(tmp_path_factory.getbasetemp() / "no-window")])

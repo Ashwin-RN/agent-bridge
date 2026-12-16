@@ -8,7 +8,6 @@ screen runs against `ScriptedOrchestrator`, and each route against its stand-in.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -17,7 +16,6 @@ import pytest
 from test_chat_agy_mcp import ADDED, TABLE, McpAgy
 from test_chat_agy_mcp import _outcome as _agy_outcome
 from test_chat_agy_mcp import _ready as _agy_ready
-from test_chat_app import CAPS, plain, ready, rows, started, wait_until
 from test_chat_claude_mcp import McpSession, _status
 from test_chat_claude_mcp import _prepared as _claude_prepared
 from test_chat_claude_mcp import _ready as _claude_ready
@@ -30,32 +28,16 @@ from test_chat_print import ready as print_ready
 from agent_bridge.chat import agy as agy_mod
 from agent_bridge.chat import claude as claude_mod
 from agent_bridge.chat import codex as codex_mod
-from agent_bridge.chat import mcp_edit, theme
-from agent_bridge.chat.app import MCP_ADD_ASK, MCP_CHANGE, ChatApp
-from agent_bridge.chat.contract import (
-    Busy,
-    CallFailed,
-    Capabilities,
-    McpChange,
-    McpChanged,
-    McpChangeReady,
-    SessionEnded,
-    SessionOptions,
-    SteerReturned,
-    TurnEnded,
-    TurnStarted,
-)
+from agent_bridge.chat import mcp_edit
+from agent_bridge.chat.contract import Busy, CallFailed, Capabilities, McpChange, McpChanged, SessionEnded
 from agent_bridge.chat.history import History
 from agent_bridge.chat.printmode import MCP_OTHER_REFUSED
 from agent_bridge.chat.scripted import ScriptedOrchestrator
-from agent_bridge.chat.transcript import ErrorRow, NoticeRow, UserRow
 from agent_bridge.process_control import is_pid_alive
 
 SECRET = "s3cret-value"
 ADD = f"/mcp add --env TOKEN={SECRET} probe npx -y pkg"
 MIXED = f"please look\n{ADD}"
-EDIT = dataclasses.replace(CAPS, mcp_edit=True, steer=True)
-RUNNING = [TurnStarted("t1"), TurnEnded("t1")]  # with delay=30 the turn runs until the test ends
 
 
 @pytest.fixture(autouse=True)
@@ -63,28 +45,6 @@ def _state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     state = tmp_path / "state"
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
     return state
-
-
-def _make(turns=None, *, first_message: str | None = None, caps: Capabilities = EDIT,
-          **kw: Any) -> tuple[ChatApp, ScriptedOrchestrator]:
-    orch = ScriptedOrchestrator(ready(caps), turns or [], **kw)
-    return ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02, first_message=first_message), orch
-
-
-def _notices(app: ChatApp) -> list[str]:
-    return [plain(row).split(f"{theme.RESULT}  ", 1)[-1] for row in rows(app, NoticeRow)]
-
-
-def _nowhere(app: ChatApp, orch: ScriptedOrchestrator, state: Path) -> None:
-    """The secret went nowhere: no call of the route, no history (in memory or any file of the state folder), no
-    queue and no row."""
-    assert SECRET not in repr(orch.calls)
-    assert not any(SECRET in entry for entry in app.history.entries)
-    files = [p for p in state.rglob("*") if p.is_file()] if state.exists() else []
-    assert not any(SECRET.encode() in p.read_bytes() for p in files)
-    assert not any(SECRET in item for item in app.queue)
-    for kind in (UserRow, NoticeRow, ErrorRow):
-        assert not any(SECRET in plain(row) for row in rows(app, kind))
 
 
 # --- 1. the guard, on every way a text goes out ---------------------------------------------------------------------
@@ -142,26 +102,6 @@ def test_every_text_the_first_guard_held_is_still_held() -> None:
     assert missed == []
 
 
-async def test_enter_on_a_command_broken_over_two_lines_is_refused_and_left(_state_dir: Path) -> None:
-    app, orch = _make()
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        app.prompt.set_text(BROKEN)
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: mcp_edit.MCP_IN_MESSAGE in _notices(app))
-        assert app.prompt.text == BROKEN and not orch.called("prepare_mcp_change") and not orch.called("send")
-        _nowhere(app, orch, _state_dir)
-
-
-async def test_a_first_message_broken_over_two_lines_is_refused(_state_dir: Path) -> None:
-    app, orch = _make(first_message=BROKEN)
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        await wait_until(pilot, lambda: mcp_edit.MCP_IN_MESSAGE in _notices(app))
-        assert not orch.called("send") and app.prompt.text == BROKEN
-        _nowhere(app, orch, _state_dir)
-
-
 @pytest.mark.parametrize("message", [
     BROKEN, f"  /mcp\n add --env TOKEN={SECRET} probe npx", f"see\n/mcp\nadd --env TOKEN={SECRET} p npx",
 ])
@@ -176,85 +116,6 @@ def test_history_keeps_no_command_broken_over_two_lines(tmp_path: Path) -> None:
     history = History(tmp_path / "history.jsonl")
     history.add(BROKEN)
     assert history.entries == [] and not (tmp_path / "history.jsonl").exists()
-
-
-async def test_enter_on_a_message_with_an_mcp_line_below_is_refused_and_left(_state_dir: Path) -> None:
-    app, orch = _make()
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        app.prompt.set_text(MIXED)
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: mcp_edit.MCP_IN_MESSAGE in _notices(app))
-        assert app.prompt.text == MIXED and not orch.called("prepare_mcp_change")
-        _nowhere(app, orch, _state_dir)
-
-
-async def test_another_word_shows_the_usage_and_does_nothing_else(_state_dir: Path) -> None:
-    app, orch = _make()
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        app.prompt.set_text(f"/mcp ad --env TOKEN={SECRET} probe npx")
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: mcp_edit.USAGE in _notices(app))
-        assert _notices(app)[-1] == mcp_edit.USAGE and mcp_edit.NOT_AN_EDIT not in _notices(app)  # nothing else
-        assert not orch.called("prepare_mcp_change")
-        _nowhere(app, orch, _state_dir)
-
-
-async def test_enter_while_a_turn_runs_never_steers_or_queues_it(_state_dir: Path) -> None:
-    app, orch = _make([RUNNING], delay=30)
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        await pilot.press(*"first", "enter")
-        await wait_until(pilot, lambda: app.busy)
-        app.prompt.set_text(MIXED)
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: mcp_edit.MCP_IN_MESSAGE in _notices(app))
-        assert not orch.called("steer") and app.queue == [] and app.prompt.text == MIXED
-        _nowhere(app, orch, _state_dir)
-
-
-async def test_the_first_message_from_the_command_line_is_refused(_state_dir: Path) -> None:
-    app, orch = _make(first_message=MIXED)
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        await wait_until(pilot, lambda: mcp_edit.MCP_IN_MESSAGE in _notices(app))
-        assert not orch.called("send") and app.prompt.text == MIXED
-        _nowhere(app, orch, _state_dir)
-
-
-async def test_a_draft_given_back_with_a_steer_and_sent_again_is_refused(_state_dir: Path) -> None:
-    app, orch = _make([RUNNING], delay=30)
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        await pilot.press(*"first", "enter")
-        await wait_until(pilot, lambda: app.busy)
-        await pilot.press(*"one", "enter")
-        await wait_until(pilot, lambda: len(orch.called("steer")) == 1)
-        app.prompt.set_text(ADD)  # typed, not yet sent, when the steer comes back
-        orch.push(SteerReturned("steer-1", "stopped"))
-        await wait_until(pilot, lambda: app.prompt.text == f"one\n{ADD}")
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: mcp_edit.MCP_IN_MESSAGE in _notices(app))
-        assert len(orch.called("steer")) == 1 and app.queue == []
-        _nowhere(app, orch, _state_dir)
-
-
-async def test_history_never_recalls_one_an_older_abc_saved(_state_dir: Path) -> None:
-    path = _state_dir / "chat" / "history.jsonl"
-    path.parent.mkdir(parents=True)
-    path.write_text("".join(json.dumps({"text": t}) + "\n" for t in ("hello", MIXED, ADD)), encoding="utf-8")
-    before = path.read_bytes()
-    app, orch = _make([[TurnStarted("t1"), TurnEnded("t1")]])
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        assert app.history.entries == ["hello"]
-        await pilot.press("up")
-        assert app.prompt.text == "hello"
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: orch.called("send"))
-        assert SECRET not in repr(orch.calls) and path.read_bytes() == before
-        assert not any(SECRET in plain(row) for row in rows(app, UserRow))
 
 
 def test_history_keeps_none_in_memory_or_on_disk(tmp_path: Path) -> None:
@@ -295,18 +156,6 @@ def test_agys_double_dash_after_the_name_is_taken() -> None:
 
 
 # --- 3. why a line does not parse -----------------------------------------------------------------------------------
-
-
-async def test_the_screen_shows_why_then_the_usage_and_never_the_typed_words(_state_dir: Path) -> None:
-    app, orch = _make()
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        app.prompt.set_text(f"/mcp add --token{SECRET} probe npx")
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: mcp_edit.USAGE in _notices(app))
-        notices = _notices(app)
-        assert notices[-2:] == [mcp_edit.UNKNOWN_OPTION, mcp_edit.USAGE]
-        _nowhere(app, orch, _state_dir)
 
 
 @pytest.mark.parametrize("text", [f"/mcp add --{SECRET} probe x", f"/mcp add --env {SECRET} probe x",
@@ -425,23 +274,6 @@ async def test_agy_refuses_a_switch_while_its_command_runs(tmp_path: Path) -> No
     with pytest.raises(Busy, match="still waiting"):
         await s.orch.new_session()
     await s.close()
-
-
-async def test_the_screen_shows_the_refusal_of_clear_while_a_change_is_written(_state_dir: Path) -> None:
-    app, orch = _make(mcp_hold=True, caps=dataclasses.replace(EDIT, sessions=True))
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        app.prompt.set_text("/mcp add probe node")
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: orch.called("prepare_mcp_change"))
-        orch.push(McpChangeReady("mcp-1", ("x",)))
-        orch.mcp_settled()
-        await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == MCP_CHANGE)
-        await pilot.press("down", "enter")
-        await wait_until(pilot, lambda: orch.called("apply_mcp_change"))
-        app.prompt.set_text("/clear")
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: any(mcp_edit.MCP_BUSY in n for n in _notices(app)))
 
 
 async def test_settle_waits_for_a_cancelled_command_to_end() -> None:
@@ -569,48 +401,6 @@ async def test_claude_asks_and_says_it_cannot_tell_the_scope(tmp_path: Path) -> 
     assert ready.replaces is None and ready.lines[-1] == claude_mod.MCP_IN_SESSION.format(name="probe")
     assert not hasattr(claude_mod, "MCP_EXISTS")
     await s.close()
-
-
-# --- 10. the question ----------------------------------------------------------------------------------------------
-
-
-LONG = "n" * 64
-LINES = tuple(f"line {i}: what the agent would do, said at some length so it wraps on a narrow window" for i in range(8))
-
-
-async def test_up_on_no_stays_on_no(_state_dir: Path) -> None:
-    app, orch = _make(mcp_lines=LINES)
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        app.prompt.set_text("/mcp add probe node")
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == MCP_CHANGE)
-        await pilot.press("up")
-        assert app.choice.selected == 0
-        await pilot.press("down", "down")
-        assert app.choice.selected == 1
-
-
-@pytest.mark.parametrize("size", [(80, 24), (60, 15), (40, 10)])
-async def test_the_question_is_a_row_and_the_box_never_covers_the_screen(_state_dir: Path,
-                                                                         size: tuple[int, int]) -> None:
-    app, orch = _make(mcp_lines=LINES, mcp_replaces=True)
-    async with app.run_test(size=size) as pilot:
-        await started(pilot, app)
-        app.prompt.set_text(f"/mcp add {LONG} node")
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == MCP_CHANGE)
-        await pilot.pause()
-        row = rows(app, NoticeRow)[-1]
-        text = plain(row)
-        assert all(line in text for line in (*LINES, LONG, "Replaces the server of that name."))
-        assert row.parent is not None and app.transcript in row.ancestors
-        assert app.choice.title == MCP_ADD_ASK and not app.choice.note
-        assert 0 < app.choice.region.height < size[1]
-        assert app.transcript.region.height > 0
-        app.transcript.scroll_to_widget(row, animate=False)
-        await pilot.pause()
-        assert row.region.height > 0
 
 
 # --- 11. an agent's text is cut ------------------------------------------------------------------------------------

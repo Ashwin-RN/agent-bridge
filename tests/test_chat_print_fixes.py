@@ -10,6 +10,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -24,18 +25,8 @@ from test_chat_print import LIMIT, act, go, ready, started, turn, until
 from test_chat_print_cli import SRC, _Stdin, scripted
 
 from agent_bridge.chat import cli
-from agent_bridge.chat.contract import (
-    CallFailed,
-    Capabilities,
-    Notice,
-    OrchestratorError,
-    SessionEnded,
-    SessionOptions,
-    SlashCommand,
-    TaskUpdated,
-    TurnEnded,
-    TurnStarted,
-)
+from agent_bridge.chat.contract import (CallFailed, Capabilities, Notice, OrchestratorError, SessionEnded,
+    SessionOptions, SlashCommand, TurnEnded, TurnStarted)
 from agent_bridge.chat.printmode import SCREEN_COMMANDS, run_print
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 
@@ -209,7 +200,6 @@ def test_print_mode_skips_permissions_by_default_only_on_claude_and_agy(monkeypa
 
     monkeypatch.setattr(cli, "load_orchestrator", load)
     monkeypatch.setattr(sys, "stdin", _Stdin(tty=True))
-    monkeypatch.setattr(cli, "textual_available", lambda: False)
     names = ("claude", "agy", "codex", "nvidia")
     for name in names:
         assert cli.main(["-p", "hi", "--orchestrator", name]) == 0
@@ -281,7 +271,6 @@ def session(monkeypatch: pytest.MonkeyPatch) -> ScriptedOrchestrator:
     orch = scripted()
     monkeypatch.setattr(cli, "load_orchestrator", lambda name: (orch, None))
     monkeypatch.setattr(sys, "stdin", _Stdin(tty=True))
-    monkeypatch.setattr(cli, "textual_available", lambda: False)
     return orch
 
 
@@ -307,9 +296,10 @@ def test_print_mode_sends_the_word_doctor_after_a_double_dash(session: ScriptedO
 
 
 def test_the_screen_commands_print_mode_refuses_are_the_screens_own() -> None:
-    from agent_bridge.chat.app import APP_COMMANDS, RESUME_ITEM
-
-    assert set(SCREEN_COMMANDS) == {item.name for item in APP_COMMANDS} | {RESUME_ITEM.name}
+    """The window's own are listed in its program (`window/src/app.rs`): a word added there is refused here."""
+    source = (ROOT / "window" / "src" / "app.rs").read_text(encoding="utf-8")
+    listed = re.findall(r'^    \("(\w+)", "', source, re.M) + re.findall(r'^const RESUME: .*= \("(\w+)"', source, re.M)
+    assert len(listed) > 10 and set(SCREEN_COMMANDS) == set(listed)
 
 
 # --- 10. gaps in the first tests ------------------------------------------------------------------------------------
@@ -376,15 +366,3 @@ def test_a_stdout_whose_reader_has_gone_is_no_message_at_exit() -> None:
     )
     assert done.returncode == 0, done.stderr
     assert b"Exception ignored" not in done.stderr, done.stderr
-
-
-def test_print_mode_and_the_four_routes_import_without_textual() -> None:
-    done = _python(
-        "import sys\n"
-        "sys.modules['textual'] = None\n"
-        "import agent_bridge.chat.printmode, agent_bridge.chat.claude, agent_bridge.chat.codex\n"
-        "import agent_bridge.chat.agy, agent_bridge.chat.nvidia\n",
-        stdin=subprocess.DEVNULL,
-    )
-    assert done.returncode == 0, done.stderr
-

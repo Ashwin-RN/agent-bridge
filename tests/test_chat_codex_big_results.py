@@ -9,7 +9,6 @@ opens the session and closes it once it is ready. No real CLI starts.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import shlex
@@ -21,14 +20,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from headless import headless
 from test_chat_codex import STANDIN, Session, _steps
 from test_chat_nvidia import NvSession
 from test_chat_nvidia import _steps as _nv_steps
 
-from agent_bridge.chat import app as app_module
 from agent_bridge.chat import big_results, cli, settings
 from agent_bridge.chat.codex import CodexOrchestrator
-from agent_bridge.chat.contract import Notice, SessionEnded, SessionOptions, SessionReady
+from agent_bridge.chat.contract import Notice, SessionReady
 
 WAIT = 15.0
 BYPASS = "--dangerously-bypass-hook-trust"
@@ -247,40 +246,11 @@ class Codex:
         return any(a == "-c" and b == _override() for a, b in zip(argv, argv[1:]))
 
 
-class _Screen:
-    """Stands in for `ChatApp`: opens the session, waits until it is ready, and closes it."""
-
-    def __init__(self, orchestrator: Any, options: SessionOptions, **asks: Any) -> None:
-        self.orchestrator, self.options = orchestrator, options
-        self.return_code = 0
-
-    def run(self) -> None:
-        asyncio.run(self._open_and_close())
-
-    async def _open_and_close(self) -> None:
-        ready = asyncio.Event()
-
-        async def pump() -> None:
-            async for event in self.orchestrator.events():
-                if isinstance(event, (SessionReady, SessionEnded)):
-                    ready.set()
-
-        task = asyncio.create_task(pump())
-        await self.orchestrator.start(self.options)
-        await asyncio.wait_for(ready.wait(), WAIT)
-        await self.orchestrator.close()
-        await asyncio.wait_for(task, WAIT)
-
-    def session_to_reopen(self) -> str | None:
-        return None
-
-
 @pytest.fixture
 def route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Makes the Codex route play `steps`; returns what to ask the stand-in."""
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setattr(app_module, "ChatApp", _Screen)
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
+    headless(monkeypatch)
 
     def play(steps: list[dict[str, Any]]) -> Codex:
         stand_in = Codex(tmp_path, steps)

@@ -5,23 +5,19 @@ script on the real Claude route (it runs `abc recall` as its model would), Codex
 
 from __future__ import annotations
 
-import os
 import sqlite3
+import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
-from test_chat_app import SIZE, rows, started, wait_until
-from test_chat_fresh_start import (ASK, DECIDED, GOAL, QUESTION, S1, S2, StandIn, conversation, entries, notices,
-                                   project, seed_record, settle_record, state)
+from test_chat_fresh_start import (ASK, DECIDED, GOAL, QUESTION, S1, S2, StandIn, entries, project, seed_record,
+                                   settle_record, state)
 
-from agent_bridge.chat import carry, cli, handover, record
+from agent_bridge.chat import carry, cli, handover, record, window
 from agent_bridge.chat.contract import (Activity, Capabilities, SessionReady, TurnEnded, TurnStarted)
 from agent_bridge.chat.scripted import ScriptedOrchestrator
-from agent_bridge.chat.transcript import AssistantRow, UserRow
 from agent_bridge.stream_events import StreamEvent
 
-_ = (state, project)  # the fixtures, used by name
 S3 = "33333333-3333-4333-8333-333333333333"
 LATER = "Use the new bucket client from now on."
 
@@ -128,8 +124,8 @@ def test_a_carry_on_that_cannot_be_made_is_refused_with_one_line_and_starts_noth
         case: str) -> None:
     started: list[str] = []
     monkeypatch.setattr(cli, "load_orchestrator", lambda name: started.append(name) or (None, "started"))
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
-    monkeypatch.setattr("agent_bridge.chat.app.ChatApp.run", lambda self, *a, **k: started.append("window"))
+    monkeypatch.setattr(window.Window, "run", lambda self: started.append("window"))
+    monkeypatch.setattr(window, "program", lambda: [sys.executable])
     conv = None
     if case not in ("none here", "several"):
         conv = seed_record(state, project, route="claude")
@@ -165,46 +161,6 @@ def test_a_carry_on_that_cannot_be_made_is_refused_with_one_line_and_starts_noth
 
 
 # --- the window ------------------------------------------------------------------------------------------------------
-
-
-def _window_app(orch: Any, project: Path, conv: str, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """The window abc's command line makes for `abc --orchestrator codex --carry-on CONV`, kept rather than run."""
-    made: list[Any] = []
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
-    monkeypatch.setattr(cli, "load_orchestrator", lambda name: (orch, None))
-    monkeypatch.setattr("agent_bridge.chat.app.ChatApp.run", lambda self, *a, **k: made.append(self))
-    cli.main(["--orchestrator", "codex", "--carry-on", conv])
-    [app] = made
-    return app
-
-
-async def test_the_window_gives_the_first_message_the_handover_and_says_so_in_its_lines(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    conv = seed_record(state, project, route="claude")
-    ready = SessionReady(session_id=S3, model="gpt-6-luna", effort="low", mode="default", cwd=str(project),
-                         capabilities=Capabilities(), orchestrator="codex")
-    turn = [[TurnStarted(f"t{n}"), Activity(StreamEvent("message", text=f"done {n}")), TurnEnded(f"t{n}")]
-            for n in (1, 2)]
-    orch = ScriptedOrchestrator(ready, turn)
-    app = _window_app(orch, project, conv, monkeypatch)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        assert notices(app)[-2:] == [
-            carry.LINE.format(conversation=conv, route="Claude Code", model=", claude-haiku-5-5"),
-            carry.CROSS.format(provider="OpenAI")]
-        await app.submit(ASK)
-        await wait_until(pilot, lambda: any("done 1" in row.text for row in rows(app, AssistantRow)))
-        await wait_until(pilot, lambda: not app.busy)
-        await app.submit(LATER)
-        await wait_until(pilot, lambda: any("done 2" in row.text for row in rows(app, AssistantRow)))
-        first, second = [call.args[0] for call in orch.called("send")]
-        assert first.startswith(carry.HEAD) and first.endswith(f"\n\n{handover.OWNER_MARK}\n{ASK}")
-        assert second == LATER  # only the first message goes with the handover
-        assert [row.text for row in rows(app, UserRow)] == [ASK, LATER]  # the owner's words, as typed
-    settle_record(state)
-    assert conversation(state, S3) == conv
-    owners = [(row["text"], row["session_id"]) for row in entries(state) if row["kind"] == "owner"]
-    assert owners == [(GOAL, S1), (ASK, S3), (LATER, S3)]
 
 
 def test_print_mode_says_so_when_the_new_session_cannot_be_filed_and_still_sends_the_handover(

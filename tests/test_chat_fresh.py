@@ -11,12 +11,10 @@ from typing import Any
 import pytest
 
 from agent_bridge import model_names, runners
-from agent_bridge.chat import fresh, model_grid, updates
+from agent_bridge.chat import fresh, models_seen, updates
 from agent_bridge.chat.agy import listed_models
 from agent_bridge.chat.contract import ModelChoice
 from agent_bridge.chat.fresh import Listed, Outdated, Refresher
-from agent_bridge.chat.settings import load_settings
-from test_chat_app import SIZE, make, screen_text, started, wait_until
 
 
 def models(*labels: str) -> Listed:
@@ -71,15 +69,15 @@ async def test_a_list_that_cannot_be_read_changes_nothing(tmp_path: Path) -> Non
         world.now += fresh.EVERY
         world.lists["codex"] = answer
         assert await one.once() == []
-    assert [m.label for m in model_grid.remembered(tmp_path, "codex", "Codex").models] == ["GPT-6-Luna"]
+    assert [m.label for m in models_seen.seen(tmp_path, "codex")["models"]] == ["GPT-6-Luna"]
 
 
 async def test_what_a_session_last_used_stays_and_a_second_window_asks_nothing(tmp_path: Path) -> None:
-    model_grid.remember(tmp_path, "codex", models("GPT-6-Luna").models, ("low",), "gpt-6-luna", "low", "Week 40% left")
+    models_seen.remember(tmp_path, "codex", models("GPT-6-Luna").models, ("low",), "gpt-6-luna", "low", "Week 40% left")
     world = World(tmp_path, codex=models("GPT-6-Luna", "GPT-7-Astra"), claude=models("Opus 5"), agy=models("Neon 4"))
     await world.refresher().once()
-    column = model_grid.remembered(tmp_path, "codex", "Codex")
-    assert (column.current, column.effort, len(column.models)) == ("gpt-6-luna", "low", 2)
+    seen = models_seen.seen(tmp_path, "codex")
+    assert (seen["model"], seen["effort"], len(seen["models"])) == ("gpt-6-luna", "low", 2)
     asked = len(world.asked)
     world.now += 60
     await world.refresher().once()
@@ -113,24 +111,6 @@ async def test_off_asks_the_registry_nothing_and_no_network_says_nothing(tmp_pat
     assert await one.once() == [] and one.outdated == ()
 
 
-async def test_update_in_the_window_is_done_after_it_and_always_needs_no_asking(tmp_path: Path) -> None:
-    world = World(tmp_path)
-    world.tags["codex"] = "0.10.0"
-    app, _ = make()
-    app.settings = load_settings(tmp_path / "config.json")
-    app.refresher = world.refresher()
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await wait_until(pilot, lambda: "Codex 0.10.0 is out" in screen_text(app))
-        assert app.updates_to_install() == ()  # said, not done
-        await pilot.press(*"/update", "enter")
-        await wait_until(pilot, lambda: bool(app.updates_to_install()))
-        assert [one.agent for one in app.updates_to_install()] == ["codex"]
-        app.update_wanted = ()
-        assert "Saved" in app._update_command("always") and app.updates_to_install()
-    assert load_settings(tmp_path / "config.json").updates == "always"
-
-
 @pytest.mark.parametrize("after,answers,words", [("0.10.0", True, "abc can talk to it"),
                                                  ("0.10.0", False, "npm install -g @openai/codex@0.9.0"),
                                                  ("0.9.0", True, "not updated")])
@@ -159,14 +139,14 @@ def test_an_update_is_checked_afterwards(tmp_path: Path, monkeypatch: pytest.Mon
 
 def test_the_lead_agent_is_told_the_newest_of_each_family_the_plans_list(tmp_path: Path) -> None:
     assert model_names.names(tmp_path) == model_names.FALLBACK
-    model_grid.refreshed(tmp_path, "codex", models("GPT-7-Zephyr").models)  # the others are not known yet
+    models_seen.refreshed(tmp_path, "codex", models("GPT-7-Zephyr").models)  # the others are not known yet
     assert "Zephyr 7" in model_names.names(tmp_path) and "Nemotron" in model_names.names(tmp_path)
     for agent, listed in {"codex": models("GPT-7-Astra", "GPT-6.2-Astra", "GPT-6-Luna"),
                           "agy": models("Gemini 5 Neon", "Claude Opus 5.5", "Orchestrator (Neon)"),
                           "nvidia": models("nvidia/nemotron-4-ultra-9b", "other/model-1")}.items():
-        model_grid.refreshed(tmp_path, agent, listed.models)
+        models_seen.refreshed(tmp_path, agent, listed.models)
     assert model_names.names(tmp_path) == "`neon` Neon 5; `codex` Astra 7, Luna 6; `nvidia` Nemotron 4"
-    model_grid.refreshed(tmp_path, "codex", models(*(f"GPT-7-{'x' * 40}{c}" for c in "abcdef")).models)
+    models_seen.refreshed(tmp_path, "codex", models(*(f"GPT-7-{'x' * 40}{c}" for c in "abcdef")).models)
     assert len(model_names.names(tmp_path, 120)) <= 120
 
 
@@ -177,7 +157,7 @@ def test_the_server_tells_those_names_within_its_budget(tmp_path: Path) -> None:
     from agent_bridge.nesting import Nesting
     from agent_bridge.server import INSTRUCTIONS_MOST, create_server
 
-    model_grid.refreshed(tmp_path, "codex", models("GPT-7-Zephyr", *(f"GPT-7-Family{c * 12}" for c in "abcde")).models)
+    models_seen.refreshed(tmp_path, "codex", models("GPT-7-Zephyr", *(f"GPT-7-Family{c * 12}" for c in "abcde")).models)
     server, _ = create_server(dataclasses.replace(Settings.from_env(), state_dir=tmp_path), nesting=Nesting(nested=False))
     run = next(tool for tool in asyncio.run(server.list_tools()) if tool.name == "run")
     assert "Zephyr 7" in (server.instructions or "") and "Zephyr 7" in (run.description or "")

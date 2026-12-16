@@ -16,7 +16,6 @@ SRC = str(Path(__file__).resolve().parents[1] / "src")
 CHILD = r"""
 import asyncio, signal, sys, threading
 sys.path.insert(0, SRC)
-sys.modules["textual"] = None
 from agent_bridge.chat import cli
 from agent_bridge.chat.contract import Activity, Capabilities, SessionReady, TurnStarted
 from agent_bridge.chat.scripted import ScriptedOrchestrator

@@ -5,7 +5,6 @@ import collections.abc
 import dataclasses
 import json
 import os
-import subprocess
 import sys
 import types
 import typing
@@ -141,11 +140,6 @@ def test_a_fault_on_this_side_is_not_hidden_behind_an_open_window(play):
 
     with pytest.raises(ZeroDivisionError):
         play('until("never")\n', Broken(READY, []))
-
-
-def test_the_window_needs_no_textual():
-    code = "import sys, agent_bridge.chat.window; sys.exit('textual' in sys.modules)"
-    assert subprocess.run([sys.executable, "-c", code]).returncode == 0
 
 
 # --- every event, as the window's own test reads it ---

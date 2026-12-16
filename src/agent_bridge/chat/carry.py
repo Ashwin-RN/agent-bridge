@@ -82,10 +82,6 @@ class Carry:
         """The providers the new session sends to, at the model asked for, that the conversation has never been on."""
         return record.providers(self.to_route, self.to_model) - self.known
 
-    @property
-    def crosses(self) -> bool:
-        return bool(self.going_to())
-
     def message(self, text: str, found: str | None = None) -> str:
         """What the owner's first message goes as: the handover, what was found for it (`handover.earlier`), then the
         message."""

@@ -1,4 +1,4 @@
-"""`abc --demo`: the screen on a scripted session that shows every feature and spends no quota."""
+"""`abc --demo`: the window on a scripted session that shows every feature and spends no quota."""
 
 from __future__ import annotations
 

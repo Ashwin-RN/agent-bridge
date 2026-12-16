@@ -1,5 +1,5 @@
 """Adding and removing the agent's own MCP servers (contract rule 16): what the screen, print mode and the routes
-share. No Textual here.
+share.
 
 abc never edits an agent's config file. Each route asks its agent: Claude Code's and agy's own `mcp` commands, or
 Codex's config call over the running session. Nothing is written before the user has seen what will happen and
@@ -183,12 +183,6 @@ def mcp_kind(text: str) -> str | None:
     if len(shown) > 1:
         return MIXED
     return EDIT if _EDIT.match(shown[0]) else OTHER
-
-
-def is_mcp_edit(text: str) -> bool:
-    """Whether `text` holds an `/mcp` line with words after it (`mcp_kind`): it then never reaches the history, a
-    queue or the agent."""
-    return mcp_kind(text) is not None
 
 
 def _unquote(value: str) -> str:

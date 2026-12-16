@@ -40,7 +40,6 @@ class _Stdin:
 def state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     state = tmp_path / "state"
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
-    monkeypatch.setattr(cli, "textual_available", lambda: False)
     monkeypatch.setattr(sys, "stdin", _Stdin())
     return state
 
@@ -430,26 +429,6 @@ def test_doctor_says_whether_the_record_is_on_off_or_not_made(state: Path, capsy
 
 
 # --- the screen -----------------------------------------------------------------------------------------------------
-
-
-async def test_the_screen_keeps_the_owners_message_and_the_reply(state: Path, project: Path) -> None:
-    from test_chat_app import SIZE, started, wait_until
-
-    from agent_bridge.chat.app import ChatApp
-    from agent_bridge.chat.contract import SessionOptions
-
-    migrate()
-    orch = ScriptedOrchestrator(ready(S1, project), [claude_turn(project)])
-    options = SessionOptions(cwd=str(project))
-    app = ChatApp(orch, options, tick=0.02)
-    app.record = record.SessionRecord.open(state, route="claude", options=options)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"which limit", "enter")
-        await wait_until(pilot, lambda: not app.busy and len(orch.called("send")) == 1)
-        assert app.record.writer.flush(2)
-        await wait_until(pilot, lambda: {"owner", "reply"} <= {row["kind"] for row in entries(state)})
-    assert [row["text"] for row in entries(state) if row["kind"] == "owner"] == ["which limit"]
 
 
 def test_a_secret_the_output_tail_is_cut_in_is_still_removed(state: Path, project: Path,

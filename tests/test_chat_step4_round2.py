@@ -15,7 +15,6 @@ from test_chat_step4_review import _kinds_after, settle_record_now
 
 from agent_bridge.chat import cli, record, record_cli
 from agent_bridge.chat.contract import SessionOptions
-from agent_bridge.chat.scripted import ScriptedOrchestrator
 
 OPENS = ("thread/start", "thread/resume", "thread/read", "thread/list")
 OWN = "Answer in French. Keep every reply under ten lines."
@@ -114,34 +113,6 @@ def test_claude_code_given_the_owners_prompt_file_is_sent_no_line_of_abcs() -> N
 # --- R1. sharing fails closed at the start -----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("saved", "argv"), [('{"record_share": "maybe"}', []),
-                                             ('{"record_share": "off",', ["--record", "on"])])
-async def test_a_start_whose_settings_do_not_say_the_record_is_shared_shares_nothing(
-        state: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str], saved: str, argv: list[str]) -> None:
-    from test_chat_codex import Session
-    from test_chat_record_share import CHILD, _recall, _window_with_task
-
-    from agent_bridge.chat.contract import TaskUpdated
-
-    seed_record(state, project, route="codex")
-    await _window_with_task(state, project, "codex", TaskUpdated(CHILD, "started", kind="agent", name="explorer"),
-                            share=True)  # a child filed while the record was shared
-    (state / "chat").mkdir(parents=True, exist_ok=True)
-    (state / "chat" / "config.json").write_text(saved, encoding="utf-8")
-    args = cli.build_parser().parse_args(["--orchestrator", "codex", *argv])
-    options = cli.record_reach(cli.session_options(args, saved=cli.load_saved()), "codex")
-    # what the agent's shell and its sub-agents get from this start
-    code, out = _recall(monkeypatch, capsys, CODEX_THREAD_ID=CHILD, **{
-        name: value for name, value in (options.env or {}).items() if name == record_cli.SHARE_ENV})
-    assert code == 1 and out.strip() == record_cli.NO_RECORD
-    s = Session(tmp_path / "run", "stream", **cli._orchestrator_options("codex"))
-    await s.ready(env=dict(options.env or {}), share_note=options.share_note, record=options.record,
-                  record_share=options.record_share)
-    assert s.params("config/read") == [] and "developerInstructions" not in s.params("thread/start")[0]
-    await s.close()
-
-
 def test_a_start_given_record_share_on_over_an_unreadable_setting_shares(
         state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (state / "chat").mkdir(parents=True, exist_ok=True)
@@ -213,119 +184,6 @@ async def test_a_wrong_job_whose_log_ended_first_loses_the_record_when_the_wire_
     await s.close()
     filed = _filed_from(state, project, s.events)
     assert filed.get(SCOUT_ONE_JOB) == session and "claude-0000bbbb" not in filed
-
-
-# --- R4. a queued message on its way -------------------------------------------------------------------------------------
-
-
-def _window(orch: ScriptedOrchestrator, project: Path) -> Any:
-    from agent_bridge.chat.app import ChatApp
-
-    return ChatApp(orch, SessionOptions(cwd=str(project)), tick=0.02)
-
-
-async def test_a_queued_message_never_goes_after_the_session_ended_and_returns_to_the_box(project: Path) -> None:
-    from test_chat_app import SIZE, started, wait_until
-
-    from agent_bridge.chat.contract import SessionEnded, TurnEnded, TurnStarted
-
-    orch = ScriptedOrchestrator(_ready(S1, project), [[TurnStarted("t1")], _turn("t2", "late")])
-    app = _window(orch, project)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await app.submit("first")
-        await wait_until(pilot, lambda: app.turn_id == "t1")
-        await app.submit("queued")
-        assert app.queue == ["queued"]
-        orch.push(TurnEnded("t1"), SessionEnded("exited", 0))  # the session ends right behind the turn
-        await wait_until(pilot, lambda: app.ended)
-        for _ in range(10):
-            await pilot.pause(0.02)
-        assert [call.args[0] for call in orch.called("send")] == ["first"]
-        assert app.queue == ["queued"]  # unsent, as a message still queued when a session ends is
-
-
-@pytest.mark.parametrize("switch", [f"/resume {S2}", "/clear"])
-async def test_a_queued_message_on_its_way_never_goes_into_a_session_switched_to(project: Path, switch: str) -> None:
-    from test_chat_app import SIZE, started, wait_until
-
-    from agent_bridge.chat.contract import Capabilities, SessionInfo, SessionReady, TurnStarted
-
-    ready = SessionReady(session_id=S1, model="m", effort="low", mode="default", cwd=str(project),
-                         capabilities=Capabilities(sessions=True), orchestrator="codex")
-    orch = ScriptedOrchestrator(ready, [[TurnStarted("q")]], sessions=[[SessionInfo(S2, name="other")]])
-    app = _window(orch, project)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        app.queue.append("queued")  # a message queued behind a turn that has just ended
-        await app._send_queued()  # the turn's end sends it on its way ...
-        await app.submit(switch)  # ... and the owner switches before it has gone
-        await wait_until(pilot, lambda: not app._switching and (orch.called("send") or "queued" in app.prompt.text))
-        names = [call.name for call in orch.calls]
-        if orch.called("send"):  # it went first, to the session it was queued in
-            assert [call.args[0] for call in orch.called("send")] == ["queued"]
-            switched = [i for i, name in enumerate(names) if name in ("open_session", "new_session")]
-            assert all(names.index("send") < i for i in switched)
-        else:
-            assert app.prompt.text.splitlines()[0] == "queued"
-
-
-# --- R11. the handover after the record has the turn just ended ------------------------------------------------------
-
-
-async def test_a_queued_fresh_starts_handover_has_the_turn_that_just_ended(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import threading
-
-    from test_chat_app import SIZE, started, wait_until
-    from test_chat_fresh_start import _scripted_window
-
-    from agent_bridge.chat import handover
-
-    seed_record(state, project)
-    last = "The retry limit is now seven, set in uploader.py."
-    write, read, flush = record.Writer._do, handover.handover_text, record.Writer.flush
-    go = threading.Event()
-
-    def slow(self: record.Writer, job: str, value: Any) -> None:
-        if job == "batch" and any(entry.text == last for entry in value.entries):
-            # the record's writer is slow to take the turn that has just ended: until the handover has been read,
-            # or the window waits for it
-            go.wait(10)
-        write(self, job, value)
-
-    def reading(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return read(*args, **kwargs)
-        finally:
-            go.set()
-
-    def waited(self: record.Writer, *args: Any) -> bool:
-        go.set()
-        return flush(self, *args)
-
-    monkeypatch.setattr(record.Writer, "_do", slow)
-    monkeypatch.setattr(record.Writer, "flush", waited)
-    monkeypatch.setattr(handover, "handover_text", reading)
-    orch = ScriptedOrchestrator(_ready(S1, project), [_turn("t0", last), _clear_step(project), _turn("t1", "first")],
-                                delay=0.2)
-    app = _scripted_window(orch, project, state)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await app.submit("first message")
-        await wait_until(pilot, lambda: app.busy and app.turn_id is not None)
-        cold(state)
-        await app.submit(ASK)  # queued behind the running turn: it starts the session again
-        await wait_until(pilot, lambda: len(orch.called("send")) >= 3 and not app.busy and not app.queue, timeout=15)
-        sent = [call.args[0] for call in orch.called("send")]
-        assert sent[1] == handover.CLEAR
-        assert sent[2].startswith(handover.HEAD) and last in sent[2]
-
-
-def _clear_step(project: Path) -> list[Any]:
-    from agent_bridge.chat.contract import TurnEnded, TurnStarted
-
-    return [TurnStarted("c"), _ready(S2, project), TurnEnded("c")]
 
 
 # --- R5, R6, R7, R9. what keeps a turn out of the record ----------------------------------------------------------------
@@ -425,4 +283,3 @@ def test_recall_by_an_id_of_thousands_of_digits_answers_with_a_short_line(
     assert cli.main(["recall", "--id", "9" * 5000]) == 1
     out = capsys.readouterr().out
     assert out.startswith("abc recall: no entry") and len(out) < 200
-

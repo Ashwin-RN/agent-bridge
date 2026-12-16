@@ -1,4 +1,4 @@
-"""Images in the prompt box: a mark in the text, the image in the window's store. No Textual here.
+"""Images in the prompt box: a mark in the text, the image in the window's store.
 
 An attached image is a mark in the prompt's text, `[Image #1]`, `[Image #2]`, ... (numbered per window, never
 reused), and an entry in the window's `ImageStore` (number -> `ImageAttachment` holding the bytes). The mark travels
@@ -33,8 +33,6 @@ MARKS_COUNTED = 1_000_000  # a mark with a number from here on was not given by 
 # text everywhere (it is never read as a number, however many digits it has).
 _MARK = r"\[Image #(\d{1,9})\]"
 MARK_RE = re.compile(_MARK)
-MARK_BEFORE = re.compile(_MARK + "$")  # a mark that ends right where the cursor is
-MARK_AFTER = re.compile("^" + _MARK)  # a mark that starts right where the cursor is
 _MARK_AND_SPACE = re.compile(_MARK + " ?")
 MAX_HELD = 20  # images held at once
 MAX_HELD_BYTES = 60 * 1024 * 1024
@@ -44,8 +42,6 @@ MEDIA_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                ".webp": "image/webp"}
 
 # Lines shown to the user.
-NO_IMAGE = "The clipboard holds no image."
-CAME_LATE = "The prompt changed while the image was being read, so it is not attached. Paste it again."
 NO_IMAGES = "This agent takes no images."
 NOT_READY = "The session is starting: paste the image once it is ready."
 NOT_SENT = "The images in this message were not sent: this agent takes no images."
@@ -54,7 +50,6 @@ TOO_LARGE_TOGETHER = ("The images of this message are {size:,} bytes together, m
                       "the limit is {limit:,} bytes. Remove one and send it again.")
 EMPTY = "The image {name} is empty."
 FROM_CLIPBOARD = "from the clipboard"  # the image's name in EMPTY
-CLIPBOARD_FAILED = "Could not read the clipboard: {error}"
 UNREADABLE = "Could not read the image {path}: {error}"
 GONE = "The image {path} is no longer there."
 NOT_A_PICTURE = "{path} is named as an image, but its bytes are not a PNG, JPEG, GIF or WebP picture."

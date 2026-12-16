@@ -23,9 +23,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from headless import headless
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from test_chat_claude_small_start import HOW, _Screen, _steps
+from test_chat_claude_small_start import HOW, _steps
 from test_chat_claude_small_start import _abc as _abc_plain
 from test_chat_claude_subagent_adviser import ANSWER, _hook_request
 from test_chat_codex import Session, _refused_thread_start, _reply_to
@@ -34,7 +35,6 @@ from test_chat_codex_big_results import _abc as _abc_codex
 from test_chat_codex_big_results import _fixture as _codex_fixture
 from test_chat_codex_big_results import _given, _run_hook
 
-from agent_bridge.chat import app as app_module
 from agent_bridge.chat import big_results, claude, cli, settings, tools_policy, trace
 from agent_bridge.chat.claude import ClaudeOrchestrator
 from agent_bridge.chat.codex import CodexOrchestrator
@@ -177,8 +177,7 @@ def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.chdir(project)
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.delenv(claude.CONNECTORS_ENV, raising=False)
-    monkeypatch.setattr(app_module, "ChatApp", _Screen)
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
+    headless(monkeypatch)
 
     def make(*requests: dict[str, Any], **kwargs: Any) -> Child:
         child = Child(tmp_path, list(requests), **kwargs)
@@ -771,8 +770,7 @@ def test_a_slow_hook_lets_the_result_through_whole_and_never_holds_the_session(
     (tmp_path / "project").mkdir(exist_ok=True)
     monkeypatch.chdir(tmp_path / "project")
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setattr(app_module, "ChatApp", _Screen)
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
+    headless(monkeypatch)
     monkeypatch.setattr(cli, "load_orchestrator", lambda name: (child.orchestrator(), None))
     started = time.monotonic()
     assert _abc("print", "--mode", "default") == 0
@@ -951,8 +949,7 @@ def route_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     project.mkdir()
     monkeypatch.chdir(project)
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setattr(app_module, "ChatApp", _CodexScreen)
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
+    headless(monkeypatch)
 
     def play(steps: list[dict[str, Any]]) -> Any:
         stand_in = _CodexStandIn(tmp_path, steps)
@@ -982,8 +979,6 @@ class _CodexStandIn:
         [start] = [r for r in self.rows() if r["k"] == "start"]
         return start["env_names"]
 
-
-from test_chat_codex_big_results import _Screen as _CodexScreen  # noqa: E402
 
 # --- B. the Codex hook -------------------------------------------------------------------------------------------
 
@@ -1059,42 +1054,6 @@ def test_shortened_results_and_tool_calls_reach_the_record_and_both_views(run: A
     assert "Big results: 1 shortened" in view and "1 of them read again later" in view
     whole = " ".join(" ".join(trace.doctor_lines(state)).split())
     assert "Tools: inspect called once" in whole and "1 of them read again later" in whole
-
-
-async def test_usage_on_the_screen_counts_the_tool_calls_of_the_conversation_it_shows(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The screen as abc opens it, its record attached as abc attaches it: after `/clear` in the turn, a call of the
-    server (which reads abc's pointer itself) is counted in the new conversation's `/usage`."""
-    from test_chat_app import SIZE, rows, started, wait_until
-
-    from agent_bridge.chat.transcript import UsageRow
-
-    state = tmp_path / "state"
-    state.mkdir()
-    trace.apply_migrations(state)
-    monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
-    work = tmp_path / "project"
-    work.mkdir()
-    (work / "notes.txt").write_text("".join(f"note {n}\n" for n in range(2000)), encoding="utf-8")
-    second = "11111111-2222-4333-8444-555555555555"
-    child = Child(tmp_path, [_init(second)])
-    orchestrator = child.orchestrator()
-    options = SessionOptions(cwd=str(work), tools_routes=frozenset({"claude"}))
-    app = app_module.ChatApp(orchestrator, options, tick=0.02)
-    app.trace = trace.SessionTrace(state, route="claude", options=options)
-    app.trace.attach(orchestrator)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"hello", "enter")
-        await wait_until(pilot, lambda: app.trace.session_id == second and orchestrator.results_session == second)
-        await asyncio.sleep(0.5)
-        await _call(child.server() or {}, work, "inspect", {"requests": [{"path": "notes.txt", "find": "note 1999"}]},
-                    session=...)
-        await pilot.press(*"/usage", "enter")
-        await wait_until(pilot, lambda: any("Model calls" in r.text for r in rows(app, UsageRow)))
-        await asyncio.sleep(0.5)
-        text = " ".join(rows(app, UsageRow)[-1].text.split())
-        assert "Tools: inspect called once (1 look)" in text
 
 
 def test_a_shortening_is_credited_only_to_the_model_calls_after_it(run: Any, tmp_path: Path) -> None:

@@ -1,6 +1,4 @@
-"""Fixes from the review of the look work (neon, 2026-12-15): what an edit's ask looks at before the user said yes,
-the model picker's search and "Fewer models", what is remembered of a plan and a switch's effort, and a stop of an agy
-bridge job when the window's session ends."""
+"""Fixes from the review of the look work (neon, 2026-12-15): what an edit's ask looks at before the user said yes."""
 
 from __future__ import annotations
 
@@ -13,19 +11,8 @@ from typing import Any
 
 import pytest
 
-from agent_bridge.chat import claude, cli, model_grid, settings
-from agent_bridge.chat.app import ChatApp
-from agent_bridge.chat.contract import (
-    ApprovalClosed,
-    ApprovalRequested,
-    Capabilities,
-    ModelChoice,
-    SessionReady,
-    TurnEnded,
-)
-from agent_bridge.chat.model_grid import NARROW, Column, Grid, remember, remembered
-from agent_bridge.chat.scripted import ScriptedOrchestrator
-from test_chat_app import make, started, wait_until
+from agent_bridge.chat import claude
+from agent_bridge.chat.contract import ApprovalClosed, ApprovalRequested, TurnEnded
 from test_chat_claude import Session, _ready, _steps
 
 # --- an edit's ask -------------------------------------------------------------------------------
@@ -96,68 +83,3 @@ async def test_an_edit_taken_back_while_its_file_is_read_never_opens_and_the_rea
     got += await s.close()
     assert not [e for e in got if isinstance(e, ApprovalRequested)]  # it never opens, then or later
     assert [e for e in got if isinstance(e, ApprovalClosed)] == [ApprovalClosed(_ASK, "cancelled")]
-
-
-# --- the model picker ----------------------------------------------------------------------------
-
-PICKER = Capabilities(models=(ModelChoice("default", "Default"), ModelChoice("luna", "GPT-6-Luna"),
-                              ModelChoice("sol", "GPT-6.2-Sol", efforts=("low", "high")), ModelChoice("mini", "Mini"),
-                              ModelChoice("nano", "Nano")),
-                      switch_model=True, switch_effort=True)
-
-
-async def test_a_digit_typed_in_a_search_searches_and_picks_no_row() -> None:
-    app, orch = make(caps=PICKER, model="nano", effort=None)
-    async with app.run_test(size=(130, 40)) as pilot:
-        await started(pilot, app)
-        await pilot.press("alt+p")
-        await wait_until(pilot, lambda: app.choice.is_open and app.choice.grid is not None)
-        assert len(app.choice.grid.column.shown) == 5  # rows 1 to 5: a 2 could have picked GPT-6-Luna
-        await pilot.press(*"gpt62")
-        await pilot.pause()
-        grid = app.choice.grid
-        assert app.choice.is_open and grid is not None and grid.model is not None and grid.model.id == "sol"
-        assert orch.called("set_model") == [] and app.move_to is None
-
-
-def test_fewer_models_hides_the_older_ones_with_an_older_model_in_use() -> None:
-    models = (ModelChoice("opus", "Opus 5.5"), ModelChoice("old", "Opus 4.5"))
-    grid = Grid([Column("claude", "Claude Code", models, current="old", here=True)])
-    assert [m.id if m else None for m in grid.column.shown] == ["opus", None, "old"]  # in sight when it opens
-    grid.column.at = 1
-    assert grid.pick() is None and [m.id if m else None for m in grid.column.shown] == ["opus", None]
-    assert "More models" in grid.draw(NARROW).plain
-
-
-# --- what is remembered of a plan, and a switch's level -------------------------------------------
-
-
-def test_a_session_that_read_no_plan_keeps_the_one_read_before_with_its_age(tmp_path: Path) -> None:
-    models = (ModelChoice("sol", "GPT-6.2-Sol"),)
-    remember(tmp_path, "codex", models, (), "sol", None, "weekly 36% left", now=1000.0)
-    remember(tmp_path, "codex", models, (), "sol", None)  # a new session, before its limits were read
-    assert remembered(tmp_path, "codex", "Codex", now=1000.0 + 3 * 3600).plan == "weekly 36% left · 3h ago"
-
-
-def test_a_switch_to_a_model_with_no_levels_takes_no_saved_level(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert settings.load_settings(settings.default_settings_path()).save(("agents", "codex", "effort"), "high") is None
-    windows: list[ChatApp] = []
-    caps = Capabilities(models=(ModelChoice("luna", "GPT-6-Luna"),), switch_model=True)
-
-    def load(name: str) -> tuple[ScriptedOrchestrator, None]:
-        return ScriptedOrchestrator(SessionReady(session_id=name, model=None, effort=None, mode=None, cwd=".",
-                                                 capabilities=caps, orchestrator=name), []), None
-
-    def run(self: ChatApp, *a: Any, **k: Any) -> None:
-        windows.append(self)
-        self.ready = self.orchestrator.ready
-        if len(windows) == 1:
-            self.move_to = model_grid.Move("codex", "luna", None, None)
-
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
-    monkeypatch.setattr(cli, "load_orchestrator", load)
-    monkeypatch.setattr(cli, "carry_on", lambda *a: None)
-    monkeypatch.setattr(ChatApp, "run", run)
-    assert cli.main(["--orchestrator", "claude"]) == 0
-    after = windows[-1]
-    assert (after.options.model, after.options.effort) == ("luna", None) and "effort" not in after.saved_start

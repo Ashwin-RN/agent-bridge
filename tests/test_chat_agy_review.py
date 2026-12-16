@@ -35,13 +35,11 @@ from test_chat_agy import (
 )
 from test_chat_agy_sessions import S1, S2, _ask, _error, _second_new
 from test_chat_agy_steer import _prompts, _wire_at
-from test_chat_app import FakeClock, rows, started, wait_until
 from test_chat_codex import STANDIN, WAIT, _activity, _of, until
 
 from agent_bridge.backends.agy import resolve_agy_command
 from agent_bridge.chat import cli
 from agent_bridge.chat.agy import NEW_REFUSED, AgyOrchestrator, _history
-from agent_bridge.chat.app import ChatApp
 from agent_bridge.chat.contract import (
     ApprovalClosed,
     ApprovalRequested,
@@ -54,7 +52,6 @@ from agent_bridge.chat.contract import (
     SteerReturned,
     TurnEnded,
 )
-from agent_bridge.chat.transcript import AssistantRow
 from agent_bridge.process_control import is_pid_alive
 
 CANCEL = {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": SESSION}}
@@ -557,21 +554,6 @@ async def test_a_reopened_plan_turns_link_into_agys_own_folder_shows_its_path() 
     assert message.kind == "message"
     assert message.text.startswith("I've created `C:/home/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-"
                                    "000000000002/implementation_plan.md` (you can also view it with `/artifact`).")
-
-
-async def test_the_plans_path_is_on_the_screen(tmp_path: Path) -> None:
-    """`plan` played through the adapter and drawn by the chat screen, started in plan mode."""
-    steps = _steps("plan")
-    end = _reply_to(steps, _prompt_steps(steps)[0])
-    s = AgySession(tmp_path, steps[:end + 1])
-    app = ChatApp(s.orch, SessionOptions(cwd=str(tmp_path), mode="plan", **START), clock=FakeClock(), tick=0.02)
-    async with app.run_test(size=(160, 50)) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"plan it", "enter")  # the stand-in plays the recorded turn whatever is typed
-        await wait_until(pilot, lambda: app.turns_started == 1 and not app.busy, timeout=30.0)
-        texts = [row.text for row in rows(app, AssistantRow)]
-        assert len(texts) == 1 and f"`{PLAN}`" in texts[0] and "file:" not in texts[0]
-    assert s.records("mismatch") == []
 
 
 # --- fix round: a level asked with a model, kept through a refused session switch ---------------------------------

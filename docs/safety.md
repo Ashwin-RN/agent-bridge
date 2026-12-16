@@ -154,7 +154,7 @@ abc keeps a record of what each conversation worked out (see [abc's work record 
 
 ## abc's saved results and its counts
 
-- **Big command results** that abc shortens for the model are kept whole under `results/` in the state folder, as plain text, never outside it. They are kept for now: nothing deletes them yet, so delete the folder yourself when you want them gone. `"codex_results": "whole"` and `"claude_results": "whole"` stop the shortening and the saving.
+- **Big command results** that abc shortens for the model are kept whole under `results/` in the state folder, as plain text, never outside it. Each is deleted 30 days after it was kept, when a window of abc opens; delete the folder yourself to be rid of them sooner. `"codex_results": "whole"` and `"claude_results": "whole"` stop the shortening and the saving.
 - **The Codex hook** that does this is run by Codex only after you trust it in Codex's own `/hooks` screen. abc never trusts it for you and never tells Codex to skip the check.
 - **Tracing** keeps counts only, in the table `trace_events` of `bridge.db`: tokens, calls, sizes, the route and model, and a short hash of the project folder. Never a prompt, a reply, a command, a path or a file's name; the writer refuses anything else. It is sent nowhere. `"tracing": "off"` stops it.
 - **abc's tool server** (`abc-tools`) is a trial and off by default. With it on, two of its tools are approved in advance, and a review found faults in that which are not fixed (see [Known limits](known-limits.md)). Leave it off where that matters.

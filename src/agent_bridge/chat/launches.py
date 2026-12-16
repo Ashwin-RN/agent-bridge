@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -12,7 +13,6 @@ from agent_bridge.chat.contract import ApprovalRequested
 from agent_bridge.model_homes import HOMES
 
 RUN = re.compile(r"(?:mcp__agent-bridge__|agent-bridge\.)run")
-RESULT = re.compile(r'MCP tool "agent-bridge/run" started server-side task')
 COMPANIES = {"codex": "Codex", "claude": "Claude", "nvidia": "NVIDIA", "nemotron": "NVIDIA", "nim": "NVIDIA",
              "neon": "Antigravity", "agy": "Antigravity", "antigravity": "Antigravity"}
 _NOT_A_NAME = {"gpt", "gemini", "claude", "nvidia", "minimal", "low", "medium", "high", "xhigh", "max", "default", "auto",
@@ -44,11 +44,24 @@ def who(backend: str | None, model: str | None, ran_on: str | None = None) -> st
     return " · ".join(part for part in (company(backend), moved or asked or runs) if part)
 
 
-def names_the_model(words: str, model: str | None) -> bool:
-    """Whether a piece of the bridge's progress line only says which model a job runs on, as its row does."""
-    if words.startswith(("requested ", "starting ", "running codex", "running agy")) or words.endswith("'s default model"):
-        return True
-    return bool(model) and (words == model or model_words(words) == model_words(model))
+# What the bridge's progress line says that the task's row does too: its state and time, its pool, its refusal's code.
+_SAID = re.compile(r"(?:queued|running|completed|failed|cancelled|timed out|timed_out)(?: \d[\dhms]*)?"
+                   r"|[a-z]+(?:_[a-z]+)* \([A-Z_]+\)|agy_gemini|agy_claude_gpt")
+
+
+def tidy(detail: str, said: Collection[str | None], model: str | None) -> str:
+    """A bridge job's progress line without what its row says already: `said`, its state, its time and its model. ""
+    for its whole report, which opening the row shows in words."""
+    line = " ".join(detail.split())
+    if line.startswith("{"):
+        return ""
+
+    def repeats(part: str) -> bool:
+        return part in said or part in COMPANIES or _SAID.fullmatch(part) is not None or part.endswith("'s default model") \
+            or part.startswith(("requested ", "starting ", "running codex", "running agy")) \
+            or bool(model) and (part == model or model_words(part) == model_words(model) != "")
+
+    return " · ".join(part for part in line.split(" · ") if not repeats(part))
 
 
 @dataclass(frozen=True)

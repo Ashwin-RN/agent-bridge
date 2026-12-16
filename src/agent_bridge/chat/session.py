@@ -28,7 +28,7 @@ from typing import Any, Protocol
 import agent_bridge
 from agent_bridge.chat import carry as carrying
 from agent_bridge.chat import clipboard, handing, handover, images, job_commands, launches, mcp_edit, models_seen
-from agent_bridge.chat import prompt_keys
+from agent_bridge.chat import kept, owner_shell
 from agent_bridge.chat import trace as tracing
 from agent_bridge.chat.agents import replies as job_replies
 from agent_bridge.chat.agents.plain import unasked as job_commands_unasked
@@ -74,6 +74,8 @@ STALE_EFFORT = "Removed the saved effort {effort}: {model} does not have it."
 SAVED_REFUSED = "The {what} {value} came from the settings file. /config changes it."
 SAVED_TURN_FAILED = ("This session started with the saved {values}. /model and /effort change them for this session, "
                      "/config the saved ones.")
+UNREAD_SESSIONS = "The saved sessions could not be read ({error}), so a new session starts."
+LOST = "The agent stopped without a word."
 NO_FAST, FAST_STARTING = "This session has no faster tier.", "The session is starting. Switch the faster tier once it is ready."
 FAST_TAKES = "/fast takes on or off, or nothing to switch it."
 MCP_SWITCHING = "The window is switching sessions. Add or remove the server once it is done."
@@ -181,7 +183,7 @@ class Session:
         self.update_wanted: tuple[Any, ...] = ()
         self.images = images.ImageStore(first=images.first_number(history.entries), recalled=lambda: history.entries)
         self.jobs = AgentManager(self._job_event, cwd=starter.cwd, state_dir=self.state_dir, on_approval=self._job_asks,
-                                 on_ended=self._job_ended)
+                                 on_ended=self._job_ended, lead_session=self._lead_session)
         self._asks: dict[str, tuple[str, str]] = {}  # an edit job's question, as the window has it: (job, its id)
         self._runs_ended: list[str] = []  # jobs whose runs ended, to tell the lead of
         self._telling: asyncio.TimerHandle | None = None
@@ -221,6 +223,7 @@ class Session:
 
     async def start(self) -> None:
         await self.jobs.open()
+        await asyncio.to_thread(kept.drop_old, self.state_dir / "results", kept.RESULT_DAYS, kept.RESULT_NAME)
         agent = await self._open(self._first_agent)
         if agent is None:
             return
@@ -228,7 +231,12 @@ class Session:
         if self.pick and reader is not None:  # `abc -r` on a route that lists its sessions only before it starts
             self.pick = False
             self._take(agent)
-            sessions = list(await reader(agent.options))
+            try:
+                sessions = list(await reader(agent.options))
+            except OSError as exc:
+                self.tell(Notice(UNREAD_SESSIONS.format(error=exc)))
+                await self._run(agent)
+                return
             if sessions:
                 self.picked = sessions
                 self.tell(SessionList(tuple(sessions)))
@@ -248,6 +256,9 @@ class Session:
 
     async def _run(self, agent: Agent, *, coming: bool = False) -> None:
         self._agents.append(agent)
+        if (record := agent.record) is not None:
+            loop = asyncio.get_running_loop()
+            record.on_lines = lambda: loop.call_soon_threadsafe(self._record_lines, record)
         if coming:
             self._coming = agent
         elif agent is not self.agent:
@@ -330,14 +341,27 @@ class Session:
                     closing.add_done_callback(self._closing.discard)
             if agent is self.agent:  # else an agent left behind: its records still get its events
                 await self._heard(agent, event)
+        if agent.ended:
+            return
+        if agent is self._coming:
+            agent.ended = True
+            await self._not_started(agent.name, LOST, agent)
+        elif agent is self.agent:
+            await self._heard(agent, SessionEnded("failed_to_start" if agent.ready is None else "exited", error=LOST))
 
     async def _heard(self, agent: Agent, event: Any) -> None:
-        asked = self.guesser.event(event) if self.guesser is not None else None
+        asked, guesser, before = None, self.guesser, self.guesser.generation if self.guesser is not None else 0
+        if guesser is not None:
+            asked = guesser.event(event)
         await self._on(agent, event)
-        for line in agent.record.take_lines() if agent.record is not None else ():
-            self.tell(Notice(line))
+        if guesser is not None and guesser.generation != before and not self.busy:
+            self.tell(MessageGuess(""))  # the turn it was made from has since read what no guess is made from
         if asked is not None and not self.busy and not self.queue:
             self.guesser.start(asked, self._guessed)  # type: ignore[union-attr]
+
+    def _record_lines(self, record: Any) -> None:
+        for line in record.take_lines():
+            self.tell(Notice(line))
 
     def _guessed(self, text: str) -> None:
         if not self.busy and not self.queue:
@@ -846,7 +870,7 @@ class Session:
             self.tell(Activity(StreamEvent("command_result", text=command, tool="Shell", output=output,
                                            exit_code=code, item_id=item, status=status)))
         try:
-            ran = await prompt_keys.run_shell(command, self._cwd())
+            ran = await owner_shell.run_shell(command, self._cwd())
         except asyncio.CancelledError:
             result("Stopped", "stopped")
             raise
@@ -857,7 +881,7 @@ class Session:
             self.shell = None
             self._working()
         result(ran.output, "failed" if ran.stopped or ran.exit_code != 0 else "completed", ran.exit_code)
-        self.notes.append(prompt_keys.note(command, ran))
+        self.notes.append(owner_shell.note(command, ran))
 
     async def interrupt(self) -> None:
         if self.shell is not None:
@@ -890,8 +914,8 @@ class Session:
             self.update_wanted = self.update_wanted if wanted is None else wanted
             self.tell(Notice(line))
             return True
-        if name == "fast":
-            return await self._fast(arg.lower())
+        if name == "fast" and await self._fast(arg.lower()):
+            return True
         agent = self._live()
         caps = agent.ready.capabilities  # type: ignore[union-attr]
         if name in ("model", "effort", "mode") and arg:
@@ -982,8 +1006,10 @@ class Session:
         if agent is None or agent.trace is None:
             return tuple(tracing.usage_lines(None, None, (), off=agent.trace_off if agent else None))
         trace = agent.trace
+        jobs = [row for one in self.jobs.traces for row in one.pending_rows()]
         return tuple(await asyncio.to_thread(tracing.usage_lines, trace.state_dir, trace.session_id,
-                                             trace.pending_rows(), fold_first=True, also=(trace.results_session,)))
+                                             trace.pending_rows(), jobs=jobs, fold_first=True,
+                                             also=(trace.results_session,)))
 
     async def save(self, key: Sequence[str], value: str | bool | None) -> dict[str, Any]:
         key = tuple(key)
@@ -1132,7 +1158,7 @@ class Session:
     # --- files, images, tasks ---
 
     async def files(self) -> tuple[str, ...]:
-        return tuple(await asyncio.to_thread(prompt_keys.files_in, self._cwd()))
+        return tuple(await asyncio.to_thread(owner_shell.files_in, self._cwd()))
 
     def _takes_images(self) -> None:
         agent = self.agent
@@ -1200,6 +1226,9 @@ class Session:
             self._task(event)
             self._file_job(event)
 
+    def _lead_session(self) -> str | None:
+        return self.agent.ready.session_id if self.agent is not None and self.agent.ready is not None else None
+
     def _file_job(self, event: Any) -> None:
         """A job's work in the lead's work record, as a sub-agent's: its steps and answer, and its row told as a bridge
         job's, by the marker its processes carry (`routes.parent_job`), so that its shell's `abc recall` reads the
@@ -1212,8 +1241,6 @@ class Session:
             event = dataclasses.replace(event, kind="bridge", job_id=parent_job(self.jobs.job_key(job)),
                                         backend=job.chosen.route, model=job.chosen.model)
         record.event(event)
-        for line in record.take_lines():
-            self.tell(Notice(line))
 
     def _task(self, event: Any) -> None:
         """A task's event, the lead's or a job's, as the window is told it."""

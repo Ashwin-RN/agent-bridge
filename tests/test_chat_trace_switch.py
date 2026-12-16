@@ -164,40 +164,6 @@ def test_a_value_that_is_not_on_or_off_is_reported_and_tracing_stays_on(run: Any
 # --- what /usage and doctor say ---------------------------------------------------------------------------------
 
 
-async def test_usage_says_tracing_is_off_by_its_setting_and_how_to_turn_it_on(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The screen as abc opens it with tracing off: /usage has one line about the record, that it is off and how to
-    turn it on, and no figure of it."""
-    from test_chat_app import SIZE, rows, started, wait_until
-    from test_chat_tools_wiring import Child, _init
-
-    from agent_bridge.chat import app as app_module
-    from agent_bridge.chat.contract import SessionOptions
-    from agent_bridge.chat.transcript import UsageRow
-
-    state = tmp_path / "state"
-    _recorded_before(state)
-    monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
-    work = tmp_path / "project"
-    work.mkdir()
-    child = Child(tmp_path, [_init(FIRST)])
-    orchestrator = child.orchestrator()
-    options = SessionOptions(cwd=str(work), tracing=False)
-    app = app_module.ChatApp(orchestrator, options, tick=0.02)
-    app.trace = cli.session_trace(orchestrator, "claude", options)
-    app.trace_off = cli.trace_off_line(options) if app.trace is None else None
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"/usage", "enter")
-        await wait_until(pilot, lambda: bool(rows(app, UsageRow)))
-        await asyncio.sleep(0.3)
-        lines = rows(app, UsageRow)[-1].text.splitlines()
-    tracing = [line for line in lines if "Tracing" in line]
-    assert len(tracing) == 1
-    assert "off" in tracing[0] and "--tracing on" in tracing[0] and '"tracing": "on"' in tracing[0]
-    assert not any("Model calls" in line or "nothing counted" in line or "not recording" in line for line in lines)
-
-
 @pytest.mark.parametrize("recorded", [True, False])
 def test_doctor_says_tracing_is_off_by_its_setting_and_shows_what_was_recorded(tmp_path: Path, recorded: bool) -> None:
     state = tmp_path / "state"

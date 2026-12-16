@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import CAPS, ready
+from headless import CAPS, ready
 from test_chat_claude import Session as ClaudeSession
 from test_chat_claude import _ready as claude_ready
 

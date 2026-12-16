@@ -71,6 +71,8 @@ enum Asked {
     Files,
     Counts,
     Limits,
+    /// To stop this task.
+    Stop(String),
     /// With the path it was pasted as, and the message it is for (`Prompt::message`).
     Image(String, usize),
     /// An approval's answer, after which this is sent.
@@ -204,11 +206,16 @@ impl App {
                     self.settings(&id);
                 }
             }
-            Some(Asked::Message(_) | Asked::Limits) | None => {}
+            Some(Asked::Message(_) | Asked::Limits | Asked::Stop(_)) | None => {}
         }
     }
 
     fn refused(&mut self, why: Option<Asked>, line: &str) {
+        if let Some(Asked::Stop(id)) = &why
+            && let Some(task) = self.tasks.find(id).map(|n| &self.tasks.list[n]).filter(|t| !t.running())
+        {
+            return self.say(&format!("{} has already ended", task.name()));
+        }
         self.painter.error(line);
         match why {
             Some(Asked::ToTask(id, text)) => {
@@ -255,13 +262,16 @@ impl App {
             }
             Event::Waiting { queued, steering } => (self.queued, self.steering) = (queued, steering),
             Event::GivenBack { text } => self.prompt.give_back(&text),
-            Event::TurnStarted {} => self.turn = Some(Instant::now()),
+            Event::TurnStarted { origin } => {
+                self.turn = Some(Instant::now());
+                if origin == "agent" {
+                    self.painter.notice("The agent started this turn on its own");
+                }
+            }
             Event::Activity { event } => self.painter.paint(&event),
             Event::TurnEnded { status, error, usage } => {
                 self.end_turn(&status, error.as_deref());
-                if self.facts.usage.tokens.is_empty() {
-                    self.facts.usage.tokens = usage;
-                }
+                self.facts.turn_ended(usage);
                 let took = self.turn.take().map(|t| t.elapsed()).unwrap_or_default();
                 if status == "completed" && took >= Duration::from_secs(1) {
                     let took = span(TimeDelta::from_std(took).unwrap_or_default());
@@ -311,7 +321,10 @@ impl App {
                 self.facts.ready.slash_commands = slash_commands;
                 self.commands();
             }
-            Event::CallFailed { message } => self.painter.error(&message),
+            Event::CallFailed { call, message } => {
+                self.facts.reading &= call != "read_limits";
+                self.painter.error(&message);
+            }
             Event::MessageGuess { text } => {
                 if self.working.is_none() {
                     self.prompt.guess = text;
@@ -319,7 +332,7 @@ impl App {
             }
             Event::Notice { text } => self.painter.notice(&text),
             Event::McpChangeReady(change) => {
-                let yes_no = vec![Item::new("yes", "Yes, do it", ""), Item::new("no", "No", "")];
+                let yes_no = vec![Item::new("no", "No", ""), Item::new("yes", "Yes, do it", "")];
                 let mut list = List::new(What::Mcp(change.change_id), "Change the agent's MCP servers?", yes_no, None);
                 let loads =
                     (!change.loads.is_empty()).then(|| format!("In use from: {}.", change.loads.replace('_', " ")));
@@ -340,6 +353,12 @@ impl App {
         self.vim();
         self.commands();
         self.fresh();
+        for key in ["theme", "scene"] {
+            let saved = settings::saved(&self.facts, &[key]);
+            if let Some(name) = saved.filter(|name| !self.themes.has(key, name)) {
+                self.painter.notice(&format!("The saved {key} {name} is not one abc has. /config picks one."));
+            }
+        }
     }
 
     fn ready(&mut self, ready: SessionReady) {
@@ -418,6 +437,9 @@ impl App {
         let at = self.sessions.len();
         self.sessions.extend(list.sessions);
         self.more_sessions = list.next_cursor;
+        if self.dialog.as_ref().is_some_and(|d| !matches!(d, Dialog::List(l) if l.what == What::Sessions)) {
+            return; // something else was opened meanwhile
+        }
         if self.sessions.is_empty() {
             self.say("There is no saved session in this folder yet");
             if first {
@@ -477,7 +499,7 @@ impl App {
     pub fn advance(&mut self, now: Instant) {
         self.flash.take_if(|(_, until)| *until <= now);
         if let Some(path) = self.prompt.pasted() {
-            let params = json!({"path": path, "draft": self.prompt.editor.text});
+            let params = json!({"path": path, "draft": self.prompt.drafts()});
             self.ask("attach_image", params, Asked::Image(path, self.prompt.message));
         }
         if now < self.due {
@@ -565,7 +587,7 @@ impl App {
             Act::Done | Act::Unused => {}
             Act::Files => self.ask("files", json!({}), Asked::Files),
             Act::PasteImage => {
-                let draft = json!({"draft": self.prompt.editor.text});
+                let draft = json!({"draft": self.prompt.drafts()});
                 self.ask("paste_image", draft, Asked::Image(String::new(), self.prompt.message));
             }
             Act::SendNow(text) if self.tasks.open.is_some() => self.submit(text),
@@ -666,13 +688,14 @@ impl App {
             KeyCode::Char('x') => {
                 let Some(task) = self.tasks.at.map(|n| &self.tasks.list[n]) else { return };
                 let (id, name) = (task.told.task_id.clone(), task.name().to_string());
-                if !self.facts.ready.capabilities.stop_task {
+                // abc stops its own sub-agents itself
+                if !self.facts.ready.capabilities.stop_task && task.told.kind != "agent" {
                     self.say("This session cannot stop a task");
                 } else if !task.running() && !task.told.activity {
                     self.say(&format!("{name} has already ended"));
                 } else {
                     self.say(&format!("Stopping {name}…"));
-                    self.call("stop_task", json!({"task_id": id}));
+                    self.ask("stop_task", json!({"task_id": id}), Asked::Stop(id.clone()));
                 }
             }
             _ => {}
@@ -704,7 +727,12 @@ impl App {
     fn escape(&mut self) {
         let again = self.last_esc.replace(Instant::now()).is_some_and(|t| t.elapsed() < TWICE);
         if let Some(ask) = self.asks.front_mut() {
+            let back = ask.typing();
+            let of_turn = ask.request.task_id.is_none() && self.working.is_some();
             let answer = ask.escape();
+            if answer.is_none() && !back && of_turn {
+                self.call("interrupt", json!({})); // it offers no refusal, so Esc stops the turn that asks
+            }
             return self.answered(answer);
         }
         match self.dialog.take() {

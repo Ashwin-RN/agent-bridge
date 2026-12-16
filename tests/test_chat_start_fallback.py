@@ -1,7 +1,6 @@
 """A start whose agent does not start. The user chose the agent (`--orchestrator`, a saved default agent, a pick in the
-window, or a start tied to it): abc goes back to the user, with the model picker in the window and the other agents
-named on the terminal. Nobody chose (abc's own default): abc starts the next best agent by the public scores and what
-is left of each plan, says so in one line, and goes on down the list; when none starts it says so and exits 1.
+window, or a start tied to it): abc goes back to the user, who picks another in the window (`abc -p` names them). Nobody chose (abc's own default): abc starts the next best agent by the public scores and what
+is left of each plan, says so in one line, and goes on down the list; when none starts it says so (`abc -p` exits 1).
 
 No agent CLI starts: `load_orchestrator` hands out stand-ins, and each test has its own state folder.
 """
@@ -12,30 +11,19 @@ import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 import pytest
+from headless import Headless, Scripted, answered, headless
 
 from agent_bridge import model_names, pick
-from agent_bridge.chat import app as app_module
-from agent_bridge.chat import cli, model_grid
-from agent_bridge.chat.app import PICK_ANOTHER, ChatApp
-from agent_bridge.chat.contract import (
-    Activity,
-    Call,
-    Capabilities,
-    ModelChoice,
-    SessionEnded,
-    SessionOptions,
-    SessionReady,
-    TurnEnded,
-    TurnStarted,
-)
+from agent_bridge.chat import cli
+from agent_bridge.chat.contract import (Activity, Capabilities, GivenBack, SessionEnded, SessionOptions, SessionReady, TurnEnded,
+    TurnStarted)
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.config import classify_quota_pool
 from agent_bridge.storage import BridgeStore
 from agent_bridge.stream_events import StreamEvent
-from test_chat_app import screen_text, wait_until
 
 NOW = datetime.now(timezone.utc)
 CODEX = [{"id": "gpt-7-astra", "label": "GPT-7-Astra", "efforts": ["high", "xhigh"]},
@@ -64,43 +52,22 @@ def state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return folder
 
 
-class _Screen:
-    """Stands in for `ChatApp`. A screen on an agent in `failing` ends as a start that never was ready does: when the
-    command line told it to leave (nobody chose the agent), at once with `start_failed` set."""
-
-    made: ClassVar[list[_Screen]] = []
-    failing: ClassVar[set[str]] = set()
-
-    def __init__(self, orchestrator: Any, options: SessionOptions, **asks: Any) -> None:
-        self.orchestrator, self.options, self.asks = orchestrator, options, asks
-        self.return_code = 0
-        self.start_failed = False
-        self.start_error: str | None = None
-        _Screen.made.append(self)
-
-    def run(self) -> None:
-        if self.orchestrator in _Screen.failing and self.leave_on_failed_start:
-            self.start_failed, self.start_error = True, f"{self.orchestrator} is not signed in"
-
-    def session_to_reopen(self) -> str | None:
-        return None
-
-
 @pytest.fixture
-def screens(monkeypatch: pytest.MonkeyPatch, state: Path) -> list[str]:
-    """The stand-in screen; gives the agents loaded, in order. An agent's orchestrator is its name."""
-    _Screen.made, _Screen.failing = [], set()
-    loaded: list[str] = []
+def agents(monkeypatch: pytest.MonkeyPatch, state: Path) -> dict[str, Scripted]:
+    """The agents' stand-ins loaded, in order; one named in `FAILING` is not signed in."""
+    headless(monkeypatch)
+    FAILING.clear()
+    loaded: dict[str, Scripted] = {}
 
-    def load(name: str) -> tuple[str, None]:
-        loaded.append(name)
-        return name, None
+    def load(name: str) -> tuple[Scripted, None]:
+        loaded[name] = Scripted(name, [answered()], fails=f"{name} is not signed in" if name in FAILING else None)
+        return loaded[name], None
 
-    monkeypatch.setattr(app_module, "ChatApp", _Screen)
     monkeypatch.setattr(cli, "load_orchestrator", load)
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
-    monkeypatch.setattr(cli, "refresher", lambda saved: None)
     return loaded
+
+
+FAILING: set[str] = set()
 
 
 def _save(state: Path, content: dict[str, Any]) -> Path:
@@ -132,61 +99,53 @@ def test_the_order_reads_what_is_left_of_each_plan_from_the_bridges_last_reading
 
 
 def test_a_default_agent_that_does_not_start_hands_the_window_to_the_next_best_agent(
-        screens: list[str], capsys: pytest.CaptureFixture[str]) -> None:
-    _Screen.failing = {"claude"}
+        agents: dict[str, Scripted], capsys: pytest.CaptureFixture[str]) -> None:
+    FAILING.add("claude")
     assert cli.main([]) == 0
-    assert screens == ["claude", "agy"]
-    first, second = _Screen.made
-    assert first.leave_on_failed_start and not first.pick_on_failed_start
-    assert second.start_notices == ("claude did not start: claude is not signed in. abc started agy instead, the next "
-                                    "best agent by the public scores and what is left of each plan. /model picks "
-                                    "another.",)
-    assert capsys.readouterr().err == ""
+    assert list(agents) == ["claude", "agy"]
+    [one] = Headless.made
+    assert one.lines == ["claude did not start: claude is not signed in. abc started agy instead, the next best agent "
+                         "by the public scores and what is left of each plan. /model picks another."]
+    assert one.error is None and capsys.readouterr().err == ""
 
 
-def test_a_message_given_for_the_default_agent_waits_unsent_on_the_next_one(screens: list[str]) -> None:
-    _Screen.failing = {"claude"}
+def test_a_message_given_for_the_default_agent_comes_back_unsent_on_the_next_one(agents: dict[str, Scripted]) -> None:
+    FAILING.add("claude")
     assert cli.main(["fix the tests"]) == 0
-    second = _Screen.made[1]
-    assert second.asks == {"first_message": "fix the tests"} and second.hold_first_message
-    assert cli.FALLBACK_HELD.strip() in second.start_notices[-1]
+    [one] = Headless.made
+    assert [event.text for event in one.told if isinstance(event, GivenBack)] == ["fix the tests"]
+    assert agents["agy"].sent == [] and cli.FALLBACK_HELD.strip() in one.lines[-1]
 
 
-def test_the_fallback_goes_on_down_the_list_and_ends_non_zero_when_none_starts(
-        screens: list[str], capsys: pytest.CaptureFixture[str]) -> None:
-    _Screen.failing = {"claude", "agy", "codex", "nvidia"}
-    assert cli.main([]) == 1
-    assert screens == ["claude", "agy", "codex", "nvidia"]
-    assert _Screen.made[2].start_notices[-1].startswith(
-        "claude did not start: claude is not signed in; agy did not start: agy is not signed in. abc started codex "
-        "instead, the next agent abc has")
-    assert capsys.readouterr().err.splitlines() == [
-        "abc: no agent started.", *(f"abc: {name} did not start: {name} is not signed in." for name in screens)]
+def test_the_fallback_goes_on_down_the_list_and_the_window_is_told_when_none_starts(
+        agents: dict[str, Scripted]) -> None:
+    FAILING.update({"claude", "agy", "codex", "nvidia"})
+    assert cli.main([]) == 0
+    assert list(agents) == ["claude", "agy", "codex", "nvidia"]
+    [one] = Headless.made
+    assert one.error == "nvidia is not signed in"
+    for name in ("claude", "agy", "codex"):
+        assert f"{name} did not start: {name} is not signed in" in one.lines[-1]
 
 
 def test_a_default_agent_whose_cli_does_not_load_hands_over_with_its_problem(
-        screens: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    loaded: list[str] = []
-
-    def load(name: str) -> tuple[str | None, str | None]:
-        loaded.append(name)
-        return (None, "abc: the claude orchestrator is not in this install.") if name == "claude" else (name, None)
-
-    monkeypatch.setattr(cli, "load_orchestrator", load)
+        agents: dict[str, Scripted], monkeypatch: pytest.MonkeyPatch) -> None:
+    load = cli.load_orchestrator
+    monkeypatch.setattr(cli, "load_orchestrator", lambda name: (
+        (None, "abc: the claude orchestrator is not in this install.") if name == "claude" else load(name)))
     assert cli.main([]) == 0
-    assert loaded == ["claude", "agy"]
-    assert _Screen.made[0].start_notices[-1].startswith(
+    assert list(agents) == ["agy"]
+    assert Headless.made[0].lines[-1].startswith(
         "claude did not start: the claude orchestrator is not in this install. abc started agy instead")
 
 
-def test_an_agent_that_bills_by_use_is_never_started_unasked(
-        screens: list[str], state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_agent_that_bills_by_use_is_never_started_unasked(agents: dict[str, Scripted], state: Path) -> None:
     home = state.parent / "codex-home"
     home.mkdir()
     (home / "auth.json").write_text(json.dumps({"auth_mode": "apikey"}), encoding="utf-8")
-    _Screen.failing = {"claude", "agy", "codex", "nvidia"}
-    assert cli.main([]) == 1
-    assert screens == ["claude", "agy", "nvidia"]
+    FAILING.update({"claude", "agy", "codex", "nvidia"})
+    assert cli.main([]) == 0
+    assert list(agents) == ["claude", "agy", "nvidia"]
 
 
 # --- the window: the user chose ---------------------------------------------------------------------------------
@@ -195,14 +154,13 @@ def test_an_agent_that_bills_by_use_is_never_started_unasked(
 @pytest.mark.parametrize("given", [["--orchestrator", "claude"], ["-c"], ["-r", "s-1"], ["--model", "opus"],
                                    ["--effort", "high"], ["--mode", "plan"], "saved"])
 def test_a_chosen_or_tied_start_that_fails_goes_back_to_the_user(
-        screens: list[str], state: Path, given: Any) -> None:
+        agents: dict[str, Scripted], state: Path, given: Any) -> None:
     if given == "saved":
         _save(state, {"default_agent": "claude"})
         given = []
-    _Screen.failing = {"claude"}
-    cli.main(given)
-    assert screens == ["claude"]
-    assert _Screen.made[0].pick_on_failed_start and not _Screen.made[0].leave_on_failed_start
+    FAILING.add("claude")
+    assert cli.main(given) == 0
+    assert list(agents) == ["claude"] and Headless.made[0].error == "claude is not signed in"
 
 
 def test_a_carry_on_is_tied_to_its_agent(state: Path) -> None:
@@ -211,53 +169,16 @@ def test_a_carry_on_is_tied_to_its_agent(state: Path) -> None:
     assert not cli.agent_chosen(cli.build_parser().parse_args([]), cli.load_saved())
 
 
-def test_a_chosen_agent_whose_cli_does_not_load_names_the_others(
-        screens: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_chosen_agent_whose_cli_does_not_load_goes_back_to_the_user(
+        agents: dict[str, Scripted], monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "load_orchestrator", lambda name: (None, "codex is not set up"))
-    assert cli.main(["--orchestrator", "codex"]) == 1
-    assert capsys.readouterr().err.splitlines() == [
-        "codex is not set up", "abc also has agy, claude and nvidia: --orchestrator NAME starts one of them."]
-
-
-class _NoStart(ScriptedOrchestrator):
-    """A session that cannot start: its one event is `SessionEnded(failed_to_start)`."""
-
-    async def start(self, options: SessionOptions) -> None:
-        self.calls.append(Call("start", (options,)))
-        self._queue.put_nowait(SessionEnded("failed_to_start", None, "not signed in"))
+    assert cli.main(["--orchestrator", "codex"]) == 0
+    assert Headless.made[0].error == "codex is not set up"
 
 
 def _ready(name: str) -> SessionReady:
     return SessionReady(session_id="s-1", model="m", effort=None, mode="default", cwd="/work",
                         capabilities=Capabilities(), orchestrator=name)
-
-
-async def test_the_window_of_a_chosen_agent_that_fails_opens_the_picker_and_a_pick_moves_to_that_agent(
-        tmp_path: Path) -> None:
-    model_grid.remember(tmp_path, "codex", (ModelChoice("sol", "GPT-6.2-Sol"),), (), "sol", None)
-    orch = _NoStart(_ready("claude"))
-    orch.name = "claude"
-    app = ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02, state_dir=tmp_path,
-                  agent_names=("agy", "claude", "codex", "nvidia"))
-    app.pick_on_failed_start = True
-    async with app.run_test(size=(130, 40)) as pilot:
-        await wait_until(pilot, lambda: app.ended and app.choice.is_open)
-        await wait_until(pilot, lambda: PICK_ANOTHER in screen_text(app), timeout=3)
-        assert PICK_ANOTHER in screen_text(app) and "not signed in" in screen_text(app)
-        await pilot.press("tab", "enter")
-        await wait_until(pilot, lambda: app.move_to is not None)
-    assert app.move_to is not None and (app.move_to.agent, app.move_to.model) == ("codex", "sol")
-    assert not app.start_failed
-
-
-async def test_the_window_of_an_agent_nobody_chose_leaves_at_once_when_it_fails(tmp_path: Path) -> None:
-    orch = _NoStart(_ready("claude"))
-    app = ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02, state_dir=tmp_path, agent_names=("claude", "codex"))
-    app.leave_on_failed_start = True
-    async with app.run_test(size=(100, 30)) as pilot:
-        await wait_until(pilot, lambda: app.start_failed)
-        await wait_until(pilot, lambda: bool(orch.called("close")))
-    assert app.start_error == "not signed in" and not app.choice.is_open
 
 
 # --- print mode -------------------------------------------------------------------------------------------------

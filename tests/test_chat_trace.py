@@ -20,16 +20,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import SIZE, ready, rows, started, wait_until
+from headless import ready
 from test_chat_doctor import _doctor
 
 from agent_bridge.chat import big_results, cli, trace
-from agent_bridge.chat.app import ChatApp
 from agent_bridge.chat.claude import ClaudeOrchestrator
 from agent_bridge.chat import contract as trace_contract
 from agent_bridge.chat.contract import SessionOptions, TurnEnded, TurnStarted
-from agent_bridge.chat.scripted import ScriptedOrchestrator
-from agent_bridge.chat.transcript import UsageRow
 from agent_bridge.storage import BridgeStore
 
 FIXTURES = Path(__file__).parent / "fixtures" / "chat"
@@ -372,38 +369,6 @@ def test_the_hooks_count_lines_are_folded_in_once(state: Path) -> None:
 
 
 # --- the views ----------------------------------------------------------------------------------------------------
-
-
-async def test_usage_shows_this_sessions_counts_and_what_each_mechanism_did(state: Path) -> None:
-    _migrate(state)
-    turn = [TurnStarted("t1"), TurnEnded("t1", usage={"input_tokens": 900, "output_tokens": 12})]
-    orch = ScriptedOrchestrator(ready(orchestrator="agy"), [turn])
-    app = ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02)
-    session = trace.SessionTrace(state, route="agy", options=SessionOptions(cwd="/work"))
-    session.attach(orch)
-    app.trace = session
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"hello", "enter")
-        await wait_until(pilot, lambda: session.rows and session.rows[-1].kind == "usage")
-        await pilot.press(*"/usage", "enter")
-        await wait_until(pilot, lambda: any("Model calls" in r.text for r in rows(app, UsageRow)))
-        [panel] = rows(app, UsageRow)
-        text = " ".join(panel.text.split())
-        assert "Tracing this session, counts only; savings are estimates" in text
-        assert "Model calls: 1" in text and "900 new input" in text and "12 written" in text
-        assert max(len(line) for line in panel.text.splitlines()) <= trace.WIDTH
-
-
-async def test_usage_says_in_one_line_that_tracing_is_not_recording(state: Path) -> None:
-    orch = ScriptedOrchestrator(ready(), [])
-    app = ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"/usage", "enter")
-        await wait_until(pilot, lambda: len(rows(app, UsageRow)) == 1)
-        lines = rows(app, UsageRow)[0].text.splitlines()
-        assert [line for line in lines if "Tracing" in line] == [f"  Tracing  {trace.NOT_RECORDING}"]
 
 
 def test_doctor_says_what_each_mechanism_did_and_writes_nothing(state: Path) -> None:

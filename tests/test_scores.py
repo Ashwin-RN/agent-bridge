@@ -14,7 +14,6 @@ from agent_bridge.chat.fresh import Listed, Refresher
 from agent_bridge.chat.contract import ModelChoice
 from agent_bridge.chat.settings import load_settings
 from agent_bridge.config import classify_quota_pool
-from test_chat_app import SIZE, make, screen_text, started, wait_until
 from test_pick import ask, world  # noqa: F401 - `world` is a fixture
 
 HELD = scores.table()
@@ -132,26 +131,6 @@ async def test_a_choice_that_moves_is_said_once(tmp_path: Path) -> None:
     assert len(lines) == 1 and "Hydrogen 4 xhigh" in lines[0] and "Carbon 4 high" in lines[0] and "hard" in lines[0]
     now[0] += 90_000
     assert await one.once() == []
-
-
-async def test_jobs_shows_where_each_kind_goes_and_gives_one_another_model(tmp_path: Path) -> None:
-    app, _ = make()
-    (tmp_path / "chat").mkdir()
-    app.settings = load_settings(tmp_path / "chat" / "config.json")
-    app.refresher = refresher(tmp_path, None)
-    await app.refresher.once()
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"/jobs", "enter")
-        await wait_until(pilot, lambda: "look-up" in screen_text(app) and "Luna 6 low" in screen_text(app))
-        assert "Saved" in app._jobs_command("edit carbon high")
-        assert pick.fixed(tmp_path, "edit") == ("neon", "gemini-4-carbon", "high")
-        assert "your choice" in app._jobs_command("")
-        assert "Nothing is changed" in app._jobs_command("edit unheard-of")
-        assert "KIND" in app._jobs_command("cooking luna")
-        assert pick.fixed(tmp_path, "edit") is not None
-        app._jobs_command("edit auto")
-    assert pick.fixed(tmp_path, "edit") is None and load_settings(tmp_path / "chat" / "config.json").problem is None
 
 
 async def test_the_owners_choice_takes_the_job_and_a_named_model_still_wins(world: Any) -> None:  # noqa: F811

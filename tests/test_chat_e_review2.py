@@ -5,31 +5,16 @@ a `file:` URL or in quotes, was looked at, so Windows signed in to the server na
 path whose first name Windows reads as its namespace. No test here opens or looks for a path on another machine:
 the guard is a pure function, and on the screen the reader is a stand-in.
 
-Themes: a code block of a few very long lines counted as those few lines, so a window of them switched at once and
-blocked for seconds; each `THEME_SWITCH_LINE_CHARS` characters of a line now count as a line. A step's long result
-counted as one widget; each whole `THEME_SWITCH_TEXT_CHARS` characters of the text a row draws again on a switch now
-count as one more, and a paragraph, which is not drawn again, counts as before.
-
 The clipboard is a stand-in everywhere, and no test starts a real CLI.
 """
 
 from __future__ import annotations
 
-import json
-from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import SIZE, make, started, wait_until
-from test_chat_images import IMAGES, TURN
-from test_chat_themes import _make, _notices, _pick_theme, _settings
-from textual import events
 
-from agent_bridge.chat import app as chat_app
-from agent_bridge.chat import clipboard, images, theme
-from agent_bridge.chat.app import CONFIG, SAVED_THEME_LATER
-from agent_bridge.chat.transcript import AssistantRow, StepRow
+from agent_bridge.chat import clipboard, images
 
 
 @pytest.fixture(autouse=True)
@@ -41,14 +26,6 @@ def _no_real_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(clipboard, "read_image", refuse)
     monkeypatch.setattr(clipboard, "Win32Clipboard", refuse)
-
-
-@pytest.fixture(autouse=True)
-def _default_theme(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """The theme is the process's: each test puts the default back after it."""
-    monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path / "state"))
-    yield
-    theme.use(theme.DEFAULT_THEME)
 
 
 # --- a pasted path in Windows' object namespace ----------------------------------------------------------------------
@@ -75,23 +52,6 @@ def test_a_pasted_path_in_the_object_namespace_names_no_path(text: str) -> None:
     """Windows hands `\\??\\` to its object namespace as it is, so `\\??\\UNC\\server\\share` is that machine's
     share; `Path` turns either slash into a backslash and drops a `.` name first. Each was looked at."""
     assert images.pasted_path(text) is None
-
-
-@pytest.mark.parametrize("text", [
-    "\\??\\UNC\\server\\share\\x.png", "/??\\UNC/server\\share/x.png", "file:///%3F%3F/UNC/server/share/x.png",
-    '"\\??\\UNC\\server\\share\\x.png"',
-])
-async def test_a_pasted_path_in_the_object_namespace_stays_text_and_no_file_is_looked_for(
-        text: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    looked: list[str] = []
-    monkeypatch.setattr(images, "read_file", lambda path: looked.append(path))
-    app, _ = make([TURN], caps=IMAGES)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        app.post_message(events.Paste(text))
-        await wait_until(pilot, lambda: bool(app.prompt.text))
-        await pilot.pause(0.1)
-        assert app.prompt.text == text and looked == []
 
 
 @pytest.mark.parametrize("text", [
@@ -131,107 +91,3 @@ def test_off_windows_a_folder_with_a_namespace_name_is_a_path_like_any_other(
     monkeypatch.setattr(images, "_WINDOWS", False)
     assert images.pasted_path(text) == text
     assert images.pasted_path("//server/share/x.png") is None
-
-
-# --- the theme limit: long lines of code -----------------------------------------------------------------------------
-
-
-def _code_line(chars: int) -> str:
-    """One line of Python exactly `chars` characters long."""
-    line = "x = ["
-    n = 0
-    while len(line) < chars:
-        line += f"f({n}), "
-        n += 1
-    return line[:chars]
-
-
-async def _window_with_code(pilot, app: chat_app.ChatApp, code: str) -> int:
-    """Puts one answer with `code` in a Python block on screen; the window's widgets with /config open, as when a
-    theme is picked."""
-    await started(pilot, app)
-    await app.transcript.add_rows([AssistantRow(None, text="Here.\n\n```python\n" + code + "\n```\n")])
-    await wait_until(pilot, lambda: bool(app.query("MarkdownFence")))
-    await pilot.press(*"/config", "enter")
-    await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == CONFIG)
-    widgets = app._widget_count()
-    await pilot.press("escape")
-    await wait_until(pilot, lambda: not app.choice.is_open)
-    return widgets
-
-
-async def test_a_code_block_of_a_few_very_long_lines_counts_over_the_limit(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Twelve answers with one line of 25,000 characters each cost 112 and blocked the window for 1.5 to 7 seconds."""
-    settings = _settings(tmp_path, None)
-    app, _ = _make(settings=settings)
-    async with app.run_test(size=SIZE) as pilot:
-        widgets = await _window_with_code(pilot, app, "\n".join([_code_line(2000)] * 3))
-        monkeypatch.setattr(chat_app, "THEME_SWITCH_MOST_WIDGETS", widgets + 3)  # by its widgets and lines: goes on
-        assert app._restyle_cost() > widgets + 3
-        await _pick_theme(pilot, app, "3")
-        await wait_until(pilot, lambda: bool(_notices(app)))
-        assert _notices(app) == [SAVED_THEME_LATER.format(value="light")]
-        assert theme.current() == "dark" and app.theme == "textual-dark"
-        assert json.loads(settings.path.read_text(encoding="utf-8")) == {"theme": "light"}
-
-
-async def test_a_step_with_a_very_long_result_counts_over_the_limit(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A step's result is drawn again in the new colours, in time that grows with its length: forty-eight steps
-    whose result was one line of 25,000 characters counted 269 and blocked the window for 1.4 to 4 seconds."""
-    settings = _settings(tmp_path, None)
-    app, _ = _make(settings=settings)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        step = StepRow(None, "Bash", "cat data.json")
-        step.finish("[" + ", ".join(str(n) for n in range(2000)) + "]", failed=False)
-        await app.transcript.add_rows([step])
-        await pilot.press(*"/config", "enter")
-        await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == CONFIG)
-        widgets = app._widget_count()
-        monkeypatch.setattr(chat_app, "THEME_SWITCH_MOST_WIDGETS", widgets)  # by its widgets alone: goes on
-        assert app._restyle_cost() > widgets
-        await pilot.press("escape")
-        await wait_until(pilot, lambda: not app.choice.is_open)
-        await _pick_theme(pilot, app, "3")
-        await wait_until(pilot, lambda: bool(_notices(app)))
-        assert _notices(app) == [SAVED_THEME_LATER.format(value="light")]
-        assert theme.current() == "dark" and json.loads(settings.path.read_text(encoding="utf-8")) == {"theme": "light"}
-
-
-async def test_a_very_long_paragraph_at_the_widget_limit_still_switches_at_once(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A paragraph is not drawn again on a switch: twelve answers of 25,000 characters took about as long as short
-    ones, so its length does not count."""
-    app, _ = _make(settings=_settings(tmp_path, None))
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await app.transcript.add_rows([AssistantRow(None, text=" ".join(f"word{n}" for n in range(1000)))])
-        await wait_until(pilot, lambda: bool(app.query("MarkdownParagraph")))
-        await pilot.press(*"/config", "enter")
-        await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == CONFIG)
-        widgets = app._widget_count()
-        monkeypatch.setattr(chat_app, "THEME_SWITCH_MOST_WIDGETS", widgets)
-        assert app._restyle_cost() == widgets
-        await pilot.press("escape")
-        await wait_until(pilot, lambda: not app.choice.is_open)
-        await _pick_theme(pilot, app, "3")
-        await wait_until(pilot, lambda: bool(_notices(app)))
-        assert _notices(app) == ["Saved: the light theme. It is on now."]
-        assert theme.current() == "light" and app.theme == "textual-light"
-
-
-async def test_short_lines_of_code_at_the_limit_still_switch_at_once(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A line as long as `THEME_SWITCH_LINE_CHARS`, and any shorter, counts as one line, as before."""
-    app, _ = _make(settings=_settings(tmp_path, None))
-    lines = [_code_line(chat_app.THEME_SWITCH_LINE_CHARS)] * 20 + [""] + [f"print({n})" for n in range(19)]
-    async with app.run_test(size=SIZE) as pilot:
-        widgets = await _window_with_code(pilot, app, "\n".join(lines))
-        monkeypatch.setattr(chat_app, "THEME_SWITCH_MOST_WIDGETS", widgets + 40)
-        assert app._restyle_cost() == widgets + 40
-        await _pick_theme(pilot, app, "3")
-        await wait_until(pilot, lambda: bool(_notices(app)))
-        assert _notices(app) == ["Saved: the light theme. It is on now."]
-        assert theme.current() == "light" and app.theme == "textual-light"

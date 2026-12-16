@@ -15,7 +15,7 @@ const ROWS_FROM: u16 = 32;
 
 macro_rules! files {
     ($($name:literal)*) => {
-        &[$(($name, include_bytes!(concat!("../../src/agent_bridge/chat/scene_data/", $name, ".bin")))),*]
+        &[$(($name, include_bytes!(concat!("../assets/scenes/", $name, ".bin")))),*]
     };
 }
 static FILES: &[(&str, &[u8])] = files!(

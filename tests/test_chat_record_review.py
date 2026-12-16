@@ -457,35 +457,6 @@ def test_a_session_id_given_late_keeps_the_turn_it_came_in(state: Path, project:
     assert got["go on"]["turn"] == got["Going on."]["turn"] == 1
 
 
-async def test_a_session_opened_in_the_window_that_comes_back_under_a_new_id_joins_its_conversation(
-        state: Path, project: Path) -> None:
-    from test_chat_app import SIZE, started, wait_until
-
-    from agent_bridge.chat.app import ChatApp
-    from agent_bridge.chat.contract import Capabilities
-
-    migrate()
-    write(state, S1, "the first session's reply about the uploader")
-    caps = Capabilities(sessions=True)
-    here = SessionReady(session_id=S2, model="m", effort=None, mode="default", cwd=str(project), capabilities=caps,
-                        orchestrator="codex")
-    back = SessionReady(session_id=S3, model="m", effort=None, mode="default", cwd=str(project), capabilities=caps,
-                        orchestrator="codex")
-    turn = [TurnStarted("t1"), act("message", text="Back in the old one."), TurnEnded("t1")]
-    orch = ScriptedOrchestrator(here, [turn], switches={S1: [back]})
-    options = SessionOptions(cwd=str(project))
-    app = ChatApp(orch, options, tick=0.02)
-    app.record = record.SessionRecord.open(state, route="codex", options=options)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*f"/resume {S1}", "enter")
-        await wait_until(pilot, lambda: app.ready is not None and app.ready.session_id == S3)
-        await pilot.press(*"hello again", "enter")
-        await wait_until(pilot, lambda: not app.busy and len(orch.called("send")) == 1)
-        assert app.record.writer.flush(5)
-    assert conversation_of(state, S3) == conversation_of(state, S1)
-
-
 def test_a_switch_that_was_refused_leaves_nothing_behind(state: Path, project: Path) -> None:
     migrate()
     write(state, S1, "the first session's reply")
@@ -707,38 +678,6 @@ def test_a_write_that_meets_a_lock_is_tried_again_once_it_is_let_go(state: Path,
         hold.close()
     assert writer.flush(5)
     assert [row["text"] for row in entries(state)] == ["kept"]
-
-
-async def test_clear_in_a_codex_window_goes_on_in_the_same_conversation(state: Path, project: Path) -> None:
-    """On Codex `/clear` starts a fresh thread (`new_session`): its work is the same conversation's."""
-    from test_chat_app import SIZE, started, wait_until
-
-    from agent_bridge.chat.app import ChatApp
-    from agent_bridge.chat.contract import Capabilities
-    from agent_bridge.chat.scripted import NEW
-
-    migrate()
-    caps = Capabilities(sessions=True)
-    here = SessionReady(session_id=S2, model="m", effort=None, mode="default", cwd=str(project), capabilities=caps,
-                        orchestrator="codex")
-    fresh = SessionReady(session_id=S3, model="m", effort=None, mode="default", cwd=str(project), capabilities=caps,
-                         orchestrator="codex")
-    turns = [[TurnStarted(f"t{n}"), act("message", text=f"Reply {n}."), TurnEnded(f"t{n}")] for n in (1, 2)]
-    orch = ScriptedOrchestrator(here, turns, switches={NEW: [fresh]})
-    options = SessionOptions(cwd=str(project))
-    app = ChatApp(orch, options, tick=0.02)
-    app.record = record.SessionRecord.open(state, route="codex", options=options)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"before the clear", "enter")
-        await wait_until(pilot, lambda: not app.busy and len(orch.called("send")) == 1)
-        await pilot.press(*"/clear", "enter")
-        await wait_until(pilot, lambda: app.ready is not None and app.ready.session_id == S3)
-        await pilot.press(*"after the clear", "enter")
-        await wait_until(pilot, lambda: not app.busy and len(orch.called("send")) == 2)
-        assert app.record.writer.flush(5)
-    assert conversation_of(state, S3) == conversation_of(state, S2)
-    assert {row["text"] for row in entries(state) if row["kind"] == "owner"} == {"before the clear", "after the clear"}
 
 
 # --- round two -------------------------------------------------------------------------------------------------------

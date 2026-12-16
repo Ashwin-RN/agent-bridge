@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import ready
+from headless import ready
 from toolsvc_client import tools_server
 
 from agent_bridge.chat import big_results, trace

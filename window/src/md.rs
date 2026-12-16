@@ -388,7 +388,12 @@ impl Writer<'_> {
             }
             TagEnd::Link | TagEnd::Image => {
                 self.styles.pop();
-                self.links.pop();
+                // where it leads, for the terminal to open: it knows only an address it can see
+                let to = self.links.pop().filter(|to| to.starts_with("http"));
+                let said: String = self.runs.iter().map(|(_, text)| text.as_str()).collect();
+                if let Some(to) = to.filter(|to| !said.ends_with(to.trim_end_matches('/'))) {
+                    self.text(self.palette.fg("LINK"), &format!(" ({to})"));
+                }
             }
             TagEnd::TableCell => {
                 let mut cell = std::mem::take(&mut self.runs);
@@ -533,5 +538,13 @@ mod tests {
     #[test]
     fn a_list_item_wraps_under_its_own_text() {
         assert_eq!(texts("- aaa bbb ccc", 9), ["• aaa bbb", "  ccc"]);
+    }
+
+    #[test]
+    fn a_web_link_shows_where_it_leads_and_a_file_is_no_link() {
+        let said = |text: &str| texts(text, 80).concat();
+        assert!(said("[the docs](https://a.b/c)").contains("the docs (https://a.b/c)"));
+        assert_eq!(said("<https://a.b/c>").matches("https://a.b/c").count(), 1);
+        assert!(!said("[a.py](file:///C:/a.py)").contains("file:"));
     }
 }

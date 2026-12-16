@@ -76,7 +76,7 @@ sub-agent of the conversation look it up with `abc recall` and tells Claude Code
 sub-agent and gives a sub-agent's `abc recall` nothing. With the work record off there is no sharing whatever this
 says. Given for one start with `--record-share`; edited by hand, as the others.
 
-Nothing here imports Textual: the command line, `abc doctor` and `abc -p` read the settings without the screen.
+The command line, `abc doctor` and `abc -p` read the settings too, without the window.
 """
 
 from __future__ import annotations
@@ -129,7 +129,7 @@ FRESH_START = ("on", "off", "warm")
 RECORD_SHARE = ("on", "off")
 GUESS = ("on", "off")
 # The moving strip of the scene's colours on the prompt's edge while abc works: the first is abc's default.
-STRIP = ("off", "on")  # off by default since 2026-12-15: it ticks while abc works, and costs latency
+STRIP = ("on", "off")
 UPDATES = ("ask", "always", "off")
 GUESS_NVIDIA = ("off", "on")  # the first is abc's default: nothing goes to NVIDIA unasked
 

@@ -9,39 +9,22 @@ open, and the lines that say a refused model or effort came from the settings fi
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import os
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 import pytest
-from test_chat_app import CAPS, SIZE, plain, ready, rows, started, wait_until
+from headless import Headless, Scripted, answered, headless, ready
 
-from agent_bridge.chat import app as app_module
-from agent_bridge.chat import cli, theme
+from agent_bridge.chat import cli
 from agent_bridge.chat import settings as settings_mod
-from agent_bridge.chat.app import CONFIG, CONFIG_ROW, ChatApp
-from agent_bridge.chat.contract import (
-    Call,
-    CallFailed,
-    Capabilities,
-    SessionEnded,
-    SessionInfo,
-    SessionList,
-    SessionOptions,
-    SessionReady,
-    TurnEnded,
-    TurnStarted,
-)
+from agent_bridge.chat.contract import Call, SessionEnded, SessionInfo, SessionOptions
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.chat.settings import load_settings
-from agent_bridge.chat.transcript import NoticeRow
-
-NAMES = ("codex", "scripted")
 
 
 def _file(tmp_path: Path, content: Any = None) -> Path:
@@ -137,76 +120,74 @@ def test_the_new_file_is_put_in_place_again_when_another_window_had_the_old_one_
 # --- the command line -------------------------------------------------------------------------------------------
 
 
-class _Screen:
-    """Stands in for `ChatApp`. The first one ends as a start that never was ready does; with `picked`, after the
-    user picked that session in its picker."""
+SESSIONS = (SessionInfo("the-picked-session", "Uploader retries"),)
 
-    made: ClassVar[list[_Screen]] = []
-    picked: ClassVar[str | None] = None
 
-    def __init__(self, orchestrator: Any, options: SessionOptions, **asks: Any) -> None:
-        self.orchestrator, self.options, self.asks = orchestrator, options, asks
-        self.return_code = 0
-        self.start_failed = False
-        self.start_error: str | None = None
-        _Screen.made.append(self)
+class _Listed(Scripted):
+    """An agent's stand-in that lists its saved sessions before it starts."""
 
-    def run(self) -> None:
-        if len(_Screen.made) == 1:
-            self.start_failed, self.start_error = True, "no such model"
-            if _Screen.picked:
-                self.options = dataclasses.replace(self.options, resume=_Screen.picked)
+    async def saved_sessions(self, options: Any) -> tuple[SessionInfo, ...]:
+        return SESSIONS
 
-    def session_to_reopen(self) -> str | None:
+    async def refusal_to_reopen(self, session_id: str) -> str | None:
         return None
 
 
 @pytest.fixture
-def screens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def opened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[_Listed]:
+    """Codex is the saved default agent with a saved model, and its first session does not start."""
     state = tmp_path / "state"
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
-    _Screen.made, _Screen.picked = [], None
-    monkeypatch.setattr(app_module, "ChatApp", _Screen)
-    monkeypatch.setattr(cli, "load_orchestrator", lambda name: (object(), None))
-    return _file(state, {"default_agent": "codex", "agents": {"codex": {"model": "m1"}}})
+    headless(monkeypatch)
+    loaded: list[_Listed] = []
+
+    def load(name: str) -> tuple[_Listed, None]:
+        loaded.append(_Listed(name, [answered()], fails=None if loaded else "no such model"))
+        return loaded[-1], None
+
+    monkeypatch.setattr(cli, "load_orchestrator", load)
+    _file(state, {"default_agent": "codex", "agents": {"codex": {"model": "m1", "mode": "ask"}}})
+    return loaded
 
 
-def test_a_message_given_with_a_picked_session_stays_unsent_on_the_second_start(screens: Path) -> None:
-    _Screen.picked = "the-picked-session"
+def _saved_agent_line(tmp_path: Path) -> str:
+    return (f"abc started codex because it is the default agent saved in {tmp_path / 'state' / 'chat' / 'config.json'}. "
+            "--orchestrator NAME starts another agent for one start; /config changes the default.")
+
+
+def test_a_message_given_with_a_picked_session_waits_unsent_in_the_prompt(
+        opened: list[_Listed], monkeypatch: pytest.MonkeyPatch) -> None:
+    async def picks(one: Headless) -> None:
+        await one.session.open_session("the-picked-session")
+
+    monkeypatch.setattr(Headless, "on_list", picks)
     assert cli.main(["hello there", "-r"]) == 0  # the picker, and a message
-    first, second = _Screen.made
-    assert first.asks == {"first_message": "hello there", "pick_session": True} and not first.hold_first_message
-    assert second.options.resume == "the-picked-session" and second.asks == {"first_message": "hello there"}
-    assert second.hold_first_message  # the screen leaves it in the prompt box
+    [one] = Headless.made
+    assert one.hello.prompt == "hello there" and one.hello.pick_session
+    first, second = opened
+    assert [agent.called("start")[0].args[0].resume for agent in (first, second)] == ["the-picked-session"] * 2
+    assert first.sent == second.sent == []
 
 
-def test_a_message_given_alone_is_sent_on_the_second_start(screens: Path) -> None:
+def test_a_message_given_alone_is_sent_on_the_second_start(opened: list[_Listed]) -> None:
     assert cli.main(["hello there"]) == 0
-    second = _Screen.made[1]
-    assert second.asks == {"first_message": "hello there"} and not second.hold_first_message
+    assert [agent.sent for agent in opened] == [[], ["hello there"]]
 
 
-def test_the_screen_is_handed_the_line_for_a_saved_default_agent_that_does_not_start(screens: Path) -> None:
-    assert cli.main([]) == 0
-    line = (f"abc started codex because it is the default agent saved in {screens}. --orchestrator NAME starts "
-            "another agent for one start; /config changes the default.")
-    assert [screen.failed_start_note for screen in _Screen.made] == [line, line]
+@pytest.mark.parametrize(("argv", "named"), [([], True), (["--orchestrator", "codex"], False)])
+def test_a_saved_default_agent_that_does_not_start_is_named_in_the_window_unless_it_was_asked_for_by_flag(
+        opened: list[_Listed], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str], named: bool) -> None:
+    monkeypatch.setattr(cli, "load_orchestrator", lambda name: (Scripted(name, fails="not signed in"), None))
+    assert cli.main(argv) == 0
+    [one] = Headless.made
+    assert one.error == "not signed in" and (_saved_agent_line(tmp_path) in one.lines) is named
 
 
-def test_no_such_line_when_the_agent_was_asked_for_by_flag(screens: Path) -> None:
-    assert cli.main(["--orchestrator", "codex"]) == 0
-    assert [screen.failed_start_note for screen in _Screen.made] == [None, None]
-
-
-def test_a_saved_default_agent_that_does_not_load_is_named_on_the_terminal(
-        screens: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_saved_default_agent_that_does_not_load_is_said_in_the_window(
+        opened: list[_Listed], monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "load_orchestrator", lambda name: (None, "codex is not set up"))
-    assert cli.main([]) == 1
-    assert capsys.readouterr().err.splitlines() == [
-        "codex is not set up",
-        f"abc started codex because it is the default agent saved in {screens}. --orchestrator NAME starts another "
-        "agent for one start; /config changes the default.",
-        cli.other_agents_line("codex")]
+    assert cli.main([]) == 0
+    assert Headless.made[0].error == "codex is not set up"
 
 
 class _NoStart(ScriptedOrchestrator):
@@ -233,157 +214,6 @@ def test_print_mode_names_a_saved_default_agent_that_does_not_start(
     assert capsys.readouterr().err.splitlines()[-2:] == [
         f"abc started codex because it is the default agent saved in {path}. --orchestrator NAME starts another "
         "agent for one start; /config changes the default.", cli.other_agents_line("codex")]
-
-
-# --- the screen -------------------------------------------------------------------------------------------------
-
-
-def _notices(app: ChatApp) -> list[str]:
-    return [plain(row).split(f"{theme.RESULT}  ", 1)[-1] for row in rows(app, NoticeRow)]
-
-
-def _screen(orch: ScriptedOrchestrator, tmp_path: Path, **kw: Any) -> ChatApp:
-    return ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02, settings=load_settings(_file(tmp_path)),
-                   agent_names=NAMES, **kw)
-
-
-async def test_a_held_message_is_left_in_the_prompt_box_and_not_sent(tmp_path: Path) -> None:
-    orch = ScriptedOrchestrator(ready(), [[TurnStarted("t1"), TurnEnded("t1")]])
-    app = _screen(orch, tmp_path, first_message="hello there")
-    app.hold_first_message = True
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await wait_until(pilot, lambda: app.prompt.text == "hello there")
-        await pilot.pause(0.2)
-        assert orch.called("send") == []
-
-
-async def test_a_start_that_fails_shows_the_line_about_the_saved_default_agent(tmp_path: Path) -> None:
-    app = _screen(_NoStart(ready()), tmp_path)
-    app.failed_start_note = "abc started codex because it is the default agent saved."
-    async with app.run_test(size=SIZE) as pilot:
-        await wait_until(pilot, lambda: app.ended)
-        await wait_until(pilot, lambda: bool(_notices(app)))
-        assert _notices(app) == ["abc started codex because it is the default agent saved."]
-
-
-async def test_a_session_that_started_never_shows_that_line(tmp_path: Path) -> None:
-    orch = ScriptedOrchestrator(ready())
-    app = _screen(orch, tmp_path)
-    app.failed_start_note = "abc started codex because it is the default agent saved."
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        orch.push(SessionEnded("failed_to_start", None, "it went away"))
-        await wait_until(pilot, lambda: app.ended)
-        await pilot.pause(0.1)
-        assert _notices(app) == []
-
-
-class _SlowList(ScriptedOrchestrator):
-    """Its page of saved sessions comes only when the test pushes it."""
-
-    async def list_sessions(self, cursor: str | None = None) -> None:
-        self.calls.append(Call("list_sessions", (cursor,)))
-
-
-async def test_a_page_of_sessions_that_comes_while_config_is_open_is_not_put_over_it(tmp_path: Path) -> None:
-    caps = dataclasses.replace(CAPS, resume=True, sessions=True)
-    orch = _SlowList(ready(caps))
-    app = _screen(orch, tmp_path)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"/resume", "enter")
-        await wait_until(pilot, lambda: bool(orch.called("list_sessions")))
-        await pilot.press(*"/config", "enter")
-        await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == CONFIG)
-        await pilot.press("1")  # the default agent's choices
-        await wait_until(pilot, lambda: app.choice.purpose == CONFIG_ROW + "default_agent")
-        orch.push(SessionList((SessionInfo("other-session", name="another conversation"),)))
-        await pilot.pause(0.2)
-        assert app.choice.purpose == CONFIG_ROW + "default_agent"  # the settings, still
-        await pilot.press("2")  # codex
-        await wait_until(pilot, lambda: app.settings.default_agent == "codex")
-        assert orch.called("open_session") == []
-
-
-def _refusing(call: str, message: str) -> ScriptedOrchestrator:
-    """A session that says, right after it is ready, that it refused what the start asked for (as agy does)."""
-    orch = ScriptedOrchestrator(ready())
-    orch.push(CallFailed(call, message))
-    return orch
-
-
-@pytest.mark.parametrize(("call", "key", "value", "line"), [
-    ("set_model", "model", "m1", "The model m1 came from the settings file. /config changes it."),
-    ("set_effort", "effort", "e1", "The effort e1 came from the settings file. /config changes it."),
-])
-async def test_a_saved_model_or_effort_the_agent_refuses_is_said_to_come_from_the_settings_file(
-        tmp_path: Path, call: str, key: str, value: str, line: str) -> None:
-    orch = ScriptedOrchestrator(ready())
-    app = _screen(orch, tmp_path, saved_start={key: value})
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        orch.push(CallFailed(call, f"no {key} {value}"))
-        await wait_until(pilot, lambda: line in _notices(app))
-        orch.push(CallFailed(call, f"no {key} {value}"))
-        await pilot.pause(0.2)
-        assert _notices(app).count(line) == 1  # said once
-
-
-async def test_a_model_the_user_picked_in_the_window_is_not_said_to_come_from_the_settings_file(
-        tmp_path: Path) -> None:
-    orch = ScriptedOrchestrator(ready())
-    app = _screen(orch, tmp_path, saved_start={"model": "m1"})
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"/model small", "enter")
-        await wait_until(pilot, lambda: bool(orch.called("set_model")))
-        orch.push(CallFailed("set_model", "no model small"))
-        await pilot.pause(0.2)
-        assert not any("settings file" in text for text in _notices(app))
-
-
-FAILS = [TurnStarted("t1"), TurnEnded("t1", status="failed", error="There is no model m1.")]
-FAILS_AGAIN = [TurnStarted("t2"), TurnEnded("t2", status="failed", error="There is no model m1.")]
-TURN_LINE = ("This session started with the saved model m1 and effort e1. /model and /effort change them for this "
-             "session, /config the saved ones.")
-
-
-async def test_a_first_turn_that_fails_in_a_session_started_with_saved_values_says_so_once(tmp_path: Path) -> None:
-    orch = ScriptedOrchestrator(ready(), [FAILS, FAILS_AGAIN])
-    app = _screen(orch, tmp_path, saved_start={"model": "m1", "effort": "e1", "mode": "plan"})
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"go", "enter")
-        await wait_until(pilot, lambda: TURN_LINE in _notices(app))
-        await pilot.press(*"again", "enter")
-        await wait_until(pilot, lambda: app._turns_ended == 2)
-        await pilot.pause(0.1)
-        assert _notices(app).count(TURN_LINE) == 1
-
-
-async def test_a_later_turn_that_fails_says_nothing_about_the_settings_file(tmp_path: Path) -> None:
-    orch = ScriptedOrchestrator(ready(), [[TurnStarted("t1"), TurnEnded("t1")], FAILS_AGAIN])
-    app = _screen(orch, tmp_path, saved_start={"model": "m1", "effort": "e1"})
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"go", "enter")
-        await wait_until(pilot, lambda: app._turns_ended == 1)
-        await pilot.press(*"again", "enter")
-        await wait_until(pilot, lambda: app._turns_ended == 2)
-        await pilot.pause(0.1)
-        assert not any("saved" in text for text in _notices(app))
-
-
-async def test_a_first_turn_that_fails_without_saved_values_says_nothing_more(tmp_path: Path) -> None:
-    orch = ScriptedOrchestrator(ready(), [FAILS])
-    app = _screen(orch, tmp_path)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"go", "enter")
-        await wait_until(pilot, lambda: app._turns_ended == 1)
-        await pilot.pause(0.1)
-        assert _notices(app) == []
 
 
 # --- what the second review found -------------------------------------------------------------------------------
@@ -490,83 +320,6 @@ def test_a_reopened_session_keeps_its_own_model_and_effort_and_takes_the_saved_m
     assert _options(["--resume", "some-id", "--model", "typed"], saved, mode=True) == {"mode": "ask"}
 
 
-async def test_a_session_picked_before_the_start_keeps_its_own_model_and_effort() -> None:
-    from test_chat_claude_pick import CLAUDE, PAGE, B, _picker, _Saved, _starts
-
-    orch = _Saved(dataclasses.replace(ready(CLAUDE), session_id=B), [], saved=PAGE)
-    app = ChatApp(orch, SessionOptions(cwd="/work", model="m1", effort="e1", mode="plan"), tick=0.02,
-                  history_path=None, pick_session=True, saved_start={"model": "m1", "effort": "e1", "mode": "plan"})
-    async with app.run_test(size=SIZE) as pilot:
-        await _picker(pilot, app)
-        await pilot.press("2")
-        await started(pilot, app)
-        (options,) = _starts(orch)
-        assert (options.resume, options.model, options.effort, options.mode) == (B, None, None, "plan")
-        assert app.saved_start == {"mode": "plan"}
-
-
-async def test_a_new_session_from_the_picker_before_the_start_takes_the_saved_model_and_effort() -> None:
-    from test_chat_claude_pick import CLAUDE, PAGE, _picker, _Saved, _starts
-
-    orch = _Saved(ready(CLAUDE), [], saved=PAGE)
-    app = ChatApp(orch, SessionOptions(cwd="/work", model="m1", effort="e1"), tick=0.02, history_path=None,
-                  pick_session=True, saved_start={"model": "m1", "effort": "e1"})
-    async with app.run_test(size=SIZE) as pilot:
-        await _picker(pilot, app)
-        await pilot.press("escape")
-        await started(pilot, app)
-        (options,) = _starts(orch)
-        assert (options.resume, options.model, options.effort) == (None, "m1", "e1")
-
-
-async def test_saving_a_model_removes_a_saved_effort_that_model_does_not_have(tmp_path: Path) -> None:
-    path = _file(tmp_path, {"agents": {"scripted": {"model": "large", "effort": "medium"}}})
-    orch = ScriptedOrchestrator(ready())
-    app = ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02, settings=load_settings(path), agent_names=NAMES)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"/config", "enter")
-        await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == CONFIG)
-        await pilot.press("2")
-        await wait_until(pilot, lambda: app.choice.purpose == CONFIG_ROW + "model")
-        await pilot.press("3")  # Medium: its efforts are low and high
-        await wait_until(pilot, lambda: app.choice.purpose == CONFIG)
-        assert _on_disk(path) == {"agents": {"scripted": {"model": "medium"}}}
-        await wait_until(pilot, lambda: "Removed the saved effort medium: Medium does not have it." in _notices(app))
-        assert [item.label for item in app.choice.items][2] == "Effort: not saved"
-
-
-async def test_saving_a_model_keeps_a_saved_effort_that_model_has(tmp_path: Path) -> None:
-    path = _file(tmp_path, {"agents": {"scripted": {"model": "large", "effort": "high"}}})
-    orch = ScriptedOrchestrator(ready())
-    app = ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02, settings=load_settings(path), agent_names=NAMES)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"/config", "enter")
-        await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == CONFIG)
-        await pilot.press("2")
-        await wait_until(pilot, lambda: app.choice.purpose == CONFIG_ROW + "model")
-        await pilot.press("3")
-        await wait_until(pilot, lambda: app.choice.purpose == CONFIG)
-        assert _on_disk(path) == {"agents": {"scripted": {"model": "medium", "effort": "high"}}}
-        assert not any("Removed" in text for text in _notices(app))
-
-
-async def test_the_effort_row_of_a_saved_model_with_no_efforts_says_so(tmp_path: Path) -> None:
-    caps = dataclasses.replace(CAPS, efforts=())  # no shared list: "Small" has no effort at all
-    path = _file(tmp_path, {"agents": {"scripted": {"model": "small"}}})
-    orch = ScriptedOrchestrator(ready(caps))
-    app = ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02, settings=load_settings(path), agent_names=NAMES)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"/config", "enter")
-        await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == CONFIG)
-        await pilot.press("3")
-        await wait_until(pilot, lambda: app.choice.purpose == CONFIG_ROW + "effort")
-        assert [item.label for item in app.choice.items] == ["No saved default"]
-        assert app.choice.note == "This model has no effort levels."
-
-
 # --- after the reviews ------------------------------------------------------------------------------------------
 
 
@@ -597,18 +350,13 @@ def test_a_folder_that_refuses_the_lock_does_not_hold_the_save_back(
     assert len(tries) == settings_mod.LOCK_REFUSALS and time.monotonic() - began < settings_mod.LOCK_WAIT / 2
 
 
-def test_the_second_starts_line_names_only_the_saved_values_the_first_screen_still_had(
-        screens: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _file(screens.parent.parent, {"agents": {"claude": {"model": "m1", "mode": "plan"}}})
-    _Screen.picked = "the-picked-session"
+def test_the_second_starts_line_names_only_the_saved_values_a_picked_session_leaves(
+        opened: list[_Listed], monkeypatch: pytest.MonkeyPatch) -> None:
+    """A session picked goes on with its own model: only the saved mode was used for it."""
+    async def picks(one: Headless) -> None:
+        await one.session.open_session("the-picked-session")
 
-    class _Picked(_Screen):
-        def run(self) -> None:
-            if len(_Screen.made) == 1:
-                self.saved_start = {"mode": "plan"}  # as the screen does when a session is picked
-            super().run()
-
-    monkeypatch.setattr(app_module, "ChatApp", _Picked)
+    monkeypatch.setattr(Headless, "on_list", picks)
     assert cli.main(["-r"]) == 0
-    second = _Screen.made[1]
-    assert second.start_notices[-1].startswith("The session did not start with the saved mode plan, so abc started")
+    assert Headless.made[0].lines[-1].startswith(
+        "The session did not start with the saved mode ask, so abc started")

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import secrets
 import time
 from collections.abc import Callable, Coroutine, Sequence
@@ -64,6 +65,8 @@ from agent_bridge.chat.contract import (
     UsageUpdated,
     UserMessage,
 )
+from agent_bridge.chat.kept import drop_old
+from agent_bridge.chat.trace import SessionTrace
 from agent_bridge.config import Settings
 from agent_bridge.stream_events import StreamEvent
 
@@ -76,6 +79,7 @@ NAME_MOST = 60
 IDLE_SECONDS = 600.0  # an ended job's session is closed after sitting idle this long
 MAX_IDLE = 3  # ended jobs whose sessions stay open; past it the one idle longest is closed
 KEEP_DAYS = 7  # saved answers older than this are deleted when a window opens
+ANSWER_NAME = re.compile(r".+\.md")
 RUN_END = {"completed": "finished", "interrupted": "stopped", "failed": "failed"}
 
 
@@ -105,6 +109,7 @@ class AgentManager:
         settings: Settings | None = None,
         on_approval: Callable[[str, ApprovalRequested | ApprovalClosed], None] | None = None,
         on_ended: Callable[[Job], None] | None = None,
+        lead_session: Callable[[], str | None] = lambda: None,
         line_limit: int = scoping.LINE_LIMIT,
         max_running: int = MAX_RUNNING,
     ) -> None:
@@ -123,12 +128,13 @@ class AgentManager:
         self.routes = tuple(routes_run)
         self.state_dir = Path(state_dir)
         self._settings = settings
-        self.on_approval, self.on_ended = on_approval, on_ended
+        self.on_approval, self.on_ended, self.lead_session = on_approval, on_ended, lead_session
         self.line_limit = line_limit
         self.max_running = max_running
         self.window_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
         self.jobs: dict[str, Job] = {}
         self._count = 0
+        self.traces: list[SessionTrace] = []  # the counts of each job's sessions, for the lead's `/usage`
         self._left: list[Job] = []  # the jobs of conversations left (`forget`), stopped
         self._closed = False
         self._server: Any = None
@@ -155,27 +161,10 @@ class AgentManager:
         """Delete answers older than `KEEP_DAYS`, then start the server the command talks to (`server.py`)."""
         from agent_bridge.chat.agents.server import AgentServer
 
-        await asyncio.to_thread(self._drop_old_answers)
+        await asyncio.to_thread(drop_old, self.answers_root(), KEEP_DAYS, ANSWER_NAME)
         if self._server is None:
             self._server = AgentServer(self, Path(self.cwd) / wire.DROP_FOLDER)
             await self._server.start()
-
-    def _drop_old_answers(self) -> None:
-        root = self.answers_root()
-        if not root.is_dir():
-            return
-        cutoff = time.time() - KEEP_DAYS * 86_400
-        for folder in root.iterdir():
-            for path in folder.glob("*.md"):
-                try:
-                    if path.stat().st_mtime < cutoff:
-                        path.unlink()
-                except OSError:
-                    pass  # gone already, or held open by a reader
-            try:
-                folder.rmdir()
-            except OSError:
-                pass  # not empty, or not a folder
 
     def lead_env(self, route: str) -> dict[str, str]:
         """How a lead on `route` reaches the window, for its `SessionOptions.env`. Empty before `open()`."""
@@ -320,6 +309,11 @@ class AgentManager:
         options = routes.job_options(self.base_options, route=job.chosen.route, mode=job.mode, cwd=job.cwd,
                                      model=job.chosen.model, effort=job.chosen.effort, job_id=self.job_key(job),
                                      settings=self.settings, resume=job.session_id if job.reopen else None)
+        trace = SessionTrace.open(self.state_dir, route=job.chosen.route, options=options,
+                                  parent=self.lead_session()) if options.tracing else None
+        if trace is not None:
+            trace.attach(job.orchestrator)
+            self.traces.append(trace)
         try:
             await job.orchestrator.start(options)
         except OrchestratorError as exc:
@@ -333,6 +327,8 @@ class AgentManager:
         stream = job.orchestrator.events()
         try:
             async for event in stream:
+                if trace is not None:
+                    trace.event(event)
                 if isinstance(event, SessionEnded):
                     if job.ready is None and event.reason == "failed_to_start":
                         return event.error or "it failed to start"
@@ -350,6 +346,8 @@ class AgentManager:
             aclose = getattr(stream, "aclose", None)  # an async generator's; a plain iterator has none
             if aclose is not None:
                 await aclose()
+            if trace is not None:
+                await trace.finish()
         return None
 
     async def _handle(self, job: Job, event: Any) -> None:
@@ -739,6 +737,7 @@ class AgentManager:
         for job in left:
             job.stopping = True
         self.jobs.clear()
+        self.traces = []
         self._left += left
         return self._stop_left(left)
 

@@ -5,18 +5,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from agent_bridge.chat.model_grid import arrange
 from test_chat_agy import AgySession
 
 
-async def test_agys_orchestrators_come_last_with_a_line_naming_their_planner(tmp_path: Path) -> None:
+async def test_agys_orchestrators_have_a_line_naming_their_planner(tmp_path: Path) -> None:
     s = AgySession(tmp_path, "tools")
-    models = arrange((await s.ready()).capabilities.models, None)[0]
+    models = (await s.ready()).capabilities.models
     await s.close()
-    ids = [m.id for m in models]
-    assert ids == ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "claude-opus-5-5", "claude-sonnet-5-5",
-                   "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator", "gemini-pro-orchestrator-argon"]
-    others, orchestrators = models[:5], models[5:]
+    orchestrators = [m for m in models if "Orchestrator" in m.label]  # the window puts these last (`dialog.rs`)
+    others = [m for m in models if m not in orchestrators]
+    assert [m.id for m in others] == ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "claude-opus-5-5",
+                                      "claude-sonnet-5-5"]
+    assert [m.id for m in orchestrators] == ["gemini-pro-orchestrator-neon", "gemini-pro-orchestrator",
+                                             "gemini-pro-orchestrator-argon"]
     assert [m.label for m in orchestrators] == ["Orchestrator (Neon)", "Orchestrator (Carbon)",
                                                 "Orchestrator (Argon)"]  # agy's own labels, kept
     for model, planner in zip(orchestrators, ("Neon", "Carbon", "Argon")):

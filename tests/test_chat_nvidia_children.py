@@ -16,26 +16,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import FakeClock, plain, rows, screen_text, started, wait_until
 from test_chat_codex import _activity, _of, until
 from test_chat_nvidia import MODEL, THREAD, NvSession, _steps
 
-from agent_bridge.chat.app import ChatApp
 from agent_bridge.chat.codex import TOLD, jobs_running
-from agent_bridge.chat.contract import (
-    Activity,
-    Busy,
-    Notice,
-    OrchestratorError,
-    SessionHistory,
-    SessionOptions,
-    TaskActivity,
-    TaskAnswer,
-    TaskUpdated,
-    TurnEnded,
-    TurnStarted,
-)
-from agent_bridge.chat.transcript import AssistantRow, TaskAnswerRow
+from agent_bridge.chat.contract import (Activity, Busy, Notice, OrchestratorError, SessionHistory, TaskActivity,
+    TaskAnswer, TaskUpdated, TurnEnded, TurnStarted)
 
 MAIN_TURN = "00000000-0000-7000-8000-000000000003"
 FIRST = "00000000-0000-7000-8000-000000000006"  # the first sub-agent of each recording
@@ -336,34 +322,5 @@ async def test_one_not_waited_for_refuses_the_switches_while_it_runs_then_answer
     later = await s.until(lambda e: isinstance(e, TaskUpdated) and e.task_id == FIRST and e.state == "finished")
     assert _of(later, TaskAnswer) == [TaskAnswer(FIRST, "delta", "Newton", _tasks(events, FIRST)[0].label)]
     assert not _of(later, TurnStarted) and not _of(later, TurnEnded) and not _of(later, Activity)
-    assert s.records("mismatch") == []
-    await s.close()
-
-
-# --- on the screen ------------------------------------------------------------------------------------------------
-
-
-async def test_two_sub_agents_on_the_screen_over_the_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`kids_two` played through the adapter and the stand-in and drawn by the chat screen itself."""
-    monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path / "state"))
-    s = NvSession(tmp_path, "kids_two")
-    app = ChatApp(s.orch, SessionOptions(cwd=str(tmp_path)), clock=FakeClock(), tick=0.02)
-    async with app.run_test(size=(160, 40)) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"go", "enter")
-        await wait_until(pilot, lambda: app.turns_started == 1 and not app.busy and len(rows(app, TaskAnswerRow)) == 2
-                         and all(not row.running for row in app.tasks.values()), timeout=30.0)
-        assert [plain(row) for row in app.tasks.values()] == [
-            f"● Darwin · reply with the single word alpha · Codex sub-agent · {MODEL} · 0s · ✓ done",
-            f"● Halley · reply with the single word beta · Codex sub-agent · {MODEL} · 0s · ✓ done"]
-        assert [(row.who, row.text) for row in rows(app, TaskAnswerRow)] == [
-            ("Codex sub-agent Darwin (reply with the single word alpha)", "alpha"),
-            ("Codex sub-agent Halley (reply with the single word beta)", "beta")]
-        shown = screen_text(app)
-        assert f"Started a sub-agent: reply with the single word alpha ({MODEL})" in shown
-        assert f"Started a sub-agent: reply with the single word beta ({MODEL})" in shown
-        answers = [row.text for row in rows(app, AssistantRow)]
-        assert "alpha" not in answers and "beta" not in answers  # no sub-agent's message in the conversation
-        assert FIRST in answers[-1] and SECOND in answers[-1]  # the main reply, which quotes both threads
     assert s.records("mismatch") == []
     await s.close()

@@ -3,7 +3,6 @@ what goes to the agent, for what the user does. No real CLI is started."""
 
 import asyncio
 import dataclasses
-import subprocess
 import sys
 import threading
 import types
@@ -437,6 +436,19 @@ async def test_a_bridge_job_is_named_by_who_runs_it_and_its_prompt(make, tmp_pat
     await one.close()
 
 
+@pytest.mark.parametrize(("line", "shown"), [
+    ("codex · gpt-6.3-astra · Read logs · running 1m2s · reading a.py", "reading a.py"),
+    ("starting codex", ""), ('{"status": "completed"}', ""), ("agy_gemini · 42 files read", "42 files read")])
+async def test_a_bridge_jobs_row_leaves_out_what_the_bridge_repeats(make, tmp_path, line, shown):
+    agent = ScriptedOrchestrator(READY, [])
+    one, window = await make(Starter(tmp_path, claude=[agent]))
+    await window.until(SessionReady)
+    agent.push(TaskUpdated("j", "progress", kind="bridge", label="run", name="Read logs", backend="codex",
+                           model="gpt-6.3-astra", detail=line))
+    assert (await window.until(TaskUpdated)).detail == shown
+    await one.close()
+
+
 async def test_a_sub_agent_that_only_reads_here_starts_without_asking(make, tmp_path):
     options = (ApprovalOption("yes", "Yes", "allow_once"), ApprovalOption("no", "No", "reject_once"))
     request = ApprovalRequested("q", "tool", "Run", options, tool="mcp__agent-bridge__run", input={"prompt": "look"})
@@ -510,11 +522,6 @@ async def test_close_ends_every_agent_started(make, tmp_path):
     await window.until(SessionReady)
     await one.close()
     assert "close" in [c.name for c in agent.calls]
-
-
-def test_the_session_needs_no_textual():
-    code = "import sys, agent_bridge.chat.session; sys.exit('textual' in sys.modules)"
-    assert subprocess.run([sys.executable, "-c", code]).returncode == 0
 
 
 # --- the command line's starts (`cli._Starter`) ---

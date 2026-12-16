@@ -56,6 +56,7 @@ pub struct Prompt {
     pub history: Vec<String>,
     pub commands: Vec<Item>,
     pub guess: String,
+    returned: String, // the messages given back, which the text begins with
     pub shortcuts: bool,
     /// Counts the messages that left: what was asked for one is not for the next.
     pub message: usize,
@@ -72,9 +73,20 @@ impl Prompt {
         self.changed();
     }
     /// Puts a message that did not go before what was typed since.
+    /// A message that did not go: ahead of what was typed since, behind those that came back before it.
     pub fn give_back(&mut self, text: &str) {
-        let since = self.editor.text.clone();
-        self.set(&if since.is_empty() { text.to_string() } else { format!("{text}\n{since}") });
+        let now = self.editor.text.clone();
+        let since = match now.strip_prefix(&self.returned) {
+            Some(rest) if rest.is_empty() || rest.starts_with('\n') => rest.trim_start_matches('\n'),
+            _ => {
+                self.returned.clear(); // what came back was changed since
+                &now
+            }
+        };
+        let join = |a: &str, b: &str| [a, b].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+        let returned = join(&self.returned, text);
+        self.set(&join(&returned, since));
+        self.returned = returned;
     }
     pub fn remember(&mut self, text: String) {
         if self.history.last() != Some(&text) {
@@ -91,6 +103,7 @@ impl Prompt {
 
     fn take(&mut self) -> String {
         (self.past, self.menu, self.pasting) = (None, None, None);
+        self.returned.clear();
         self.message += 1;
         if let Some(vim) = &mut self.vim {
             vim.start_typing();
@@ -202,6 +215,12 @@ impl Prompt {
             }
             None => self.editor.insert(&format!("{mark} ")),
         }
+    }
+
+    /// What is written and not sent: in the box, and what it held before the history was walked.
+    pub fn drafts(&self) -> String {
+        let kept = self.past.as_ref().map_or("", |(_, typed)| typed);
+        format!("{}\n{kept}", self.editor.text)
     }
 
     fn recall(&mut self, way: i64) {
@@ -362,7 +381,7 @@ pub fn edit(e: &mut Editor, key: KeyEvent) -> bool {
         KeyCode::Backspace if ctrl || alt => e.delete_to(e.word_left(e.at)),
         KeyCode::Backspace => e.delete_to(image_mark(&e.text[..e.at]).unwrap_or(e.left(e.at))),
         KeyCode::Delete if ctrl => e.delete_to(e.word_right(e.at)),
-        KeyCode::Delete => e.delete_to(e.right(e.at)),
+        KeyCode::Delete => e.delete_to(mark_ahead(&e.text[e.at..]).map_or(e.right(e.at), |long| e.at + long)),
         KeyCode::Char('w') if ctrl => e.delete_to(e.word_left(e.at)),
         KeyCode::Char('u') if ctrl => e.delete_to(e.line_start(e.at)),
         KeyCode::Char('k') if ctrl => e.delete_to(e.line_end(e.at)),
@@ -388,6 +407,12 @@ fn image_mark(text: &str) -> Option<usize> {
     let at = text.rfind("[Image #")?;
     let number = text[at..].strip_prefix("[Image #")?.strip_suffix(']')?;
     number.chars().all(|c| c.is_ascii_digit()).then_some(at)
+}
+
+/// How long the image's mark is that the text starts with.
+fn mark_ahead(text: &str) -> Option<usize> {
+    let end = text.find(']')? + 1;
+    (image_mark(&text[..end]) == Some(0)).then_some(end)
 }
 
 /// The command typed, those that start so, then those that hold it.
@@ -501,6 +526,15 @@ mod tests {
         write(&mut p, "fir");
         press(&mut p, KeyCode::Enter);
         assert_eq!(p.editor.text, "first");
+    }
+
+    #[test]
+    fn delete_before_an_images_mark_takes_it_whole() {
+        let mut e = Editor::default();
+        e.set("[Image #12] look");
+        e.go(0, false);
+        edit(&mut e, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(e.text, " look");
     }
 
     #[test]

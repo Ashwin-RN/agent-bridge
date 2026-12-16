@@ -1,4 +1,4 @@
-"""Reading an image from the OS clipboard, for abc's paste-image key. No Textual here.
+"""Reading an image from the OS clipboard, for abc's paste-image key.
 
 `read_image()` gives the clipboard's image as an `ImageAttachment` (bytes, or the path of an image file copied in a
 file manager), None when the clipboard holds no image, or raises `ClipboardError` with one line fit to show. It

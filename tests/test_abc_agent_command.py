@@ -147,20 +147,15 @@ async def test_bad_input_never_reaches_the_jobs_nor_stops_the_server(tmp_path: P
     assert manager.jobs == {}
 
 
-def test_the_command_imports_nothing_heavy_and_the_package_no_textual() -> None:
+def test_the_command_imports_nothing_heavy() -> None:
     probe = ("import sys\n"
              "import agent_bridge.chat.agents.client\n"
              "light = sorted(m for m in sys.modules if m.startswith('agent_bridge'))\n"
-             "import agent_bridge.chat.agents.manager, agent_bridge.chat.agents.server\n"
-             "import agent_bridge.chat.agents.choose, agent_bridge.chat.agents.reads, agent_bridge.chat.agents.routes\n"
-             "print(light)\n"
-             "print(any(m == 'textual' or m.startswith('textual.') for m in sys.modules))\n")
+             "print(light)\n")
     result = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
-    light, textual = result.stdout.splitlines()
-    assert light == str(["agent_bridge", "agent_bridge.chat", "agent_bridge.chat.agents",
+    assert result.stdout.strip() == str(["agent_bridge", "agent_bridge.chat", "agent_bridge.chat.agents",
                          "agent_bridge.chat.agents.client", "agent_bridge.chat.agents.wire"])
-    assert textual == "False"
 
 
 def test_an_address_abc_does_not_give_is_refused_as_such() -> None:

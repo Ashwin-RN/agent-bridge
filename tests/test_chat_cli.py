@@ -1,40 +1,38 @@
-"""`abc` start-up: arguments, the missing-Textual line and lazy loading of an orchestrator."""
+"""`abc` start-up: its arguments, an install without its window, the demo, and loading an agent's route by name."""
 
 from __future__ import annotations
 
-import subprocess
-import sys
-
 import pytest
+from headless import Headless, headless
 
-from agent_bridge.chat import cli
-
-
-def test_abc_without_textual_prints_one_install_line_and_exits_1() -> None:
-    code = (
-        "import sys\n"
-        "sys.modules['textual'] = None\n"  # makes `import textual` fail, as if the extra were not installed
-        "from agent_bridge.chat.cli import main\n"
-        "sys.exit(main(['--demo']))\n"
-    )
-    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
-    assert done.returncode == 1
-    lines = done.stderr.strip().splitlines()
-    assert len(lines) == 1 and "agent-bridge[chat]" in lines[0]
-    assert done.stdout == ""
+from agent_bridge.chat import cli, window
+from agent_bridge.chat.contract import TurnStarted
 
 
-def test_cli_module_imports_without_textual() -> None:
-    code = "import sys\nsys.modules['textual'] = None\nimport agent_bridge.chat.cli\nprint('ok')\n"
-    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
-    assert done.returncode == 0 and done.stdout.strip() == "ok"
+def test_abc_where_its_window_is_not_in_the_install_says_so_in_one_line_and_exits_1(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(window, "program", lambda: ["no-such-window"])
+    assert cli.main(["--demo"]) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and len(err.splitlines()) == 1 and "abc -p" in err
 
 
-def test_missing_orchestrator_is_one_line(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_an_agent_that_is_not_in_the_install_is_said_in_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    headless(monkeypatch)
     monkeypatch.setattr(cli, "ORCHESTRATORS", {"claude": "agent_bridge.chat.not_built_here:Missing"})
-    assert cli.main(["--orchestrator", "claude"]) == 1
-    err = capsys.readouterr().err.strip().splitlines()
-    assert len(err) == 1 and "claude orchestrator is not in this install" in err[0]
+    assert cli.main(["--orchestrator", "claude"]) == 0
+    assert "claude orchestrator is not in this install" in (Headless.made[0].error or "")
+
+
+def test_the_demo_plays_its_script_and_starts_no_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def says(one: Headless) -> None:
+        await one.session.submit("show me")
+
+    headless(monkeypatch)
+    monkeypatch.setattr(cli, "load_orchestrator", lambda name: pytest.fail("the demo started an agent"))
+    monkeypatch.setattr(Headless, "on_ready", says)
+    assert cli.main(["--demo"]) == 0
+    assert any(isinstance(event, TurnStarted) for event in Headless.made[0].told)
 
 
 def test_orchestrator_is_loaded_by_name_only_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -58,20 +56,6 @@ def test_every_flag_reaches_the_session_options() -> None:
 
 
 def test_help_names_abc_doctor() -> None:
-    from agent_bridge.chat import cli
-
     help_text = " ".join(cli.build_parser().format_help().split())
     assert ("To check what abc needs: abc doctor. It writes nothing itself (Codex, asked for its version and "
             "sign-in, keeps its own helper files under its home, as any codex command does).") in help_text
-
-
-def test_the_install_hint_offers_no_install_by_a_package_index_name() -> None:
-    import re
-
-    from agent_bridge.chat import cli
-
-    hint = cli.INSTALL_HINT
-    for word in ("pip install", "pipx", "uvx", "uv pip"):
-        assert word not in hint, word
-    assert re.findall(r'"agent-bridge\[chat\]([^"]*)"', hint) == [" @ git+https://github.com/Ashwin-RN/agent-bridge"]
-    assert "https://github.com/Ashwin-RN/agent-bridge/blob/main/docs/install.md#install-abc-with-one-line" in hint

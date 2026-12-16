@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import FakeClock, rows, screen_text, started, wait_until
 from test_chat_codex import STANDIN, WAIT, Session, _activity, _next_if_queued, _of, until
 
 from agent_bridge import __version__
@@ -29,28 +28,9 @@ from agent_bridge.chat.agy import (
     SKIPPING,
     AgyOrchestrator,
 )
-from agent_bridge.chat.app import ChatApp
-from agent_bridge.chat.contract import (
-    Activity,
-    ApprovalClosed,
-    ApprovalOption,
-    ApprovalRequested,
-    Busy,
-    CallFailed,
-    ImageAttachment,
-    Notice,
-    Orchestrator,
-    OrchestratorError,
-    SessionEnded,
-    SessionOptions,
-    SessionReady,
-    StateChanged,
-    TurnEnded,
-    TurnStarted,
-    Unsupported,
-    UsageUpdated,
-)
-from agent_bridge.chat.transcript import AssistantRow, StepRow
+from agent_bridge.chat.contract import (Activity, ApprovalClosed, ApprovalOption, ApprovalRequested, Busy, CallFailed,
+    Notice, Orchestrator, OrchestratorError, SessionEnded, SessionOptions, SessionReady, StateChanged, TurnEnded,
+    TurnStarted, Unsupported, UsageUpdated)
 from agent_bridge.config import state_dir_from_env
 from agent_bridge.process_control import is_pid_alive
 
@@ -869,34 +849,3 @@ async def test_abc_offers_the_agy_route_and_builds_it_with_the_bridges_state_fol
     orch, problem = cli.load_orchestrator("agy")
     assert problem is None and isinstance(orch, AgyOrchestrator) and orch.name == "agy"
     assert cli._orchestrator_options("agy") == {"bridge_state_dir": state_dir_from_env()}
-
-
-# --- on the screen ------------------------------------------------------------------------------------------------
-
-
-async def test_a_command_approval_on_the_screen_over_the_adapter(tmp_path: Path) -> None:
-    """`tools`' first turn played through the adapter and the stand-in and drawn by the chat screen itself: the
-    dialog with agy's options and abc's, Yes, the command's row and the reply."""
-    steps = _steps("tools")
-    end = _reply_to(steps, _prompt_steps(steps)[0])
-    s = AgySession(tmp_path, steps[:end + 1])
-    app = ChatApp(s.orch, SessionOptions(cwd=str(tmp_path), **START), clock=FakeClock(), tick=0.02)
-    async with app.run_test(size=(120, 40)) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"say hello", "enter")  # the stand-in plays the recorded turn whatever is typed
-        await wait_until(pilot, lambda: app.approval.is_open)
-        await wait_until(pilot, lambda: "Esc to cancel" in screen_text(app))
-        shown = screen_text(app)
-        for text in ("Run this command?", "echo hello-5531", "❯ 1. Yes", "2. No", "3. No, and stop the turn"):
-            assert text in shown, text
-        await pilot.press("1")
-        await wait_until(pilot, lambda: app.turns_started == 1 and not app.busy, timeout=30.0)
-        assert [row.text for row in rows(app, AssistantRow)] == ["hello-5531"]
-        step = next(row for row in rows(app, StepRow) if row.item_id == "call_1")
-        assert (step.tool_name, step.args, step.state) == ("run_command", "echo hello-5531", "ok")
-        assert "hello-5531" in (step.output or "")
-    answers = [m for m in s.written() if "method" not in m]
-    assert answers == [{"jsonrpc": "2.0", "id": "1",
-                        "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}}]
-    assert s.records("mismatch") == []
-    assert (tmp_path / "state" / "chat" / "history.jsonl").read_text(encoding="utf-8") == '{"text": "say hello"}\n'

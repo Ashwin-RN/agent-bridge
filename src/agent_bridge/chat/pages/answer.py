@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat.agents.job import AgentError
+from agent_bridge.chat.kept import drop_old
 from agent_bridge.chat.pages import READ_SECONDS, store
 from agent_bridge.chat.pages.extract import Doc
 
@@ -26,7 +27,7 @@ _LOCKS: dict[Path, asyncio.Lock] = {}
 
 
 def _keep(pages: Path, folder: Path, kept: store.Kept) -> None:
-    store.drop_old(pages)
+    drop_old(pages, store.KEEP_DAYS, store.KEPT_NAME)
     store.keep(folder, kept)
 
 

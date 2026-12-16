@@ -1,8 +1,5 @@
 """What each agent last listed, kept in `<state_dir>/chat/models.json` (names only), for the model picker's columns of
-the agents a window is not on, and the modes that ask, by every agent's names.
-
-Copied from `model_grid.py`'s file part, which imports Textual: the new window (`session.py`) and `fresh.py` read and
-write the same file through this module. `model_grid.py` keeps its own copy until the old window goes."""
+the agents a window is not on, and the modes that ask, by every agent's names."""
 
 from __future__ import annotations
 

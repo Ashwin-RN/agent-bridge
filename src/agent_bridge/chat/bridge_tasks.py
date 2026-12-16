@@ -46,7 +46,7 @@ from typing import Any
 
 from agent_bridge.chat.contract import OrchestratorError, TaskUpdated
 from agent_bridge.chat.rpc import RpcClosed
-from agent_bridge.chat.subagent import valid_job_id
+from agent_bridge.chat.job_log import valid_job_id
 from agent_bridge.stream_events import STREAM_SUFFIX, StreamGone, StreamLogReader, read_header, stream_path, streams_dir
 
 TASK_LABEL = "agent-bridge/run"  # the Claude route's word for the same task, so both rows read the same

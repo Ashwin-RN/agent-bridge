@@ -43,7 +43,6 @@ from test_chat_tools_wiring import (  # noqa: F401 - `places` and `run` are fixt
 )
 from toolsvc_client import project, text, tools_server
 
-from agent_bridge.chat import claude
 from agent_bridge.chat.contract import Notice, SessionOptions, SessionReady, TurnEnded
 from agent_bridge.toolsvc import launch
 
@@ -476,7 +475,6 @@ async def test_codex_recall_counts_as_ready_only_once_the_thread_opened_says_so(
     await asyncio.sleep(0.2)
     assert (folder / launch.RECALL_FLAG).is_file() is on
     await s.close()
-
 
 
 @pytest.mark.parametrize("report", ["failed", None])

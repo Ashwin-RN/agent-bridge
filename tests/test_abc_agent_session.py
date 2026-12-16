@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -17,12 +18,11 @@ from test_abc_agent_manager import turn as job_turn
 from test_session import READY, Starter, Window, ready, sent, turn
 from test_surface import _settings
 
-from agent_bridge.chat import cli, record_cli
+from agent_bridge.chat import cli, record_cli, trace
 from agent_bridge.chat.agents import replies, wire
 from agent_bridge.chat.agents.routes import LEAD_NOTE
-from agent_bridge.chat.contract import (
-    ApprovalClosed, ApprovalRequested, Notice, OrchestratorError, SessionOptions, SessionReady, SteerDelivered, TaskActivity,
-    TaskUpdated, TurnEnded, TurnStarted, UserMessage)
+from agent_bridge.chat.contract import (ApprovalClosed, ApprovalRequested, Notice, SessionOptions, SessionReady,
+    SteerDelivered, TaskActivity, TaskUpdated, TurnEnded, TurnStarted, UserMessage)
 from agent_bridge.chat.history import History
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.chat.session import TOLD_GATHER, Session
@@ -412,7 +412,6 @@ async def test_a_jobs_shell_recalls_the_conversation_of_the_lead_that_started_it
 
     state = tmp_path / "state"
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
-    monkeypatch.setattr(cli, "textual_available", lambda: False)
     assert cli.main(["migrate", "--apply"]) == 0
     folder = tmp_path / "project"
     folder.mkdir()
@@ -544,3 +543,35 @@ async def test_a_job_started_after_a_move_that_failed_has_the_options_of_the_age
     await until(lambda: one._coming is None)
     assert one.jobs.base_options is before
     await one.close()
+
+
+async def test_what_a_job_used_is_counted_under_its_lead_and_usage_says_it(make, tmp_path):
+    state = tmp_path / "state"
+    trace.apply_migrations(state)
+    lead_id, job_id = (f"{n}" * 8 + f"-{n}{n}{n}{n}" * 3 + "-" + f"{n}" * 12 for n in (1, 2))
+    lead = ScriptedOrchestrator(dataclasses.replace(READY, session_id=lead_id))
+    starter = Starter(tmp_path, claude=[lead])
+    opened = starter.open
+
+    def traced(agent, **asked):
+        got = opened(agent, **asked)
+        got.trace = trace.SessionTrace.open(state, route=agent, options=got.options)
+        got.trace.attach(got.orchestrator)
+        return got
+
+    starter.open = traced
+    one, window = await make(starter)
+    await window.until(SessionReady)
+    used = {"inputTokens": 900, "cachedReadTokens": 5000, "outputTokens": 12}
+    route = ScriptedOrchestrator(dataclasses.replace(job_ready("default"), session_id=job_id), [[TurnStarted("t1"), TurnEnded("t1", usage=used)]])
+    jobs_on(one, tmp_path, agy=[route])
+    one.jobs.routes = ("agy",)
+    job = await one.jobs.start(request(tmp_path, model="agy:gemini-4-hydrogen"))
+    await window.until(lambda e: isinstance(e, TaskUpdated) and e.task_id == job.id and e.state == "finished")
+    said = " ".join(" ".join(await one.counts()).split())
+    assert "Sub-agents abc started: agy 1; 1 model call, 900 tokens in, 5,000 read from cache, 12 written" in said
+    await one.close()
+    with sqlite3.connect(state / "bridge.db") as conn:
+        rows = conn.execute("SELECT session_id, route, kind, name FROM trace_events WHERE parent_session_id = ?",
+                            (lead_id,)).fetchall()
+    assert (job_id, "agy", "usage", "turn") in rows and (job_id, "agy", "session", "end") in rows

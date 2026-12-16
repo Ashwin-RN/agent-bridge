@@ -4,7 +4,6 @@ left in the box, and a reply that comes after its bound kept out of the wire log
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import sys
 import time
@@ -13,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import CAPS, plain, ready, rows, started, wait_until
 from test_chat_claude_mcp import ASKED, McpSession
 from test_chat_claude_mcp import _outcome as _claude_outcome
 from test_chat_claude_mcp import _ready as _claude_ready
@@ -24,15 +22,10 @@ from test_chat_codex_mcp import _outcome as _codex_outcome
 
 from agent_bridge.chat import claude as claude_mod
 from agent_bridge.chat import codex as codex_mod
-from agent_bridge.chat import mcp_edit, theme
-from agent_bridge.chat.app import MCP_ANSWER_FIRST, MCP_CHANGE, ChatApp
-from agent_bridge.chat.contract import CallFailed, McpChange, OrchestratorError, SessionOptions, TaskUpdated
-from agent_bridge.chat.scripted import ScriptedOrchestrator
-from agent_bridge.chat.transcript import ErrorRow, NoticeRow, UserRow
+from agent_bridge.chat import mcp_edit
+from agent_bridge.chat.contract import CallFailed, McpChange, OrchestratorError
 
 SECRET = "s3cret-value"
-EDIT = dataclasses.replace(CAPS, mcp_edit=True, steer=True, background_tasks=True)
-LINES = ("Claude Code runs: claude mcp add-json --scope user probe -", '  {"type": "stdio", "command": "npx"}')
 
 
 @pytest.fixture(autouse=True)
@@ -40,15 +33,6 @@ def _state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     state = tmp_path / "state"
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
     return state
-
-
-def _make(first_message: str | None = None, **kw: Any) -> tuple[ChatApp, ScriptedOrchestrator]:
-    orch = ScriptedOrchestrator(ready(EDIT), [], **kw)
-    return ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02, first_message=first_message), orch
-
-
-def _notices(app: ChatApp) -> list[str]:
-    return [plain(row).split(f"{theme.RESULT}  ", 1)[-1] for row in rows(app, NoticeRow)]
 
 
 def _of(*kinds: str) -> list[str]:
@@ -124,19 +108,6 @@ def test_a_password_written_percent_encoded_goes_through_and_is_masked_whole() -
     assert told == "refused **** (****) for ****"  # decoded and as typed: what `mask_url` hides, `secrets` lists
 
 
-async def test_the_screen_says_why_such_a_url_is_refused_and_draws_none_of_it(_state_dir: Path) -> None:
-    app, orch = _make()
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        app.prompt.set_text("/mcp add web https://user:Ab9/xYz+Qw==@h.example/mcp")
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: mcp_edit.USAGE in _notices(app))
-        assert _notices(app)[-2:] == [mcp_edit.URL_AT, mcp_edit.USAGE]
-        assert not orch.called("prepare_mcp_change") and not app.history.entries
-        for kind in (UserRow, NoticeRow, ErrorRow):
-            assert not any("Ab9" in plain(row) for row in rows(app, kind))
-
-
 # --- a short value in the agent's own words -------------------------------------------------------------------------
 
 
@@ -146,75 +117,6 @@ def test_a_short_value_is_masked_in_an_agents_text_only_where_it_stands_alone() 
     change = McpChange("add", "probe1", command="npx", env=(("DEBUG", "1"), ("TOKEN", SECRET)))
     told = mcp_edit.mask_text(f"Added stdio MCP server probe1 to user config (DEBUG=1, 1 server, x{SECRET}y)", change)
     assert told == "Added stdio MCP server probe1 to user config (DEBUG=****, **** server, x****y)"
-
-
-# --- the question's row is on screen --------------------------------------------------------------------------------
-
-
-async def test_the_question_closes_an_open_sub_agent_so_what_it_asks_is_on_screen(_state_dir: Path) -> None:
-    """The row that says what would run is the conversation's: with a sub-agent's transcript open it was drawn
-    hidden, under a box asking about "the MCP server shown above"."""
-    app, orch = _make(mcp_lines=LINES)
-    async with app.run_test(size=(100, 30)) as pilot:
-        await started(pilot, app)
-        orch.push(TaskUpdated("a1", "started", kind="agent", label="Search the repo", activity=True))
-        await wait_until(pilot, lambda: "a1" in app.tasks)
-        await app.open_task("a1")
-        await wait_until(pilot, lambda: app.viewing == "a1")
-        app.prompt.set_text("/mcp add probe npx")
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == MCP_CHANGE)
-        await pilot.pause()
-        row = rows(app, NoticeRow)[-1]
-        assert LINES[0] in plain(row)
-        assert app.viewing is None and not app.transcript.has_class("away") and row.region.height > 0
-
-
-async def test_no_sub_agent_is_opened_over_the_question(_state_dir: Path) -> None:
-    app, orch = _make(mcp_lines=LINES)
-    async with app.run_test(size=(100, 30)) as pilot:
-        await started(pilot, app)
-        orch.push(TaskUpdated("a1", "started", kind="agent", label="Search the repo", activity=True))
-        await wait_until(pilot, lambda: "a1" in app.tasks)
-        app.prompt.set_text("/mcp add probe npx")
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: app.choice.is_open and app.choice.purpose == MCP_CHANGE)
-        flashed: list[str] = []
-        app.flash = flashed.append  # type: ignore[method-assign]
-        await app.open_task("a1")
-        await pilot.pause()
-        assert app.viewing is None and flashed == [MCP_ANSWER_FIRST]
-        assert app.choice.is_open and rows(app, NoticeRow)[-1].region.height > 0
-
-
-# --- a line that only starts like the command stays in the box ------------------------------------------------------
-
-
-@pytest.mark.parametrize("text", ["/mcp/server.py crashes on start, why?", "/mcp.json has two servers of one name",
-                                  f"/mcp ad --env TOKEN={SECRET} probe npx"])
-async def test_another_word_after_mcp_shows_the_usage_and_leaves_the_text_in_the_box(
-        text: str, _state_dir: Path) -> None:
-    """It was cleared from the box: a message that only starts like the command was lost with nothing sent."""
-    app, orch = _make()
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        app.prompt.set_text(text)
-        await pilot.press("enter")
-        await wait_until(pilot, lambda: mcp_edit.USAGE in _notices(app))
-        await pilot.pause()
-        assert app.prompt.text == text  # the user's to put right
-        assert not orch.called("send") and not orch.called("prepare_mcp_change") and not app.history.entries
-        assert not rows(app, UserRow)
-
-
-async def test_a_first_message_that_only_starts_like_the_command_goes_to_the_box(_state_dir: Path) -> None:
-    text = "/mcp/server.py crashes on start, why?"
-    app, orch = _make(first_message=text)
-    async with app.run_test() as pilot:
-        await started(pilot, app)
-        await wait_until(pilot, lambda: mcp_edit.USAGE in _notices(app))
-        await pilot.pause()
-        assert app.prompt.text == text and not orch.called("send") and not app.history.entries
 
 
 # --- a reply after its bound is still kept out of the wire log ------------------------------------------------------

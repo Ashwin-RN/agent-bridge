@@ -13,15 +13,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import started, wait_until
 from test_chat_clipboard import PICTURE, PNG_FORMAT, FakeClip, FakeRunner, _which, dib, read_png
-from test_chat_images import IMAGES, SIZE, lines, make
-from textual import events
 
 from agent_bridge.chat import clipboard, images
 from agent_bridge.chat.clipboard import CF_DIB, PictureRefused, ToolResult
 from agent_bridge.chat.contract import ImageAttachment
-from agent_bridge.chat.transcript import ErrorRow
 
 PNG = b"\x89PNG\r\n\x1a\n rest"
 JPEG = b"\xff\xd8\xff\xe0 rest"
@@ -64,17 +60,6 @@ def test_a_picture_is_sent_as_what_its_bytes_say_whatever_its_name(tmp_path: Pat
     file = tmp_path / name
     file.write_bytes(data)
     assert images.read_file(str(file)) == ImageAttachment(data=data, media_type=kind)
-
-
-async def test_a_pasted_path_to_a_file_that_is_no_picture_shows_the_line_and_attaches_nothing(tmp_path: Path) -> None:
-    notes = tmp_path / "notes.png"
-    notes.write_bytes(b"just some text\n")
-    app, orch = make(caps=IMAGES)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        app.post_message(events.Paste(str(notes)))
-        await wait_until(pilot, lambda: lines(app, ErrorRow) == [images.NOT_A_PICTURE.format(path=str(notes))])
-        assert app.prompt.text == "" and len(app.image_store) == 0
 
 
 # --- the Windows reader ---------------------------------------------------------------------------------------------

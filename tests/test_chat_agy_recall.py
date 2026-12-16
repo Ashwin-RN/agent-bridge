@@ -23,16 +23,14 @@ import pytest
 from test_chat_agy import _clean_env
 from test_chat_agy_record import (MESSAGE, S1, S2, _moved_session, conversations, play, project, reads_no_env,
                                   recording, sessions, state)
-from test_chat_app import SIZE, started, wait_until
 from test_chat_codex import STANDIN
-from test_chat_fresh_start import DECIDED, QUESTION, notices, seed_record, settle_record
+from test_chat_fresh_start import DECIDED, QUESTION, seed_record, settle_record
 from test_chat_record import claude_turn, ready
 from test_chat_record_cli import run
 
 from agent_bridge.chat import carry, cli, handover, record, record_cli
 from agent_bridge.chat.agy import AgyOrchestrator
-from agent_bridge.chat.app import ChatApp
-from agent_bridge.chat.contract import Activity, SessionOptions, TaskUpdated, TurnEnded, TurnStarted
+from agent_bridge.chat.contract import Activity, TaskUpdated, TurnEnded, TurnStarted
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.stream_events import StreamEvent
 
@@ -250,23 +248,6 @@ def test_on_agy_the_model_decides_which_provider_a_carry_on_goes_to(
         ["abc: " + carry.CROSS.format(provider=crossed)] if crossed else [])
 
 
-async def test_the_window_carrying_a_conversation_on_to_agy_with_no_model_named_counts_agys_model_as_new(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The window says its lines at the start, before agy has said which model it runs."""
-    conv = seed_record(state, project, route="claude")
-    orch = _target("agy", S3, project)
-    made: list[Any] = []
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
-    monkeypatch.setattr(cli, "load_orchestrator", lambda name: (orch, None))
-    monkeypatch.setattr(cli, "saved_start", lambda *a, **k: {})  # no saved model
-    monkeypatch.setattr("agent_bridge.chat.app.ChatApp.run", lambda self, *a, **k: made.append(self))
-    cli.main(["--orchestrator", "agy", "--carry-on", conv])
-    [app] = made
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        assert carry.CROSS.format(provider=f"Google and {record.UNKNOWN_MAKER}") in notices(app)
-
-
 # --- the record given to a bridge job on another provider -------------------------------------------------------------
 
 
@@ -341,21 +322,6 @@ def test_a_provider_the_record_shows_an_earlier_job_was_on_is_not_said_again(
     assert _shared_lines(capsys.readouterr().err) == [
         "abc: " + record.SHARED.format(who=record.SHARED_JOB.format(job="neon-0000000c", route="neon"),
                                        provider="Google")]
-
-
-async def test_the_window_says_when_a_bridge_job_is_first_given_the_record_on_another_provider(
-        state: Path, project: Path) -> None:
-    seed_record(state, project, route="codex")
-    orch = ScriptedOrchestrator(ready(S1, project, "codex"), [])
-    options = SessionOptions(cwd=str(project), resume=S1)
-    app = ChatApp(orch, options, tick=0.02)
-    app.record = record.SessionRecord.open(state, route="codex", options=options)
-    line = record.SHARED.format(who=record.SHARED_JOB.format(job="neon-0ae36c54", route="neon"), provider="Google")
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        orch.push(_job("call-1", "neon-0ae36c54", "neon"))
-        await wait_until(pilot, lambda: line in notices(app))
-    settle_record(state)
 
 
 # --- the standing line on agy -----------------------------------------------------------------------------------------

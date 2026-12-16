@@ -9,33 +9,19 @@ for a fixed time: each waits on a condition.
 from __future__ import annotations
 
 import copy
-import json
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import CAPS, SIZE, ready, rows, started, wait_until
 from test_chat_codex import THREAD, Session, _activity, _of, _steps
 from test_chat_codex_resume import _here, _settled
 
-from agent_bridge.chat.app import HISTORY_END, PAST_INTERRUPTED, ChatApp
 from agent_bridge.chat.codex import COMPACT, COMPACTING, NAME_NOW, NAMED, RENAME
 from agent_bridge.chat.codex_review import GIT_SLOW
 from agent_bridge.chat.codex_review import check as review_check
-from agent_bridge.chat.codex_history import COMPACTED, HISTORY_ENTRIES, STEPS_LEFT_OUT, history_event
-from agent_bridge.chat.contract import (
-    Activity,
-    Notice,
-    SessionHistory,
-    SessionOptions,
-    SessionReady,
-    TurnEnded,
-    TurnStarted,
-    UserMessage,
-)
-from agent_bridge.chat.scripted import ScriptedOrchestrator
-from agent_bridge.chat.transcript import AssistantRow, DimRow, NoticeRow, StepRow, UserRow
+from agent_bridge.chat.contract import (Activity, Notice, SessionHistory, SessionReady, TurnEnded, TurnStarted,
+    UserMessage)
 
 WORD = "Remember the word marigold. Reply with the single word noted. Use no tools."
 RECALL = "Which word did I ask you to remember? Reply with only that word. Use no tools."
@@ -145,91 +131,3 @@ def _recorded_page(name: str, oldest_first: bool = True) -> dict[str, Any]:
     if oldest_first:
         result["data"].reverse()
     return result
-
-
-def _notices(app: ChatApp) -> list[str]:
-    return [str(row.render()).strip().lstrip("⎿").strip() for row in rows(app, NoticeRow)]
-
-
-async def _draw(app: ChatApp, pilot: Any) -> None:
-    await started(pilot, app)
-    await wait_until(pilot, lambda: any(isinstance(r, DimRow) and r.text == HISTORY_END for r in app.transcript.rows()),
-                     timeout=60.0)
-
-
-@pytest.mark.parametrize(("name", "line"), [("compact", COMPACTED), ("compact_stop", PAST_INTERRUPTED)])
-async def test_a_compaction_in_a_recorded_history_is_one_line_between_its_turns(name: str, line: str) -> None:
-    """`compact`: the compaction turn is the line that the conversation was compacted. `compact_stop`: the
-    stopped compaction left an empty interrupted turn, drawn as the one line a stopped turn gets."""
-    history = history_event(_recorded_page(name))
-    assert history is not None and not history.older
-    users = [e.text for turn in history.turns for e in turn.entries if isinstance(e, UserMessage)]
-    assert users[0] == WORD and users[-1] == RECALL  # oldest first
-    app = ChatApp(ScriptedOrchestrator(ready(CAPS), [], history=history), SessionOptions(cwd="/work", resume="s1"),
-                  tick=0.02)
-    async with app.run_test(size=SIZE) as pilot:
-        await _draw(app, pilot)
-        assert [row.text for row in rows(app, UserRow)] == users
-        assert [row.text for row in rows(app, AssistantRow)][-1] == "marigold"
-        assert sum(1 for text in _notices(app) if text.endswith(line)) == 1
-        order = [r for r in app.transcript.rows() if isinstance(r, (UserRow, NoticeRow))]
-        marked = next(i for i, r in enumerate(order) if isinstance(r, NoticeRow)
-                      and str(r.render()).strip().endswith(line))
-        assert isinstance(order[marked + 1], UserRow) and order[marked + 1].text == RECALL  # before the last turn
-        assert not app.busy and app.approvals == []
-
-
-async def test_a_turn_too_long_to_show_is_drawn_with_its_message_the_count_line_and_its_newest_steps() -> None:
-    """Composed: one turn of the user message recorded in `compact` and its recorded command item 250 times over
-    (each with an id of its own). The screen draws the message, the line with the count, and the newest steps."""
-    page = _recorded_page("compact")
-    turn = next(t for t in page["data"] if any(i["type"] == "commandExecution" for i in t["items"]))
-    user = next(i for i in turn["items"] if i["type"] == "userMessage")
-    command = next(i for i in turn["items"] if i["type"] == "commandExecution")
-    many = []
-    for n in range(250):
-        item = json.loads(json.dumps(command))
-        item["id"] = f"exec-{n}"
-        many.append(item)
-    history = history_event({"data": [{**turn, "items": [user, *many]}], "nextCursor": None})
-    assert history is not None and len(history.turns) == 1 and len(history.turns[0].entries) == HISTORY_ENTRIES + 1
-    app = ChatApp(ScriptedOrchestrator(ready(CAPS), [], history=history), SessionOptions(cwd="/work", resume="s1"),
-                  tick=0.02)
-    async with app.run_test(size=SIZE) as pilot:
-        await _draw(app, pilot)
-        assert [row.text for row in rows(app, UserRow)] == [user["content"][0]["text"]]
-        assert STEPS_LEFT_OUT.format(count=51) in _notices(app)
-        steps = rows(app, StepRow)
-        assert len(steps) == HISTORY_ENTRIES - 1 and all(step.state != "running" for step in steps)
-        order = [r for r in app.transcript.rows() if isinstance(r, (UserRow, NoticeRow, StepRow))]
-        assert isinstance(order[0], UserRow) and isinstance(order[1], NoticeRow) and isinstance(order[2], StepRow)
-
-
-@pytest.mark.parametrize("name", ["review", "review_stop", "resume_review_stopped"])
-async def test_a_review_in_a_recorded_history_is_drawn_as_one_turn_and_never_as_a_message_of_the_user(name: str) -> None:
-    """`review`: a completed review's two saved turns are one past turn on the screen, with its line, its two
-    steps and its text once, and no "Interrupted". `review_stop` (its history was recorded in the summary view,
-    which leaves the steps out): the stopped review is one past turn marked as stopped once.
-    `resume_review_stopped`: another stopped review, its session reopened the way abc does it and its history
-    asked for as abc asks (newest first, the full view); Codex saved no step for the command it ended."""
-    page = _recorded_page(name, oldest_first=name != "resume_review_stopped")
-    prompts = [item["content"][0]["text"] for turn in page["data"] for item in turn["items"]
-               if item["type"] == "userMessage" and turn["rootTurnId"] != turn["id"]]
-    assert len(prompts) == 1  # the prompt Codex wrote itself (the instructions given, in `review_stop`)
-    history = history_event(page)
-    assert history is not None and len(history.turns) == 3  # the turn before, the review, the turn after
-    app = ChatApp(ScriptedOrchestrator(ready(CAPS), [], history=history), SessionOptions(cwd="/work", resume="s1"),
-                  tick=0.02)
-    async with app.run_test(size=SIZE) as pilot:
-        await _draw(app, pilot)
-        users = [row.text for row in rows(app, UserRow)]
-        assert len(users) == 2 and prompts[0] not in users
-        assert sum(1 for text in _notices(app) if text.startswith("You ran /review")) == 1
-        stopped = sum(1 for text in _notices(app) if text.endswith(PAST_INTERRUPTED))
-        replies = [row.text for row in rows(app, AssistantRow)]
-        if name == "review":
-            assert stopped == 0 and len(rows(app, StepRow)) == 2
-            assert sum(1 for text in replies if text.startswith("The patch changes addition to subtraction")) == 1
-        else:
-            assert stopped == 1 and rows(app, StepRow) == []
-            assert sum(1 for text in replies if text.startswith("Review was interrupted.")) == 1

@@ -205,7 +205,6 @@ async def test_a_spawned_sub_agent_a_native_item_then_names_still_answers_with_i
     await s.close()
 
 
-
 def _reopened_mixed_and_given_work() -> list[dict[str, Any]]:
     """`_reopened_and_given_work` with its history page as `_with_native` makes it: the saved turn's `spawnAgent`
     followed by a `subAgentActivity` for the same sub-agent."""

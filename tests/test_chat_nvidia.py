@@ -19,12 +19,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import FakeClock, plain, rows, started, wait_until
 from test_chat_codex import STANDIN, WAIT, Session, _activity, _of, until
 
 from agent_bridge.backends.nvidia import nvidia_config_flags
 from agent_bridge.chat import cli
-from agent_bridge.chat.app import ChatApp
 from agent_bridge.chat.contract import (
     ApprovalRequested,
     CallFailed,
@@ -48,7 +46,6 @@ from agent_bridge.chat.nvidia import (
     bridge_server_config,
     launch,
 )
-from agent_bridge.chat.transcript import AssistantRow, ErrorRow, NoticeRow
 from agent_bridge.config import Settings
 from agent_bridge.install_cmd import default_command
 
@@ -513,34 +510,3 @@ async def test_abc_offers_the_route_and_builds_it_reading_nothing(tmp_path: Path
     assert orch._bridge_state_dir == tmp_path / "state"
     assert not (tmp_path / "state").exists() and not (tmp_path / "home").exists()
     assert cli.reopen_line("nvidia", THREAD) == f"To reopen this session: abc --orchestrator nvidia --resume {THREAD}"
-
-
-# --- on the screen ------------------------------------------------------------------------------------------------
-
-
-async def test_two_turns_on_the_screen_over_the_adapter_show_the_warning_once(tmp_path: Path) -> None:
-    """`turns` played through the adapter and the stand-in and drawn by the chat screen itself. The screen asks for
-    the usage after every turn, and the recording asked only after the second: the variant has a copy of that call
-    and its refusal after the first turn too."""
-    steps = _steps("turns")
-    read = [copy.deepcopy(st) for st in steps[-2:]]
-    assert read[0]["msg"]["method"] == "account/rateLimits/read" and "error" in read[1]["msg"]
-    first_end = _at(steps, "turn/completed")
-    steps[first_end + 1:first_end + 1] = read
-    s = NvSession(tmp_path, steps)
-
-    def asked(n: int) -> bool:
-        return sum(1 for way, msg in s.wire if way == "out" and msg.get("method") == "account/rateLimits/read") >= n
-
-    app = ChatApp(s.orch, SessionOptions(cwd=str(tmp_path)), clock=FakeClock(), tick=0.02)
-    async with app.run_test(size=(120, 40)) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"say hello", "enter")  # the stand-in plays the recorded turns whatever is typed
-        await wait_until(pilot, lambda: app.turns_started == 1 and not app.busy and asked(1), timeout=30.0)
-        await pilot.press(*"call usage", "enter")
-        await wait_until(pilot, lambda: app.turns_started == 2 and not app.busy and asked(2), timeout=30.0)
-        assert [row.text for row in rows(app, AssistantRow)] == ["hello", "done"]
-        warnings = [plain(row) for row in rows(app, NoticeRow) if "Model metadata for" in plain(row)]
-        assert len(warnings) == 1
-        assert not rows(app, ErrorRow)  # the refused usage read shows nothing
-    assert s.records("mismatch") == []

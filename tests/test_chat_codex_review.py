@@ -18,12 +18,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import CAPS, SIZE, plain, ready, rows, started, wait_until
 from test_chat_codex import THREAD, Session, _activity, _at, _method, _of, _steps
-from test_chat_commands_recorded import _draw, _recorded_page
+from test_chat_commands_recorded import _recorded_page
 
-from agent_bridge.chat.app import PAST_INTERRUPTED, ChatApp
-from agent_bridge.chat.codex import COMMANDS
 from agent_bridge.chat.codex_history import REVIEW_RAN, REVIEW_RAN_BARE, history_event
 from agent_bridge.chat.codex_review import (
     GIT_MISSING,
@@ -38,24 +35,10 @@ from agent_bridge.chat.codex_review import (
     REVIEWING,
     REVIEWING_BRANCH,
 )
-from agent_bridge.chat.contract import (
-    Activity,
-    ApprovalRequested,
-    Busy,
-    CallFailed,
-    Notice,
-    SessionOptions,
-    SteerDelivered,
-    SteerReturned,
-    TurnEnded,
-    TurnStarted,
-    UserMessage,
-)
-from agent_bridge.chat.scripted import ScriptedOrchestrator
-from agent_bridge.chat.transcript import AssistantRow, ErrorRow, NoticeRow, StepRow, UserRow
+from agent_bridge.chat.contract import (Activity, ApprovalRequested, Busy, CallFailed, Notice, SteerDelivered,
+    SteerReturned, TurnEnded, TurnStarted, UserMessage)
 
 READY = "Reply with the single word ready. Use no tools."
-AFTER = "In one short sentence, what did the review you just ran find? Use no tools."
 REVIEW_TEXT_START = "The patch changes addition to subtraction"
 CODEX_PROMPT = "Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings."
 REVIEW_TURN = "00000000-0000-7000-8000-000000000005"  # R: the id the `review/start` reply gives
@@ -424,30 +407,6 @@ async def test_a_turn_after_a_review_runs_normally_and_takes_a_steered_message_a
 # --- a review in a reopened session's history -------------------------------------------------------
 
 
-async def test_a_completed_review_in_a_recorded_history_is_one_past_turn_with_its_text_once() -> None:
-    """`review`'s saved history (recorded oldest first; put newest first here, as abc asks for it)."""
-    history = history_event(_recorded_page("review"))
-    assert history is not None and not history.older
-    users = [e.text for turn in history.turns for e in turn.entries if isinstance(e, UserMessage)]
-    assert users == [READY, AFTER]  # never the prompt Codex wrote for the review
-    assert len(history.turns) == 3
-    review = history.turns[1]
-    assert review.status == "completed"
-    kinds = [e.kind for e in review.entries]
-    assert kinds == ["notice", "command_result", "command_result", "message"]
-    assert review.entries[0].text == REVIEW_RAN.format(label="current changes")
-    assert review.entries[-1].text == _review_text()
-    app = ChatApp(ScriptedOrchestrator(ready(CAPS), [], history=history), SessionOptions(cwd="/work", resume="s1"),
-                  tick=0.02)
-    async with app.run_test(size=SIZE) as pilot:
-        await _draw(app, pilot)
-        assert [row.text for row in rows(app, UserRow)] == users
-        assert sum(row.text == _review_text() for row in rows(app, AssistantRow)) == 1
-        notices = [plain(row) for row in rows(app, NoticeRow)]
-        assert not any(text.strip().endswith(PAST_INTERRUPTED) for text in notices)
-        assert any(text.strip().endswith(REVIEW_RAN.format(label="current changes")) for text in notices)
-
-
 def test_a_stopped_review_in_a_recorded_history_reads_as_one_stopped_turn() -> None:
     """`review_stop`'s saved history, which was recorded with the `summary` view (abc asks for `full`; the full view
     of a stopped review was not recorded): the second turn holds only Codex's message that it was interrupted."""
@@ -497,51 +456,3 @@ def test_a_page_whose_review_turns_do_not_match_the_recorded_shape_is_shown_turn
         assert len(history.turns) == 4
     else:
         assert history.older and CODEX_PROMPT not in texts and len(history.turns) == 2
-
-
-# --- on the screen ----------------------------------------------------------------------------------
-
-
-RUNS = dict(run_command=True, steer=True, resume=True, context_meter=True)
-
-
-async def test_review_is_in_the_menu_and_help_on_a_route_that_lists_it() -> None:
-    from dataclasses import replace
-
-    orch = ScriptedOrchestrator(ready(replace(CAPS, **RUNS), COMMANDS), [])
-    app = ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"/rev")
-        await wait_until(pilot, lambda: app.menu.is_open)
-        assert [item.name for item in app.menu.items] == ["review"]
-        app.prompt.set_text("")
-        await pilot.press(*"/help", "enter")
-        await wait_until(pilot, lambda: bool(rows(app, NoticeRow)))
-        review = next(c for c in COMMANDS if c.name == "review")
-        assert f"/review [branch]: {review.description}" in plain(rows(app, NoticeRow)[-1])
-        assert orch.called("send") == []
-
-
-async def test_a_review_turn_draws_its_line_its_steps_and_the_text_once(tmp_path: Path) -> None:
-    """The events the adapter gave for `review`'s review turn, played on the screen by the scripted stand-in."""
-    s = Session(tmp_path, "review")
-    await s.ready(cwd=str(_repo(tmp_path)))
-    events = await _review(s)
-    await s.close()
-    from dataclasses import replace
-
-    orch = ScriptedOrchestrator(ready(replace(CAPS, **RUNS), COMMANDS), [], commands={"review": events})
-    app = ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"/review", "enter")
-        await wait_until(pilot, lambda: app.turns_started == 1 and not app.busy, timeout=30.0)
-        assert orch.called("run_command")[0].args == ("review", "")
-        assert sum(row.text == _review_text() for row in rows(app, AssistantRow)) == 1
-        assert len(rows(app, AssistantRow)) == 1
-        assert not any(REVIEW_TEXT_START in plain(row) for row in rows(app, NoticeRow))  # once, as the reply only
-        assert any(plain(row).strip().endswith(REVIEWING) for row in rows(app, NoticeRow))
-        assert len(rows(app, StepRow)) == 2 and all(step.state != "running" for step in rows(app, StepRow))
-        assert rows(app, UserRow) == [] and rows(app, ErrorRow) == []
-        assert not any("Interrupted" in plain(row) for row in rows(app, NoticeRow))

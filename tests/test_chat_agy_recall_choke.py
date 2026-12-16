@@ -18,48 +18,19 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_agy_recall import ASK, S3, _job, _jobs, _shared_lines, _target
-from test_chat_agy_recall_review import _job_line, _no_neon_default, _run, _seed, _session
+from test_chat_agy_recall import ASK, S3, _job, _jobs, _shared_lines
+from test_chat_agy_recall_review import _job_line, _run, _seed, _session
 from test_chat_agy_record import S1, S2, project, state
-from test_chat_app import SIZE, started, wait_until
-from test_chat_fresh_start import notices, seed_record, settle_record
+from test_chat_fresh_start import seed_record
 from test_chat_record import ready
 
 from agent_bridge.chat import carry, cli, record
-from agent_bridge.chat.app import ChatApp
 from agent_bridge.chat.contract import (CallFailed, Capabilities, Notice, SessionOptions, SessionReady, SlashCommand,
                                         TurnEnded, TurnStarted)
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 
-_ = (state, project, _no_neon_default)  # the fixtures, used by name
-
-
-def _anthropic(lines: list[str]) -> list[str]:
-    return [line for line in lines if "record goes to another provider" in line and line.endswith("goes to Anthropic.")]
-
 
 # --- A. agy's model as agy says it, also in a repeated SessionReady ---------------------------------------------------
-
-
-async def test_a_switch_agy_says_with_a_repeated_session_ready_to_another_maker_says_so_once(
-        state: Path, project: Path) -> None:
-    """agy says a model switch that leaves no thinking level with SessionReady again, not StateChanged (`agy.py`)."""
-    _seed(state, project, S1, "agy", "gemini-4-neon")
-    orch = ScriptedOrchestrator(ready(S1, project, "agy", "gemini-4-neon"), [])
-    options = SessionOptions(cwd=str(project), resume=S1)
-    app = ChatApp(orch, options, tick=0.02)
-    app.record = record.SessionRecord.open(state, route="agy", options=options)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        orch.push(ready(S1, project, "agy", "claude-opus-high"))
-        await wait_until(pilot, lambda: len(_anthropic(notices(app))) == 1)
-        assert "claude-opus-high" in _anthropic(notices(app))[0]
-        orch.push(ready(S1, project, "agy", "claude-sonnet-high"))
-        await wait_until(pilot, lambda: app.ready is not None and app.ready.model == "claude-sonnet-high")
-        assert app.record.writer.flush(5)
-        await pilot.pause(0.2)
-        assert len(_anthropic(notices(app))) == 1  # Anthropic has had it in this conversation already
-    settle_record(state)
 
 
 def test_a_reopened_agy_session_that_names_no_model_is_on_a_maker_abc_does_not_know(
@@ -72,32 +43,6 @@ def test_a_reopened_agy_session_that_names_no_model_is_on_a_maker_abc_does_not_k
     lines = _shared_lines(_run(monkeypatch, capsys, orch, "--orchestrator", "agy", "-r", S1, "--model",
                                "gemini-4-neon"))
     assert lines == ["abc: " + record.SHARED.format(who=record.SHARED_AGY, provider=record.UNKNOWN_MAKER)]
-
-
-# --- B. the carry-on's line for the model agy runs, as the session is filed -------------------------------------------
-
-
-async def test_the_window_says_the_maker_of_the_model_agy_runs_as_soon_as_the_carried_session_is_filed(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Asked for Gemini, agy runs a GPT model. The session's row puts the conversation on OpenAI as soon as it is filed,
-    so the line comes then, before any message, and whether or not one is ever sent."""
-    conv = seed_record(state, project, S1, route="claude")
-    orch = _target("agy", S3, project, "gpt-oss")
-    made: list[Any] = []
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
-    monkeypatch.setattr(cli, "load_orchestrator", lambda name: (orch, None))
-    monkeypatch.setattr(cli, "saved_start", lambda *a, **k: {})
-    monkeypatch.setattr("agent_bridge.chat.app.ChatApp.run", lambda self, *a, **k: made.append(self))
-    cli.main(["--orchestrator", "agy", "--model", "gemini-4-neon", "--carry-on", conv])
-    [app] = made
-    openai = carry.CROSS.format(provider="OpenAI")
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await wait_until(pilot, lambda: openai in notices(app))
-        assert orch.called("send") == []
-        assert carry.CROSS.format(provider="Google") in notices(app)  # the start's line, at the model asked for
-        assert notices(app).count(openai) == 1
-    settle_record(state)
 
 
 # --- C. /clear after a session reopened from another folder -----------------------------------------------------------

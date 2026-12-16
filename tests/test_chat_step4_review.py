@@ -153,77 +153,7 @@ def test_the_counts_are_the_reopened_sessions_own_not_a_newer_sibling_sessions(s
     assert plan(S2) is None
 
 
-# --- 3. a carry-on's handover and a switch of session ----------------------------------------------------------------
-
-
-def _carrying_window(state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, ScriptedOrchestrator]:
-    """`abc --orchestrator codex --carry-on A` (A: S1's conversation), its window kept rather than run; the route can
-    switch sessions, and S2 (of another conversation) is listed."""
-    from agent_bridge.chat.contract import Capabilities, SessionInfo, SessionReady
-
-    conv = seed_record(state, project)
-    seed_record(state, project, S2, route="codex",
-                entries=[record.Entry("owner", "Another conversation's work.", "owner", turn=1, ts=9.0)])
-    ready = SessionReady(session_id=S3, model="gpt-6-luna", effort="low", mode="default", cwd=str(project),
-                         capabilities=Capabilities(sessions=True), orchestrator="codex")
-    orch = ScriptedOrchestrator(ready, [_turn("t1", "done")], sessions=[[SessionInfo(S2, name="other")]])
-    made: list[Any] = []
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
-    monkeypatch.setattr(cli, "load_orchestrator", lambda name: (orch, None))
-    monkeypatch.setattr("agent_bridge.chat.app.ChatApp.run", lambda self, *a, **k: made.append(self))
-    cli.main(["--orchestrator", "codex", "--carry-on", conv])
-    [app] = made
-    return app, orch
-
-
-@pytest.mark.parametrize("switch", [f"/resume {S2}", "/clear"])
-async def test_a_carry_ons_handover_never_goes_to_a_session_switched_to_before_the_first_message(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch, switch: str) -> None:
-    from test_chat_app import SIZE, started, wait_until
-
-    app, orch = _carrying_window(state, project, monkeypatch)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await app.submit(switch)
-        await wait_until(pilot, lambda: app.ready is not None and app.ready.session_id != S3)
-        await app.submit(ASK)
-        await wait_until(pilot, lambda: orch.called("send") and not app.busy)
-        assert [call.args[0] for call in orch.called("send")] == [ASK]
-
-
 # --- 4. a bridge job's id found from a log, then corrected -----------------------------------------------------------
-
-
-async def test_a_bridge_job_id_corrected_by_the_wire_leaves_the_wrong_job_unfiled(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    from test_chat_app import SIZE, started, wait_until
-    from test_chat_record_share import _filed, _recall
-
-    from agent_bridge.chat import record_cli
-    from agent_bridge.chat.app import ChatApp
-    from agent_bridge.chat.contract import Capabilities, SessionOptions, SessionReady, TaskUpdated
-
-    wrong, right = "codex-0aaaaaaa", "codex-0bbbbbbb"
-    seed_record(state, project, route="codex")
-    ready = SessionReady(session_id=S1, model="m", effort="low", mode="default", cwd=str(project),
-                         capabilities=Capabilities(), orchestrator="codex")
-    orch = ScriptedOrchestrator(ready, [])
-    options = SessionOptions(cwd=str(project), resume=S1)
-    app = ChatApp(orch, options, tick=0.02)
-    app.record = record.SessionRecord.open(state, route="codex", options=options)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        # the call's job found in the bridge's logs first (another window's job with the same arguments), then the
-        # job id the call's reply gives
-        orch.push(TaskUpdated("call-1", "started", kind="bridge", job_id=wrong, backend="codex"))
-        await wait_until(pilot, lambda: "call-1" in app.tasks)
-        orch.push(TaskUpdated("call-1", "progress", kind="bridge", job_id=right, backend="codex"))
-        await wait_until(pilot, lambda: app.tasks["call-1"].job_id == right)
-    settle_record_now(state)
-    filed = _filed(state)
-    assert filed.get(right) == S1 and wrong not in filed
-    code, out = _recall(monkeypatch, capsys, **{record_cli.JOB_ENV: wrong, "CODEX_THREAD_ID": S3})
-    assert code == 1 and out.strip() == record_cli.NO_RECORD
 
 
 def settle_record_now(state: Path) -> None:
@@ -231,27 +161,6 @@ def settle_record_now(state: Path) -> None:
 
 
 # --- 5. sharing fails closed ------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("saved", ['{"record": "off"}', '{"record_share": "maybe"}', '{"record_share": "off",',
-                                   '{"record": "maybe"}'])
-async def test_a_sub_agents_recall_gets_nothing_when_the_settings_do_not_say_the_record_is_shared(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-        saved: str) -> None:
-    from test_chat_record_share import CHILD, _recall, _window_with_task
-
-    from agent_bridge.chat import record_cli
-    from agent_bridge.chat.contract import TaskUpdated
-
-    seed_record(state, project, route="codex")
-    await _window_with_task(state, project, "codex", TaskUpdated(CHILD, "started", kind="agent", name="explorer"),
-                            share=True)
-    code, out = _recall(monkeypatch, capsys, CODEX_THREAD_ID=CHILD)
-    assert code == 0 and "retry limit of five" in out  # shared, with no settings file: the default
-    (state / "chat").mkdir(parents=True, exist_ok=True)
-    (state / "chat" / "config.json").write_text(saved, encoding="utf-8")
-    code, out = _recall(monkeypatch, capsys, CODEX_THREAD_ID=CHILD)
-    assert code == 1 and out.strip() == record_cli.NO_RECORD
 
 
 async def test_record_share_on_given_over_a_saved_off_reaches_codexs_bridge_server(
@@ -404,73 +313,6 @@ def test_a_conversation_of_a_folder_that_only_scrubs_the_same_is_not_carried_on_
     assert carry.ELSEWHERE.format(conversation=conv, project=record.scrub(str(one))) in capsys.readouterr().err
 
 
-# --- 12 and 13. the window while a fresh start is under way ----------------------------------------------------------
-
-
-def _clear_turn(project: Path) -> list[Any]:
-    from agent_bridge.chat.contract import TurnEnded, TurnStarted
-
-    return [TurnStarted("c"), _ready(S2, project), TurnEnded("c")]
-
-
-async def test_a_message_sent_while_the_new_session_is_filed_waits_behind_the_handover(
-        state: Path, project: Path) -> None:
-    import asyncio
-    import sqlite3
-
-    from test_chat_app import SIZE, started, wait_until
-    from test_chat_fresh_start import _scripted_window
-
-    seed_record(state, project)
-    cold(state)
-    orch = ScriptedOrchestrator(_ready(S1, project), [_clear_turn(project), _turn("t1", "first"),
-                                                       _turn("t2", "second")], delay=0.05)
-    app = _scripted_window(orch, project, state)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        holder = sqlite3.connect(record.db_path(state), isolation_level=None)
-        holder.execute("BEGIN IMMEDIATE")  # the record is slow to take the new session: the fresh start waits
-        try:
-            asyncio.get_running_loop().create_task(app.submit(ASK))
-            # the clear's turn has ended, and the fresh start is still filing the new session
-            await wait_until(pilot, lambda: app._fresh is not None and app._fresh.ended.is_set())
-            await app.submit("typed meanwhile")
-        finally:
-            holder.execute("ROLLBACK")
-            holder.close()
-        await wait_until(pilot, lambda: len(orch.called("send")) >= 3 and not app.busy and not app.queue,
-                         timeout=15)
-        sent = [call.args[0] for call in orch.called("send")]
-        assert sent[0] == handover.CLEAR
-        assert sent[1].startswith(handover.HEAD) and sent[1].endswith(ASK)
-        assert sent[2:] == ["typed meanwhile"]
-
-
-async def test_a_queued_message_that_starts_the_session_again_goes_with_its_handover(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from test_chat_app import SIZE, started, wait_until
-    from test_chat_fresh_start import _scripted_window, notices
-
-    seed_record(state, project)
-    monkeypatch.setattr(handover, "CLEAR_WAIT_SECONDS", 2.0)
-    orch = ScriptedOrchestrator(_ready(S1, project), [_turn("t0", "zero"), _clear_turn(project),
-                                                       _turn("t1", "first")], delay=0.2)
-    app = _scripted_window(orch, project, state)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await app.submit("first message")  # nothing on record above the start yet: sent as typed
-        await wait_until(pilot, lambda: app.busy and app.turn_id is not None)
-        cold(state)  # the turn running takes the conversation past the line
-        await app.submit(ASK)  # queued behind it
-        assert app.queue == [ASK]
-        await wait_until(pilot, lambda: len(orch.called("send")) >= 3 and not app.busy and not app.queue,
-                         timeout=15)
-        sent = [call.args[0] for call in orch.called("send")]
-        assert sent[:2] == ["first message", handover.CLEAR]
-        assert sent[2].startswith(handover.HEAD) and sent[2].endswith(ASK)
-        assert not [text for text in notices(app) if text == handover.CLEAR_LATE.format(seconds=2)]
-
-
 # --- 14. the other CLI's session id in the child's environment --------------------------------------------------------
 
 
@@ -556,67 +398,6 @@ def test_carry_on_of_a_conversation_with_nothing_on_record_never_says_a_handover
     assert [call.args[0] for call in orch.called("send")] == [ASK]
     err = capsys.readouterr().err
     assert "short handover" not in err and carry.EMPTY.split("{")[0] in err
-
-
-# --- 16. a session picked before the start --------------------------------------------------------------------------
-
-
-async def test_a_session_picked_before_the_start_is_counted_as_reopened(state: Path, project: Path) -> None:
-    from test_chat_app import SIZE, started, wait_until
-    from test_chat_claude_pick import _Saved
-
-    from agent_bridge.chat.app import ChatApp
-    from agent_bridge.chat.contract import SessionInfo, SessionOptions
-
-    seed_record(state, project)
-    cold(state)
-    orch = _Saved(_ready(S1, project), [], saved=[SessionInfo(S1, preview="the uploader", used_at=1.0)])
-    given = SessionOptions(cwd=str(project))  # `abc -r` with no id
-    app = ChatApp(orch, given, tick=0.02, history_path=None, pick_session=True)
-    app.trace = trace.SessionTrace.open(state, route="claude", options=given)
-    async with app.run_test(size=SIZE) as pilot:
-        await wait_until(pilot, lambda: app.choice.is_open and app.focused is app.choice)
-        await pilot.press("1")
-        await started(pilot, app)
-    assert trace.writer_for(state).flush(5)
-    rows = trace.session_rows(state, [S1]) or []
-    starts = [row.counts.get("resumed") for row in rows if (row.kind, row.name) == ("session", "start")]
-    assert starts[-1] == 1  # the picked session's own start: reopened
-    counts = handover.counts_from_rows(rows)
-    assert counts is not None and counts.context - counts.start == handover.COLD_ABOVE  # its earlier turns still count
-
-
-# --- 18. the settings put back after a fresh start --------------------------------------------------------------------
-
-
-class _NoEffort(ScriptedOrchestrator):
-    async def set_effort(self, effort: str) -> None:
-        from agent_bridge.chat.contract import Unsupported
-
-        self.calls.append(type(self.calls[0])("set_effort", (effort,)))
-        raise Unsupported("this effort cannot be set in a running session")
-
-
-async def test_a_refused_effort_after_a_fresh_start_still_puts_the_mode_back(state: Path, project: Path) -> None:
-    import dataclasses
-
-    from test_chat_app import SIZE, started, wait_until
-    from test_chat_fresh_start import _scripted_window
-
-    from agent_bridge.chat.contract import TurnEnded, TurnStarted
-
-    seed_record(state, project)
-    cold(state)
-    after = dataclasses.replace(_ready(S2, project), effort="high")  # the new session comes back at another effort
-    orch = _NoEffort(_ready(S1, project, mode="acceptEdits"),
-                     [[TurnStarted("c"), after, TurnEnded("c")], _turn("t1", "done")])
-    app = _scripted_window(orch, project, state)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await app.submit(ASK)
-        await wait_until(pilot, lambda: len(orch.called("send")) == 2 and not app.busy and app.turn_id is None)
-        assert [call.args for call in orch.called("set_effort")] == [("low",)]
-        assert [call.args for call in orch.called("set_mode")] == [("acceptEdits",)]
 
 
 # --- 19. a file read again by a sub-agent ----------------------------------------------------------------------------

@@ -54,7 +54,6 @@ def session(monkeypatch: pytest.MonkeyPatch) -> ScriptedOrchestrator:
     monkeypatch.setattr(cli, "load_orchestrator", lambda name: (orch, None))
     monkeypatch.setattr(sys, "stdin", _Stdin(tty=True))
     # As in an install without the chat extra: were -p to reach the screen, it would stop at the install line.
-    monkeypatch.setattr(cli, "textual_available", lambda: False)
     return orch
 
 
@@ -76,17 +75,6 @@ def _child(code: str, **env: str) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run([sys.executable, "-c", prelude + code], capture_output=True, stdin=subprocess.DEVNULL,
                           timeout=60, cwd=str(Path(__file__).resolve().parents[1]),
                           env={**os.environ, "PYTHONPATH": SRC, **env})
-
-
-def test_print_mode_runs_without_textual() -> None:
-    done = _child(
-        "sys.modules['textual'] = None\n"  # as if the chat extra were not installed
-        "cli.load_orchestrator = lambda name: (scripted('No screen needed.'), None)\n"
-        "sys.exit(cli.main(['-p', 'hello']))\n"
-    )
-    assert done.returncode == 0, done.stderr
-    assert done.stdout.decode().replace("\r\n", "\n") == "No screen needed.\n"
-    assert b"needs the chat extra" not in done.stderr
 
 
 def test_print_mode_writes_utf8_whatever_the_console_takes() -> None:
@@ -155,7 +143,6 @@ def test_print_mode_skips_permissions_unless_a_mode_is_given(monkeypatch: pytest
 
     monkeypatch.setattr(cli, "load_orchestrator", load)
     monkeypatch.setattr(sys, "stdin", _Stdin(tty=True))
-    monkeypatch.setattr(cli, "textual_available", lambda: False)
     assert cli.main(["-p", "hi"]) == 0
     assert cli.main(["-p", "hi", "--mode", "default"]) == 0
     assert cli.main(["-p", "hi", "--mode", "plan", "--dangerously-skip-permissions"]) == 0

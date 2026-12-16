@@ -19,13 +19,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import FakeClock, plain, rows, screen_text, started, wait_until
 from test_chat_codex import CODEX_TURN, THREAD, Session, _activity, _choose, _of, _steps, _turn_answering, until
 from test_chat_codex_resume import _read_piece
 from test_chat_codex_review import _repo
 from test_chat_codex_sessions import Picker, Switch, _is_ready, _usage
 
-from agent_bridge.chat.app import ChatApp
 from agent_bridge.chat.codex import (
     NOT_TOLD,
     NOT_TOLD_NO_TURN,
@@ -36,23 +34,8 @@ from agent_bridge.chat.codex import (
 )
 from agent_bridge.chat.codex_history import history_event
 from agent_bridge.chat.codex_steer import STEER
-from agent_bridge.chat.contract import (
-    Activity,
-    ApprovalRequested,
-    Busy,
-    CallFailed,
-    Notice,
-    OrchestratorError,
-    SessionOptions,
-    SteerReturned,
-    TaskActivity,
-    TaskAnswer,
-    TaskUpdated,
-    TurnEnded,
-    TurnStarted,
-    UsageUpdated,
-)
-from agent_bridge.chat.transcript import AssistantRow, TaskAnswerRow
+from agent_bridge.chat.contract import (Activity, ApprovalRequested, Busy, CallFailed, Notice, OrchestratorError,
+    SteerReturned, TaskActivity, TaskAnswer, TaskUpdated, TurnEnded, TurnStarted, UsageUpdated)
 
 FIRST = "00000000-0000-7000-8000-000000000005"  # the first sub-agent of each recording
 SECOND = "00000000-0000-7000-8000-000000000007"  # the second, where there is one
@@ -484,7 +467,6 @@ def test_a_past_turn_shows_one_step_line_per_sub_agent_started() -> None:
     assert [e.text for e in turn.entries if getattr(e, "kind", None) == "message"][-1] == "alpha beta"
 
 
-
 # --- stops that do not go as recorded --------------------------------------------------------------------------
 #
 # The error replies, the list reply with no process id and the request with no turn open below are written by hand:
@@ -832,7 +814,6 @@ async def test_a_sub_agents_approval_with_no_turn_open_is_refused_at_once_and_no
     await s.close()
 
 
-
 # --- what a run does not do, and lines that come early -------------------------------------------------------
 
 
@@ -966,7 +947,6 @@ async def test_a_sub_agent_of_a_session_opened_again_is_read_again_when_it_is_gi
     await s.close()
 
 
-
 # --- the nickname -------------------------------------------------------------------------------------------------
 
 
@@ -1025,30 +1005,3 @@ async def test_a_nickname_reply_that_fails_or_never_comes_leaves_the_label_and_i
     assert reads == [FIRST, SECOND]  # once each, at the start
     assert not _failed(events) and s.records("mismatch") == []
     await s.close()
-
-
-# --- on the screen ------------------------------------------------------------------------------------------------
-
-
-async def test_two_sub_agents_on_the_screen_over_the_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`child_two` with abc's `thread/read` of each sub-agent where abc makes it (`_two_early`), played through the
-    adapter and the stand-in and drawn by the chat screen itself, not by the scripted stand-in."""
-    monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path / "state"))
-    s = Session(tmp_path, _two_early())
-    app = ChatApp(s.orch, SessionOptions(cwd=str(tmp_path)), clock=FakeClock(), tick=0.02)
-    async with app.run_test(size=(120, 40)) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"go", "enter")
-        await wait_until(pilot, lambda: app.turns_started == 1 and not app.busy and len(rows(app, TaskAnswerRow)) == 2
-                         and all(not row.running for row in app.tasks.values()), timeout=30.0)
-        assert [plain(row) for row in app.tasks.values()] == [
-            f"● Einstein · alpha · Codex sub-agent · {MODEL} · 0s · ✓ done",
-            f"● Ramanujan · beta · Codex sub-agent · {MODEL} · 0s · ✓ done"]
-        assert [(row.who, row.text) for row in rows(app, TaskAnswerRow)] == [
-            ("Codex sub-agent Einstein (alpha)", "alpha"), ("Codex sub-agent Ramanujan (beta)", "beta")]
-        shown = screen_text(app)
-        assert "Codex sub-agent Einstein (alpha) answered" in shown and "Codex sub-agent Ramanujan (beta) answered" in shown
-        assert f"Started the sub-agent alpha ({MODEL})" in shown and f"Started the sub-agent beta ({MODEL})" in shown
-        assert "Start-Sleep" not in shown  # no row of a sub-agent's command in the conversation
-        assert [row.text for row in rows(app, AssistantRow)][-1] == "alpha beta"
-    assert s.records("mismatch") == []

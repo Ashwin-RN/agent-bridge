@@ -16,20 +16,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_agy_recall import ASK, S3, _carry, _job, _jobs, _shared_lines, _target
-from test_chat_agy_record import S1, S2, project, state
-from test_chat_app import SIZE, started, wait_until
-from test_chat_fresh_start import notices, seed_record, settle_record
+from headless import Headless, Scripted, headless
+from test_chat_agy_recall import S3, _carry, _job, _jobs, _shared_lines, _target
+from test_chat_agy_record import S1, project, state
+from test_chat_fresh_start import seed_record
 from test_chat_record import ready
 
 from agent_bridge.chat import carry, cli, record
-from agent_bridge.chat.app import ChatApp
 from agent_bridge.chat.contract import (Activity, Capabilities, SessionOptions, SessionReady, StateChanged, TaskUpdated,
                                         TurnEnded, TurnStarted)
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.stream_events import StreamEvent
 
-_ = (state, project)  # the fixtures, used by name
 NEON_ENV = "AGENT_BRIDGE_NEON_MODEL"
 
 
@@ -103,32 +101,6 @@ def test_a_jobs_model_is_kept_so_a_later_run_knows_which_maker_has_seen_the_conv
 # --- 2. what was told, by conversation -------------------------------------------------------------------------------
 
 
-async def test_after_resume_into_another_conversation_a_provider_told_in_the_first_is_told_again(
-        state: Path, project: Path) -> None:
-    seed_record(state, project, S1, route="codex")
-    seed_record(state, project, S2, route="codex")
-    caps = Capabilities(sessions=True)
-    here = SessionReady(session_id=S1, model="gpt-6-luna", effort=None, mode="default", cwd=str(project),
-                        capabilities=caps, orchestrator="codex")
-    there = SessionReady(session_id=S2, model="gpt-6-luna", effort=None, mode="default", cwd=str(project),
-                         capabilities=caps, orchestrator="codex")
-    orch = ScriptedOrchestrator(here, [], switches={S2: [there]})
-    options = SessionOptions(cwd=str(project), resume=S1)
-    app = ChatApp(orch, options, tick=0.02)
-    app.record = record.SessionRecord.open(state, route="codex", options=options)
-    told = [record.SHARED.format(who=record.SHARED_JOB.format(job=job, route="neon"), provider="Google")
-            for job in ("neon-0000000a", "neon-0000000b")]
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        orch.push(_job("call-1", "neon-0000000a", "neon"), _job("call-1", "neon-0000000a", "neon", state="finished"))
-        await wait_until(pilot, lambda: told[0] in notices(app))
-        await pilot.press(*f"/resume {S2}", "enter")
-        await wait_until(pilot, lambda: app.ready is not None and app.ready.session_id == S2)
-        orch.push(_job("call-2", "neon-0000000b", "neon"))
-        await wait_until(pilot, lambda: told[1] in notices(app))
-    settle_record(state)
-
-
 def test_a_job_taken_out_again_leaves_its_provider_to_be_told_for_the_next(
         state: Path, project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """The job first found for a call in the bridge's logs was another's: the wire names the call's own job, the first
@@ -143,53 +115,20 @@ def test_a_job_taken_out_again_leaves_its_provider_to_be_told_for_the_next(
 # --- 3. the window's carry-on line from the model the session really has ----------------------------------------------
 
 
-@pytest.mark.parametrize("case", ["agy started on another model", "switched before the first message"])
-async def test_the_window_names_the_maker_of_the_model_agy_really_runs_when_the_handover_goes(
-        case: str, state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Asked for Gemini; agy runs a Claude model when the first message goes. The line at the start named Google
-    only; the handover goes to Anthropic as well, so a line says so."""
-    conv = seed_record(state, project, S1, route="codex")
-    orch = _target("agy", S3, project, "claude-opus-high" if case == "agy started on another model" else
-                   "gemini-4-neon")
-    made: list[Any] = []
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
-    monkeypatch.setattr(cli, "load_orchestrator", lambda name: (orch, None))
-    monkeypatch.setattr(cli, "saved_start", lambda *a, **k: {})
-    monkeypatch.setattr("agent_bridge.chat.app.ChatApp.run", lambda self, *a, **k: made.append(self))
-    cli.main(["--orchestrator", "agy", "--model", "gemini-4-neon", "--carry-on", conv])
-    [app] = made
-    anthropic = carry.CROSS.format(provider="Anthropic")
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        assert carry.CROSS.format(provider="Google") in notices(app)  # the start's line, at the model asked for
-        if case == "switched before the first message":
-            orch.push(StateChanged(model="claude-opus-high"))
-            await wait_until(pilot, lambda: app.model == "claude-opus-high")
-        await app.submit(ASK)
-        await wait_until(pilot, lambda: len(orch.called("send")) == 1)
-        assert notices(app).count(anthropic) == 1  # said by the time the handover went, once
-    settle_record(state)
-
-
 def test_the_window_started_again_without_the_saved_model_works_its_carry_on_line_out_again(
         state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The saved model (Gemini) did not start, and the window starts again with none: agy picks its model, so the
     line names the maker of agy's model, not Google alone."""
     conv = seed_record(state, project, S1, route="codex")
-    made: list[Any] = []
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
-    monkeypatch.setattr(cli, "load_orchestrator", lambda name: (_target("agy", S3, project), None))
+    headless(monkeypatch)
+    starts = iter([Scripted("agy", fails="no such model"), _target("agy", S3, project)])
+    monkeypatch.setattr(cli, "load_orchestrator", lambda name: (next(starts), None))
     monkeypatch.setattr(cli, "saved_start", lambda *a, **k: {"model": "gemini-4-neon"})
-
-    def run(app: Any, *_: Any, **__: Any) -> None:
-        app.start_failed = not made  # the first start fails before its session is ready
-        made.append(app)
-
-    monkeypatch.setattr("agent_bridge.chat.app.ChatApp.run", run)
-    cli.main(["--orchestrator", "agy", "--carry-on", conv])
-    first, again = made
-    assert carry.CROSS.format(provider="Google") in first.start_notices
-    assert carry.CROSS.format(provider=f"Google and {record.UNKNOWN_MAKER}") in again.start_notices
+    assert cli.main(["--orchestrator", "agy", "--carry-on", conv]) == 0
+    first, again = Headless.made[0].agents
+    assert carry.CROSS.format(provider="Google") in first.notices
+    line = carry.CROSS.format(provider=f"Google and {record.UNKNOWN_MAKER}")
+    assert line in again.notices and line in Headless.made[0].lines
 
 
 def test_print_mode_does_not_take_the_model_asked_for_as_the_one_agy_runs(
@@ -219,30 +158,6 @@ def test_reopening_an_agy_session_on_another_makers_model_says_so_the_first_time
     assert len(lines) == 1 and lines[0].endswith("goes to Anthropic.") and "claude-opus-high" in lines[0]
     assert _shared_lines(_run(monkeypatch, capsys, _session("agy", S1, project, "claude-opus-high"),
                               "--orchestrator", "agy", "-r", S1)) == []
-
-
-async def test_a_model_switch_on_agy_to_another_maker_says_so_once(state: Path, project: Path) -> None:
-    _seed(state, project, S1, "agy", "gemini-4-neon")
-    orch = ScriptedOrchestrator(ready(S1, project, "agy", "gemini-4-neon"), [])
-    options = SessionOptions(cwd=str(project), resume=S1)
-    app = ChatApp(orch, options, tick=0.02)
-    app.record = record.SessionRecord.open(state, route="agy", options=options)
-
-    def anthropic() -> list[str]:
-        return [line for line in notices(app) if "record goes to another provider" in line
-                and line.endswith("goes to Anthropic.")]
-
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        orch.push(StateChanged(model="claude-opus-high"))
-        await wait_until(pilot, lambda: len(anthropic()) == 1)
-        assert "claude-opus-high" in anthropic()[0]
-        orch.push(StateChanged(model="gemini-4-neon"), StateChanged(model="claude-sonnet-high"))
-        await wait_until(pilot, lambda: app.model == "claude-sonnet-high")
-        assert app.record.writer.flush(5)
-        await pilot.pause(0.2)
-        assert len(anthropic()) == 1  # Anthropic has had it in this conversation already
-    settle_record(state)
 
 
 @pytest.mark.parametrize("case", ["reopened at a Claude model", "switched to one while it waits"])

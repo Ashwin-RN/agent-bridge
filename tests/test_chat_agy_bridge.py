@@ -13,17 +13,8 @@ import pytest
 from agent_bridge import stop_requests
 from agent_bridge.chat import agy
 from agent_bridge.chat.bridge_tasks import BridgeTasks
-from agent_bridge.chat.contract import (
-    Activity,
-    ApprovalRequested,
-    CallFailed,
-    SessionEnded,
-    TaskUpdated,
-    TurnEnded,
-    TurnStarted,
-)
+from agent_bridge.chat.contract import ApprovalRequested, CallFailed, SessionEnded, TaskUpdated, TurnEnded
 from test_chat_agy import AgySession, _steps
-from test_chat_app import SIZE, make, plain, started, wait_until
 
 RECEIPT = {"job_id": "codex-0a1b2c3d", "status": "running", "backend": "codex", "model": "gpt-6-luna"}
 ASKED = {"backend": "codex", "prompt": "say hello", "label": "greeting"}
@@ -141,41 +132,6 @@ async def test_a_stop_no_bridge_takes_is_said_and_leaves_no_request_behind(tmp_p
     assert failed.call == "stop_task" and agy.STOP_NOT_TAKEN in failed.message
     assert list((state / "stops").iterdir()) == []
     await s.close()
-
-
-async def test_a_run_agy_does_not_ask_about_that_waits_for_its_job_is_a_task_named_by_its_prompt(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from test_chat_agy import _prompt_steps, _prompt_text
-
-    def asks(msg: dict[str, Any]) -> bool:
-        update = (msg.get("params") or {}).get("update") or {}
-        return msg.get("id") == "3" or (update.get("name") == "call_mcp_tool" and update.get("status") == "pending")
-
-    def status(step: dict[str, Any]) -> str | None:
-        update = ((step.get("msg") or {}).get("params") or {}).get("update") or {}
-        return update.get("status") if update.get("name") == "call_mcp_tool" else None
-
-    monkeypatch.setattr(agy, "RUN_BEGUN_SECONDS", 0.1)
-    steps = [step for step in _recording(RECEIPT, label=None, wait_seconds=60) if not asks(step.get("msg") or {})]
-    steps.insert(next(i for i, step in enumerate(steps) if status(step) == "completed"), {"dir": "sleep", "s": 0.6})
-    s = AgySession(tmp_path, steps, bridge_state_dir=tmp_path / "state")
-    await s.ready()
-    got: list[Any] = []
-    for out in _prompt_steps(steps):
-        got += await s.answering(_prompt_text(steps, out), _allow)
-    await s.close()
-    assert not [e for e in got if isinstance(e, ApprovalRequested) and e.kind == "mcp"]
-    begun = next(e for e in got if isinstance(e, TaskUpdated))
-    returned = next(e for e in got if isinstance(e, Activity) and e.event.kind == "tool_result"
-                    and e.event.item_id == begun.item_id)
-    assert begun.state == "started" and begun.name is None and got.index(begun) < got.index(returned)  # while it waits
-    turn = got[max(i for i, e in enumerate(got) if isinstance(e, TurnStarted)):]
-    app, _ = make([turn])
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"go", "enter")
-        await wait_until(pilot, lambda: begun.task_id in app.tasks)
-        assert plain(app.tasks[begun.task_id]).startswith(f"● {ASKED['prompt']} · ")
 
 
 @pytest.mark.parametrize("ends", ["closed", "crashed"])

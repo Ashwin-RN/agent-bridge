@@ -7,8 +7,6 @@ at a temp folder; none reads the real one, and none starts Claude Code."""
 
 from __future__ import annotations
 
-import asyncio
-import dataclasses
 import json
 import os
 import time
@@ -17,22 +15,17 @@ from typing import Any
 
 import pytest
 from test_chat_agy_sessions import _bridge, _job
-from test_chat_app import SIZE, plain, ready, rows, started, wait_until
 
 from agent_bridge.chat import claude_sessions as cs
 from agent_bridge.chat import cli
-from agent_bridge.chat.app import NO_SESSIONS_START, PICK_FIRST, SESSIONS_TITLE, START_PICK, ChatApp
 from agent_bridge.chat.claude import JOB_RUNNING, JOB_UNSETTLED, JOBS_UNKNOWN, ClaudeOrchestrator
-from agent_bridge.chat.contract import Capabilities, SessionInfo, SessionOptions
-from agent_bridge.chat.scripted import Call, ScriptedOrchestrator
-from agent_bridge.chat.transcript import NoticeRow, UserRow
+from agent_bridge.chat.contract import SessionOptions
 from agent_bridge.models import JobRecord
 
 A = "00000000-0000-4000-8000-00000000000a"
 B = "00000000-0000-4000-8000-00000000000b"
 C = "00000000-0000-4000-8000-00000000000c"
 D = "00000000-0000-4000-8000-00000000000d"
-CLAUDE = Capabilities(resume=True, interrupt=True)  # no `sessions`: Claude Code lists none over its route
 
 
 # --- composed session files ---------------------------------------------------------------------------------------
@@ -249,174 +242,6 @@ def test_abc_tells_claude_code_where_the_bridge_keeps_its_jobs(monkeypatch: pyte
     assert cli._orchestrator_options("claude") == {"bridge_state_dir": tmp_path}
 
 
-# --- the screen ---------------------------------------------------------------------------------------------------
-
-PAGE = [SessionInfo(A, name="Parser fix", preview="Fix the parser", used_at=1.0, made_by="Claude Code"),
-        SessionInfo(B, preview="Write the docs", used_at=2.0)]
-
-
-class _Saved(ScriptedOrchestrator):
-    """The stand-in, with the two calls the Claude Code route answers before it starts."""
-
-    def __init__(self, *args: Any, saved: list[SessionInfo] | Exception = (), refusals: dict[str, str] | None = None,
-                 gate: asyncio.Event | None = None, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.saved = saved
-        self.refusals = refusals or {}
-        self.gate = gate
-
-    async def saved_sessions(self, options: SessionOptions) -> list[SessionInfo]:
-        self.calls.append(Call("saved_sessions", (options,)))
-        if self.gate is not None:
-            await self.gate.wait()
-        if isinstance(self.saved, Exception):
-            raise self.saved
-        return list(self.saved)
-
-    async def refusal_to_reopen(self, session_id: str) -> str | None:
-        self.calls.append(Call("refusal_to_reopen", (session_id,)))
-        return self.refusals.get(session_id)
-
-
-def _app(orch: _Saved, **asks: Any) -> ChatApp:
-    return ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02, history_path=None, pick_session=True, **asks)
-
-
-def _starts(orch: ScriptedOrchestrator) -> list[SessionOptions]:
-    return [c.args[0] for c in orch.called("start")]
-
-
-def _notices(app: ChatApp) -> list[str]:
-    return [plain(row) for row in rows(app, NoticeRow)]
-
-
-async def _picker(pilot: Any, app: ChatApp) -> None:
-    """The picker is open and has the keys (Textual moves focus a moment after it is asked to)."""
-    await wait_until(pilot, lambda: app.choice.is_open and app.focused is app.choice)
-
-
-async def test_r_on_claude_code_shows_the_picker_before_start_and_a_pick_starts_that_session() -> None:
-    orch = _Saved(dataclasses.replace(ready(CLAUDE), session_id=B), [], saved=PAGE)
-    app = _app(orch, first_message="go on")
-    async with app.run_test(size=SIZE) as pilot:
-        await _picker(pilot, app)
-        assert app.choice.purpose == START_PICK and app.choice.title == SESSIONS_TITLE
-        assert _starts(orch) == [] and app.prompt.text == "go on"
-        await pilot.press("2")
-        await started(pilot, app)
-        assert [(o.resume, o.continue_last) for o in _starts(orch)] == [(B, False)]
-        assert [c.args for c in orch.called("refusal_to_reopen")] == [(B,)]
-        assert orch.called("open_session") == []
-        for _ in range(5):
-            await pilot.pause()
-        assert not app.choice.is_open and orch.called("send") == [] and app.prompt.text == "go on"
-        assert app.session_to_reopen() == B
-
-
-async def test_esc_in_the_picker_before_start_starts_a_new_session() -> None:
-    orch = _Saved(ready(CLAUDE), [], saved=PAGE)
-    app = _app(orch)
-    async with app.run_test(size=SIZE) as pilot:
-        await _picker(pilot, app)
-        await pilot.press("escape")
-        await started(pilot, app)
-        assert [(o.resume, o.continue_last) for o in _starts(orch)] == [(None, False)]
-        assert app.session_to_reopen() is None
-
-
-async def test_esc_in_resumes_picker_does_not_start_anything() -> None:
-    """The picker `/resume` opens on a route with a session list: Esc only closes it."""
-    orch = _Saved(ready(Capabilities(resume=True, sessions=True)), [], sessions=[PAGE])
-    app = ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02, history_path=None)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"/resume", "enter")
-        await _picker(pilot, app)
-        await pilot.press("escape")
-        for _ in range(5):
-            await pilot.pause()
-        assert len(_starts(orch)) == 1 and orch.called("saved_sessions") == []
-
-
-async def test_no_saved_session_says_so_and_starts_a_new_one() -> None:
-    orch = _Saved(ready(CLAUDE), [], saved=[])
-    app = _app(orch)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        assert NO_SESSIONS_START in "".join(_notices(app)) and not app.choice.is_open
-        assert [o.resume for o in _starts(orch)] == [None]
-
-
-async def test_a_list_that_cannot_be_read_is_one_error_and_a_new_session() -> None:
-    orch = _Saved(ready(CLAUDE), [], saved=OSError("disk gone"))
-    app = _app(orch)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        assert [o.resume for o in _starts(orch)] == [None]
-        assert any("disk gone" in plain(row) for row in app.transcript.query(".row"))
-
-
-async def test_a_refused_pick_says_why_and_the_picker_comes_back() -> None:
-    orch = _Saved(dataclasses.replace(ready(CLAUDE), session_id=B), [], saved=PAGE, refusals={A: "a job runs in A"})
-    app = _app(orch)
-    async with app.run_test(size=SIZE) as pilot:
-        await _picker(pilot, app)
-        await pilot.press("1")
-        await wait_until(pilot, lambda: any("a job runs in A" in n for n in _notices(app)))
-        await _picker(pilot, app)
-        assert _starts(orch) == [] and app.choice.purpose == START_PICK
-        await pilot.press("2")
-        await started(pilot, app)
-        assert [o.resume for o in _starts(orch)] == [B]
-
-
-async def test_quitting_with_the_picker_open_starts_nothing_and_offers_no_session_to_reopen() -> None:
-    orch = _Saved(ready(CLAUDE), [], saved=PAGE)
-    app = _app(orch)
-    async with app.run_test(size=SIZE) as pilot:
-        await _picker(pilot, app)
-        await app.action_quit()
-        await pilot.pause()
-    assert _starts(orch) == [] and app.session_to_reopen() is None
-
-
-async def test_a_message_typed_while_the_list_loads_waits_in_the_prompt_box() -> None:
-    gate = asyncio.Event()
-    orch = _Saved(ready(CLAUDE), [], saved=PAGE, gate=gate)
-    app = _app(orch)
-    async with app.run_test(size=SIZE) as pilot:
-        await wait_until(pilot, lambda: bool(orch.called("saved_sessions")))
-        await pilot.press(*"hello", "enter")
-        await wait_until(pilot, lambda: app.prompt.text == "hello")
-        assert orch.called("send") == [] and _starts(orch) == [] and app._flash_text == PICK_FIRST
-        assert rows(app, UserRow) == []
-        gate.set()
-        await _picker(pilot, app)
-
-
-async def test_the_session_started_after_the_pick_opens_no_second_picker_and_no_line() -> None:
-    orch = _Saved(dataclasses.replace(ready(CLAUDE), session_id=B), [], saved=PAGE)
-    app = _app(orch)
-    async with app.run_test(size=SIZE) as pilot:
-        await _picker(pilot, app)
-        await pilot.press("2")
-        await started(pilot, app)
-        for _ in range(5):
-            await pilot.pause()
-        assert not app.choice.is_open and orch.called("list_sessions") == []
-        assert len(orch.called("saved_sessions")) == 1 and _notices(app) == []
-
-
-async def test_a_route_with_no_list_before_start_keeps_the_line_after_start() -> None:
-    """The scripted route has no `saved_sessions`: `-r` starts first and says there is no list, as before."""
-    orch = ScriptedOrchestrator(ready(CLAUDE), [])
-    app = ChatApp(orch, SessionOptions(cwd="/work"), tick=0.02, history_path=None, pick_session=True)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await wait_until(pilot, lambda: bool(_notices(app)))
-        assert len(_starts(orch)) == 1
-
-
 # --- -c: Claude Code's own --continue, unless the folder holds no session ------------------------------------------
 
 
@@ -519,75 +344,6 @@ async def test_c_when_it_is_not_known_whether_the_folder_holds_a_session_is_clau
 # --- review fixes: a message typed while it starts, quitting during the check, cut and torn records -----------------
 
 
-class _Gated(_Saved):
-    """The stand-in with the check of a pick, or the start, held until its gate opens."""
-
-    def __init__(self, *args: Any, check: asyncio.Event | None = None, begin: asyncio.Event | None = None,
-                 **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.check, self.begin = check, begin
-
-    async def refusal_to_reopen(self, session_id: str) -> str | None:
-        if self.check is not None:
-            await self.check.wait()
-        return await super().refusal_to_reopen(session_id)
-
-    async def start(self, options: SessionOptions) -> None:
-        if self.begin is not None:
-            await self.begin.wait()
-        await super().start(options)
-
-
-async def test_a_message_typed_while_the_picked_session_starts_waits_in_the_prompt_box() -> None:
-    from agent_bridge.chat.app import STARTING
-
-    begin = asyncio.Event()
-    orch = _Gated(dataclasses.replace(ready(CLAUDE), session_id=A), [], saved=PAGE, begin=begin)
-    app = _app(orch)
-    async with app.run_test(size=SIZE) as pilot:
-        await _picker(pilot, app)
-        await pilot.press("1")
-        await wait_until(pilot, lambda: not app.choice.is_open and app.focused is app.prompt)
-        await pilot.press(*"keep me", "enter")
-        await wait_until(pilot, lambda: app.prompt.text == "keep me")
-        assert app._flash_text == STARTING
-        assert orch.called("send") == []
-        begin.set()
-        await started(pilot, app)
-        await pilot.pause()
-        assert orch.called("send") == [] and app.prompt.text == "keep me"
-        assert STARTING == "The session is starting: send it once it is ready."
-
-
-async def test_ctrl_c_quits_while_a_pick_is_being_checked() -> None:
-    check = asyncio.Event()
-    orch = _Gated(ready(CLAUDE), [], saved=PAGE, check=check)
-    app = _app(orch)
-    held_up = False
-
-    async def watchdog() -> None:
-        # A screen stuck on the check reads no keys, and the test's own waits stall with it: let the check
-        # end after a while, so the test ends and fails rather than hangs.
-        nonlocal held_up
-        await asyncio.sleep(10)
-        held_up = True
-        check.set()
-
-    dog = asyncio.create_task(watchdog())
-    try:
-        async with app.run_test(size=SIZE) as pilot:
-            await _picker(pilot, app)
-            await pilot.press("1")
-            await pilot.press("ctrl+c")
-            await pilot.press("ctrl+c")
-            await wait_until(pilot, lambda: not app.is_running)
-    finally:
-        dog.cancel()
-        check.set()
-    assert not held_up, "Ctrl+C was read only once the check ended"
-    assert _starts(orch) == []
-
-
 def test_a_first_message_too_long_for_the_head_is_read_whole_from_the_tail(tmp_path: Path) -> None:
     config, cwd = tmp_path / "claude", str(tmp_path / "work")
     long = "explain this log\n" + "x" * (cs.HEAD_BYTES + 6000)
@@ -619,51 +375,6 @@ def test_a_long_folder_path_in_another_case_is_the_same_folder(tmp_path: Path) -
     assert [s.session_id for s in cs.saved_sessions(config, cwd)] == [A]
 
 
-async def test_two_picks_in_one_burst_start_one_session() -> None:
-    from agent_bridge.chat.bottom import ChoiceBox
-
-    orch = _Saved(dataclasses.replace(ready(CLAUDE), session_id=B), [], saved=PAGE)
-    app = _app(orch)
-    async with app.run_test(size=SIZE) as pilot:
-        await _picker(pilot, app)
-        item = app.choice.items[1]
-        app.choice.post_message(ChoiceBox.Picked(app.choice, START_PICK, item))
-        app.choice.post_message(ChoiceBox.Picked(app.choice, START_PICK, item))
-        await started(pilot, app)
-        await pilot.pause()
-        assert [o.resume for o in _starts(orch)] == [B] and len(orch.called("refusal_to_reopen")) == 1
-
-
-async def test_a_pick_and_esc_in_one_burst_start_one_session() -> None:
-    from agent_bridge.chat.bottom import ChoiceBox
-
-    orch = _Saved(ready(CLAUDE), [], saved=PAGE)
-    app = _app(orch)
-    async with app.run_test(size=SIZE) as pilot:
-        await _picker(pilot, app)
-        app.choice.post_message(ChoiceBox.Picked(app.choice, START_PICK, app.choice.items[1]))
-        await app.action_escape()
-        await started(pilot, app)
-        await pilot.pause()
-        assert len(_starts(orch)) == 1
-
-
-async def test_a_digit_then_enter_leaves_the_command_line_message_unsent() -> None:
-    check = asyncio.Event()
-    orch = _Gated(dataclasses.replace(ready(CLAUDE), session_id=A), [], saved=PAGE, check=check)
-    app = _app(orch, first_message="go on")
-    async with app.run_test(size=SIZE) as pilot:
-        await _picker(pilot, app)
-        await pilot.press("1")
-        await wait_until(pilot, lambda: not app.choice.is_open and app.focused is app.prompt)
-        await pilot.press("enter")
-        await pilot.pause()
-        check.set()
-        await started(pilot, app)
-        await pilot.pause()
-        assert orch.called("send") == [] and app.prompt.text == "go on"
-
-
 def test_a_session_where_only_a_skill_ran_and_the_agent_answered_is_one_c_continues(tmp_path: Path) -> None:
     config, cwd = tmp_path / "claude", str(tmp_path / "work")
     skill = _user("<command-message>review is running</command-message>\n<command-name>/review</command-name>", cwd)
@@ -683,37 +394,3 @@ def test_a_folder_known_only_from_the_tail_leaves_it_unknown(tmp_path: Path) -> 
 
 def test_the_slug_counts_a_character_past_u_ffff_twice_as_claude_code_does() -> None:
     assert cs.slug("C:\\a\U0001F600b_c\u00e9") == "C--a--b-c-"
-
-
-async def test_events_that_stop_before_the_picked_session_is_ready_stop_holding_typing() -> None:
-    from agent_bridge.chat.app import STARTING
-
-    class _Silent(_Saved):
-        async def events(self) -> Any:  # the route's events end with no SessionReady and no SessionEnded
-            return
-            yield
-
-    orch = _Silent(ready(CLAUDE), [], saved=PAGE)
-    app = _app(orch)
-    async with app.run_test(size=SIZE) as pilot:
-        await _picker(pilot, app)
-        await pilot.press("1")
-        await wait_until(pilot, lambda: bool(_starts(orch)) and app.focused is app.prompt)
-        await wait_until(pilot, lambda: not app._before_start)
-        await pilot.press(*"hi", "enter")
-        await pilot.pause()
-        assert app._flash_text != STARTING and app.prompt.text == ""
-
-
-async def test_esc_right_after_a_digit_pick_does_not_overtake_it() -> None:
-    from textual import events
-
-    orch = _Saved(dataclasses.replace(ready(CLAUDE), session_id=B), [], saved=PAGE)
-    app = _app(orch)
-    async with app.run_test(size=SIZE) as pilot:
-        await _picker(pilot, app)
-        app.choice.on_key(events.Key("2", "2"))  # the digit's pick is posted to the app, not handled yet
-        await app.action_escape()  # Esc of the same burst, a priority binding, comes first
-        await started(pilot, app)
-        await pilot.pause()
-        assert [o.resume for o in _starts(orch)] == [B]

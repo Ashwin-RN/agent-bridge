@@ -10,22 +10,20 @@ own settings file. No real CLI starts.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from headless import headless, open_and_close
 
-from agent_bridge.chat import app as app_module
 from agent_bridge.chat import claude, cli, settings
 from agent_bridge.chat.claude import ClaudeOrchestrator
-from agent_bridge.chat.contract import SessionEnded, SessionOptions, SessionReady
+from agent_bridge.chat.contract import SessionOptions
 
 FIXTURES = Path(__file__).parent / "fixtures" / "chat"
 STANDIN = Path(__file__).parent / "chat_standin.py"
-WAIT = 15.0
 # Writes down the variable (in any case of its name) as the child has it, then plays the stand-in.
 WRAPPER = """\
 import json, os, runpy, sys
@@ -36,6 +34,8 @@ sys.argv = [standin, *rest]
 runpy.run_path(standin, run_name="__main__")
 """
 ALL_TOOLS = [tool for names in claude.LEFT_OUT_TOOLS.values() for tool in names]
+# In the window abc starts the sub-agents itself, so Claude Code's own and the bridge's are refused there; `abc -p` has both
+WINDOWS_OWN = {"screen": [claude.AGENT_TOOL, claude.BRIDGE_TOOLS], "print": []}
 
 
 def _steps() -> list[dict[str, Any]]:
@@ -103,42 +103,13 @@ class Claude:
         return parts
 
 
-class _Screen:
-    """Stands in for `ChatApp`: opens the session, waits until it is ready, and closes it."""
-
-    def __init__(self, orchestrator: Any, options: SessionOptions, **asks: Any) -> None:
-        self.orchestrator, self.options = orchestrator, options
-        self.return_code = 0
-
-    def run(self) -> None:
-        asyncio.run(self._open_and_close())
-
-    async def _open_and_close(self) -> None:
-        ready = asyncio.Event()
-
-        async def pump() -> None:
-            async for event in self.orchestrator.events():
-                if isinstance(event, (SessionReady, SessionEnded)):
-                    ready.set()
-
-        task = asyncio.create_task(pump())
-        await self.orchestrator.start(self.options)
-        await asyncio.wait_for(ready.wait(), WAIT)
-        await self.orchestrator.close()
-        await asyncio.wait_for(task, WAIT)
-
-    def session_to_reopen(self) -> str | None:
-        return None
-
-
 @pytest.fixture
 def child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Claude:
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.delenv(claude.CONNECTORS_ENV, raising=False)
     stand_in = Claude(tmp_path)
     monkeypatch.setattr(cli, "load_orchestrator", lambda name: (stand_in.orchestrator(), None))
-    monkeypatch.setattr(app_module, "ChatApp", _Screen)
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
+    headless(monkeypatch)
     return stand_in
 
 
@@ -161,7 +132,7 @@ HOW = pytest.mark.parametrize("how", ["screen", "print"])
 def test_by_default_claude_starts_without_the_connectors_and_the_three_tool_groups(child: Claude, how: str) -> None:
     assert _abc(how) == 0
     assert child.connectors_env() == {claude.CONNECTORS_ENV: claude.CONNECTORS_OFF}
-    assert child.disallowed() == [ALL_TOOLS]
+    assert child.disallowed() == [ALL_TOOLS + WINDOWS_OWN[how]]
     assert child.left_out() == set(settings.CLAUDE_PARTS)
 
 
@@ -188,16 +159,18 @@ def test_a_comma_list_on_the_command_line_puts_back_each_part_it_names(child: Cl
 
 
 @HOW
-def test_all_from_the_settings_file_starts_claude_as_it_starts_by_itself(child: Claude, how: str) -> None:
+def test_all_from_the_settings_file_leaves_out_nothing_but_what_the_window_gives_itself(child: Claude, how: str) -> None:
     _save({settings.CLAUDE_ALL: True})
     assert _abc(how) == 0
-    assert child.disallowed() == [] and child.connectors_env() == {}
+    assert [words for words in child.disallowed() if words] == [w for w in (WINDOWS_OWN[how],) if w]
+    assert child.connectors_env() == {}
 
 
 @HOW
-def test_all_on_the_command_line_starts_claude_as_it_starts_by_itself(child: Claude, how: str) -> None:
+def test_all_on_the_command_line_leaves_out_nothing_but_what_the_window_gives_itself(child: Claude, how: str) -> None:
     assert _abc(how, "--claude-with", settings.CLAUDE_ALL) == 0
-    assert child.disallowed() == [] and child.connectors_env() == {}
+    assert [words for words in child.disallowed() if words] == [w for w in (WINDOWS_OWN[how],) if w]
+    assert child.connectors_env() == {}
 
 
 def test_the_command_line_wins_over_the_settings_file(child: Claude) -> None:
@@ -217,7 +190,7 @@ def test_the_users_own_connectors_value_wins(child: Claude, how: str, monkeypatc
     monkeypatch.setenv(claude.CONNECTORS_ENV, "true")
     assert _abc(how) == 0
     assert list(child.connectors_env().values()) == ["true"]
-    assert child.disallowed() == [ALL_TOOLS]
+    assert child.disallowed() == [ALL_TOOLS + WINDOWS_OWN[how]]
 
 
 def test_a_word_the_flag_does_not_take_is_refused(child: Claude, capsys: pytest.CaptureFixture[str]) -> None:
@@ -252,7 +225,7 @@ def test_a_key_this_abc_does_not_know_is_no_problem_and_survives_a_save(tmp_path
 
 
 async def _start_and_close(child: Claude, options: SessionOptions) -> None:
-    await _Screen(child.orchestrator(), options)._open_and_close()
+    await open_and_close(child.orchestrator(), options)
 
 
 async def test_the_users_own_disallowed_tools_are_kept_beside_abcs(tmp_path: Path,

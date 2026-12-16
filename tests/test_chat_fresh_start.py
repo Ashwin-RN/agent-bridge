@@ -10,7 +10,6 @@ three CLIs' paths name files that do not exist.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sqlite3
 import sys
@@ -19,16 +18,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_app import SIZE, plain, rows, started, wait_until
 from test_chat_trace import _fixture_turn
 
 from agent_bridge.chat import cli, handover, record, trace
-from agent_bridge.chat.app import ChatApp
 from agent_bridge.chat.claude import ClaudeOrchestrator
-from agent_bridge.chat.contract import (Activity, Capabilities, OrchestratorError, SessionOptions, SessionReady,
-                                        TaskUpdated, TurnEnded, TurnStarted)
+from agent_bridge.chat.contract import Activity, Capabilities, SessionReady, TurnEnded, TurnStarted
 from agent_bridge.chat.scripted import ScriptedOrchestrator
-from agent_bridge.chat.transcript import AssistantRow, NoticeRow, UserRow
 from agent_bridge.stream_events import StreamEvent
 
 S1 = "11111111-1111-4111-8111-111111111111"
@@ -159,7 +154,6 @@ def state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
     for name in ("AGY", "CODEX", "CLAUDE"):  # no real CLI is ever reached
         monkeypatch.setenv(f"AGENT_BRIDGE_{name}_BIN", str(tmp_path / f"no-such-{name.lower()}.exe"))
-    monkeypatch.setattr(cli, "textual_available", lambda: False)
     assert cli.main(["migrate", "--apply"]) == 0
     assert record.recording(state) and trace.recording(state)
     return state
@@ -233,16 +227,6 @@ def fresh_rows(state: Path) -> list[dict[str, Any]]:
         got = conn.execute(f"SELECT session_id, counts_json FROM {trace.TABLE} WHERE kind = 'mechanism' "
                            "AND name = 'fresh_start'").fetchall()
     return [{"session_id": sid, **json.loads(counts)} for sid, counts in got]
-
-
-def notices(app: ChatApp) -> list[str]:
-    return [plain(row).strip().split("  ", 1)[-1] for row in rows(app, NoticeRow)]
-
-
-def shown(app: ChatApp) -> str:
-    """Every row's text in the window, drawn or not."""
-    return "\n".join(getattr(w, "text", None) if isinstance(getattr(w, "text", None), str) else plain(w)
-                     for w in app.transcript.rows())
 
 
 def settle_record(state: Path) -> None:
@@ -359,233 +343,13 @@ def test_the_counts_are_taken_since_the_last_start_from_the_rows_abc_keeps() -> 
 # --- the window ------------------------------------------------------------------------------------------------------
 
 
-def _window(stand_in: StandIn, project: Path, **options: Any) -> tuple[ChatApp, ClaudeOrchestrator]:
-    orch = stand_in.orchestrator()
-    given = SessionOptions(cwd=str(project), resume=S1, mode="acceptEdits", **options)
-    app = ChatApp(orch, given, tick=0.02)
-    app.trace = cli.session_trace(orch, "claude", given)
-    app.record = cli.session_record(orch, "claude", given)
-    assert app.trace is not None and app.record is not None
-    return app, orch
-
-
-async def _fresh_start_in_the_window(state: Path, project: Path, tmp_path: Path) -> dict[str, Any]:
-    """A cold conversation's window on the stand-in: `/status`, then the owner's message. What it showed and sent."""
-    seed_record(state, project)
-    cold(state)
-    stand_in = StandIn(tmp_path)
-    app, _orch = _window(stand_in, project)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await app.submit("/status")  # a row of this window before the fresh start
-        before = app.mode
-        await app.submit(ASK)
-        await wait_until(pilot, lambda: any("RECALLED" in row.text for row in rows(app, AssistantRow)))
-        await wait_until(pilot, lambda: not app.busy and app.turn_id is None)
-        seen = {"replies": [row.text for row in rows(app, AssistantRow) if "RECALLED" in row.text],
-                "users": [row.text for row in rows(app, UserRow)], "notices": notices(app), "shown": shown(app),
-                "before": before, "after": app.mode}
-    record.writer_for(state).flush(5)  # each test that reads the record settles it itself
-    trace.writer_for(state).flush(5)
-    return {**seen, "stand_in": stand_in}
-
-
-async def test_the_window_clears_and_sends_the_handover_and_the_message_once_keeping_the_rows(
-        state: Path, project: Path, tmp_path: Path) -> None:
-    seen = await _fresh_start_in_the_window(state, project, tmp_path)
-    [clear, sent] = seen["stand_in"].messages()
-    assert clear == handover.CLEAR
-    assert sent.startswith(handover.HEAD) and sent.endswith(f"\n\n{handover.OWNER_MARK}\n{ASK}")
-    assert GOAL in sent and DECIDED in sent
-    assert seen["users"] == [ASK]  # the owner's words, as typed
-    assert any(S1 in text for text in seen["notices"])  # the /status row from before stays on screen
-    said = [text for text in seen["notices"] if "handover" in text]
-    assert said == [handover.NOTICE.format(tokens=f"{handover.COLD_ABOVE:,}")]
-    assert "conversation_reset" not in seen["shown"] and handover.HEAD not in seen["shown"]
-
-
-async def test_the_window_clears_and_the_new_session_recalls_the_old_ones_record_at_once(
-        state: Path, project: Path, tmp_path: Path) -> None:
-    seen = await _fresh_start_in_the_window(state, project, tmp_path)
-    # the stand-in ran `abc recall` on receipt, as its first step, and its reply is what that found
-    [reply] = seen["replies"]
-    assert "retry limit of five" in reply and "no record" not in reply
-
-
-async def test_the_window_clears_and_puts_the_mode_back(state: Path, project: Path, tmp_path: Path) -> None:
-    seen = await _fresh_start_in_the_window(state, project, tmp_path)
-    assert seen["before"] and seen["before"] != "default"  # the stand-in's new session comes back in "default"
-    assert seen["after"] == seen["before"]  # the mode it had: put back where the new session's differed
-    written = seen["stand_in"].written()
-    control = [line["request"] for line in written if line.get("type") == "control_request"]
-    users = [n for n, line in enumerate(written) if line.get("type") == "user"]
-    mode_set = [n for n, line in enumerate(written) if line.get("type") == "control_request"
-                and line["request"].get("subtype") == "set_permission_mode"]
-    assert mode_set and users[0] < mode_set[0] < users[1]
-    assert {"subtype": "set_permission_mode", "mode": seen["before"]} in control
-
-
-async def test_the_window_clears_and_files_the_new_session_with_the_owners_words_only(
-        state: Path, project: Path, tmp_path: Path) -> None:
-    await _fresh_start_in_the_window(state, project, tmp_path)
-    settle_record(state)
-    assert conversation(state, S2) == conversation(state, S1)
-    owners = [row for row in entries(state) if row["kind"] == "owner"]
-    assert [(row["text"], row["session_id"]) for row in owners] == [(GOAL, S1), (ASK, S2)]  # never the handover
-    [mark] = fresh_rows(state)
-    assert mark["session_id"] == S2 and mark["context"] == handover.COLD_ABOVE and mark["handover"] > 0
-
-
-async def test_a_clear_that_gives_no_new_session_sends_the_message_as_typed_with_one_line(
-        state: Path, project: Path, tmp_path: Path) -> None:
-    seed_record(state, project)
-    cold(state)
-    stand_in = StandIn(tmp_path, clear_to=None)
-    app, _orch = _window(stand_in, project)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await app.submit(ASK)
-        await wait_until(pilot, lambda: len(stand_in.messages()) == 2 and not app.busy and app.turn_id is None)
-        settle_record(state)
-        assert stand_in.messages() == [handover.CLEAR, ASK]  # the message once, as typed, in the same session
-        said = [text for text in notices(app) if "abc could not start" in text]
-        assert said == [handover.NO_CLEAR.format(why="Claude Code started no new session")]
-    assert [row["text"] for row in entries(state) if row["kind"] == "owner"] == [GOAL, ASK]
-    assert fresh_rows(state) == []
-
-
-class _Refusing(ScriptedOrchestrator):
-    async def send(self, text: str, attachments: Any = ()) -> None:
-        if text == handover.CLEAR:
-            self.calls.append(type(self.calls[0])("send", (text, ())))
-            raise OrchestratorError("Claude Code refused it")
-        await super().send(text, attachments)
-
-
 def _ready(session: str, project: Path, mode: str = "default") -> SessionReady:
     return SessionReady(session_id=session, model="claude-haiku-5-5", effort="low", mode=mode, cwd=str(project),
                         capabilities=Capabilities(), orchestrator="claude")
 
 
-def _scripted_window(orch: ScriptedOrchestrator, project: Path, state: Path) -> ChatApp:
-    given = SessionOptions(cwd=str(project), resume=S1)
-    app = ChatApp(orch, given, tick=0.02)
-    app.trace = trace.SessionTrace.open(state, route="claude", options=given)
-    app.record = record.SessionRecord.open(state, route="claude", options=given)
-    return app
-
-
 def _turn(name: str, text: str) -> list[Any]:
     return [TurnStarted(name), Activity(StreamEvent("message", text=text)), TurnEnded(name)]
-
-
-async def test_a_refused_clear_sends_the_message_as_typed_with_one_line(state: Path, project: Path) -> None:
-    seed_record(state, project)
-    cold(state)
-    orch = _Refusing(_ready(S1, project), [_turn("t1", "done")])
-    app = _scripted_window(orch, project, state)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await app.submit(ASK)
-        await wait_until(pilot, lambda: len(orch.called("send")) == 2 and not app.busy)
-        assert [call.args[0] for call in orch.called("send")] == [handover.CLEAR, ASK]
-        said = [text for text in notices(app) if "abc could not start" in text]
-        assert said == [handover.NO_CLEAR.format(why="Claude Code refused it")]
-
-
-async def test_a_message_typed_during_the_clear_goes_after_the_handover(state: Path, project: Path) -> None:
-    seed_record(state, project)
-    cold(state)
-    clear = [TurnStarted("c"), Activity(StreamEvent("notice", text="unrecognised claude event 'conversation_reset'")),
-             _ready(S2, project), TurnEnded("c")]
-    orch = ScriptedOrchestrator(_ready(S1, project), [clear, _turn("t1", "first"), _turn("t2", "second")],
-                                delay=0.1)
-    app = _scripted_window(orch, project, state)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        asyncio.get_running_loop().create_task(app.submit(ASK))
-        await wait_until(pilot, lambda: len(orch.called("send")) == 1)
-        await app.submit("typed during the clear")  # queued: the window is busy
-        await wait_until(pilot, lambda: len(orch.called("send")) == 3 and not app.busy and not app.queue)
-        sent = [call.args[0] for call in orch.called("send")]
-        assert sent[0] == handover.CLEAR and sent[1].endswith(ASK) and sent[1].startswith(handover.HEAD)
-        assert sent[2] == "typed during the clear"
-        assert "conversation_reset" not in shown(app)
-        assert [row.text for row in rows(app, UserRow)] == [ASK, "typed during the clear"]
-
-
-async def test_a_clear_that_takes_too_long_holds_the_handover_and_sends_it_once_after_it(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    seed_record(state, project)
-    cold(state)
-    monkeypatch.setattr(handover, "CLEAR_WAIT_SECONDS", 0.2)
-    clear = [TurnStarted("c"), _ready(S2, project), TurnEnded("c")]  # each step 0.3 seconds apart: past the wait
-    orch = ScriptedOrchestrator(_ready(S1, project), [clear, _turn("t1", "done")], delay=0.3)
-    app = _scripted_window(orch, project, state)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await app.submit(ASK)
-        await wait_until(pilot, lambda: any("done" in row.text for row in rows(app, AssistantRow)))
-        await wait_until(pilot, lambda: not app.busy and app.turn_id is None and not app.queue)
-        # past the wait the message is held, not sent; once the clear's turn has ended and the new session is
-        # known, the handover and the message go once
-        sent = [call.args[0] for call in orch.called("send")]
-        assert len(sent) == 2 and sent[0] == handover.CLEAR
-        assert sent[1].startswith(handover.HEAD) and sent[1].endswith(ASK)
-        assert sum(1 for row in rows(app, AssistantRow) if "done" in row.text) == 1
-        assert [row.text for row in rows(app, UserRow)] == [ASK]
-        late = [text for text in notices(app) if text == handover.CLEAR_LATE.format(seconds=0)]
-        assert len(late) == 1
-    settle_record(state)
-    assert [row["text"] for row in entries(state) if row["kind"] == "owner"] == [GOAL, ASK]
-    assert len(fresh_rows(state)) == 1
-
-
-async def test_a_window_that_cannot_file_the_new_session_says_so_in_its_line(state: Path, project: Path) -> None:
-    seed_record(state, project)
-    cold(state)
-    clear = [TurnStarted("c"), _ready(S2, project), TurnEnded("c")]
-    orch = ScriptedOrchestrator(_ready(S1, project), [clear, _turn("t1", "done")])
-    app = _scripted_window(orch, project, state)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        holder = sqlite3.connect(record.db_path(state), isolation_level=None)
-        holder.execute("BEGIN IMMEDIATE")  # another writer holds the record: it can be read, not written
-        try:
-            await app.submit(ASK)
-            await wait_until(pilot, lambda: len(orch.called("send")) == 2, timeout=30)
-        finally:
-            holder.execute("ROLLBACK")
-            holder.close()
-        await wait_until(pilot, lambda: not app.busy and app.turn_id is None)
-        sent = [call.args[0] for call in orch.called("send")]
-        assert sent[0] == handover.CLEAR and sent[1].startswith(handover.HEAD) and sent[1].endswith(ASK)
-        said = [text for text in notices(app) if "handover" in text]
-        assert len(said) == 1 and said[0].endswith(handover.NOT_FILED)
-
-
-@pytest.mark.parametrize("waiting", ["background task", "slash command"])
-async def test_the_window_never_starts_again_while_a_task_runs_or_for_a_slash_command(
-        state: Path, project: Path, waiting: str) -> None:
-    from test_chat_app import COMMANDS
-
-    seed_record(state, project)
-    cold(state)
-    ready = SessionReady(session_id=S1, model="claude-haiku-5-5", effort="low", mode="default", cwd=str(project),
-                         capabilities=Capabilities(slash_passthrough=True), orchestrator="claude",
-                         slash_commands=COMMANDS)
-    orch = ScriptedOrchestrator(ready, [_turn("t1", "done"), _turn("t2", "again")])
-    app = _scripted_window(orch, project, state)
-    text = "/review" if waiting == "slash command" else ASK
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        if waiting == "background task":
-            orch.push(TaskUpdated("j1", "started", kind="bridge", label="Review the diff", backend="codex"))
-            await wait_until(pilot, lambda: "j1" in app.tasks)
-        await app.submit(text)
-        await wait_until(pilot, lambda: orch.called("send") and not app.busy and app.turn_id is None)
-        assert [call.args[0] for call in orch.called("send")] == [text]
-        assert not [line for line in notices(app) if "handover" in line]
 
 
 # --- print mode ------------------------------------------------------------------------------------------------------
@@ -715,28 +479,6 @@ def test_a_long_conversation_with_no_gap_starts_again_only_when_the_setting_says
     [sent] = [call.args[0] for call in orch.called("send")]
     assert (start.args[0].resume is None) == fresh
     assert sent.startswith(handover.HEAD) == fresh and sent.endswith(ASK)
-
-
-@pytest.mark.parametrize("warm", [False, True])
-async def test_the_window_leaves_a_long_conversation_with_no_gap_alone_unless_told_warm(
-        state: Path, project: Path, tmp_path: Path, warm: bool) -> None:
-    seed_record(state, project)
-    warm_counts(state)
-    stand_in = StandIn(tmp_path)
-    app, _orch = _window(stand_in, project, fresh_start_warm=warm)
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await app.submit(ASK)
-        await wait_until(pilot, lambda: any("RECALLED" in row.text for row in rows(app, AssistantRow)))
-        await wait_until(pilot, lambda: not app.busy and app.turn_id is None)
-        said = [text for text in notices(app) if "handover" in text]
-    record.writer_for(state).flush(5)
-    trace.writer_for(state).flush(5)
-    sent = stand_in.messages()
-    if warm:
-        assert sent[0] == handover.CLEAR and sent[1].startswith(handover.HEAD) and len(said) == 1
-    else:
-        assert sent == [ASK] and said == []
 
 
 def test_doctor_says_whether_the_fresh_start_can_happen(state: Path, capsys: pytest.CaptureFixture[str]) -> None:

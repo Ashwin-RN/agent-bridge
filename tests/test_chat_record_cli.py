@@ -11,7 +11,6 @@ import sqlite3
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -197,7 +196,7 @@ def test_abc_dash_dash_recall_sends_the_word_as_a_message(state: Path, project: 
     orch = ScriptedOrchestrator(ready(S1, project), [claude_turn(project)])
     assert play(monkeypatch, orch, "-p", "--", "recall") == 0
     assert [call.args[0] for call in orch.called("send")] == ["recall"]
-    assert cli.start_asks(cli.build_parser().parse_args(["--", "recall"]))["first_message"] == "recall"
+    assert cli.build_parser().parse_args(["--", "recall"]).message == "recall"
 
 
 # --- abc record -------------------------------------------------------------------------------------------------------

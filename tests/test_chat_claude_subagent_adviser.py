@@ -17,9 +17,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_claude_small_start import HOW, STANDIN, _abc, _save, _Screen, _steps
+from headless import headless
+from test_chat_claude_small_start import HOW, STANDIN, _abc, _save, _steps
 
-from agent_bridge.chat import app as app_module
 from agent_bridge.chat import claude, cli, settings
 from agent_bridge.chat.claude import ClaudeOrchestrator
 
@@ -72,8 +72,7 @@ class Child:
 def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Makes the stand-in that `abc` will start, sending `hooks` in its turn."""
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setattr(app_module, "ChatApp", _Screen)
-    monkeypatch.setattr(cli, "textual_available", lambda: True)
+    headless(monkeypatch)
 
     def make(*hooks: dict[str, Any]) -> Child:
         child = Child(tmp_path, list(hooks))

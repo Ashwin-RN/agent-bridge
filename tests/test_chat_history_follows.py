@@ -162,7 +162,7 @@ async def test_agy_continue_that_reopens_does_not_say_fresh_instead(tmp_path: Pa
 async def test_scripted_sessions_it_makes_itself_never_carry_the_opening_flags() -> None:
     """A scripted switch is played as written; the sessions the stand-in makes itself, a fresh one and a listed one
     opened, carry neither flag of the `SessionReady` that opened the window."""
-    from test_chat_app import ready
+    from headless import ready
 
     from agent_bridge.chat.contract import Capabilities, PastTurn, SessionOptions, UserMessage
     from agent_bridge.chat.scripted import ScriptedOrchestrator

@@ -1,8 +1,8 @@
 """What each agent's plan lists, kept in `<state_dir>/chat/models.json`, and the newest of each family in few words.
 
-The chat window fills the file (`chat/model_grid.py`, `chat/fresh.py`); the bridge's server reads it as it starts, to
+The chat window fills the file (`chat/models_seen.py`, `chat/fresh.py`); the bridge's server reads it as it starts, to
 tell the agent it serves which models there are to start jobs on (`names_line`), so no name is typed in here. Nothing
-in this module needs Textual: the bridge runs without it."""
+in this module needs the chat extra: the bridge runs without it."""
 
 from __future__ import annotations
 

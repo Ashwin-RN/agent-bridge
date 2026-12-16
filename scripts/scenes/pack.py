@@ -1,4 +1,4 @@
-"""Draws abc's nine opening scenes (`land.py`) and stores each in `src/agent_bridge/chat/scene_data/<key>.bin`, the
+"""Draws abc's nine opening scenes (`land.py`) and stores each in `window/assets/scenes/<key>.bin`, the
 form `chat/scene.py` reads. Run from the repository's root: python scripts/scenes/pack.py [KEY ...] (no packages needed; with keys, only those).
 
 A file is zlib-compressed: b"ABCS", the version (1 byte), the width and height in pixels (1 byte each), the number of
@@ -23,7 +23,7 @@ import land
 
 # The modules that draw scenes, each with `SCENES` as `land.SCENES`.
 MODULES = ("land", "coast_north", "night_worlds", "woods", "open_land")
-OUT = Path(__file__).resolve().parents[2] / "src" / "agent_bridge" / "chat" / "scene_data"
+OUT = Path(__file__).resolve().parents[2] / "window" / "assets" / "scenes"
 
 # The key of each scene, as `chat/scene.py` names it, from its landscape and palette in `land.py`.
 KEYS = {

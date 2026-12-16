@@ -13,156 +13,22 @@ from typing import Any
 
 import pytest
 from test_chat_agy_limits import ANSWER as AGY_ANSWER
-from test_chat_app import SIZE, started, wait_until
 from test_chat_claude import Session as ClaudeSession
 from test_chat_claude import _ready
 from test_chat_claude_limits import ROWS, _body, _reply, _steps_with
 from test_chat_codex import Session as CodexSession
 from test_chat_codex_limits import _read, _start
-from test_chat_usage_command import ANSWER, SESSIONS, _app, _line, _panels, _usage
 
 import agent_bridge.chat.claude as claude_module
 from agent_bridge.chat.agy import agy_limits
-from agent_bridge.chat.app import BAR_CELLS, BAR_EMPTY, BAR_FULL, USAGE_READING, usage_bar
 from agent_bridge.chat.claude import LIMITS_BUSY, LIMITS_UNANSWERED, LIMITS_UNREADABLE
 from agent_bridge.chat.codex import LIMITS_REFUSED
 from agent_bridge.chat.codex import LIMITS_UNREADABLE as CODEX_UNREADABLE
-from agent_bridge.chat.contract import Busy, CallFailed, Notice, RateLimit, TurnEnded, TurnStarted, UsageUpdated
-from agent_bridge.chat.scripted import READING_LIMITS, ScriptedOrchestrator
-from agent_bridge.chat.transcript import UsageRow
+from agent_bridge.chat.contract import Busy, CallFailed, Notice, RateLimit, TurnEnded, UsageUpdated
 
 
 def _marked(event: Any) -> bool:
     return isinstance(event, UsageUpdated) and event.answers == "read_limits"
-
-
-# --- the screen -----------------------------------------------------------------------------------------------------
-
-
-class _FirstOutcomeLate(ScriptedOrchestrator):
-    """A route whose first read has its outcome queued, and not yet read by the screen, when it takes the second."""
-
-    async def read_limits(self) -> None:
-        if [call.name for call in self.calls].count("read_limits") == 1:
-            self.push(CallFailed("read_limits", "The first read failed."))
-        await super().read_limits()
-
-
-async def test_an_outcome_still_queued_when_the_next_read_is_taken_goes_to_its_own_panel() -> None:
-    app, orch = _app(limits=[])
-    orch.__class__ = _FirstOutcomeLate  # the same stand-in, with the one difference above
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        first = await _usage(pilot, app)
-        second = await _usage(pilot, app, 2)
-        await wait_until(pilot, lambda: "first read failed" in first.text)
-        assert _line(first, "Limits") == "The first read failed."
-        assert _line(second, "Limits") == USAGE_READING  # its own read has had no outcome yet
-        orch.push(ANSWER)
-        await wait_until(pilot, lambda: "5-hour session" in second.text)
-        assert _line(first, "Limits") == "The first read failed." and len(_panels(app)) == 2
-
-
-async def test_a_panel_told_a_read_is_on_its_way_gets_that_reads_answer_after_a_switch() -> None:
-    """`/usage`, `/clear`, `/usage` while the first read is still out: the panel on screen is the second, and the
-    answer of the read it was told about fills it."""
-    app, orch = _app(caps=SESSIONS, limits=[])
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await _usage(pilot, app)
-        await pilot.press(*"/clear", "enter")
-        await wait_until(pilot, lambda: len(orch.called("new_session")) == 1 and not _panels(app))
-        panel = await _usage(pilot, app)
-        await wait_until(pilot, lambda: READING_LIMITS in panel.text)
-        orch.push(ANSWER)
-        await wait_until(pilot, lambda: "5-hour session" in panel.text)
-        assert READING_LIMITS not in panel.text
-        orch.push(UsageUpdated(limits=(RateLimit("five_hour", 50.0, None, label="5-hour session"),)))
-        await wait_until(pilot, lambda: "50% used" in panel.text)  # and it still follows
-
-
-async def test_a_usage_event_that_lands_while_the_panel_is_being_put_on_screen_does_not_lose_it() -> None:
-    app, orch = _app(limits=[])
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        add_row = app.add_row
-
-        async def add_with_an_event(row: Any, *args: Any, **kwargs: Any) -> Any:
-            if isinstance(row, UsageRow):
-                app._redraw_usage()  # what a usage event does, before the panel is attached
-            return await add_row(row, *args, **kwargs)
-
-        app.add_row = add_with_an_event  # type: ignore[method-assign]
-        panel = await _usage(pilot, app)
-        orch.push(ANSWER)
-        await wait_until(pilot, lambda: "5-hour session" in panel.text)
-
-
-def test_the_bar_is_never_empty_with_something_used_nor_full_with_something_left() -> None:
-    assert usage_bar(0.0) == BAR_EMPTY * BAR_CELLS and usage_bar(None) == BAR_EMPTY * BAR_CELLS
-    assert usage_bar(100.0) == BAR_FULL * BAR_CELLS
-    assert usage_bar(2.4) == BAR_FULL + BAR_EMPTY * (BAR_CELLS - 1)
-    assert usage_bar(99.4) == BAR_FULL * (BAR_CELLS - 1) + BAR_EMPTY
-    assert usage_bar(50.0) == BAR_FULL * (BAR_CELLS // 2) + BAR_EMPTY * (BAR_CELLS - BAR_CELLS // 2)
-
-
-async def test_a_long_name_has_its_own_line_and_every_line_fits_eighty_columns() -> None:
-    """agy's own words for a limit are long: the short keys keep their narrow column, and no line wraps."""
-    outcome = agy_limits(json.dumps(AGY_ANSWER))
-    assert isinstance(outcome, UsageUpdated) and len(outcome.limits) == 3
-    app, orch = _app(limits=[outcome])
-    async with app.run_test(size=(80, 30)) as pilot:
-        await started(pilot, app)
-        panel = await _usage(pilot, app)
-        await wait_until(pilot, lambda: "Gemini Models: Weekly Limit" in panel.text)
-        lines = panel.text.splitlines()
-        assert 0 < panel.content_size.width < 80
-        assert max(len(line) for line in lines) <= panel.content_size.width, lines
-        at = lines.index("  Gemini Models: Weekly Limit")
-        assert lines[at + 1].startswith("    " + usage_bar(60.0)) and "60% used" in lines[at + 1]
-        assert lines[1].startswith("  Context    ") and _line(panel, "Last turn")
-
-
-async def test_a_command_that_ran_no_model_does_not_wipe_the_last_turns_tokens() -> None:
-    turn = [TurnStarted("t1"), TurnEnded("t1", usage={"input_tokens": 900, "output_tokens": 12})]
-    app, orch = _app(turns=[turn], limits=[ANSWER])
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"hello", "enter")
-        await wait_until(pilot, lambda: app.last_tokens == {"input_tokens": 900, "output_tokens": 12})
-        orch.push(UsageUpdated(tokens={"input_tokens": 0, "output_tokens": 0}, cost_usd=0.5))
-        await wait_until(pilot, lambda: app.last_cost == 0.5)
-        assert app.last_tokens == {"input_tokens": 900, "output_tokens": 12}
-
-
-async def test_a_turn_that_ends_with_all_zero_counts_does_not_wipe_the_last_turns_tokens() -> None:
-    """Claude Code ends `/context`, `/recap` and `/compact` with zeros in the turn's end itself."""
-    turns = [[TurnStarted("t1"), TurnEnded("t1", usage={"input_tokens": 900, "output_tokens": 12})],
-             [TurnStarted("t2"), TurnEnded("t2", usage={"input_tokens": 0, "output_tokens": 0})]]
-    app, orch = _app(turns=turns, limits=[ANSWER])
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"hello", "enter")
-        await wait_until(pilot, lambda: app._turns_ended == 1)
-        await pilot.press(*"again", "enter")
-        await wait_until(pilot, lambda: app._turns_ended == 2)
-        assert app.last_tokens == {"input_tokens": 900, "output_tokens": 12}
-
-
-async def test_a_count_the_route_sent_in_the_turn_is_kept_over_the_one_the_turn_ends_with() -> None:
-    """Codex ends a turn with its last request's counts and sends the turn's own while it runs."""
-    whole = {"inputTokens": 58329, "outputTokens": 247}
-    turns = [[TurnStarted("t1"), UsageUpdated(tokens=whole), TurnEnded("t1", usage={"inputTokens": 20735, "outputTokens": 16})],
-             [TurnStarted("t2"), TurnEnded("t2", usage={"inputTokens": 5, "outputTokens": 1})]]
-    app, orch = _app(turns=turns, limits=[ANSWER])
-    async with app.run_test(size=SIZE) as pilot:
-        await started(pilot, app)
-        await pilot.press(*"hello", "enter")
-        await wait_until(pilot, lambda: app._turns_ended == 1)
-        assert app.last_tokens == whole
-        await pilot.press(*"again", "enter")
-        await wait_until(pilot, lambda: app._turns_ended == 2)
-        assert app.last_tokens == {"inputTokens": 5, "outputTokens": 1}  # a turn with no count of its own
 
 
 # --- agy ------------------------------------------------------------------------------------------------------------

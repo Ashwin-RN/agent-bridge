@@ -1,5 +1,5 @@
 """The tasks of the session in abc's window (`Tasks`), and a bridge job's work read from its stream log
-(`subagent.JobLog`) while the window has the job open: what the job was asked as a `UserMessage`, the notes about the
+(`job_log.JobLog`) while the window has the job open: what the job was asked as a `UserMessage`, the notes about the
 job as `notice` and `error` steps, and its own steps as they are."""
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from typing import Any
 
 from agent_bridge.chat import launches
 from agent_bridge.chat.contract import OrchestratorError, TaskActivity, TaskUpdated, UserMessage
-from agent_bridge.chat.subagent import JobItem, JobLog, JobNote, JobPrompt, collapse, valid_job_id
+from agent_bridge.chat.job_log import JobItem, JobLog, JobNote, JobPrompt, collapse, valid_job_id
 from agent_bridge.stream_events import StreamEvent, StreamGone
 
 POLL_SECONDS = 0.25  # how often an open job's log is read
@@ -131,8 +131,10 @@ class Tasks:
             asked = launch[1].get("prompt") if isinstance(launch[1], dict) else None
             line = asked.strip().splitlines()[0] if isinstance(asked, str) and asked.strip() else ""
             name = line if len(line) <= NAME_CHARS else line[:NAME_CHARS - 1].rstrip() + "…"
+        detail = event.detail and launches.tidy(event.detail, (merged.name, merged.label, merged.backend),
+                                                merged.ran_on or merged.model)
         return replace(event, backend=launches.who(merged.backend, merged.model, merged.ran_on) or None,
-                       name=name or None)
+                       name=name or None, detail=detail)
 
     def open(self, task_id: str) -> None:
         task = self.known.get(task_id)

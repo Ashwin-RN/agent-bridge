@@ -143,6 +143,18 @@ impl Themes {
         Skin { palette, glyphs: family.glyphs.clone(), strip, scene, pictures }
     }
 
+    /// Whether a saved theme or scene is one there is.
+    pub fn has(&self, key: &str, id: &str) -> bool {
+        match key {
+            "theme" => self.themes.iter().any(|t| t.id == id),
+            _ => {
+                [DEFAULT_SCENE, NO_SCENE].contains(&id)
+                    || self.cycles.iter().any(|c| c.id == id)
+                    || self.looks.iter().any(|l| l.id == id)
+            }
+        }
+    }
+
     fn look(&self, scene: Option<&str>, hour: u32) -> Option<&Look> {
         let find = |id: &str| {
             let cycle = self.cycles.iter().find(|c| c.id == id);
@@ -222,5 +234,63 @@ mod tests {
             seen.insert(at(&themes));
         }
         assert_eq!(seen.len(), themes.each().len());
+    }
+
+    /// How far apart two colours are to read one on the other (WCAG): 4.5 is the least for text.
+    fn contrast(a: Color, b: Color) -> f64 {
+        let light = |colour: Color| {
+            let Color::Rgb(r, g, b) = colour else { panic!("{colour:?} is not a colour of abc's own") };
+            let part = |c: u8| {
+                let c = f64::from(c) / 255.0;
+                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * part(r) + 0.7152 * part(g) + 0.0722 * part(b)
+        };
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_text_colour_reads_in_every_look() {
+        let themes = Themes::read();
+        let mut faint = Vec::new();
+        for (theme, behind) in [("dark", Color::Rgb(0, 0, 0)), ("light", Color::Rgb(255, 255, 255))] {
+            for look in std::iter::once(NO_SCENE).chain(themes.looks.iter().map(|l| l.id.as_str())) {
+                let palette = themes.skin(Some(theme), Some(look), 12).palette;
+                let text = [
+                    "TEXT",
+                    "DIM",
+                    "ACCENT",
+                    "PLAN",
+                    "ACCEPT_EDITS",
+                    "SUCCESS",
+                    "ERROR",
+                    "WARNING",
+                    "BYPASS",
+                    "CODE",
+                    "CODE_INLINE",
+                    "FOREGROUND",
+                    "LINK",
+                    "LIST_MARK",
+                    "TASK_0",
+                    "TASK_1",
+                    "TASK_2",
+                    "TASK_3",
+                    "TASK_4",
+                    "TASK_5",
+                    "TASK_6",
+                    "TASK_7",
+                ];
+                let on_own = ["USER_BG", "DIFF_ADDED_BG", "DIFF_REMOVED_BG", "SELECTION_BG"];
+                let pairs = text.map(|t| (t, behind)).into_iter().chain(on_own.map(|g| ("TEXT", palette.get(g))));
+                for (name, ground) in pairs {
+                    let much = contrast(palette.get(name), ground);
+                    if much < 4.5 {
+                        faint.push(format!("{theme}/{look} {name} on {ground:?}: {much:.2}"));
+                    }
+                }
+            }
+        }
+        assert!(faint.is_empty(), "{}", faint.join("\n"));
     }
 }

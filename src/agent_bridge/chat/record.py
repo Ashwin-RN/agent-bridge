@@ -759,12 +759,6 @@ def _row(conn: sqlite3.Connection, session_id: str, conv: str, *, route: str | N
     return news
 
 
-def ensure_session(conn: sqlite3.Connection, session_id: str, *, route: str | None, model: str | None,
-                   project: str | None, now: float) -> str:
-    """The conversation the session belongs to: the one it joined before (a session reopened), else a new one."""
-    return _ensured(conn, session_id, route=route, model=model, project=project, now=now)[0]
-
-
 def _ensured(conn: sqlite3.Connection, session_id: str, *, route: str | None, model: str | None,
              project: str | None, now: float, write: bool = True) -> tuple[str | None, frozenset[str]]:
     conv = _conversation_of(conn, session_id)
@@ -1397,6 +1391,7 @@ class SessionRecord:
         # keeps, for each conversation, the providers told of in this run (`PLACED` ones only), and `_told_by` which
         # a sub-agent or job had told of, so a job taken out again (`unjoin`) leaves them to be told of again.
         self._lines: list[str] = []
+        self.on_lines: Callable[[], None] | None = None  # called on the writer's thread when a line has come
         self._told: dict[str, set[str]] = {}
         self._told_by: dict[str, tuple[str, set[str]]] = {}
         self._lines_lock = threading.Lock()
@@ -1723,6 +1718,8 @@ class SessionRecord:
             if child is not None and named:
                 self._told_by.setdefault(child, (conversation, set()))[1].update(named)
             self._lines.append(words(provider=provider_words(fresh)))
+        if self.on_lines is not None:
+            self.on_lines()
 
     def _untell(self, child: str) -> None:
         """On the writer's thread, once `child` is taken out of its conversation again: what it told of is not."""
@@ -1735,10 +1732,6 @@ class SessionRecord:
         with self._lines_lock:
             lines, self._lines = self._lines, []
         return lines
-
-    def has_lines(self) -> bool:
-        with self._lines_lock:
-            return bool(self._lines)
 
     def _run(self, task: str) -> None:
         """A task at work: a task that had ended and runs again (contract rule 14) is the open turn's from now on."""

@@ -15,6 +15,6 @@ turns that orchestrator's events into the window's own (`TaskUpdated`, `TaskActi
 - `reads.py`: how much of the files it was given a job really had before it, from its tools' outputs.
 - `routes.py`: how a job runs on each route (its permission mode and flags) and its session's options.
 
-Nothing in this package imports Textual, nor any module that does. This file imports nothing: importing the client
+This file imports nothing: importing the client
 must stay cheap.
 """
