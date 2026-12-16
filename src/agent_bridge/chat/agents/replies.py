@@ -68,12 +68,12 @@ def view(job: Job) -> dict[str, Any]:
             "effort": job.chosen.effort, "why": job.chosen.why, "step": job.detail, "tokens": job.tokens(),
             "answer_path": job.answer_path, "refused": list(job.refused), "notes": list(job.notes),
             "waiting_messages": len(job.next_messages), "session_open": not job.session_over,
-            "given": job.scope.words() if job.scope is not None else None}
+            "given": job.scope.words() if job.scope.files else None}
 
 
 def started(job: Job, max_running: int) -> tuple[str, dict[str, Any]]:
     lines = [f"Started {job.id} ({job.name}) on {model_words(job)}."]
-    if job.scope is not None:
+    if job.scope.files:
         lines.append(f"Given: {job.scope.words()}.")
     if job.state == QUEUED:
         lines.append(f"Queued: {max_running} jobs are running; it starts when one ends.")
@@ -110,8 +110,8 @@ def read(job: Job, *, full: bool = False, offset: int | None = None) -> tuple[st
     lines += [f"Note: {note}" for note in job.notes[-3:] if not note.startswith("refused:")]
     if job.next_messages:
         lines.append(f"Messages waiting to go: {len(job.next_messages)}.")
-    lines.append(("What it read: " if job.state == ENDED else "What it has read so far: ") + job.reads.summary(job.scope))
-    data = view(job) | {"reads": job.reads.data(job.scope)}
+    lines.append(("What it read: " if job.state == ENDED else "What it has read so far: ") + job.reads.summary())
+    data = view(job) | {"reads": job.reads.data()}
     answer = job.answer or ""
     if not answer:
         lines.append("No answer yet." + ("" if job.state == ENDED else f" abc agent read {job.id} --wait 300 waits for it."))

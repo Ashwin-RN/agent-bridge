@@ -45,6 +45,7 @@ async def test_the_command_starts_follows_tells_and_stops_a_job(tmp_path: Path) 
     first = ScriptedOrchestrator(ready("dontAsk"), [turn(
         "t1", "a.py holds the parser.",
         StreamEvent("tool_call", tool="Read", input={"file_path": given[0]}, item_id="r1"),
+        StreamEvent("tool_result", tool="Read", output=Path(given[0]).read_text(encoding="utf-8"), item_id="r1"),
         tokens={"input_tokens": 900, "output_tokens": 40}), turn("t2", "b.py too.")], delay=0.05)
     endless = ScriptedOrchestrator(ready("dontAsk"), [[TurnStarted("t1")] + [
         Activity(StreamEvent("thinking", text=".")) for _ in range(400)]], delay=0.05)
@@ -63,7 +64,7 @@ async def test_the_command_starts_follows_tells_and_stops_a_job(tmp_path: Path) 
         code, out, err = await abc_agent(env, tmp_path, "read", "a1", "--wait", "20")
         assert code == 0, err
         assert "ended (finished" in out and "a.py holds the parser." in out
-        assert "given 2 files, 19 lines; opened 1 of them, 12 lines" in out and "Not opened: b.py" in out
+        assert "given 2 files, 19 lines; 12 lines came up" in out and "Not at all: b.py" in out
 
         code, out, _ = await abc_agent(env, tmp_path, "tell", "a1", stdin="And b.py?")
         assert code == 0 and "follow-up" in out

@@ -20,8 +20,8 @@ ended run it is a follow-up on the same session. An ended job's session is close
 can. Every run waits for a place among `max_running`, a follow-up's and a reopened session's as a first start's.
 `stop()` and `close()` leave no process behind.
 
-Each run's answer is kept in `<state>/chat/agents/<window>/<job>-<run>.md`, with what the job was given and what it
-opened (`reads.py`), for `KEEP_DAYS`.
+Each run's answer is kept in `<state>/chat/agents/<window>/<job>-<run>.md`, with what the job was given and how much
+of it the job had before it (`reads.py`), for `KEEP_DAYS`.
 
 The window's session: `AgentManager(emit=..., cwd=..., on_approval=..., on_ended=...)`, `await open()`, `lead_env()`
 into each lead's `SessionOptions.env` (the only way the address and token reach a lead), `base_options` set to the
@@ -42,7 +42,7 @@ from agent_bridge.chat.agents import replies, routes, scope as scoping, wire
 from agent_bridge.chat.agents.choose import ChooseError, Chosen, choose
 from agent_bridge.chat.agents.job import (ENDED, QUEUED, RUNNING, STARTING, WAITING, AgentError, Job, StartRequest,
                                           one_line, step_line)
-from agent_bridge.chat.agents.reads import ReadRecord, count_sizes
+from agent_bridge.chat.agents.reads import ReadRecord
 from agent_bridge.chat.contract import (
     Activity,
     ApprovalClosed,
@@ -200,7 +200,7 @@ class AgentManager:
         if request.mode not in (routes.READ, routes.EDIT):
             raise AgentError("abc agent: --mode is read or edit.", 2)
         cwd = request.cwd if request.cwd and os.path.isdir(request.cwd) else self.cwd
-        given = None
+        given = scoping.Scope()
         if request.files:
             given = await asyncio.to_thread(scoping.count, list(request.files), cwd)
             if not given.files:
@@ -209,9 +209,10 @@ class AgentManager:
             if refusal:
                 raise AgentError(refusal)
         chosen = await asyncio.to_thread(self._choose, request.kind, request.size, request.model)
+        reads = await asyncio.to_thread(ReadRecord, given, cwd)
         self._count += 1
         job = Job(f"a{self._count}", name, request.kind, request.size, request.mode, request.brief, cwd, given,
-                  chosen, ReadRecord(cwd))
+                  chosen, reads)
         self.jobs[job.id] = job
         job.detail = QUEUED
         self._emit_task(job, "started")
@@ -252,7 +253,7 @@ class AgentManager:
     def _brief(self, job: Job) -> str:
         chosen = routes.route_mode(job.chosen.route, job.mode)
         text = (chosen.guard if chosen is not None else "") + job.brief.rstrip()
-        if job.scope is not None and job.scope.files:
+        if job.scope.files:
             files = job.scope.files
             listed = "\n".join(f"- {one.named} ({scoping.plural(one.lines, 'line')})" for one in files[:FILES_TOLD_MOST])
             more = len(files) - FILES_TOLD_MOST
@@ -331,7 +332,7 @@ class AgentManager:
                 if isinstance(event, SessionEnded):
                     if job.ready is None and event.reason == "failed_to_start":
                         return event.error or "it failed to start"
-                    await self._count_read(job)  # for what it read, kept with the answer
+                    await asyncio.to_thread(job.reads.catch_up)  # for what it read, kept with the answer
                     if not job.stopping:
                         self._end_run(job, "failed", event.error or f"the session ended ({event.reason})")
                     break
@@ -389,7 +390,7 @@ class AgentManager:
             job.turn_open = False
             if not job.run_tokens and event.usage:
                 job.run_tokens = dict(event.usage)
-            await self._count_read(job)  # for what it read, kept with the answer
+            await asyncio.to_thread(job.reads.catch_up)  # for what it read, kept with the answer
             self._end_run(job, RUN_END.get(event.status, "failed"), event.error)
             if not job.stopping:
                 self._send_next(job)
@@ -551,7 +552,7 @@ class AgentManager:
         folder = self.answers_root() / self.window_id
         path = folder / f"{job.id}-{job.run}.md"
         head = (f"# {job.id} {job.name}, run {job.run}: {job.outcome}\n\n{replies.model_words(job)}\n\n"
-                f"What it read: {job.reads.summary(job.scope)}\n\n")
+                f"What it read: {job.reads.summary()}\n\n")
         try:
             folder.mkdir(parents=True, exist_ok=True)
             path.write_text(head + answer + "\n", encoding="utf-8")
@@ -571,7 +572,7 @@ class AgentManager:
 
     @staticmethod
     def _label(job: Job) -> str:
-        return f"{job.mode} {job.kind} job"
+        return f"{job.kind}, edits files" if job.mode == routes.EDIT else job.kind
 
     def _emit_task(self, job: Job, state: Any) -> None:
         self.emit(TaskUpdated(task_id=job.id, state=state, kind="agent", label=self._label(job),
@@ -616,14 +617,8 @@ class AgentManager:
             job.reading -= 1
         if job.state == ENDED:
             job.read_run = job.run
-        await self._count_read(job)
+        await asyncio.to_thread(job.reads.catch_up)
         return job
-
-    @staticmethod
-    async def _count_read(job: Job) -> None:
-        """Count the lines of the files the job opened, off the event loop, before what it read is told."""
-        if paths := job.reads.unsized(job.scope):
-            job.reads.sizes.update(await asyncio.to_thread(count_sizes, paths))
 
     async def tell(self, job_id: str, text: str) -> tuple[str, bool]:
         """Send a job a message: the line that says what happened to it, and whether it simply went (into the running

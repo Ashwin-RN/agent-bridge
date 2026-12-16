@@ -12,7 +12,7 @@ turns that orchestrator's events into the window's own (`TaskUpdated`, `TaskActi
 - `job.py`: one job's state. `replies.py`: the command's words.
 - `choose.py`: which model takes a job (`pick.py` and the plans' last readings; `paid.py` stands in front).
 - `scope.py`: the files a job is given, counted without any model, and how to split a load that is too big.
-- `reads.py`: what a job really opened, from its own events, beside what it was given.
+- `reads.py`: how much of the files it was given a job really had before it, from its tools' outputs.
 - `routes.py`: how a job runs on each route (its permission mode and flags) and its session's options.
 
 Nothing in this package imports Textual, nor any module that does. This file imports nothing: importing the client

@@ -4,18 +4,16 @@ a run's end gives, each on a scripted route as the window runs it. No CLI is sta
 from __future__ import annotations
 
 import asyncio
-import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from agent_bridge.chat.agents import manager as manager_module
-from agent_bridge.chat.agents import reads, replies
+from agent_bridge.chat.agents import replies
 from agent_bridge.chat.agents.job import AgentError
 from agent_bridge.chat.contract import ApprovalRequested, Call, SessionEnded, SteerReturned, TurnEnded, TurnStarted
 from agent_bridge.chat.scripted import ScriptedOrchestrator
-from agent_bridge.stream_events import StreamEvent
 from test_abc_agent_manager import (ALLOW, DENY, Routes, check_rule_14, make_manager, ready, request, resumable, settle,
                                     turn)
 
@@ -143,27 +141,6 @@ async def test_a_message_given_back_as_its_job_is_stopped_is_not_promised_a_next
     await manager.stop(job.id)
     line, went = await told
     assert line.startswith(f"Not delivered to {job.id}") and not went and job.next_messages == []
-    await manager.close()
-
-
-async def test_the_lines_of_files_a_job_opened_are_counted_off_the_event_loop_once(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    on_loop: list[bool] = []
-    real = reads.count_lines
-
-    def counting(path: str) -> int | None:
-        on_loop.append(threading.current_thread() is threading.main_thread())
-        return real(path)
-
-    monkeypatch.setattr(reads, "count_lines", counting)
-    (tmp_path / "notes.txt").write_text("1\n2\n3\n", encoding="utf-8")
-    route = ScriptedOrchestrator(ready("dontAsk"), [turn("t1", "Read.", StreamEvent("command", text="cat notes.txt",
-                                                                                     item_id="k1"))])
-    manager = make_manager(tmp_path, Routes(claude=[route]), [])
-    job = await manager.start(request(tmp_path))
-    assert "opened 1 file not given, 3 lines: notes.txt" in await settle(manager, job.id)
-    assert "opened 1 file not given, 3 lines: notes.txt" in await settle(manager, job.id)
-    assert on_loop == [False]
     await manager.close()
 
 

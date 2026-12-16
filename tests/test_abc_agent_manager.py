@@ -84,7 +84,7 @@ def files(tmp_path: Path, **sizes: int) -> list[str]:
     out = []
     for name, lines in sizes.items():
         path = tmp_path / f"{name}.py"
-        path.write_text("".join(f"line {n}\n" for n in range(lines)), encoding="utf-8")
+        path.write_text("".join(f"{name}, line {n}\n" for n in range(lines)), encoding="utf-8")
         out.append(str(path))
     return out
 
@@ -126,9 +126,10 @@ async def test_a_job_runs_on_its_own_session_and_gives_the_window_its_events(tmp
     route = ScriptedOrchestrator(ready("dontAsk"), [turn(
         "t1", "The answer is 42.",
         StreamEvent("tool_call", tool="Read", input={"file_path": given[0], "offset": 1, "limit": 20}, item_id="r1"),
-        StreamEvent("tool_result", item_id="r1", output="..."),
+        StreamEvent("tool_result", item_id="r1", output="".join(f"{n + 1:>6}→a, line {n}\n" for n in range(20))),
         StreamEvent("command", text="cat b.py", item_id="k1"),
-        StreamEvent("command_result", text="cat b.py", item_id="k1", exit_code=0),
+        StreamEvent("command_result", text="cat b.py", item_id="k1", exit_code=0,
+                    output=Path(given[1]).read_text(encoding="utf-8")),
         tokens={"input_tokens": 1200, "output_tokens": 80})])
     events: list[Any] = []
     manager = make_manager(tmp_path, Routes(claude=[route]), events)
@@ -148,7 +149,8 @@ async def test_a_job_runs_on_its_own_session_and_gives_the_window_its_events(tmp
     assert last.model == "opus" and last.backend == "claude"
     steps = [e.event for e in events if isinstance(e, TaskActivity)]
     assert steps[0] == UserMessage("Review it.") and len(steps) == 6  # the brief as the lead wrote it, then the steps
-    assert "given 3 files, 45 lines; opened 2 of them, 30 lines" in text and "Not opened: c.py" in text
+    assert "given 3 files, 45 lines; 30 lines came up" in text
+    assert "In part: a.py (20 of 30 lines). Not at all: c.py." in text
     assert "The answer is 42." in text and "ended (finished" in text
     saved = Path(job.answer_path or "")
     assert saved.is_file() and saved.is_relative_to(tmp_path / "state") and "42" in saved.read_text(encoding="utf-8")

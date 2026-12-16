@@ -44,8 +44,8 @@ WINDOW_ENV = (wire.ADDR_ENV, wire.TOKEN_ENV, wire.DROP_ENV)  # how a lead reache
 PAGE_NOTE = ('Web pages, PDFs and long documents: `abc page URL-or-FILE "question"` gives the passages that answer; '
              "ask again in the page's own words when they do not. Never fetch them whole.")
 LEAD_NOTE = ("Sub-agents: in the shell, `abc agent start --kind " + "|".join(KINDS) + " --size " + "|".join(SIZES)
-             + ' --name NAME --brief "TEXT" [--files PATH...] [--mode edit] [--model ROUTE:MODEL, only one the owner '
-             "named]`. Here it stands in for agent-bridge's `run` tool and its skill. It returns at once; you are told "
+             + ' --name NAME --brief "TEXT" --files PATH... (all it is to read) [--mode edit] [--model ROUTE:MODEL, '
+             "only one the owner named]`. Here it stands in for agent-bridge's `run` tool and its skill. It returns at once; you are told "
              "when the job ends, then `abc agent read ID`. Also `list`, `tell ID --text`, `stop ID`. " + PAGE_NOTE)
 # The routes whose jobs can run `abc page`: a job is kept off the window, so the command reads the page in the job's
 # own shell. A job that edits asks the user before it runs a command, and on Claude Code and agy that shell reaches

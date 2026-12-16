@@ -49,7 +49,7 @@ class Job:
     mode: str
     brief: str
     cwd: str
-    scope: Scope | None
+    scope: Scope
     chosen: Chosen
     reads: ReadRecord
     created: float = field(default_factory=time.monotonic)
