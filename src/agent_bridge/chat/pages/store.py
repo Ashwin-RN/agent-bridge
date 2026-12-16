@@ -1,9 +1,10 @@
 """What abc keeps of the pages a window read, and what it gives from them: passages, the outline, a range of lines.
 
 Each page is one SQLite file, `<state>/chat/pages/<window>/<hash of its address>.db`: the whole text with its
-headings and pages, and the text cut into passages in an FTS5 table (Porter stems, so `limits` finds `limit`). A
-question is ranked by BM25 over a passage's heading path (weighted up) and its text; no model is asked. Files not
-kept again for `KEEP_DAYS` are deleted (`drop_old`) before a page is kept.
+headings and pages, and, from the first question about it, the text cut into passages in an FTS5 table (Porter
+stems, so `limits` finds `limit`). A file of the project is read again at every ask, so it is not kept: its passages
+are put in a table in memory. A question is ranked by BM25 over a passage's heading path (weighted up) and its
+text; no model is asked. Files not kept again for `KEEP_DAYS` are deleted (`drop_old`) before a page is kept.
 
 Every answer stays under abc's own hook's limit (`big_results.LIMIT`), so the hook never cuts it in the middle, and
 says how much of the whole it shows and how to see the rest. The page's text, its title too, is put between two marks
@@ -77,20 +78,27 @@ def keep(folder: Path, kept: Kept) -> None:
     doc = kept.doc
     with _open(temp) as db:
         db.execute("CREATE TABLE doc (source, url, via, why, read_at, title, kind, text, heads, pages)")
-        db.execute("CREATE VIRTUAL TABLE passages USING fts5(heading, body, first UNINDEXED, last UNINDEXED, "
-                   "tokenize = 'porter unicode61 remove_diacritics 2')")
         db.execute("INSERT INTO doc VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                    (kept.source, kept.url, kept.via, kept.why, kept.read_at, doc.title, doc.kind,
                     "\n".join(doc.lines), json.dumps(doc.heads), json.dumps(doc.pages)))
-        db.executemany("INSERT INTO passages VALUES (?, ?, ?, ?)",
-                       [(" > ".join(path_at(doc, first)), _body(doc, first, last), first, last)
-                        for first, last in cut(doc)])
         db.commit()
     temp.replace(path)
 
 
-def _open(path: Path) -> closing[sqlite3.Connection]:
+def _open(path: Path | str) -> closing[sqlite3.Connection]:
     return closing(sqlite3.connect(path))
+
+
+def _indexed(db: sqlite3.Connection, doc: Doc) -> None:
+    """The passages of `doc` in the FTS5 table `passages`, made the first time a question needs them."""
+    db.execute("BEGIN IMMEDIATE")  # two shells asking at once make it once
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'passages'").fetchone():
+        db.execute("CREATE VIRTUAL TABLE passages USING fts5(heading, body, first UNINDEXED, last UNINDEXED, "
+                   "tokenize = 'porter unicode61 remove_diacritics 2')")
+        db.executemany("INSERT INTO passages VALUES (?, ?, ?, ?)",
+                       [(" > ".join(path_at(doc, first)), _body(doc, first, last), first, last)
+                        for first, last in cut(doc)])
+    db.commit()
 
 
 def drop_old(root: Path) -> None:
@@ -183,33 +191,38 @@ def words(question: str) -> list[str]:
     return list(dict.fromkeys(w for w in re.findall(r"\w+", question.lower()) if w not in STOP))
 
 
-def passages(folder: Path, kept: Kept, question: str, room: int) -> tuple[list[tuple[int, int]], list[str]]:
-    """The passages that answer best, best first, within `room` characters; and the question's words found nowhere. Notes,
-    references and the like are left out: they name a page's words without saying anything about them."""
-    terms = words(question)
-    with _open(place_file(folder, kept.source)) as db:
+def passages(folder: Path, kept: Kept, terms: list[str], room: int) -> tuple[list[tuple[int, int, str]], list[str]]:
+    """The passages that answer best, best first, within `room` characters, each with its text as shown; and the
+    question's words found nowhere. Notes, references and the like are left out: they name a page's words without
+    saying anything about them."""
+    with _open(":memory:" if kept.via == "file" else place_file(folder, kept.source)) as db:
+        _indexed(db, kept.doc)
         ranked = db.execute("SELECT first, last, bm25(passages, 3.0, 1.0) FROM passages WHERE passages MATCH ? "
                             "ORDER BY 3 LIMIT 60", (" OR ".join(f'"{t}"' for t in terms),)).fetchall()
         missing = [t for t in terms
                    if not db.execute("SELECT 1 FROM passages WHERE passages MATCH ? LIMIT 1", (f'"{t}"',)).fetchone()]
-    chosen: list[tuple[int, int]] = []
+    texts: dict[tuple[int, int], str] = {}  # of the passages chosen, in their order
     sections: Counter[tuple[str | int | None, ...]] = Counter()
     left = room
+    best = None
     for first, last, score in ranked:
-        if score > ranked[0][2] * WEAK:  # bm25 is negative: nearer nought is weaker
-            break
         trail = path_at(kept.doc, first)
         if trail and trail[-1].lower() in BACK_MATTER:
             continue
+        best = score if best is None else best
+        if score > best * WEAK:  # bm25 is negative: nearer nought is weaker
+            break
         section = (*trail, page_at(kept.doc, first))  # a PDF's page counts as a section of its own
         last = _sentence_end(kept.doc, last)
-        size = len(shown(kept.doc, first, last, terms)) + len(place(kept.doc, first, last)) + 30  # its label
+        text = shown(kept.doc, first, last, terms)
+        size = len(text) + len(place(kept.doc, first, last)) + 30  # its label
         if size > left or (section != (None,) and sections[section] >= PER_SECTION):
             continue
-        chosen.append((first, last))
+        texts[(first, last)] = text
         sections[section] += 1
         left -= size
-    return _joined(chosen), missing
+    return [(first, last, texts.get((first, last)) or shown(kept.doc, first, last, terms))
+            for first, last in _joined(list(texts))], missing
 
 
 def _sentence_end(doc: Doc, last: int) -> int:
@@ -226,12 +239,12 @@ def _joined(chosen: list[tuple[int, int]]) -> list[tuple[int, int]]:
     """Passages next to each other in the text, as one, in the place of the better of them."""
     out: list[tuple[int, int]] = []
     for first, last in chosen:
-        for i, (a, b) in enumerate(out):
-            if b + 1 >= first and last + 1 >= a:  # next to each other, or overlapping
-                out[i] = (min(a, first), max(b, last))
-                break
-        else:
+        near = [i for i, (a, b) in enumerate(out) if b + 1 >= first and last + 1 >= a]  # next to it, or overlapping
+        if not near:
             out.append((first, last))
+            continue
+        out[near[0]] = (min(first, *(out[i][0] for i in near)), max(last, *(out[i][1] for i in near)))
+        out = [one for i, one in enumerate(out) if i not in near[1:]]
     return out
 
 
@@ -288,11 +301,12 @@ def show_passages(folder: Path, kept: Kept, question: str) -> str:
     if doc.chars <= _room(kept, [*out, short]):
         out.append(short)
         return "\n".join(out + fenced(kept, ["\n".join(doc.lines)]))
-    if not words(question):
+    terms = words(question)
+    if not terms:
         return "\n".join(out + ["Give the question in words: there was nothing to look for in it."])
     echo = f"Passages for: {' '.join(question.split())[:ECHO_MOST]} (best first)"
     closing = f"These passages are of the characters (%). They may not hold the whole answer: {ASK_AGAIN}."
-    chosen, missing = passages(folder, kept, question, _room(kept, [*out, "?" * (ECHO_MOST + 1), echo, closing]))
+    chosen, missing = passages(folder, kept, terms, _room(kept, [*out, "?" * (ECHO_MOST + 1), echo, closing]))
     if missing:
         out.append(("Not in the text at all: " + ", ".join(missing))[:ECHO_MOST] + ".")
     if not chosen:
@@ -300,8 +314,7 @@ def show_passages(folder: Path, kept: Kept, question: str) -> str:
         return "\n".join(out)
     blocks = []
     size = 0
-    for n, (first, last) in enumerate(chosen, 1):
-        text = shown(doc, first, last, words(question))
+    for n, (first, last, text) in enumerate(chosen, 1):
         size += len(text) + 1
         cut = len(text) < len(_body(doc, first, last))
         blocks.append(f"[{n}] {place(doc, first, last)}{' (the rows that match)' if cut else ''}\n{text}")
@@ -352,11 +365,14 @@ def place_of_line(doc: Doc, line: int) -> str:
 
 def show_lines(kept: Kept, given: str) -> str:
     doc = kept.doc
-    found = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d*)\s*)?", given)
+    found = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", given)  # START alone is that one line
     if not found:
         raise ValueError(f"--lines takes START-END, such as 120-180, not {given!r}")
     start = max(1, int(found.group(1)))
-    end = min(len(doc.lines), int(found.group(2)) if found.group(2) else len(doc.lines))
+    end = int(found.group(2)) if found.group(2) else start
+    if end < start:
+        raise ValueError(f"--lines takes START-END with END not before START, not {given!r}")
+    end = min(len(doc.lines), end)
     if start > len(doc.lines):
         raise ValueError(f"the text has {len(doc.lines):,} lines; line {start:,} is past its end")
     out = heading_lines(kept)

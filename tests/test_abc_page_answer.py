@@ -307,3 +307,80 @@ async def test_headings_that_all_lie_deep_are_listed_even_when_long(tmp_path: Pa
     text = "\n".join(f"## Chapter {n} of a long book about many things\n\nText of it." for n in range(400))
     write_doc(reply, extract.from_markdown(text, "", "markdown"))
     assert "Chapter 3 of a long book" in await ask(tmp_path, outline=True)
+
+
+async def test_an_ask_cancelled_while_the_page_is_read_stops_the_reading(
+        tmp_path: Path, worker: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    runs, reply = worker
+    write_doc(reply, extract.from_markdown(guide(), "", "html"), sleep=30)
+    started: list[asyncio.subprocess.Process] = []
+    start = asyncio.create_subprocess_exec
+
+    async def held(*args: object, **kwargs: object) -> asyncio.subprocess.Process:
+        started.append(await start(*args, **kwargs))  # type: ignore[arg-type]
+        return started[-1]
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", held)
+    asking = asyncio.create_task(ask(tmp_path, question="retries"))
+    while not runs.read_text(encoding="utf-8"):
+        await asyncio.sleep(0.05)
+    asking.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asking
+    left_running = started[0].returncode is None
+    if left_running:
+        started[0].kill()
+        await started[0].wait()
+    assert not left_running
+
+
+async def test_a_strong_match_in_the_notes_does_not_push_out_the_text_that_answers(
+        tmp_path: Path, worker: tuple[Path, Path]) -> None:
+    _, reply = worker
+    walk = "The survey team walked the coast of the island and counted the birds, the seals and the crabs. "
+    parts = ["# Report"]
+    for n in range(120):  # short sections, so that the long one that answers scores far under the dense notes
+        parts += [f"## Part {n}", "Nothing to see here."]
+    parts += ["## Findings", walk * 2 + "On the last day they found one quokka asleep under the scrub.", walk * 3,
+              "## Notes", "Quokka, quokka, quokka."]
+    write_doc(reply, extract.from_markdown("\n".join(parts), "", "html"))
+    text = await ask(tmp_path, question="quokka")
+    assert "found one quokka asleep" in text and "Quokka, quokka" not in text
+
+
+async def test_lines_that_end_before_they_start_or_have_no_end_are_refused(tmp_path: Path,
+                                                                           worker: tuple[Path, Path]) -> None:
+    with pytest.raises(AgentError, match="END not before START"):
+        await ask(tmp_path, lines="50-10")
+    with pytest.raises(AgentError, match="--lines takes START-END"):
+        await ask(tmp_path, lines="50-")
+
+
+async def test_one_line_number_gives_that_line_alone(tmp_path: Path, worker: tuple[Path, Path]) -> None:
+    at = line_of("## Retries")
+    text = await ask(tmp_path, lines=str(at))
+    assert f"Lines {at}-{at} of" in text and "## Retries" in text and "The client retries" not in text
+    assert "Lines 1-1 of" in await ask(tmp_path, lines="0")
+
+
+def test_passages_that_touch_two_others_are_joined_into_one() -> None:
+    assert store._joined([(10, 15), (20, 25), (16, 21)]) == [(10, 25)]
+
+
+async def test_the_passages_are_indexed_only_when_a_question_needs_them(tmp_path: Path,
+                                                                        worker: tuple[Path, Path]) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    runs, reply = worker
+    folder = tmp_path / "state" / "chat" / "pages" / "w1"
+    await ask(tmp_path, outline=True)
+    with closing(sqlite3.connect(store.place_file(folder, URL))) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'passages'").fetchone()
+    assert "at most five times" in await ask(tmp_path, question="retries")
+    assert runs.read_text(encoding="utf-8").splitlines() == [URL]
+    file = str(tmp_path / "guide.md")
+    write_doc(reply, extract.from_markdown(guide(), "The guide", "html"), via="file")  # as work.py says of a file
+    text, _ = await answering.answer({"source": file, "question": "retries"}, root=str(tmp_path),
+                                     state_dir=tmp_path / "state", window="w1")
+    assert "at most five times" in text and not store.place_file(folder, file).exists()

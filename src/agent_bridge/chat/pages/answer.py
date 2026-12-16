@@ -52,7 +52,8 @@ async def answer(args: dict[str, Any], *, root: str, state_dir: Path, window: st
             kept = await asyncio.to_thread(store.find, folder, source) if is_url(source) else None
             if kept is None:
                 kept = await _read(source, root, state_dir)
-                await asyncio.to_thread(_keep, pages, folder, kept)
+                if kept.via != "file":  # a file is read again at every ask: what is kept of it would go unused
+                    await asyncio.to_thread(_keep, pages, folder, kept)
             if lines is not None:
                 text = await asyncio.to_thread(store.show_lines, kept, lines)
             elif outline or not question.strip():
@@ -74,10 +75,12 @@ async def _read(source: str, root: str, state_dir: Path) -> store.Kept:
     try:
         out, err = await asyncio.wait_for(worker.communicate(request), READ_SECONDS)
     except TimeoutError:
-        worker.kill()
-        await worker.wait()
         raise AgentError(f"abc page: reading {source} took more than {READ_SECONDS:g} seconds; it was "
                          "stopped.") from None
+    finally:
+        if worker.returncode is None:  # out of time, or the ask was cancelled
+            worker.kill()
+            await worker.wait()
     return await asyncio.to_thread(_kept, source, out, err)
 
 

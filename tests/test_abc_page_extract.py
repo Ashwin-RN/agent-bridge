@@ -137,3 +137,65 @@ def test_a_table_row_too_long_to_show_is_cut_like_any_line() -> None:
     row = "| " + " | ".join(f"cell {n} holds a long value" for n in range(80)) + " |"
     doc = extract.read(row.encode(), "text/markdown", None, "")
     assert len(doc.lines) > 1 and all(len(line) <= extract.WRAP for line in doc.lines)
+
+
+def test_a_pdf_bookmark_on_an_empty_last_page_is_left_out() -> None:
+    from pypdf import PdfReader, PdfWriter
+
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(pdf(["Introduction", "abc reads pages."], []))))
+    writer.add_outline_item(title="Appendix", page_number=1)
+    out = io.BytesIO()
+    writer.write(out)
+    doc = extract.read(out.getvalue(), "application/pdf", None, "x.pdf")
+    assert doc.lines == ["Introduction", "abc reads pages."] and doc.heads == []
+
+
+def test_a_table_never_closed_keeps_its_rows_and_the_text_after_it() -> None:
+    page = ("<html><body><p>Before it.</p><table><tr><td>Cost</td><td>12</td></tr>"
+            "<p>After the table.</p></body></html>")
+    assert extract.read(page.encode(), "text/html", None, "").lines == ["Before it.", "| Cost | 12 |",
+                                                                         "After the table."]
+
+
+def _zip_entry(data: bytearray) -> tuple[int, int]:
+    """(where the central directory's entry starts, where the entry's compressed bytes start)."""
+    local = data.find(b"PK\x03\x04")
+    name, extra = int.from_bytes(data[local + 26:local + 28], "little"), int.from_bytes(data[local + 28:local + 30],
+                                                                                         "little")
+    return data.rfind(b"PK\x01\x02"), local + 30 + name + extra
+
+
+@pytest.mark.parametrize("damage", ["encrypted", "corrupt"])
+def test_a_word_file_locked_by_a_password_or_corrupt_is_refused_plainly(damage: str) -> None:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/document.xml", "<w:document>" + "text " * 200 + "</w:document>")
+    data = bytearray(out.getvalue())
+    central, start = _zip_entry(data)
+    if damage == "encrypted":
+        data[central + 8] |= 1  # the flag of an entry locked by a password
+    else:
+        data[start:start + 4] = b"\xff\xff\xff\xff"
+    with pytest.raises(PageError, match="the Word file could not be read"):
+        extract.read(bytes(data), "", None, "plan.docx")
+
+
+def test_a_word_file_whose_header_understates_its_text_is_not_inflated_whole(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    import tracemalloc
+
+    monkeypatch.setattr(extract, "MAX_DOCX_XML", 1_000_000)
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/document.xml", b"\0" * 30_000_000)
+    data = bytearray(out.getvalue())
+    central, _ = _zip_entry(data)
+    data[central + 24:central + 28] = (10).to_bytes(4, "little")  # the size the header claims
+    tracemalloc.start()
+    try:
+        with pytest.raises(PageError):
+            extract.read(bytes(data), "", None, "plan.docx")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 10_000_000

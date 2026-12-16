@@ -15,6 +15,7 @@ import codecs
 import io
 import re
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from xml.etree import ElementTree
@@ -217,6 +218,12 @@ class _Html(HTMLParser):
             self.buf = []
             self.cell = False
 
+    def _end_table(self) -> None:
+        self._close_cell()
+        for row in self.tables.pop():
+            if any(row):
+                self._emit("| " + " | ".join(row) + " |")
+
     def handle_endtag(self, tag: str) -> None:
         if self.skipping:
             self.skipping[1] -= tag == self.skipping[0]
@@ -226,13 +233,11 @@ class _Html(HTMLParser):
         if self.tables:
             if tag == "table" and len(self.tables) > 1:
                 self.tables.pop()
-            elif len(self.tables) == 1 and tag in ("tr", "td", "th", "table"):
+            elif len(self.tables) == 1 and tag == "table":
+                self._end_table()
+                self.buf = []
+            elif len(self.tables) == 1 and tag in ("tr", "td", "th"):
                 self._close_cell()
-                if tag == "table":
-                    for row in self.tables.pop():
-                        if any(row):
-                            self._emit("| " + " | ".join(row) + " |")
-                    self.buf = []
             return
         if tag == "title":
             self.in_title = False
@@ -257,6 +262,9 @@ class _Html(HTMLParser):
             self.buf.append(data)
 
     def result(self) -> list[str]:
+        if self.tables:  # a table never closed: its rows, then the text after them
+            del self.tables[1:]
+            self._end_table()
         self._flush()
         if any(inside for _, inside in self.out):
             return [line for line, inside in self.out if inside]
@@ -289,7 +297,8 @@ def from_pdf(data: bytes) -> Doc:
         raise PageError("the PDF has no text in it (a scan, perhaps); abc does not read images")
     bounds = [line for line, _ in pages] + [len(lines)]
     heads = [(_found(lines, title_, bounds[page], bounds[page + 1]), level, title_)
-             for level, title_, page in _bookmarks(reader) if page + 1 < len(bounds)]
+             for level, title_, page in _bookmarks(reader)
+             if page + 1 < len(bounds) and bounds[page] < len(lines)]  # not of empty pages at the end
     return Doc(title, "pdf", lines, sorted(heads, key=lambda head: head[0]), pages)
 
 
@@ -325,12 +334,12 @@ _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 def from_docx(data: bytes) -> Doc:
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            info = archive.getinfo("word/document.xml")
-            if info.file_size > MAX_DOCX_XML:
-                raise PageError("the Word file's text is too big to read")
-            root = ElementTree.fromstring(archive.read(info))
-    except (zipfile.BadZipFile, KeyError, ElementTree.ParseError) as exc:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive, archive.open("word/document.xml") as part:
+            xml = part.read(MAX_DOCX_XML + 1)  # never more, whatever size the file says it has
+        if len(xml) > MAX_DOCX_XML:
+            raise PageError("the Word file's text is too big to read")
+        root = ElementTree.fromstring(xml)
+    except (zipfile.BadZipFile, KeyError, RuntimeError, zlib.error, ElementTree.ParseError) as exc:
         raise PageError(f"the Word file could not be read ({exc})") from None
     body = root.find(f"{_W}body")
     lines: list[str] = []

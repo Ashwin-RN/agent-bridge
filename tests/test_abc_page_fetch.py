@@ -246,3 +246,27 @@ def test_a_page_that_breaks_off_is_not_taken_for_a_whole_one(site: tuple[Site, i
     held.pages["/cut"] = (200, {"Content-Type": "text/html", **headers}, body)
     with pytest.raises(PageError, match="broke off"):
         fetcher(port)[0].get("http://example.org/cut")
+
+
+def test_a_page_whose_gzip_is_corrupt_is_refused_plainly(site: tuple[Site, int]) -> None:
+    held, port = site
+    packed = bytearray(gzip.compress(ARTICLE.encode()))
+    packed[10:14] = b"\xff\xff\xff\xff"  # the deflate stream right after gzip's header
+    held.pages["/bad"] = (200, {"Content-Type": "text/html", "Content-Encoding": "gzip"}, bytes(packed))
+    with pytest.raises(PageError, match="the request to example.org failed"):
+        fetcher(port)[0].get("http://example.org/bad")
+
+
+def test_a_host_that_is_no_valid_name_is_refused_plainly(site: tuple[Site, int]) -> None:
+    _, port = site
+    getter, connected = fetcher(port)
+    with pytest.raises(PageError, match="not a valid host name"):
+        getter.get("http://a..b/")
+    assert connected == []
+
+
+def test_a_path_and_query_with_letters_outside_ascii_are_sent_percent_encoded(site: tuple[Site, int]) -> None:
+    held, port = site
+    held.pages["/wiki/Caf%C3%A9?q=cr%C3%A8me%20br%C3%BBl%C3%A9e&x=1"] = html(ARTICLE)
+    reply = fetcher(port)[0].get("http://example.org/wiki/Café?q=crème%20brûlée&x=1")
+    assert reply.status == 200 and b"Retries" in reply.body

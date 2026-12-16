@@ -17,11 +17,12 @@ import ipaddress
 import json
 import socket
 import ssl
+import string
 import time
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 USER_AGENT = "abc-page/1 (reads one page for a terminal coding agent)"
 ACCEPT = "text/html,application/xhtml+xml,application/pdf,text/plain;q=0.9,*/*;q=0.5"
@@ -98,7 +99,7 @@ class Fetcher:
                                 if p.strip().lower().startswith("charset=")), None)
                 data = _body(reply, deadline)
                 return Response(url, reply.status, kind.strip().lower(), charset, data)
-            except (OSError, http.client.HTTPException) as exc:
+            except (OSError, http.client.HTTPException, zlib.error) as exc:
                 raise PageError(f"the request to {urlsplit(url).hostname} failed ({_why(exc)})") from None
             finally:
                 conn.close()
@@ -113,7 +114,10 @@ class Fetcher:
             raise PageError("an address with a user name or password in it is not read")
         if not parts.hostname:
             raise PageError(f"the address has no host: {url}")
-        host = parts.hostname.encode("idna").decode("ascii")
+        try:
+            host = parts.hostname.encode("idna").decode("ascii")
+        except UnicodeError:
+            raise PageError(f"the address has a host that is not a valid host name: {url}") from None
         try:
             port = parts.port or (443 if parts.scheme == "https" else 80)
         except ValueError:
@@ -145,6 +149,7 @@ class Fetcher:
             conn = http.client.HTTPConnection(host, port, timeout=_left(deadline))
         conn.sock = sock  # already open to the checked address: `request` does not connect again
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        target = quote(target, safe=string.punctuation)  # what is not printable ASCII, as UTF-8; a `%XX` stays
         return conn, target
 
 
