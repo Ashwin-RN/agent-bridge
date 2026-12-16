@@ -257,3 +257,9 @@ Claude Code 2.1.347, Codex 0.177.4, agy 1.5.30.
 - **Speed against main (raw timing, one start, one turn):** first frame 1.9 s (main 5.3 s with a cold cache); a key while the scene plays 22 ms (main 8 ms), after it 5 ms; a key while streaming 11 ms with the scene off, 84 ms with Auto (one sample); output while streaming 105 KB/s off, 249 KB/s with Auto. The owner's first real chat on it was laggy; see known limits.
 - **Tests:** the test files of the parts changed, 386 passed with two failures there at c4cfcbc too: `test_the_dark_palette_is_todays_look_byte_for_byte` fails after any test that opened a window (the scene's colours stay set), and `test_6b_escape_interrupts_a_started_turn_and_closes_its_steps` failed in about one run in three on both commits. The full suite was not run on either.
 - **Since a2c77bc:** the working strip is off by default.
+
+## The warm fresh start and abc's search (2026-12-16, Windows 11, branch `window`)
+
+- **The long task (nine turns), Claude Code on haiku at medium, `fresh_start` at `warm`.** With the search by single entries: one of two passes accepted; the other lost the answer about turn 2, whose reply shared no word with the question. With whole exchanges (0e3ab09): three of three accepted, all four answers right.
+- **What it saved: nothing here.** Three passes warm sent 3.20M, 3.33M and 4.40M tokens (mean 3.64M, $0.083 at list price, 33 to 42 calls); two with the default sent 3.61M and 3.67M (mean 3.64M, $0.078, 29 and 30 calls). The fresh start comes before turn 8 of 9 and is paid for with more calls. The passes also took longer (276 to 297 s against 164 and 176 s); other work ran on the PC at the time, so how much of that is the fresh start is not known.
+- So `warm` stays off by default. A conversation much longer than this one was not measured. The fresh start after an hour's gap uses the same search and was not run again on a real CLI.
