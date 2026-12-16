@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 
 import pytest
 
@@ -56,3 +58,22 @@ def _no_real_window(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.Te
     from agent_bridge.chat import window
 
     monkeypatch.setattr(window, "program", lambda: [str(tmp_path_factory.getbasetemp() / "no-window")])
+
+
+@pytest.fixture
+def plain_host_env(tmp_path: Path, _external_bridge_pids: set[int]) -> dict[str, str]:
+    """For stdio tests that need a plain host, mask only bridges above the test process."""
+    env = dict(os.environ)
+    if _external_bridge_pids:
+        (tmp_path / "sitecustomize.py").write_text(
+            "from agent_bridge import nesting\n"
+            "command_line = nesting._process_command_line\n"
+            f"external_pids = {_external_bridge_pids!r}\n"
+            "nesting._process_command_line = lambda pid: [] if pid in external_pids else command_line(pid)\n",
+            encoding="utf-8",
+        )
+        search_path = [str(tmp_path)]
+        if env.get("PYTHONPATH"):
+            search_path.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(search_path)
+    return env
