@@ -86,9 +86,10 @@ class Carry:
     def crosses(self) -> bool:
         return bool(self.going_to())
 
-    def message(self, text: str) -> str:
-        """What the owner's first message goes as: the handover, then the message, marked as the owner's and whole."""
-        return f"{self.handover}\n\n{handover.OWNER_MARK}\n{text}" if self.handover else text
+    def message(self, text: str, found: str | None = None) -> str:
+        """What the owner's first message goes as: the handover, what was found for it (`handover.earlier`), then the
+        message."""
+        return handover.marked(text, self.handover, found)
 
     def head(self) -> str:
         """The first line: what is carried on, and how the first message goes."""

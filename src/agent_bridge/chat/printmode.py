@@ -458,6 +458,11 @@ class _PrintRun:
             sent = await self._fresh_message(text)
             if sent is None:
                 return EXIT_FAILED
+        elif self.record is not None and self.trace is not None and (session := self.ready.session_id):
+            from agent_bridge.chat import handover
+
+            if await asyncio.to_thread(handover.was_set_aside, self.trace.state_dir, session):
+                sent = handover.marked(text, await self._earlier(session, text))
         await self._lines_before_send()
         self.sent = True
         owner = self.record.owner(text) if self.record is not None else None  # before its turn's events can come
@@ -489,7 +494,12 @@ class _PrintRun:
         self._record_lines()
         if not joined:
             self._line(NOT_FILED)
-        return carry.message(text)
+        return carry.message(text, await self._earlier(session, text) if joined else None)
+
+    async def _earlier(self, session: str | None, text: str) -> str | None:
+        from agent_bridge.chat import handover
+
+        return await asyncio.to_thread(handover.earlier, self.record.state_dir, session, text, set())
 
     async def _lines_before_send(self) -> None:
         """A line the work record may still owe (a session or job on a provider its conversation has never been on,
@@ -523,7 +533,7 @@ class _PrintRun:
         if self.trace is not None:
             self.trace.fresh_start(fresh.set_aside, len(fresh.handover))
         self._line(fresh.print_line(session))
-        return fresh.message(text)
+        return fresh.message(text, await self._earlier(session, text))
 
     async def _take_before_send(self) -> int | None:
         """What the session has queued before the message goes is taken first: a session that ended, or a setting

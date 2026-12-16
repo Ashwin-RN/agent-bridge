@@ -45,7 +45,28 @@ async def carried(agent: Any, text: str, tell: Callable[[Any], None]) -> str:
     if not filed:
         tell(Notice(carry.NOT_FILED))
     record_lines(agent, tell)
-    return agent.carry.message(text)
+    return agent.carry.message(text, await _earlier(agent, ready.session_id, text) if filed else None)
+
+
+async def _earlier(agent: Any, session: str, text: str) -> str | None:
+    """What was set aside and matches the message, for a session that started from a handover now."""
+    agent.given, agent.asked = set(), session
+    return await asyncio.to_thread(handover.earlier, agent.record.state_dir, session, text, agent.given)
+
+
+async def with_earlier(agent: Any, text: str) -> str:
+    """A later message of the owner's, with what matches it of the part of the conversation that was set aside."""
+    session = agent.ready.session_id
+    if agent.record is None or not session:
+        return text
+    if agent.asked != session:  # one reopened may have started from a handover in an earlier window
+        agent.asked, agent.given = session, None
+        if agent.trace is not None and await asyncio.to_thread(handover.was_set_aside, agent.trace.state_dir, session):
+            agent.given = set()
+    if agent.given is None:
+        return text
+    return handover.marked(text, await asyncio.to_thread(handover.earlier, agent.record.state_dir, session, text,
+                                                         agent.given))
 
 
 async def fresh_start(agent: Any, text: str, tell: Callable[[Any], None],
@@ -67,7 +88,7 @@ async def fresh_start(agent: Any, text: str, tell: Callable[[Any], None],
     except Exception:  # noqa: BLE001 - no fresh start is ever a reason not to send: it goes as typed
         return text
     if plan is None:
-        return text
+        return await with_earlier(agent, text)
     clearing = handover.Clearing(plan.old_session)
     hold(clearing)
     try:
@@ -97,6 +118,6 @@ async def fresh_start(agent: Any, text: str, tell: Callable[[Any], None],
                     tell(CallFailed(f"set_{what}", str(exc)))
         trace.fresh_start(plan.set_aside, len(plan.handover))
         tell(Notice(plan.notice(filed)))
-        return plan.message(text)
+        return plan.message(text, await _earlier(agent, clearing.new_session, text) if filed else None)
     finally:
         hold(None)

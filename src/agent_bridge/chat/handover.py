@@ -14,6 +14,10 @@ owner's (`Plan.message`), and is never cut. The record is already scrubbed of se
 message of a turn that used a connector: nothing else is read. A conversation with no owner message and no reply on
 record has no handover, and so no fresh start.
 
+What was set aside is searched with every message of the owner's after that (`earlier`), by abc, not the model: a
+question about an early turn is answered also where the owner asked for no command to be run, and without a step of
+the model's. The entries that match best go before the message, whole, each once to a session.
+
 The decision (`decide`), from counts abc already keeps (`trace.py`, `trace_events` in `bridge.db`, read only), for
 the session asked for alone since its last start (the newest `session`/`start` row of it that is not a reopened one:
 the session's own start, a `/clear`, an earlier fresh start):
@@ -89,6 +93,13 @@ LAST_REPLY = "Your last reply:"
 # The record keeps no reply for a turn whose work it does not keep (`record.py`), so its newest reply can be an old one.
 LAST_REPLY_OLD = ("The last reply on record, which may not be your latest (the owner's later messages with no reply "
                   "on record: {count}):")
+
+# What abc finds in the part set aside, for one message: about 2,000 tokens at most, where a call saved 100,000.
+EARLIER_MOST = 8000
+EARLIER_ENTRIES = 5
+EARLIER_WORDS = 3  # a message with fewer words to search for ("yes, go on") asks nothing of what was set aside
+EARLIER = ("[abc searched the part of this conversation that was set aside with the owner's new message, and found "
+           "this, the best match first. Where it differs from what the owner says now, the owner's words win.]")
 
 NOTICE = ("abc started the session again from a short handover: about {tokens} tokens of earlier context set aside. "
           "The details are on record, and the agent looks them up when it needs them.")
@@ -305,6 +316,50 @@ def ensure_joined(state_dir: Path, session_id: str | None, conversation: str, *,
     return bool(joined)
 
 
+# --- what was set aside --------------------------------------------------------------------------------------------
+
+
+def was_set_aside(trace_state: Path, session_id: str) -> bool:
+    """Whether abc started this session from a handover."""
+    rows = trace.session_rows(trace_state, [session_id], ("mechanism",))
+    return any(row.name == "fresh_start" for row in rows or ())
+
+
+def earlier(record_state: Path, session_id: str, message: str, given: set[int]) -> str | None:
+    """What the conversation's other sessions have on record that matches the owner's `message` best, or None. The
+    entries in `given` are in the session already; those found are added to it."""
+    from agent_bridge.chat.record_cli import search, words
+
+    if message.lstrip().startswith("/") or len(words(message)) < EARLIER_WORDS:
+        return None
+    try:
+        conversation = conversation_of(record_state, session_id)
+        conn = record.open_ro(record_state) if conversation is not None else None
+        if conn is None:
+            return None
+        try:
+            found = search(conn, conversation, message, 4 * EARLIER_ENTRIES + len(given))
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return None  # the model can still look it up
+    parts, room = [EARLIER], EARLIER_MOST
+    for row in found:
+        if row["session_id"] == session_id or row["id"] in given:
+            continue
+        if len(row["text"]) > room or len(parts) > EARLIER_ENTRIES:
+            break
+        parts.append(f"{row['kind']}, turn {row['turn']}:\n{row['text']}")
+        room -= len(row["text"])
+        given.add(row["id"])
+    return "\n\n".join(parts) if len(parts) > 1 else None
+
+
+def marked(text: str, *before: str | None) -> str:
+    """The owner's message after what abc puts before it, marked as the owner's and whole."""
+    return "\n\n".join([*filter(None, before), f"{OWNER_MARK}\n{text}"]) if any(before) else text
+
+
 # --- the plan ------------------------------------------------------------------------------------------------------
 
 
@@ -325,9 +380,9 @@ class Plan:
         """The tokens of earlier context set aside: the context over the start."""
         return max(0, self.counts.context - self.counts.start)
 
-    def message(self, text: str) -> str:
-        """What is sent: the handover, then the owner's message, marked as the owner's and whole."""
-        return f"{self.handover}\n\n{OWNER_MARK}\n{text}"
+    def message(self, text: str, found: str | None = None) -> str:
+        """What is sent: the handover, what was found for the message (`earlier`), then the message."""
+        return marked(text, self.handover, found)
 
     def notice(self, filed: bool = True) -> str:
         return NOTICE.format(tokens=_about(self.set_aside)) + ("" if filed else NOT_FILED)

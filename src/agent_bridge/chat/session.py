@@ -97,6 +97,10 @@ class Agent:
     failed_note: str | None = None  # said when it does not start and the settings file chose it
     ready: SessionReady | None = None  # its session's facts, once it has them
     ended: bool = False
+    # What the part of the conversation set aside has given the session `asked` so far (`handover.earlier`: the
+    # entries' numbers); None when nothing was set aside for it.
+    given: set[int] | None = None
+    asked: str | None = None
 
 
 class Starter(Protocol):
@@ -731,6 +735,8 @@ class Session:
                 sent = await handing.carried(agent, text, self.tell)
             elif own and self._fresh_due(agent, text):
                 sent = await handing.fresh_start(agent, text, self.tell, self._hold_clear)
+            elif own:
+                sent = await handing.with_earlier(agent, text)
             sent, notes = self._with_notes(sent) if own else (sent, 0)
             await handing.lines_before_send(agent, self.tell)
             self._preparing = False
