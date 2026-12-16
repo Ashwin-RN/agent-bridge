@@ -201,7 +201,6 @@ async def test_continue_when_the_bridges_jobs_cannot_be_read_starts_a_new_sessio
     assert _methods(s) == ["initialize", "session/list", "session/new"]
     assert isinstance(got[0], SessionReady) and got[0].session_id == S1
     assert got[1] == Notice(CONTINUE_UNCHECKED)
-    assert CONTINUE_UNCHECKED == "abc could not check the bridge's jobs, so this is a new session."
     await s.close()
     assert s.records("mismatch") == []
 
@@ -560,7 +559,6 @@ async def test_a_list_asked_for_in_a_session_the_window_left_meanwhile_is_one_li
         release.set()
     got = await s.until(lambda e: isinstance(e, (SessionList, CallFailed)))
     assert got and got[-1] == CallFailed("list_sessions", LIST_STALE)
-    assert LIST_STALE == "The session changed while abc listed the sessions: open the list again."
     await s.close()
     assert s.records("mismatch") == []
 

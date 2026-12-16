@@ -1,4 +1,4 @@
-"""`abc`: the Agent Bridge Console, the bridge's chat app."""
+"""`abc`: the Agent Base Console, the bridge's chat app."""
 
 from __future__ import annotations
 
@@ -111,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     from agent_bridge.chat.settings import (CLAUDE_ALL, CLAUDE_RESULTS, CLAUDE_SWITCHES, CODEX_RESULTS, FRESH_START,
                                             RECORD, RECORD_SHARE, TOOLS_SWITCH, TRACING)
 
-    parser = argparse.ArgumentParser(prog="abc", description="Agent Bridge Console: chat with an agent through the agent bridge.",
+    parser = argparse.ArgumentParser(prog="abc", description="Agent Base Console: chat with an agent through the agent bridge.",
                                      epilog="To check what abc needs: abc doctor. It writes nothing itself (Codex, "
                                             "asked for its version and sign-in, keeps its own helper files under its "
                                             "home, as any codex command does).")

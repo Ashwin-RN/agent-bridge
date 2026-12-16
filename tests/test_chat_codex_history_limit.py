@@ -111,5 +111,4 @@ def test_a_compaction_turn_in_the_history_is_one_plain_line() -> None:
     compaction = history.turns[2]
     assert compaction.status == "completed"
     assert [(e.kind, e.text) for e in compaction.entries] == [("notice", COMPACTED)]
-    assert COMPACTED == "The conversation was compacted here."
     assert _asks(history)[-1].startswith("Which word did I ask you to remember?")

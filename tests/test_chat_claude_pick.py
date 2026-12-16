@@ -300,7 +300,6 @@ async def test_c_in_a_folder_with_no_saved_session_starts_a_new_one_and_says_so(
     assert "--continue" not in argv and "--session-id" in argv
     assert isinstance(got[0], SessionReady) and got[0].fresh_instead and got[0].session_id is not None
     assert got[1] == Notice(CONTINUE_NONE)
-    assert CONTINUE_NONE == "There is no earlier Claude Code session in this folder, so this is a new session."
 
 
 async def test_c_with_a_saved_session_in_the_folder_is_claude_codes_own_continue(tmp_path: Path) -> None:

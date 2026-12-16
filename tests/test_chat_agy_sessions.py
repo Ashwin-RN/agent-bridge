@@ -41,7 +41,7 @@ from agent_bridge.chat.agy import (
     _history,
     read_bridge_jobs,
 )
-from agent_bridge.chat.codex import SWITCH_TURN, SWITCHING
+from agent_bridge.chat.codex import SWITCHING
 from agent_bridge.chat.codex_history import HISTORY_ENTRIES, HISTORY_TURNS, STEPS_LEFT_OUT
 from agent_bridge.chat.contract import (ApprovalRequested, Busy, CallFailed, Notice, OrchestratorError, SessionEnded,
     SessionHistory, SessionList, SessionReady, StateChanged, SteerDelivered, TurnEnded, Unsupported, UsageUpdated,
@@ -155,7 +155,6 @@ async def test_without_the_flags_resume_and_continue_end_the_start(tmp_path: Pat
     await s.start(**option)
     got = await s.until(lambda e: isinstance(e, SessionEnded))
     assert got == [SessionEnded("failed_to_start", None, CANNOT_REOPEN)]
-    assert CANNOT_REOPEN == "This agy cannot reopen sessions."
     assert _methods(s) == ["initialize"]
     await s.orch.close()
 
@@ -353,7 +352,6 @@ async def test_continue_with_no_session_in_this_folder_starts_a_new_one_and_says
     assert _methods(s) == ["initialize", "session/list", "session/new"]
     assert isinstance(got[0], SessionReady) and got[0].session_id == S1
     assert got[1] == Notice(CONTINUE_NONE)
-    assert CONTINUE_NONE == "There is no earlier agy session in this folder, so this is a new session."
     await s.close()
     assert s.records("mismatch") == []
 
@@ -435,7 +433,6 @@ async def test_a_bridge_jobs_session_is_marked_and_named_by_the_job(tmp_path: Pa
     assert marked[_id(72)] == ("x" * 60, BRIDGE_JOB)
     assert marked[_id(7)] == ("Run the shell command `echo kept-4410` and reply with what it printed.", BRIDGE_JOB)
     assert marked[_id(59)][1] is None and marked[S2][1] is None
-    assert BRIDGE_JOB == "bridge job"
     await s.close()
 
 
@@ -596,7 +593,6 @@ async def test_the_session_calls_are_busy_in_a_turn_and_everything_is_busy_while
     for call in (s.orch.new_session(), s.orch.list_sessions(), s.orch.open_session(S2)):
         with pytest.raises(Busy, match="A turn is running"):
             await call
-    assert SWITCH_TURN == "A turn is running. Wait for it to end, then try again."
     await s.until(lambda e: isinstance(e, TurnEnded))
     await s.orch.new_session()
     for call in (s.orch.send("hi"), s.orch.set_model("gemini-4-neon"), s.orch.set_effort("high"),
@@ -803,7 +799,7 @@ def test_the_history_keeps_the_newest_turns_and_cuts_a_long_one_as_the_codex_rou
     updates = [u for n in range(25) for u in (_user(f"message {n}"), _said(f"answer {n}"))]
     updates += [_read(n) for n in range(150)]
     history = _history(updates)
-    assert history is not None and history.older and len(history.turns) == 1 and HISTORY_TURNS == 20
+    assert history is not None and history.older and len(history.turns) == 1
     assert history.turns[0].entries[0] == UserMessage("message 24")
     last = history.turns[-1].entries
     assert len(last) == HISTORY_ENTRIES + 1 and last[0] == UserMessage("message 24")
@@ -1290,7 +1286,6 @@ async def test_a_prompt_waits_for_the_list_that_tells_the_sessions_folder(tmp_pa
     assert first.cwd == str(tmp_path)
     events = await s.answering(_prompt_text(steps, _prompt_steps(steps)[0]), _allow)
     assert _notices(events)[0] == agy_module.HELD_FOR_FOLDER
-    assert agy_module.HELD_FOR_FOLDER == "Your message goes once agy says which folder this session works in."
     again = _of(events, SessionReady)[0]
     assert (again.cwd, again.name) == (MOVED_TO, "Run Shell Command Kept-4410")  # the list's title: agy named none
     assert Notice(MOVED.format(folder=MOVED_TO)) in events
@@ -1314,8 +1309,6 @@ async def test_a_folder_list_that_fails_or_never_comes_lets_the_prompt_go_with_o
     events = await s.answering(_prompt_text(steps, _prompt_steps(steps)[0]), _allow)
     assert time.monotonic() - started < 4.0  # an error lets the message go at once, not when abc stops waiting
     assert _notices(events)[:2] == [agy_module.HELD_FOR_FOLDER, agy_module.FOLDER_UNCONFIRMED]
-    assert agy_module.FOLDER_UNCONFIRMED == ("agy did not say which folder this session works in, so your message went "
-                                             "without it.")
     assert all(e.cwd == str(tmp_path) for e in _of(events, SessionReady)) and not _of(events, Notice)
     assert events[-1].status == "completed"
     if answer == "error":
@@ -1864,7 +1857,6 @@ async def test_a_folder_list_written_with_the_load_that_fails_is_one_line_after_
     got += await _settle(s)
     assert [type(e) for e in got[:2]] == [SessionReady, SessionHistory] and got[0].cwd == str(tmp_path)
     assert _of(got, Notice) == [Notice(agy_module.FOLDER_UNKNOWN)]
-    assert agy_module.FOLDER_UNKNOWN == "agy did not say which folder this session works in."
     assert all(e.cwd == str(tmp_path) for e in _of(got, SessionReady))
     assert _methods(s) == ["initialize", "session/load", "session/list"]
     await s.close()

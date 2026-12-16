@@ -481,7 +481,9 @@ from agent_bridge.chat.contract import (
     UsageUpdated,
     UserMessage,
 )
+from agent_bridge.chat.images import IMAGE_NO_BYTES, IMAGE_TOO_LARGE
 from agent_bridge.chat.rpc import METHOD_NOT_FOUND, Reply, RequestId, RpcClosed, RpcError, RpcPeer, RpcStartError
+from agent_bridge.chat.settings import AGY_ASKING_MODES
 from agent_bridge.nesting import process_identity
 from agent_bridge.process_control import is_pid_alive
 from agent_bridge.storage import _is_owner_row_alive, _reconcile_session_safety_cur
@@ -493,9 +495,6 @@ AGY_BIN_ENV = "AGENT_BRIDGE_AGY_BIN"  # the bridge's setting for the agy program
 PROTOCOL_VERSION = 1
 CLIENT_NAME = "abc"
 PLAN = "plan"
-# The modes agy 1.5 lists, each of which asks or plans. A mode it lists beyond these is one abc does not know:
-# it is shown and can be switched to, and is not offered as a saved default (`Capabilities.unattended_modes`).
-ASKING_MODES = frozenset({"default", "accept-edits", "auto", PLAN})
 
 INITIALIZE = "initialize"
 NEW_SESSION = "session/new"
@@ -521,8 +520,6 @@ NOT_RUNNING = "The agy session is not running."
 NO_IMAGES = "This agy does not take images, so this message cannot carry one. Send it without the image."
 IMAGE_UNREADABLE = "Could not read the image {path}: {error}"  # before anything is written or a turn is opened
 IMAGE_EMPTY = "An image attachment needs a path or data."
-IMAGE_NO_BYTES = "The image {name} is empty."
-IMAGE_TOO_LARGE = "The image {name} is larger than abc sends ({size} bytes; the limit is {limit})."
 IMAGES_TOO_LARGE = "The images of this message are larger together than abc sends ({size} bytes; the limit is {limit})."
 EARLIER_REFUSED = "agy refused an earlier message of this turn: {message}"
 NOT_YET = "abc cannot do that on agy yet."
@@ -1834,7 +1831,7 @@ class AgyOrchestrator:
             sessions=sessions.get("load") is not None and sessions.get("list") is not None,
             # Each mode agy is known to list asks or plans (its skip is a start flag, reported as mode `default`).
             # One it lists that abc does not know is not offered for saving: abc cannot tell what it asks.
-            unattended_modes=tuple(m.id for m in self._modes if m.id not in ASKING_MODES),
+            unattended_modes=tuple(m.id for m in self._modes if m.id not in AGY_ASKING_MODES),
             mcp_edit=True,
         )
 

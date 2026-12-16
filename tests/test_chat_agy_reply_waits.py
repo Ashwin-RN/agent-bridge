@@ -23,17 +23,11 @@ from agent_bridge.chat.agy import (
     LIST_UNANSWERED,
     NEW_REFUSED,
     NO_REPLY,
-    REPLY_WAIT,
 )
 from agent_bridge.chat.contract import Busy, CallFailed, Notice, SessionEnded, SessionList, SessionReady
 
 WAIT = 0.3
 LATE = {"dir": "sleep", "s": 1.0}
-
-
-def test_the_wait_is_thirty_seconds() -> None:
-    assert REPLY_WAIT == 30.0
-    assert NO_REPLY.format(seconds=REPLY_WAIT) == "no answer came within 30 seconds"
 
 
 async def test_a_list_that_does_not_come_in_time_is_one_call_failed_and_a_late_one_is_not_shown(

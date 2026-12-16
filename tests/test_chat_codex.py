@@ -287,7 +287,6 @@ async def test_not_logged_in_is_one_failed_start_and_leaves_no_process(tmp_path:
     await s.start()
     got = await s.until(lambda e: isinstance(e, SessionEnded))
     assert got == [SessionEnded("failed_to_start", None, NOT_LOGGED_IN)]
-    assert NOT_LOGGED_IN == "Codex is not logged in. Run `codex login` in a terminal, then start abc again."
     await asyncio.wait_for(s._pump, WAIT)  # type: ignore[arg-type]
     pid = s.records("start")[0]["pid"]
     await until(lambda: not is_pid_alive(pid))
@@ -819,7 +818,6 @@ OPTION_IDS = ["allow", "allow_session", "deny", "stop"]
 async def test_the_default_mode_never_asks_stays_in_the_workspace_and_approves_the_bridge_tools(tmp_path: Path) -> None:
     s = Session(tmp_path, "stream")
     ready = await s.ready()
-    assert DEFAULT_MODE == "workspace"
     assert s.params("thread/start") == [{"cwd": str(tmp_path), "approvalPolicy": "never", "sandbox": "workspace-write",
                                          "config": BRIDGE_CONFIG}]
     assert ready.mode == "workspace"

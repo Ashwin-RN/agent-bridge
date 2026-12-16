@@ -196,7 +196,7 @@ from agent_bridge.chat.contract import (
     Unsupported,
     UsageUpdated,
 )
-from agent_bridge.chat.images import elsewhere
+from agent_bridge.chat.images import IMAGE_NO_BYTES, IMAGE_TOO_LARGE, elsewhere
 from agent_bridge.chat.settings import CLAUDE_SUBAGENT_ADVISER
 from agent_bridge.nesting import CLAUDE_SESSION_ENV, ENV_PARENT_JOB, ENV_PARENT_OWNER
 from agent_bridge.status_text import line_model
@@ -299,8 +299,6 @@ NO_FAST = ("abc does not offer Claude Code's fast mode: it runs on usage credits
            "abc no way to read or set it.")
 # An image held in memory that is empty or larger than `MAX_IMAGE_BYTES` is refused before a turn opens, in the
 # words the agy route uses.
-IMAGE_NO_BYTES = "The image {name} is empty."
-IMAGE_TOO_LARGE = "The image {name} is larger than abc sends ({size} bytes; the limit is {limit})."
 # The agent's own MCP servers (see MCP servers): where Claude Code keeps them, and every line the two calls send.
 MCP_STATUS = "mcp_status"
 MCP_SCOPES: tuple[Choice, ...] = (

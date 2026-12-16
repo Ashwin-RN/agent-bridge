@@ -670,6 +670,7 @@ from agent_bridge.chat.contract import (
     Unsupported,
     UsageUpdated,
 )
+from agent_bridge.chat.images import IMAGE_NO_BYTES, IMAGE_TOO_LARGE
 from agent_bridge.chat.rpc import METHOD_NOT_FOUND, Reply, RequestId, RpcClosed, RpcError, RpcPeer, RpcStartError
 from agent_bridge.nesting import ENV_PARENT_JOB, ENV_PARENT_OWNER
 from agent_bridge.stream_events import StreamEvent, unwrap_shell_command
@@ -970,8 +971,6 @@ _IMAGE_SUFFIX = {"image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg",
                  "image/webp": ".webp"}
 # An image held in memory that is empty or larger than `MAX_IMAGE_BYTES` is refused before a turn opens and before
 # any temp file is written, in the words the agy route uses.
-IMAGE_NO_BYTES = "The image {name} is empty."
-IMAGE_TOO_LARGE = "The image {name} is larger than abc sends ({size} bytes; the limit is {limit})."
 _TURN_STATUS = {"completed": "completed", "interrupted": "interrupted", "failed": "failed"}
 
 

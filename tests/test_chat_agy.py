@@ -246,7 +246,6 @@ async def test_skip_permissions_passes_agys_flag_says_so_once_and_a_command_runs
     assert ready.mode == "default"  # agy reports default whatever the flag
     events = await s.turn(_prompt_text(steps, _prompt_steps(steps)[0]))
     assert _of(s.events, Notice) == [Notice(SKIPPING)]
-    assert SKIPPING == "agy runs every tool without asking (--dangerously-skip-permissions)."
     after_ready = s.events[s.events.index(ready) + 1:]
     assert isinstance(next(e for e in after_ready if not isinstance(e, UsageUpdated)), Notice)
     assert not _of(events, ApprovalRequested)

@@ -22,7 +22,6 @@ from typing import Any
 import pytest
 
 from agent_bridge.chat import cli, clipboard, images, mcp_edit
-from agent_bridge.chat import settings as settings_mod
 from agent_bridge.chat.settings import load_settings
 
 
@@ -149,12 +148,6 @@ def test_the_modes_of_agy_that_ask_or_plan_are_still_saved_and_started_from(tmp_
     loaded = load_settings(saved.path)
     assert loaded.problem is None
     assert cli.saved_start(cli.build_parser().parse_args([]), loaded, "agy", mode=True) == {"mode": mode}
-
-
-def test_the_modes_saved_for_agy_are_the_ones_its_adapter_knows_to_ask() -> None:
-    from agent_bridge.chat.agy import ASKING_MODES
-
-    assert settings_mod.SAVED_MODES_ONLY == {"agy": ASKING_MODES}
 
 
 # --- Codex: the line about another tier, and a reopened session's history ---------------------------------------------

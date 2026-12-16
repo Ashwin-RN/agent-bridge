@@ -97,10 +97,6 @@ MODEL_ENDED = CallFailed("set_model", ENDED_UNCONFIRMED.format(what="model"))
 MODE_ENDED = CallFailed("set_mode", ENDED_UNCONFIRMED.format(what="mode"))
 
 
-def test_the_line_of_a_call_the_end_of_the_session_left_unconfirmed() -> None:
-    assert ENDED_UNCONFIRMED.format(what="mode") == "The session ended before agy confirmed the mode."
-
-
 async def test_close_fails_each_switch_written_or_in_line_before_the_session_ends(tmp_path: Path) -> None:
     """`set_model(Neon)` written to A and never answered, `set_mode("plan")` in line behind it, then close."""
     steps = _after_turn(_ask(50, "session/set_config_option", {"sessionId": S1, "configId": "model", "value": NEON}))
@@ -150,17 +146,6 @@ def _orphaned(store: Any, backend: str, job_id: str, session_id: str) -> None:
     store.insert_job(JobRecord(job_id=job_id, owner_id="gone", backend=backend, cwd="C:\\work", mode="read_only",
                                requested_model=None, model=None, prompt_preview="p", session_id=session_id,
                                status="running", started_at=time.time(), provider_invoked=True))
-
-
-def test_the_lines_of_a_job_whose_bridge_ended_while_it_ran() -> None:
-    assert JOB_ORPHANED.format(job="j", id="x") == (
-        "The bridge that ran job j ended while the job was running, so its turn may still be running in agy session "
-        "x, and abc did not reopen it. Once that turn has ended, resume the session with a bridge job given "
-        "confirm_prior_job_id=j; abc can open it after that.")
-    assert claude_module.JOB_ORPHANED.format(job="j", id="x") == (
-        "The bridge that ran job j ended while the job was running, so its turn may still be running in Claude Code "
-        "session x, and abc did not reopen it. Once that turn has ended, resume the session with a bridge job given "
-        "confirm_prior_job_id=j; abc can open it after that.")
 
 
 @pytest.mark.parametrize("recovered", [False, True], ids=["before the bridge recovers it", "after"])

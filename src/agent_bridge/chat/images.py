@@ -27,6 +27,10 @@ from urllib.request import url2pathname
 
 from agent_bridge.chat.contract import ImageAttachment, MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGE_BYTES
 
+# What every route says of an image it cannot send.
+IMAGE_NO_BYTES = "The image {name} is empty."
+IMAGE_TOO_LARGE = "The image {name} is larger than abc sends ({size} bytes; the limit is {limit})."
+
 MARK = "[Image #{number}]"
 MARKS_COUNTED = 1_000_000  # a mark with a number from here on was not given by abc: it does not move the numbering
 # A mark's number has at most nine digits: abc gives none longer, and text written like a mark with more is plain

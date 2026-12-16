@@ -139,9 +139,11 @@ GUESS_NVIDIA = ("off", "on")  # the first is abc's default: nothing goes to NVID
 # holds every route's `Capabilities.unattended_modes`.
 NEVER_SAVED_MODES = frozenset({"bypassPermissions", "full-access"})
 # agy's modes are the ones its session lists, so one that asks nothing has no id to name here ahead of time. For agy
-# only the modes abc knows to ask or plan are saved, or started from the file (the adapter's `ASKING_MODES`: a test
-# pins that the two are the same). Any other mode of agy's is still there to switch to in the window, or with --mode.
-SAVED_MODES_ONLY: Mapping[str, frozenset[str]] = {"agy": frozenset({"default", "accept-edits", "auto", "plan"})}
+# only these, the modes agy 1.5 lists, each of which asks or plans, are saved, or started from the file. Any other mode
+# of agy's is one abc does not know: it is still there to switch to in the window, or with --mode, and is not offered as
+# a saved default (`Capabilities.unattended_modes`).
+AGY_ASKING_MODES = frozenset({"default", "accept-edits", "auto", "plan"})
+SAVED_MODES_ONLY: Mapping[str, frozenset[str]] = {"agy": AGY_ASKING_MODES}
 # A saved mode is an id of plain characters, so nothing unseen (a space, a zero-width mark) rides along to the agent;
 # and it is compared without case and punctuation, so `BYPASSPERMISSIONS` and `full_access` are never saved either.
 _MODE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*\Z")

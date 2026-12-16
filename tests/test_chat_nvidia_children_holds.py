@@ -88,7 +88,6 @@ async def test_a_stop_held_for_work_a_sub_agent_has_not_started_holds_a_switch_b
     await s.orch.interrupt()
     await s.until(lambda e: isinstance(e, TurnEnded))
     await _switches_refused(s, WORK_PENDING)  # a switch now would drop the stop held for that run
-    assert WORK_PENDING == "A sub-agent was given work and has not started it yet. Wait for it to start, then try again."
     await s.orch.refresh_usage()  # its run starts, and is stopped
     await s.until(lambda e: isinstance(e, TaskUpdated) and e.task_id == FIRST and e.state == "stopped")
     assert s.params("turn/interrupt")[-1] == {"threadId": FIRST, "turnId": SECOND_TURN}

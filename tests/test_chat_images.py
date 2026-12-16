@@ -22,7 +22,7 @@ from test_chat_claude import _ready as claude_ready
 from test_chat_codex import RIVERS
 from test_chat_codex import Session as CodexSession
 
-from agent_bridge.chat import agy, claude, clipboard, codex, images
+from agent_bridge.chat import claude, clipboard, images
 from agent_bridge.chat.contract import (MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGE_BYTES, ImageAttachment, OrchestratorError,
     TurnStarted)
 
@@ -179,11 +179,6 @@ def test_an_image_file_is_held_as_its_bytes_with_its_media_type(tmp_path: Path) 
 EMPTY_OR_LARGE = [(b"", claude.IMAGE_NO_BYTES.format(name="given")),
                   (b"x" * (MAX_IMAGE_BYTES + 1), claude.IMAGE_TOO_LARGE.format(name="given", size=MAX_IMAGE_BYTES + 1,
                                                                              limit=MAX_IMAGE_BYTES))]
-
-
-def test_the_routes_refuse_in_the_words_the_agy_route_uses() -> None:
-    assert claude.IMAGE_NO_BYTES == codex.IMAGE_NO_BYTES == agy.IMAGE_NO_BYTES
-    assert claude.IMAGE_TOO_LARGE == codex.IMAGE_TOO_LARGE == agy.IMAGE_TOO_LARGE
 
 
 @pytest.mark.parametrize(("data", "line"), EMPTY_OR_LARGE, ids=["empty", "too-large"])

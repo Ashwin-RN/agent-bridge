@@ -311,7 +311,7 @@ To update, close abc and every agent window that runs the bridge (Claude Code, C
 
 ### abc, the chat app
 
-`abc` is the Agent Bridge Console: a terminal chat app that talks to an agent through the bridge. The one-line install above installs it with everything it needs. Its window is a program of its own that comes with the install. What else it needs is the optional extra `chat`, so the MCP bridge installs without it. In a clone:
+`abc` is the Agent Base Console: a terminal chat app that talks to an agent through the bridge. The one-line install above installs it with everything it needs. Its window is a program of its own that comes with the install. What else it needs is the optional extra `chat`, so the MCP bridge installs without it. In a clone:
 
 ```
 uv sync --extra chat

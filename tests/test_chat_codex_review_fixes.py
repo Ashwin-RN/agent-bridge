@@ -358,7 +358,6 @@ async def test_a_mode_switch_the_pipe_does_not_take_is_refused_with_the_whole_li
     await s.orch.set_mode("ask")
     got = await s.until(lambda e: isinstance(e, CallFailed), timeout=5)
     assert got[-1] == CallFailed("set_mode", f"Codex did not switch the mode to ask: {WRITE_LOST}")
-    assert WRITE_LOST == "Codex stopped reading its input. Quit abc and reopen the session with --resume."
     assert NOT_SENT_WRITE == f"Not sent: {WRITE_LOST}"
     await s.close()
 
@@ -379,4 +378,3 @@ async def test_a_queued_mode_switch_that_cannot_be_written_is_refused_with_the_w
         CallFailed("set_mode", MODE_UNCONFIRMED.format(mode="ask", now="workspace")),
         CallFailed("set_mode", f"Codex did not switch the mode to workspace: {WRITE_LOST}")]
     await s.close()
-

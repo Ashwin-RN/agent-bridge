@@ -6,7 +6,7 @@ agent-bridge lets the coding CLI you're working in hand a task to another one on
 
 It runs locally and uses the subscriptions you already have. You can also use a [hosted model API](#hosted-model-apis) with a key. You don't need a web app or a background service. The bridge starts when your CLI opens and stops when it closes.
 
-## abc, the Agent Bridge Console
+## abc, the Agent Base Console
 
 `abc` is the terminal chat app that comes with the bridge. One window talks to Claude Code, Codex, Antigravity (`agy`) or a hosted model, and shows each sub-agent the agent starts as a row you can open and stop. `abc -p "message"` runs one message with no screen. Install it with [one line](docs/install.md#install-abc-with-one-line); everything it does is in [Chat app](docs/install.md#chat-app).
 
@@ -70,7 +70,7 @@ Tried one? [Open an issue](https://github.com/Ashwin-RN/agent-bridge/issues/new)
 
 You do this once on each machine. Follow [Hosted model APIs](#hosted-model-apis) to set up key-based jobs.
 
-To install the bridge with abc (Agent Bridge Console), its terminal chat app that talks to an agent through the bridge, in one line instead, see [Install abc with one line](docs/install.md#install-abc-with-one-line).
+To install the bridge with abc (Agent Base Console), its terminal chat app that talks to an agent through the bridge, in one line instead, see [Install abc with one line](docs/install.md#install-abc-with-one-line).
 
 1. **Install `uv`.** It installs and runs the bridge, and fetches Python 3.12 if the machine doesn't have it. Get it from the [uv install page](https://docs.astral.sh/uv/getting-started/installation/). You also need `git`.
 
@@ -281,7 +281,7 @@ Modes, worktrees, environment filtering and nesting limits are covered in [docs/
 | Page | What's in it |
 |---|---|
 | [Install](docs/install.md) | The installer, registering by hand, other MCP clients, skills, updating and uninstalling |
-| [Chat app](docs/install.md#chat-app) | abc, the Agent Bridge Console: the terminal chat app, its one-line install, options, commands, settings, vim mode, themes and `abc doctor`; the small start, big results, the work record and `abc recall`, carrying a conversation on and the fresh start |
+| [Chat app](docs/install.md#chat-app) | abc, the Agent Base Console: the terminal chat app, its one-line install, options, commands, settings, vim mode, themes and `abc doctor`; the small start, big results, the work record and `abc recall`, carrying a conversation on and the fresh start |
 | [Backends and models](docs/backends-and-models.md) | Backend names, model shortcuts, defaults, plan rules and API-key jobs |
 | [Tools](docs/tools.md) | The five MCP tools: arguments, replies, paging, failures and retries |
 | [Safety](docs/safety.md) | What a job can touch, environment filtering, worktree edits and nesting; what abc stores and what reaches a provider |

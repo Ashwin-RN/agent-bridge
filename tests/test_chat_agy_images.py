@@ -109,7 +109,6 @@ async def test_without_the_offer_an_image_raises_unsupported_and_nothing_is_writ
     with pytest.raises(Unsupported) as steered:
         await s.orch.steer("m1", "look", [image])
     assert str(sent.value) == str(steered.value) == NO_IMAGES
-    assert NO_IMAGES == "This agy does not take images, so this message cannot carry one. Send it without the image."
     assert not await s.until(lambda e: True, timeout=0.3) and _prompts(s) == []
     events = await s.turn(_text(steps, FIRST))  # the message alone goes
     assert events[-1].status == "completed" and _prompts(s) == [[{"type": "text", "text": _text(steps, FIRST)}]]

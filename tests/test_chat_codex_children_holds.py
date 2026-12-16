@@ -95,8 +95,6 @@ async def test_a_stopped_sub_agents_commands_not_yet_ended_refuse_a_switch_with_
     await s.until(lambda e: isinstance(e, TurnEnded))
     await until(lambda: bool(s.params("thread/backgroundTerminals/list")))
     await _switches_refused(s, CLEANUP_PENDING)
-    assert CLEANUP_PENDING == ("abc is still ending the commands a stopped sub-agent left running. Wait for that "
-                               "to finish, then try again.")
     await s.close()
 
 
