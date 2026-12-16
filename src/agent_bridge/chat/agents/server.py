@@ -40,7 +40,6 @@ from agent_bridge.chat.agents.manager import AgentManager
 from agent_bridge.process_control import is_pid_alive
 
 HOST = "127.0.0.1"
-DROP_FOLDER = ".abc-agent"
 DROP_POLL = 0.1
 IGNORED = ".gitignore"
 OPS = frozenset({"start", "list", "read", "tell", "stop", "page"})  # `page`: `abc page` (`chat/pages`)

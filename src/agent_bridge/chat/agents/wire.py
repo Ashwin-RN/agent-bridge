@@ -29,6 +29,7 @@ VERSION = 1
 ADDR_ENV = "ABC_AGENT_ADDR"
 TOKEN_ENV = "ABC_AGENT_TOKEN"
 DROP_ENV = "ABC_AGENT_DROP"
+DROP_FOLDER = ".abc-agent"  # in the window's folder; holds the folder DROP_ENV names
 # Set in a job's own environment (with the two above set empty): a job cannot start or manage jobs.
 JOB_ENV = "ABC_AGENT_JOB"
 

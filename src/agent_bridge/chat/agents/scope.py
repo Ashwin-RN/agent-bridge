@@ -12,12 +12,14 @@ import os
 import re
 from dataclasses import dataclass, field
 
+from agent_bridge.chat.agents.wire import DROP_FOLDER
+
 # The most lines one job is given unless `--whole` is passed. NOT MEASURED YET: to be set by measurement (the share of
 # its files a job really opens, by size, on the routes abc runs). The Lean Tests run gave four agents about 70,000 lines
 # and most of the big files were left unread; this is a placeholder below that.
 LINE_LIMIT = 15_000
 
-SKIP_DIRS = frozenset({".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
+SKIP_DIRS = frozenset({DROP_FOLDER, ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
                        ".pytest_cache", ".ruff_cache", ".tox", "dist", "build", ".idea", ".vscode"})
 FILES_MOST = 5_000  # files counted at most; past it the count says it was cut
 SNIFF_BYTES = 8192  # a file with a NUL byte here is not text

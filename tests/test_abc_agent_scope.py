@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from agent_bridge.chat.agents import scope as scoping
-from agent_bridge.chat.agents import replies
+from agent_bridge.chat.agents import replies, wire
 from agent_bridge.chat.agents.job import AgentError
 from agent_bridge.chat.agents.reads import ReadRecord
 from agent_bridge.chat.scripted import ScriptedOrchestrator
@@ -174,3 +174,12 @@ def test_a_part_from_line_0_counts_from_line_1(tmp_path: Path) -> None:
     files(tmp_path, a=20)
     found = scoping.count(["a.py:0-10"], str(tmp_path))
     assert found.total == 10 and found.files[0].named == "a.py:1-10"
+
+
+def test_the_folder_of_the_windows_own_requests_is_not_counted(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("x\n", encoding="utf-8")
+    own = tmp_path / wire.DROP_FOLDER / "4312"
+    own.mkdir(parents=True)
+    (own.parent / ".gitignore").write_text("*\n", encoding="utf-8")
+    (own / "1.req").write_text("{}\n", encoding="utf-8")
+    assert [one.shown for one in scoping.count(["."], str(tmp_path)).files] == ["a.py"]

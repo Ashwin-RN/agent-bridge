@@ -38,7 +38,7 @@ from collections.abc import Callable, Coroutine, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from agent_bridge.chat.agents import replies, routes, scope as scoping
+from agent_bridge.chat.agents import replies, routes, scope as scoping, wire
 from agent_bridge.chat.agents.choose import ChooseError, Chosen, choose
 from agent_bridge.chat.agents.job import (ENDED, QUEUED, RUNNING, STARTING, WAITING, AgentError, Job, StartRequest,
                                           one_line, step_line)
@@ -152,11 +152,11 @@ class AgentManager:
 
     async def open(self) -> None:
         """Delete answers older than `KEEP_DAYS`, then start the server the command talks to (`server.py`)."""
-        from agent_bridge.chat.agents.server import DROP_FOLDER, AgentServer
+        from agent_bridge.chat.agents.server import AgentServer
 
         await asyncio.to_thread(self._drop_old_answers)
         if self._server is None:
-            self._server = AgentServer(self, Path(self.cwd) / DROP_FOLDER)
+            self._server = AgentServer(self, Path(self.cwd) / wire.DROP_FOLDER)
             await self._server.start()
 
     def _drop_old_answers(self) -> None:
