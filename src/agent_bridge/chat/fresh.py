@@ -44,7 +44,7 @@ NEW = "New on your {agent} plan: {names}"
 GONE = "No longer on your {agent} plan: {names}"
 HERE = "A new window has {it} in its list."
 OUTDATED = "{agent} {latest} is out; this PC has {have}."
-HOW = "/update installs {it} when you close this window."
+HOW = "Type /update and abc installs {it} when you close this window."
 QUEUED = "{it} installed when you close this window."
 
 

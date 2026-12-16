@@ -52,9 +52,10 @@ const OWN: [(&str, &str); 10] = [
     ("config", "abc's settings"),
 ];
 /// The commands abc (Python) runs.
-const ABCS: [(&str, &str); 4] = [
+const ABCS: [(&str, &str); 5] = [
     ("clear", "Clear the conversation and start a fresh session"),
     ("update", "Install newer versions of Claude Code and Codex when this window closes"),
+    ("install", "The same as /update"),
     ("jobs", "Which model each kind of sub-agent job goes to, and giving one another: /jobs edit terra"),
     ("fast", "The agent's faster tier, where it offers one: on or off for this session"),
 ];
@@ -101,6 +102,7 @@ pub struct App {
     last_ctrl_c: Option<Instant>,
     flash: Option<(String, Instant)>,
     hits: Vec<(Rect, Hit)>,
+    pointer: Option<Position>, // the mouse's, until a key is pressed
     calls: u64,
     asked: HashMap<u64, Asked>,
     link: Sender<String>,
@@ -135,6 +137,7 @@ impl App {
             last_ctrl_c: None,
             flash: None,
             hits: Vec::new(),
+            pointer: None,
             calls: 0,
             asked: HashMap::new(),
             link,
@@ -501,6 +504,7 @@ impl App {
     pub fn key(&mut self, mut key: KeyEvent) {
         self.still();
         self.hits.clear(); // a click after it is for what it changes
+        self.pointer = None;
         let held = |m| key.modifiers.contains(m);
         let (ctrl, alt) = (held(KeyModifiers::CONTROL), held(KeyModifiers::ALT));
         if let KeyCode::Char(c) = &mut key.code
@@ -833,8 +837,17 @@ impl App {
 
     // --- the mouse ---
 
-    pub fn mouse(&mut self, event: MouseEvent) {
+    /// Whether there is anything new to draw: the mouse moving over what cannot be clicked is nothing.
+    pub fn mouse(&mut self, event: MouseEvent) -> bool {
         let at = Position::new(event.column, event.row);
+        let before = self.pointer.replace(at);
+        if event.kind == MouseEventKind::Moved {
+            let row = |at: Position| {
+                let mut rows = self.hits.iter().filter(|(_, hit)| !matches!(hit, Hit::Conversation | Hit::Prompt));
+                rows.position(|(area, _)| area.contains(at))
+            };
+            return before.and_then(row) != row(at);
+        }
         let hit = self.hits.iter().find(|(area, _)| area.contains(at)).copied();
         let of_view = self.hits.iter().find(|(_, hit)| matches!(hit, Hit::Conversation)).map(|(area, _)| *area);
         let of_view = of_view.filter(|area| !area.is_empty());
@@ -868,6 +881,7 @@ impl App {
             }
             _ => {}
         }
+        true
     }
 
     fn press(&mut self, hit: Hit, x: u16, y: u16) {

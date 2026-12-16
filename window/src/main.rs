@@ -100,13 +100,19 @@ fn run(
         while let Ok(message) = next {
             match message {
                 In::Terminal(input) => {
-                    match input {
-                        terminal::Input::Key(key) => app.key(key),
-                        terminal::Input::Pasted { text, follows } => app.paste(&text, follows),
+                    let new = match input {
                         terminal::Input::Mouse(mouse) => app.mouse(mouse),
-                        terminal::Input::Resized => {}
-                    }
-                    (changed, urgent) = (true, true);
+                        terminal::Input::Key(key) => {
+                            app.key(key);
+                            true
+                        }
+                        terminal::Input::Pasted { text, follows } => {
+                            app.paste(&text, follows);
+                            true
+                        }
+                        terminal::Input::Resized => true,
+                    };
+                    (changed, urgent) = (changed || new, urgent || new);
                 }
                 In::Abc(said) => {
                     app.hear(said);

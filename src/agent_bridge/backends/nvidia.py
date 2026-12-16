@@ -178,6 +178,8 @@ def nvidia_config_flags(
         'model_provider="nvidia"',
         "-c",
         'web_search="disabled"',
+        "-c",
+        "features.goals=false",  # NVIDIA refuses the rest of a chat once its model has called Codex's goal tool
     ]
     if win:
         # Prefer Windows 11's native MXC container sandbox and fall back to unelevated on

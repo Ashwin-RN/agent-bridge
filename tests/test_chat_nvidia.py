@@ -216,6 +216,7 @@ async def test_codex_is_launched_with_its_own_home_and_the_provider_flags_and_no
                     "-c", 'model_providers.nvidia.wire_api="responses"',
                     "-c", 'model_provider="nvidia"',
                     "-c", 'web_search="disabled"',
+                    "-c", "features.goals=false",
                     "-c", "features.prefer_mxc=true",
                     "-c", 'windows.sandbox="unelevated"',
                     "-c", 'shell_environment_policy.exclude=["NVIDIA_API_KEY"]',

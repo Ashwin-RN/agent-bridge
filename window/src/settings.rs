@@ -62,12 +62,14 @@ pub fn all(facts: &Facts, themes: &Themes) -> Vec<Setting> {
     let cycles = themes.cycles.iter().map(|c| Item::new(&c.id, &c.label, &c.about));
     let looks = themes.looks.iter().filter(|l| l.listed).map(|l| Item::new(&l.id, &l.label, &l.about));
     let none = Item::new(crate::theme::NO_SCENE, "Off", "abc's mark and colours, with no scene");
-    rows.push(row("scene", "Scene", cycles.chain(looks).chain([none]).collect(), crate::theme::DEFAULT_SCENE));
+    let random = Item::new(crate::theme::RANDOM_SCENE, "Random", "Another one each time abc opens");
+    let scenes = [random].into_iter().chain(cycles).chain(looks).chain([none]).collect();
+    rows.push(row("scene", "Scene", scenes, crate::theme::DEFAULT_SCENE));
     rows.push(row(
         "strip",
         "Working strip",
         on_off("A band of the scene's colours on the prompt while abc works"),
-        "off",
+        "on",
     ));
     rows
 }

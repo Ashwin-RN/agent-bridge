@@ -11,6 +11,9 @@ pub struct Themes {
     pub looks: Vec<Look>,
     pub cycles: Vec<Cycle>,
     pub families: HashMap<String, Family>,
+    /// The scene a random opening shows, the same for as long as the window is open.
+    #[serde(skip)]
+    random: String,
 }
 
 #[derive(Deserialize)]
@@ -72,7 +75,10 @@ pub struct Skin {
 }
 
 pub const DEFAULT_THEME: &str = "dark";
-pub const DEFAULT_SCENE: &str = "auto";
+/// Another scene at each opening.
+pub const RANDOM_SCENE: &str = "random";
+pub const DEFAULT_SCENE: &str = RANDOM_SCENE;
+pub const AUTO_SCENE: &str = "auto";
 pub const NO_SCENE: &str = "off";
 const GLYPHS: [&str; 5] = ["·", "✢", "✶", "✻", "✽"];
 const MARK: [&str; 3] = [" ▄▀▀▀▄ ", "▄█▄▄▄█▄", "▀ ▀ ▀ ▀"];
@@ -88,7 +94,18 @@ const FOLLOW: [(&str, &str); 6] = [
 
 impl Themes {
     pub fn read() -> Themes {
-        serde_json::from_str(include_str!("../assets/themes.json")).expect("assets/themes.json is part of the program")
+        let text = include_str!("../assets/themes.json");
+        let mut themes: Themes = serde_json::from_str(text).expect("assets/themes.json is part of the program");
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_micros() as usize;
+        let mut each = themes.each();
+        themes.random = each.swap_remove(now % each.len());
+        themes
+    }
+
+    /// The scenes a random opening takes from: one of each, those that follow the day in the picture of the hour.
+    fn each(&self) -> Vec<String> {
+        let cycles = self.cycles.iter().map(|c| &c.id).filter(|id| *id != AUTO_SCENE);
+        cycles.chain(self.looks.iter().filter(|l| l.listed).map(|l| &l.id)).cloned().collect()
     }
 
     /// The skin of a saved theme and scene; a name there is none of takes the default.
@@ -133,7 +150,7 @@ impl Themes {
             self.looks.iter().find(|l| l.id == id)
         };
         let scene = scene.unwrap_or(DEFAULT_SCENE);
-        if scene == NO_SCENE { None } else { find(scene).or_else(|| find(DEFAULT_SCENE)) }
+        if scene == NO_SCENE { None } else { find(scene).or_else(|| find(&self.random)) }
     }
 }
 
@@ -191,5 +208,19 @@ mod tests {
         }
         assert_eq!(at(Some("no such scene"), 9), at(None, 9));
         assert_eq!(at(Some(NO_SCENE), 9), None);
+    }
+
+    #[test]
+    fn a_random_scene_is_one_for_the_whole_window_and_any_of_them_can_come() {
+        let mut themes = Themes::read();
+        let at = |themes: &Themes| themes.skin(None, Some(RANDOM_SCENE), 9).scene.unwrap().0;
+        assert!(themes.each().contains(&themes.random));
+        assert_eq!(at(&themes), at(&themes));
+        let mut seen = std::collections::HashSet::new();
+        for id in themes.each() {
+            themes.random = id;
+            seen.insert(at(&themes));
+        }
+        assert_eq!(seen.len(), themes.each().len());
     }
 }

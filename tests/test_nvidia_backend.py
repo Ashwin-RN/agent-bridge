@@ -293,6 +293,7 @@ def test_nvidia_adapter_shape_aliases_and_flags_on_all_three_launch_forms(tmp_pa
         "-c", 'model_providers.nvidia.wire_api="responses"',
         "-c", 'model_provider="nvidia"',
         "-c", 'web_search="disabled"',
+        "-c", "features.goals=false",
     ]
     if sys.platform == "win32":
         expected_flags.extend([

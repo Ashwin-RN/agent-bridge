@@ -201,6 +201,17 @@ pub fn listen(tell: impl Fn(Input) -> bool) {
     }
 }
 
+impl Screen {
+    /// Draws, and gives back what the terminal must be sent for it: what changed since the last frame.
+    pub fn frame(&mut self, draw: impl FnOnce(&mut Frame)) -> io::Result<Vec<u8>> {
+        self.page.0.borrow_mut().extend_from_slice(FRAME_START);
+        self.terminal.draw(draw)?;
+        let mut frame = self.page.0.take();
+        frame.extend_from_slice(FRAME_END);
+        Ok(frame)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,16 +226,5 @@ mod tests {
         assert!(pace.follows(after(42), 30), "letters on its heels");
         assert!(pace.follows(after(80), 1), "a line break after a pause in a long paste");
         assert!(!pace.follows(after(400), 1), "Enter after it");
-    }
-}
-
-impl Screen {
-    /// Draws, and gives back what the terminal must be sent for it: what changed since the last frame.
-    pub fn frame(&mut self, draw: impl FnOnce(&mut Frame)) -> io::Result<Vec<u8>> {
-        self.page.0.borrow_mut().extend_from_slice(FRAME_START);
-        self.terminal.draw(draw)?;
-        let mut frame = self.page.0.take();
-        frame.extend_from_slice(FRAME_END);
-        Ok(frame)
     }
 }

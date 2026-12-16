@@ -13,7 +13,8 @@ const MENU_ROWS: usize = 8;
 const MOST_FOUND: usize = 50;
 /// After a paste is quiet this long it has all come.
 const PASTE_OVER: Duration = Duration::from_millis(80);
-const PLACEHOLDER: &str = "Try \"explain how this project is laid out\"";
+/// What the empty prompt offers while there is no guess.
+const EXAMPLE: &str = "explain how this project is laid out";
 const SHORTCUTS: [[&str; 3]; 5] = [
     ["! run a shell command", "shift+tab permission mode", "ctrl+r search messages"],
     ["@ name a file", "alt+p model and agent", "ctrl+o show every step"],
@@ -128,8 +129,9 @@ impl Prompt {
             KeyCode::Enter if shift || alt => self.editor.insert("\n"),
             KeyCode::Char('j') if ctrl => self.editor.insert("\n"),
             KeyCode::Enter => return self.enter(),
-            KeyCode::Right | KeyCode::Tab if self.editor.text.is_empty() && !self.guess.is_empty() => {
-                self.editor.insert(&std::mem::take(&mut self.guess));
+            KeyCode::Right | KeyCode::Tab if self.editor.text.is_empty() && self.search.is_none() => {
+                let guess = std::mem::take(&mut self.guess);
+                self.editor.insert(if guess.is_empty() { EXAMPLE } else { &guess });
             }
             _ if self.vim.as_mut().is_some_and(|vim| vim.key(&mut self.editor, key)) => {}
             KeyCode::Char('?') if self.editor.text.is_empty() && self.types() => {
@@ -340,7 +342,7 @@ impl Prompt {
     pub fn hint(&self) -> String {
         match (&self.search, self.guess.as_str()) {
             (Some(_), _) => "Search your earlier messages".into(),
-            (_, "") => PLACEHOLDER.into(),
+            (_, "") => format!("Try \"{EXAMPLE}\"  (→ or tab to use it)"),
             (_, guess) => format!("{guess}  (→ or tab to use it)"),
         }
     }
@@ -525,6 +527,8 @@ mod tests {
         p.guess = "run the tests".into();
         press(&mut p, KeyCode::Tab);
         assert_eq!(press(&mut p, KeyCode::Enter), Act::Submit("run the tests".into()));
+        press(&mut p, KeyCode::Right);
+        assert_eq!(press(&mut p, KeyCode::Enter), Act::Submit(EXAMPLE.into()), "what is offered is what is taken");
     }
     #[test]
     fn with_vim_on_j_and_k_reach_the_history_and_ctrl_r_does_again_what_was_undone() {

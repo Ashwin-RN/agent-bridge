@@ -39,8 +39,8 @@ impl Window {
     fn write(&mut self, text: &str) {
         text.chars().for_each(|c| self.press(KeyCode::Char(c)));
     }
-    fn mouse(&mut self, kind: MouseEventKind, (column, row): (u16, u16)) {
-        self.app.mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+    fn mouse(&mut self, kind: MouseEventKind, (column, row): (u16, u16)) -> bool {
+        self.app.mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
     }
     /// The calls made since it was last asked: the id, the method and its params.
     fn calls(&self) -> Vec<(u64, String, Value)> {
@@ -192,6 +192,26 @@ fn a_sub_agent_opens_in_place_of_the_conversation_and_escape_comes_back() {
     assert!(w.calls().is_empty(), "abc sends this task's work all along");
     w.press(KeyCode::Esc);
     assert!(w.shows("the main talk"));
+}
+
+#[test]
+fn a_row_the_mouse_is_on_is_lit_and_nothing_else_is_drawn_for_a_move() {
+    let mut w = Window::new();
+    w.say("TaskUpdated", json!({"task_id": "a", "state": "started", "kind": "agent", "name": "Reads"}));
+    w.say("UserMessage", json!({"text": "a message"}));
+    let (row, talk) = (w.find("Reads"), w.find("a message"));
+    let lit = |w: &mut Window, (x, y): (u16, u16)| {
+        let mut terminal = Terminal::new(TestBackend::new(w.size.0, w.size.1)).unwrap();
+        terminal.draw(|frame| w.app.draw(frame)).unwrap();
+        terminal.backend().buffer()[(x, y)].bg == w.app.skin.palette.get("USER_BG")
+    };
+    assert!(!lit(&mut w, row));
+    assert!(w.mouse(MouseEventKind::Moved, row), "it came on the row");
+    assert!(lit(&mut w, row));
+    assert!(!w.mouse(MouseEventKind::Moved, (row.0 + 1, row.1)), "it is on the same row still");
+    assert!(w.mouse(MouseEventKind::Moved, talk), "it left the row");
+    assert!(!lit(&mut w, row));
+    assert!(!w.mouse(MouseEventKind::Moved, (talk.0 + 1, talk.1)));
 }
 
 #[test]

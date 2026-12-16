@@ -12,7 +12,7 @@ use crate::transcript::{Art, text_lines};
 use crate::vim::Vim;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
 use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
@@ -46,7 +46,8 @@ impl App {
         let buf = frame.buffer_mut();
         let width = area.width as usize;
 
-        let mut under = Stack { buf, area, hits: Vec::new() };
+        let lit = self.pointer.map(|at| (at, self.skin.palette.get("USER_BG")));
+        let mut under = Stack { buf, area, hits: Vec::new(), lit };
         let shown = self.tasks.shown();
         let at = self.tasks.at.and_then(|n| shown.iter().position(|s| *s == n)).unwrap_or(0);
         let rows = in_view(at, shown.len(), TASKS_MOST);
@@ -66,7 +67,7 @@ impl App {
             let sheet = dialog.draw(width.saturating_sub(4).max(1), most, palette, &self.facts);
             under.sheet(&sheet, None, palette);
         } else {
-            let strip = self.working.is_some() && settings::saved(&self.facts, &["strip"]).as_deref() == Some("on");
+            let strip = self.working.is_some() && settings::saved(&self.facts, &["strip"]).as_deref() != Some("off");
             let edge = if strip && !self.skin.strip.is_empty() {
                 strip_line(&self.skin.strip, self.frame, width)
             } else {
@@ -186,6 +187,7 @@ struct Stack<'a> {
     buf: &'a mut Buffer,
     area: Rect, // what is left over it
     hits: Vec<(Rect, Hit)>,
+    lit: Option<(Position, Color)>, // where the pointer is, and what a row it can click is lit with
 }
 
 impl Stack<'_> {
@@ -199,8 +201,15 @@ impl Stack<'_> {
         let place = self.take(1);
         if place.height == 1 {
             line.draw(self.buf, place.x, place.y, place.width);
-            self.hits.extend(hit.map(|hit| (place, hit)));
+            self.click(place, hit);
         }
+    }
+    fn click(&mut self, place: Rect, hit: Option<Hit>) {
+        let Some(hit) = hit else { return };
+        if let Some((_, colour)) = self.lit.filter(|(at, _)| place.contains(*at)) {
+            self.buf.set_style(place, Style::new().bg(colour));
+        }
+        self.hits.push((place, hit));
     }
     /// A dialog under its rule, two cells in from both edges.
     fn sheet(&mut self, sheet: &Sheet, editor: Option<&mut Editor>, palette: &Palette) {
@@ -212,7 +221,7 @@ impl Stack<'_> {
         }
         for (line, cells, pick) in &sheet.spots {
             let spot = Rect::new(inner.x + cells.start as u16, inner.y + *line as u16, cells.len() as u16, 1);
-            self.hits.push((spot.intersection(inner), Hit::Spot(*pick)));
+            self.click(spot.intersection(inner), Some(Hit::Spot(*pick)));
         }
         if let Some((editor, (at, lines))) = editor.zip(sheet.editor) {
             let box_ = Rect::new(inner.x, inner.y + at as u16, inner.width, lines as u16).intersection(inner);

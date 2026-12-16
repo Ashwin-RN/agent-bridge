@@ -885,7 +885,7 @@ class Session:
         if name == "jobs" and self.refresher is not None:
             self.tell(Notice(await asyncio.to_thread(job_commands.jobs, self.refresher, self.settings, arg.lower())))
             return True
-        if name == "update" and self.refresher is not None:
+        if name in ("update", "install") and self.refresher is not None:
             line, wanted = job_commands.update(self.refresher, self.settings, arg.lower())
             self.update_wanted = self.update_wanted if wanted is None else wanted
             self.tell(Notice(line))

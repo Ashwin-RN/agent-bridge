@@ -557,7 +557,7 @@ also brings its own colours for the screen, over the dark or light theme, the pr
 abc's mark, its glyphs on the working line, and, if turned on, a strip of its colours along the prompt's top edge while abc
 works.
 
-- **Picking one.** `/config`, row `Scene`. `Auto`, the default, follows the time of day as the window opens: blossom by
+- **Picking one.** `/config`, row `Scene`. `Random`, the default in the new window, shows another scene each time abc opens; one that follows the time of day comes in the picture of that hour. `Auto` (the old window's default) follows the time of day as the window opens: blossom by
   a river from 6 in the morning, the meadow at sunset from 5 in the afternoon, the Milky Way from 8 at night. `Snow cabin` and `Desert`
   follow it too, each with its own pictures: the cabin at dawn from 6, by day from 9 and under the moon from 6 in the
   evening; the desert by day from 7, at twilight from 5 in the afternoon and at night from 8. The others are one
@@ -574,7 +574,7 @@ works.
 - **When there is none.** A window narrower than 58 columns or shorter than 32 rows as it opens gets no scene. A
   terminal without 24-bit colour gets no scene. The header's
   picture and the colours are there in all of these.
-- **The working strip.** `/config`, row `Working strip`, turns it on; it is off by default, since it ticks while abc works and costs speed. With the scene `Off` there
+- **The working strip.** `/config`, row `Working strip`, turns it on or off. It is on by default in the new window, and off in the old one, where it costs speed. With the scene `Off` there
   is no strip.
 
 ### Print mode
@@ -655,7 +655,7 @@ Commands that work with every agent:
 | `/usage` | One block about what the session has used, with the limits read from the agent now: the context used and left, each limit window with a bar, how much of it is used, when it resets (in your local time, with the date when it is not today) and its status when the agent gives one, the last turn's tokens, and the session's cost so far when the agent reports one. A limit with a long name has its name on one line and its figures under it. The bar is empty only at nothing used and full only at nothing left. It shows at once and fills in as the answers come. Once the session has ended it shows what abc knew and asks nothing. See below for what each agent reports. |
 | `/mcp` | The session's MCP servers and the state of each, or one line when there are none. |
 | `/fast` | The agent's own faster tier, on or off for this session, where the agent offers one (see below). |
-| `/update` | Installs the newer Claude Code or Codex abc found, once this window has closed. `/update always` does it unasked from then on, `/update ask` goes back to saying so first, `/update off` stops looking. Antigravity updates itself. |
+| `/update`, in the new window also `/install` | Installs the newer Claude Code or Codex abc found, once this window has closed. `/update always` does it unasked from then on, `/update ask` goes back to saying so first, `/update off` stops looking. Antigravity updates itself. |
 | `/jobs` | Which model each kind of sub-agent job goes to. `/jobs edit terra` gives a kind a model of your choice (`/jobs edit terra medium` with a level), `/jobs edit auto` gives it back to abc. |
 | `/model`, `/effort`, `/mode` | A picker, or the value given after the command. |
 | `/tasks` | Puts the keyboard on the sub-agent rows (see below). |

@@ -6,10 +6,11 @@ import dataclasses
 import subprocess
 import sys
 import threading
+import types
 
 import pytest
 
-from agent_bridge.chat import follow, handing, handover, images, launches, session as session_mod
+from agent_bridge.chat import follow, fresh, handing, handover, images, launches, session as session_mod
 from agent_bridge.chat.contract import (
     Activity, ApprovalOption, ApprovalRequested, Capabilities, CallFailed, Cleared, GivenBack, ImageAttachment,
     McpChangeReady, ModelChoice, Notice, OrchestratorError, SessionEnded, SessionInfo, SessionList, SessionOptions,
@@ -900,3 +901,16 @@ async def test_clear_while_another_agent_starts_is_refused_and_the_window_goes_o
     await window.until(TurnEnded)
     assert sent(new) == ["hello"]
     await one.close()
+
+
+async def test_install_is_update_by_another_name(make, tmp_path):
+    new = fresh.Outdated("codex", "1.0.0", "1.1.0")
+    for word in ("/update", "/install"):
+        refresher = types.SimpleNamespace(outdated=(new,), run=lambda *_: asyncio.sleep(0))
+        agent = ScriptedOrchestrator(READY)
+        one, window = await make(Starter(tmp_path, claude=[agent]), refresher=refresher)
+        await window.until(SessionReady)
+        await one.submit(word)
+        await window.until(lambda e: isinstance(e, Notice) and "1.1.0" in e.text)
+        assert [u.agent for u in one.updates_to_install()] == ["codex"] and not sent(agent)
+        await one.close()
