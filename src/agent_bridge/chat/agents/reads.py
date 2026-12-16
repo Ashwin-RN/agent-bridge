@@ -4,12 +4,17 @@
 
 - a read tool (Claude Code's `Read` and `NotebookRead`, agy's `read_file` and `view_file`): the file and the lines it
   asked for (`offset`/`limit`, `StartLine`/`EndLine`; Claude Code's `Read` with no limit reads `CLAUDE_READ_LINES`);
-- a shell command (Codex reads files this way; Claude Code's Bash and agy's `run_command` too): the files it reads, as
-  the work record reads them (`record.command_files`: `cat`, `type`, `Get-Content`, `head`, `sed`, ...), with the
-  lines where the command says (`sed -n 'A,Bp'`, `head -n N`, `-TotalCount N`), else the whole file;
+- a shell command (Codex reads files this way; Claude Code's Bash and agy's `run_command` too), each command of the
+  line apart (split at `;`, `&&`, `||`, `&` and line ends outside quotes; a pipeline is one command): the files it
+  reads, as the work record reads them (`record.command_files`: `cat`, `type`, `Get-Content`, `head`, `sed`, ...),
+  with the lines where the command says (`sed -n 'A,Bp'`, `head -n N`, `-TotalCount N`), else the whole file, from
+  where a `cd` before it moved. A command whose lines abc cannot place for certain (a stage such as `tail`, `awk`,
+  `grep` or `wc`, another sed script, two cuts, one cut over several files) is not counted, and makes the count
+  uncertain;
 - a search (`Grep`, `Glob`, `rg`, `grep`, `Select-String`, ...): counted as a search, not as a file opened;
 - any other command: counted as one abc cannot read for files, which makes the count uncertain;
-- a file edit: kept, so a read-only job that changed a file says so.
+- a file edit the route reports as made (`file_edit`), not the call asking for it, which may be refused: kept, so a
+  read-only job that changed a file says so.
 
 The lines opened are kept as a union of ranges per file, so reading a part twice counts once. Opened is not the same as
 understood: the record says what was asked for, not what the agent made of it.
@@ -31,19 +36,25 @@ READ_TOOLS = frozenset({"read", "notebookread", "read_file", "view_file", "readf
 SEARCH_TOOLS = frozenset({"grep", "glob", "search", "grep_search", "find_by_name", "codebase_search", "list_dir",
                           "ls"})
 COMMAND_TOOLS = frozenset({"bash", "powershell", "shell", "run_command", "exec_command", "local_shell"})
-EDIT_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit", "write_file", "edit_file", "replace_file_content",
-                        "write_to_file"})
+EDIT_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit", "write_file", "edit_file", "write_to_file",
+                        "replace_file_content", "multi_replace_file_content", "sed_file", "notebook_edit"})
+DONE = (None, "ok", "completed", "success", "applied")  # an edit's result that says it was made
 # Commands that read no file's content: they do not make the count uncertain.
 QUIET_COMMANDS = frozenset({"ls", "dir", "pwd", "cd", "echo", "get-childitem", "gci", "get-location", "which", "where",
-                            "where.exe", "set-location", "test-path", "wc", "find"})
+                            "where.exe", "set-location", "test-path", "wc", "find", "select-object"})
+MOVES = frozenset({"cd", "set-location", "sl", "pushd", "chdir"})  # a later command's files are from where it moved
 PATH_KEYS = ("file_path", "notebook_path", "path", "absolutepath", "targetfile", "file", "filepath")
 START_KEYS = ("offset", "startline", "start_line", "start")
 END_KEYS = ("endline", "end_line", "end")
 LIMIT_KEYS = ("limit", "lines", "count")
-_SED = re.compile(r"\bsed\s+(?:-\w+\s+)*-n\s+['\"]?(\d+),(\d+)p")
+_SED = re.compile(r"\bsed\s+(?:-\w+\s+)*-n\s+(['\"]?)(\d+),(\d+)p\1(?:\s|$)")  # the whole script: `A,Bp`
 _HEAD = re.compile(r"\bhead\s+(?:-n\s*|-)(\d+)\b")
 _FIRST = re.compile(r"-(?:TotalCount|First|Head)\s+(\d+)\b", re.I)
-_SEGMENTS = re.compile(r"\|\||&&|[;|&\n]")  # one command line's commands
+_LAST = re.compile(r"-(?:Tail|Last|Skip)\b", re.I)  # PowerShell's cuts that abc does not place
+# Readers that show a file's lines as they are, and those whose cut abc places when it is written this way. A command
+# with any other stage (`tail`, `awk`, `grep`, `wc`, ...) shows a part abc cannot place.
+WHOLE_READERS = frozenset({"cat", "type", "gc", "get-content", "nl", "bat", "batcat", "less", "more"})
+CUTS = {"head": _HEAD, "sed": _SED, "select-object": _FIRST}
 _DRIVE_SLASH = re.compile(r"^[\\/](?=[A-Za-z]:(?:[\\/]|$))")
 WHOLE = 0  # the end of a range that runs to the end of the file
 
@@ -62,6 +73,48 @@ def _int(value: Any) -> int | None:
     return None
 
 
+def count_sizes(paths: Mapping[str, str]) -> dict[str, int | None]:
+    """The lines of each file (key -> path), reading them: run it in a thread."""
+    return {key: count_lines(path) for key, path in paths.items()}
+
+
+def _commands(line: str) -> list[list[list[str]]] | None:
+    """A command line's commands, each as the words of its pipe's stages: split where the shell splits them (`;`, `&&`,
+    `||`, `&`, a line end), not inside quotes. None when its quotes do not close."""
+    import shlex
+
+    from agent_bridge.chat import big_results as big
+
+    try:
+        lexer = shlex.shlex(line, posix=False, punctuation_chars=big.PUNCTUATION)
+        lexer.whitespace, lexer.commenters, lexer.whitespace_split = " \t\r", "", True
+        tokens = [*lexer, ";"]
+    except ValueError:
+        return None
+    commands: list[list[list[str]]] = []
+    stages: list[list[str]] = []
+    words: list[str] = []
+    for token in tokens:
+        if token in ("|", "||") or (token and set(token) <= set(";&\n")):
+            stages += [words] if words else []
+            words = []
+            if token != "|":
+                commands += [stages] if stages else []
+                stages = []
+        else:
+            words.append(token)
+    return commands
+
+
+def _bare(words: list[str]) -> tuple[str, list[str]]:
+    """A command's name, past `sudo`, `env`, `X=1` and the like, and its words from there."""
+    from agent_bridge.chat import big_results as big
+
+    while words and (words[0].lower() in big.PREFIXES or big._ASSIGN.match(words[0])):
+        words = words[1:]
+    return (big._verb(words[0]) if words else ""), words
+
+
 @dataclass
 class ReadRecord:
     cwd: str
@@ -70,6 +123,8 @@ class ReadRecord:
     searches: int = 0
     unclear: list[str] = field(default_factory=list)  # commands abc could not read for files
     changed: list[str] = field(default_factory=list)
+    sizes: dict[str, int | None] = field(default_factory=dict)  # normcased path -> its lines, counted once
+    _edits: dict[str, str] = field(default_factory=dict)  # item id -> the file an edit call asks to change
     _seen: set[str] = field(default_factory=set)  # command item ids already taken
     _by_item: dict[str, list[tuple[str, tuple[int, int]]]] = field(default_factory=dict)  # what each call opened
 
@@ -89,10 +144,8 @@ class ReadRecord:
                 line = given.get("command") or given.get("commandline") or given.get("cmd")
                 if isinstance(line, str):
                     self._command(event.item_id, line)
-            elif tool in EDIT_TOOLS:
-                path = self._path_of(event, given)
-                if path:
-                    self._changed(path)
+            elif tool in EDIT_TOOLS and event.item_id and (path := self._path_of(event, given)):
+                self._edits[event.item_id] = path  # counted once its result says it was made
         elif kind in ("command", "command_result"):
             if isinstance(event.input, Mapping):
                 # agy: the step's text is a title and the line is `CommandLine`, at times only on the result
@@ -108,7 +161,9 @@ class ReadRecord:
                 self._result(event)
         elif kind == "tool_result":
             self._result(event)
-        elif kind == "file_edit" and event.path and event.status in (None, "ok", "completed", "success", "applied"):
+            if (path := self._edits.pop(event.item_id or "", None)) and event.status in DONE:
+                self._changed(path)  # agy's edit that came back with no diff
+        elif kind == "file_edit" and event.path and event.status in DONE:
             self._changed(event.path)
 
     def _result(self, event: StreamEvent) -> None:
@@ -160,26 +215,37 @@ class ReadRecord:
         from agent_bridge.chat.record import command_files
         from agent_bridge.stream_events import unwrap_shell_command
 
-        files, searched = command_files(line)
-        if searched:
-            self.searches += 1
         inner = unwrap_shell_command(line)
-        low, high = 1, WHOLE
-        if match := _SED.search(inner):
-            low, high = int(match[1]), int(match[2])
-        elif (match := _HEAD.search(inner)) or (match := _FIRST.search(inner)):
-            high = int(match[1])
-        for path in files:
-            self._opened(path, low, high, item_id)
-        for segment in _SEGMENTS.split(inner):
-            words = segment.split()
-            while words and (words[0].lower() in big.PREFIXES or big._ASSIGN.match(words[0])):
-                words = words[1:]
-            verb = big._verb(words[0]) if words else ""
-            if verb and verb not in QUIET_COMMANDS and verb not in big.READERS and verb not in big.SEARCHERS \
-                    and verb not in ("gc", "get-content", "select-string", "sls"):
-                self.unclear.append(inner.strip()[:200])
-                return
+        commands = _commands(inner)
+        unclear, base = commands is None, ""  # base: where a `cd` before it in the line moved to
+        for stages in commands or ():
+            bare = [_bare(words) for words in stages]
+            if len(bare) == 1 and bare[0][0] in MOVES:
+                if len(bare[0][1]) == 2:
+                    base = os.path.join(base, big._unquote(bare[0][1][1]))
+                else:
+                    unclear = True  # moved where abc cannot follow
+                continue
+            text = " | ".join(" ".join(words) for words in stages)
+            files, searched = command_files(text)
+            if searched:
+                self.searches += 1
+            if any(verb not in QUIET_COMMANDS and verb not in big.READERS and verb not in big.SEARCHERS
+                   for verb, _ in bare if verb):
+                unclear = True
+            cuts = [(int(m[2]), int(m[3])) for m in _SED.finditer(text)]
+            cuts += [(1, int(m[1])) for m in (*_HEAD.finditer(text), *_FIRST.finditer(text))]
+            placed = (len(cuts) <= 1 and (not cuts or len(files) == 1) and not _LAST.search(text)
+                      and all(verb in WHOLE_READERS or (verb in CUTS and CUTS[verb].search(" ".join(words)))
+                              for verb, words in bare))
+            if files and not placed:
+                unclear = True  # what it read is not counted: the count says it may have read more
+                continue
+            low, high = cuts[0] if cuts else (1, WHOLE)
+            for path in files:
+                self._opened(os.path.join(base, path), low, high, item_id)
+        if unclear:
+            self.unclear.append(inner.strip()[:200])
 
     def _key(self, path: str) -> tuple[str, str]:
         path = _DRIVE_SLASH.sub("", path.strip().strip("'\""))
@@ -194,12 +260,19 @@ class ReadRecord:
             self._by_item.setdefault(item_id, []).append((key, (low, high)))
 
     def _changed(self, path: str) -> None:
-        _, full = self._key(path)
+        key, full = self._key(path)
+        self.sizes.pop(key, None)  # its lines are counted again
         shown = shown_path(full, self.cwd)
         if shown not in self.changed:
             self.changed.append(shown)
 
     # --- the result ---
+
+    def unsized(self, given: Scope | None) -> dict[str, str]:
+        """The files opened and not given whose lines are not counted yet (key -> path), for `count_sizes` off the
+        event loop; the summary counts any left on the loop."""
+        given_keys = {os.path.normcase(one.path) for one in (given.files if given is not None else [])}
+        return {key: self.names[key] for key in self.opened if key not in given_keys and key not in self.sizes}
 
     def lines_of(self, key: str, file_lines: int, within: tuple[int, int] | None = None) -> int:
         """The lines of a file opened, counted once, within `within` (a part given) when there is one."""
@@ -243,7 +316,9 @@ class ReadRecord:
             parts.append(f"opened {opened_given:,} of them, {plural(lines_given, 'line')}")
         other_lines = 0
         for key in others:
-            size = count_lines(self.names[key])
+            if key not in self.sizes:
+                self.sizes[key] = count_lines(self.names[key])
+            size = self.sizes[key]
             other_lines += self.lines_of(key, size) if size else 0
         if others:
             names = [shown_path(self.names[key], self.cwd) for key in others]

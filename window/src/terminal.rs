@@ -181,10 +181,15 @@ pub fn listen(tell: impl Fn(Input) -> bool) {
                         waiting = None;
                     }
                 }
-                let letters = text.chars().count();
-                let follows = letters > 0 && pace.follows(now, letters);
-                pace.last = Some(Instant::now());
-                if follows || letters > 1 { Input::Pasted { text, follows } } else { Input::Key(key) }
+                if text.is_empty() {
+                    pace = Pace::default();
+                    Input::Key(key)
+                } else {
+                    let letters = text.chars().count();
+                    let follows = pace.follows(now, letters);
+                    pace.last = Some(Instant::now());
+                    if follows || letters > 1 { Input::Pasted { text, follows } } else { Input::Key(key) }
+                }
             }
             Event::Mouse(mouse) => Input::Mouse(mouse),
             Event::Resize(..) => Input::Resized,

@@ -50,7 +50,7 @@ def _named(model: str, state_dir: Path, settings: Settings, routes: Collection[s
         route = ROUTE_OF.get(backend, backend)
     else:
         route, sep, raw = model.partition(":")
-        if not sep or route not in routes or not raw.strip():
+        if not sep or route not in pick.AGENTS or not raw.strip():
             raise ChooseError(NOT_LISTED.format(model=model, routes=", ".join(sorted(routes))))
         model_id, label, level = raw.strip(), raw.strip(), None
     if route not in routes:

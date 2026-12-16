@@ -221,6 +221,7 @@ from agent_bridge.chat.codex import (
     ROUTE_ARGS,
     CodexOrchestrator,
     child_env,
+    own_agents_off,
 )
 from agent_bridge.chat.codex_history import IMPLEMENT_PLAN
 from agent_bridge.chat.contract import (
@@ -505,7 +506,8 @@ class NvidiaOrchestrator(CodexOrchestrator):
         assert self._nvidia_settings is not None
         environ = tools_launch.clean_env(tools_launch.absolute_state(child_env(self._base_env, options.env)))
         return launch(self._nvidia_settings, base, environ=environ,
-                      config_overrides=self._config_overrides, extra_args=options.extra_args)
+                      config_overrides=(*self._config_overrides, *own_agents_off(options)),
+                      extra_args=options.extra_args)
 
     def _bridge_config(self) -> dict[str, Any]:
         assert self._handed is not None

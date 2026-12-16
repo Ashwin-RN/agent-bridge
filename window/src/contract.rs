@@ -151,7 +151,7 @@ said! {
         current: bool,
     }
     SessionList { sessions: Vec<SessionInfo>, cursor: Option<String>, next_cursor: Option<String> }
-    McpChangeReady { change_id: String, lines: Vec<String>, replaces: Option<bool>, loads: String }
+    McpChangeReady { change_id: String, lines: Vec<String>, loads: String }
     AgentColumn {
         agent: String,
         title: String,

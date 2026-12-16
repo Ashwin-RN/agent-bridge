@@ -97,6 +97,8 @@ def read(job: Job, *, full: bool = False, offset: int | None = None) -> tuple[st
     if not answer:
         lines.append("No answer yet." + ("" if job.state == ENDED else f" abc agent read {job.id} --wait 300 waits for it."))
         return "\n".join(lines), data | {"answer": "", "next_offset": None}
+    if job.state != ENDED:  # a run is under way: the answer is the one before's
+        lines.append(f"The answer of run {job.run - 1}, the last to end:")
     if full or offset is not None:
         start = max(0, offset or 0)
         part = answer[start:start + (FULL_MOST if full and offset is None else PAGE)]
@@ -112,3 +114,12 @@ def read(job: Job, *, full: bool = False, offset: int | None = None) -> tuple[st
         lines.append(f"[{len(answer) - len(short):,} more characters: the whole answer is {where}abc agent read "
                      f"{job.id} --full]")
     return "\n".join(lines), data | {"answer": short, "next_offset": len(short) if len(short) < len(answer) else None}
+
+
+def ended(jobs: list[Job]) -> str:
+    """The line that tells the lead that jobs' runs ended, one line for any number of them."""
+    if len(jobs) == 1:
+        job = jobs[0]
+        return f"abc agent: job {job.id} ({job.name}) {job.outcome}. Its answer: abc agent read {job.id}"
+    each = "; ".join(f"{job.id} ({job.name}) {job.outcome}" for job in jobs)
+    return f"abc agent: jobs ended: {each}. Their answers: abc agent read ID"

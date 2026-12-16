@@ -34,10 +34,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from agent_bridge.chat.agents import wire
+from agent_bridge.pick import KINDS, SIZES
 from agent_bridge.chat.contract import SessionOptions
 from agent_bridge.config import Settings
 
 READ, EDIT = "read", "edit"
+WINDOW_ENV = (wire.ADDR_ENV, wire.TOKEN_ENV, wire.DROP_ENV)  # how a lead reaches its window: blank in a job's
+# A lead's standing line (`SessionOptions.agents_note`): sent with every session, so as short as it can be.
+LEAD_NOTE = (f"For sub-agents run `abc agent` in the shell, not other sub-agent tools: `abc agent start --kind "
+             f"{'|'.join(KINDS)} --size {'|'.join(SIZES)} --name NAME --brief TEXT [--files PATH...]`. You are told "
+             "when a job ends; `abc agent read ID` gives its answer. `abc agent --help` for more.")
 
 
 @dataclass(frozen=True)
@@ -81,7 +87,7 @@ def job_env(base: Mapping[str, str] | None, job_id: str, *, route: str, settings
     """A job's own environment additions. A route adds `SessionOptions.env` over abc's own environment, so a variable
     can only be blanked here, not removed:
 
-    - the window's address and token, blank: a job cannot reach the window;
+    - the window's address, token and drop folder, blank: a job cannot reach the window;
     - the job's id (`wire.JOB_ENV`), under which the command refuses to work, and the bridge's nesting marker
       (`nesting.ENV_PARENT_JOB`), under which a bridge server the job's agent starts with its own environment refuses
       to start jobs;
@@ -90,20 +96,21 @@ def job_env(base: Mapping[str, str] | None, job_id: str, *, route: str, settings
       Claude Code's API credentials unless `claude_auth` is `inherit`. `paid.py` decides on the same settings, so a
       key that would make a job bill by use is not handed to it. Whether every CLI takes an empty value for none is
       NOT CHECKED on the real CLIs."""
+    from agent_bridge.backends.nvidia import env_name_matches
     from agent_bridge.nesting import ENV_PARENT_JOB, credential_env_names
 
     source = os.environ if environ is None else environ
-    env = {key: value for key, value in (base or {}).items() if key not in (wire.ADDR_ENV, wire.TOKEN_ENV)}
+    env = {key: value for key, value in (base or {}).items() if key not in WINDOW_ENV}
     blank: list[str] = []
     if settings.child_env != "inherit":
-        keep = set(settings.child_env_keep) | ({settings.nvidia_key_env} if route == "nvidia" else set())
-        blank += [name for name in credential_env_names({**source, **env}) if name not in keep]
+        blank += [name for name in credential_env_names({**source, **env}) if name not in settings.child_env_keep
+                  and not (route == "nvidia" and env_name_matches(name, settings.nvidia_key_env))]
     if settings.claude_auth != "inherit":
         from agent_bridge.backends.claude import CLAUDE_API_CREDENTIAL_ENV
 
         blank += [name for name in {**source, **env} if name.upper() in CLAUDE_API_CREDENTIAL_ENV]
     env.update({name: "" for name in blank})
-    env.update({wire.ADDR_ENV: "", wire.TOKEN_ENV: "", wire.JOB_ENV: job_id, ENV_PARENT_JOB: f"abc-{job_id}"})
+    env.update({**dict.fromkeys(WINDOW_ENV, ""), wire.JOB_ENV: job_id, ENV_PARENT_JOB: f"abc-{job_id}"})
     return env
 
 
@@ -111,7 +118,8 @@ def job_options(base: SessionOptions | None, *, route: str, mode: str, cwd: str,
                 effort: str | None, job_id: str, settings: Settings, resume: str | None = None) -> SessionOptions:
     """The session options of a job: abc's own start options (`base`, as the window started the lead) with the job's
     folder, model, effort and mode, its flags, and its environment. Nothing of the lead's own session carries over (its
-    flags, a session to reopen, the next-message guess, a fresh start, the bridge's MCP server)."""
+    flags, a session to reopen, the next-message guess, a fresh start, the bridge's MCP server, its own sub-agents, the
+    lead's line about `abc agent`)."""
     chosen = route_mode(route, mode)
     if chosen is None:
         raise ValueError(f"abc has no {mode} mode for {route} jobs.")
@@ -119,5 +127,5 @@ def job_options(base: SessionOptions | None, *, route: str, mode: str, cwd: str,
               "continue_last": False, "skip_permissions": False, "chrome": False, "extra_args": chosen.extra_args,
               "env": job_env(base.env if base is not None else None, job_id, route=route, settings=settings),
               "guess": False, "guess_nvidia": False, "fresh_start": False, "fresh_start_warm": False,
-              "bridge_server": False}
+              "bridge_server": False, "own_agents": False, "agents_note": None}
     return dataclasses.replace(base, **fields) if base is not None else SessionOptions(**fields)

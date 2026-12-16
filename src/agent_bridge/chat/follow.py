@@ -5,7 +5,7 @@ job as `notice` and `error` steps, and its own steps as they are."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Collection, Coroutine
 from dataclasses import fields, replace
 from pathlib import Path
 from typing import Any
@@ -61,8 +61,8 @@ async def follow(state_dir: Path, task_id: str, job_id: str, running: Callable[[
             return
         if items and first:
             items = collapse(items)
-            if len(items) > TAIL:
-                asked = [item for item in items[:1] if isinstance(item, JobPrompt)]
+            asked = [item for item in items[:1] if isinstance(item, JobPrompt)]
+            if len(items) > TAIL + len(asked):
                 left_out = JobNote(LEFT_OUT.format(count=len(items) - TAIL - len(asked), job=job_id))
                 items = [*asked, left_out, *items[-TAIL:]]
         first = first and not items
@@ -92,8 +92,9 @@ class Tasks:
         self._launched: dict[tuple[str, str | None], tuple[tuple[str, str, str], Any]] = {}
         self._following: dict[str, asyncio.Task[Any]] = {}
 
-    def running(self) -> bool:
-        return any(task.state in RUNNING for task in self.known.values())
+    def running(self, but: Collection[str] = ()) -> bool:
+        """Whether a task runs, those named in `but` aside."""
+        return any(task.state in RUNNING for task_id, task in self.known.items() if task_id not in but)
 
     def clear(self) -> None:
         """The session is left: its tasks and what was followed of them go."""

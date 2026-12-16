@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from agent_bridge.chat import follow, handing, images, launches, session as session_mod
+from agent_bridge.chat import follow, handing, handover, images, launches, session as session_mod
 from agent_bridge.chat.contract import (
     Activity, ApprovalOption, ApprovalRequested, Capabilities, CallFailed, Cleared, GivenBack, ImageAttachment,
     McpChangeReady, ModelChoice, Notice, OrchestratorError, SessionEnded, SessionInfo, SessionList, SessionOptions,
@@ -539,3 +539,283 @@ def test_the_command_lines_starts_take_saved_values_drop_them_once_and_move_with
     moved = starter.open("codex", moved=True, model="m", effort="high")
     assert (moved.options.model, moved.options.effort, moved.notices) == ("m", "high", ())
     assert starter.next_best([("claude", "no")])[0] == "codex" and made == ["claude", "claude", "codex"]
+
+
+# --- from the reviews of 962847a ---
+
+
+async def until_true(test, seconds=3.0):
+    for _ in range(int(seconds / 0.01)):
+        if test():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("never came")
+
+
+def gated(agent, gate):
+    """`agent`, whose start waits for `gate`."""
+    start = agent.start
+
+    async def later(options):
+        await gate.wait()
+        await start(options)
+
+    agent.start = later
+    return agent
+
+
+async def test_the_command_lines_message_that_begins_with_a_bang_goes_to_the_agent_as_a_message(make, tmp_path):
+    agent = ScriptedOrchestrator(READY, [turn()])
+    one, window = await make(Starter(tmp_path, claude=[agent]), message="!dir")
+    await window.until(TurnEnded)
+    assert sent(agent) == ["!dir"] and one.shell is None
+    await one.close()
+
+
+async def test_a_message_typed_while_a_move_starts_waits_and_goes_to_the_agent_moved_to(make, tmp_path):
+    old, gate = ScriptedOrchestrator(READY, [turn()]), asyncio.Event()
+    new = gated(ScriptedOrchestrator(READY, [turn()]), gate)
+    starter = Starter(tmp_path, claude=[old], codex=[new])
+    one, window = await make(starter)
+    await window.until(SessionReady)
+    moving = asyncio.create_task(one.move("codex"))
+    await until_true(lambda: [name for name, _ in starter.opened] == ["claude", "codex"])
+    await asyncio.sleep(0.05)
+    await one.submit("hello")
+    await window.until(Waiting(("hello",), ()))
+    gate.set()
+    await moving
+    await window.until(TurnEnded)
+    assert sent(new) == ["hello"] and sent(old) == []
+    await one.close()
+
+
+async def test_a_message_typed_while_a_move_that_fails_starts_goes_to_the_agent_still_here(make, tmp_path):
+    old, gate = ScriptedOrchestrator(READY, [turn()]), asyncio.Event()
+    starter = Starter(tmp_path, claude=[old], codex=[gated(failing("no"), gate)])
+    one, window = await make(starter)
+    await window.until(SessionReady)
+    moving = asyncio.create_task(one.move("codex"))
+    await until_true(lambda: len(starter.opened) == 2)
+    await asyncio.sleep(0.05)
+    await one.submit("hello")
+    gate.set()
+    await moving
+    assert (await window.until(CallFailed)).call == "move"
+    await window.until(TurnEnded)
+    assert sent(old) == ["hello"]
+    await one.close()
+
+
+async def test_a_move_is_taken_over_only_at_the_new_sessions_start_and_no_second_one_starts_meanwhile(
+        make, tmp_path):
+    old, new, gate = ScriptedOrchestrator(READY), ScriptedOrchestrator(READY), asyncio.Event()
+
+    async def says_something_and_fails(options):
+        await gate.wait()
+        new._queue.put_nowait(Notice("warming up"))
+        new._queue.put_nowait(SessionEnded("failed_to_start", error="no"))
+
+    new.start = says_something_and_fails
+    one, window = await make(Starter(tmp_path, claude=[old], codex=[new]))
+    await window.until(SessionReady)
+    moving = asyncio.create_task(one.move("codex"))
+    await asyncio.sleep(0.1)
+    with pytest.raises(OrchestratorError):
+        await one.move("claude")
+    gate.set()
+    await moving
+    assert (await window.until(CallFailed)).call == "move"
+    assert one.agent.name == "claude" and "close" not in [c.name for c in old.calls]
+    await one.close()
+
+
+async def test_an_agent_whose_start_raises_did_not_start_and_a_move_to_it_can_be_tried_again(make, tmp_path):
+    def refusing():
+        agent = ScriptedOrchestrator(READY)
+
+        async def start(options):
+            raise OrchestratorError("no such model")
+
+        agent.start = start
+        return agent
+
+    one, window = await make(Starter(tmp_path, claude=[refusing()]))
+    assert await window.until(SessionEnded) == SessionEnded("failed_to_start", error="no such model")
+    await one.close()
+    two, window = await make(Starter(tmp_path, claude=[ScriptedOrchestrator(READY)],
+                                     codex=[refusing(), ScriptedOrchestrator(READY)]))
+    await window.until(SessionReady)
+    await two.move("codex")
+    assert (await window.until(CallFailed)).call == "move"
+    await two.move("codex")
+    await window.until(SessionReady, 2)
+    assert two.agent.name == "codex"
+    await two.close()
+
+
+async def test_a_usage_read_refused_by_a_session_that_ended_under_it_leaves_the_window_open(make, tmp_path):
+    agent = ScriptedOrchestrator(ready(context_meter=True), [[TurnStarted("t"), TurnEnded("t", status="failed"),
+                                                              SessionEnded("crashed", error="gone")]])
+
+    async def refused():
+        raise OrchestratorError("the session has ended")
+
+    agent.refresh_usage = refused
+    one, window = await make(Starter(tmp_path, claude=[agent]))
+    await window.until(SessionReady)
+    await one.submit("hi")
+    await window.until(SessionEnded)
+    await asyncio.sleep(0.1)
+    assert not window.reader.done()
+    await one.close()
+
+
+async def test_a_queued_message_that_is_refused_comes_back_and_leaves_the_window_at_rest(make, tmp_path, monkeypatch):
+    monkeypatch.setattr(images, "MAX_MESSAGE_IMAGE_BYTES", 10)
+    png = tmp_path / "big.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 64)
+    agent = ScriptedOrchestrator(READY, [turn("a"), turn("b")], delay=0.3)
+    one, window = await make(Starter(tmp_path, claude=[agent]))
+    await window.until(SessionReady)
+    mark = await one.attach_image(str(png), "")
+    await one.submit("first")
+    await one.submit(f"{mark} look")
+    await window.until(GivenBack(f"{mark} look"))
+    await window.until(Working(False))
+    await one.submit("plain")
+    await window.until(TurnEnded, 2)
+    assert sent(agent) == ["first", "plain"]
+    await one.close()
+
+
+async def test_a_session_that_ends_gives_back_what_was_queued(make, tmp_path):
+    agent = ScriptedOrchestrator(READY, [turn("a")], delay=0.5)
+    one, window = await make(Starter(tmp_path, claude=[agent]))
+    await window.until(SessionReady)
+    await one.submit("first")
+    await one.submit("later")
+    await window.until(Waiting(("later",), ()))
+    agent.push(SessionEnded("crashed", error="gone"))
+    await window.until(SessionEnded)
+    assert GivenBack("later") in window.told and window.of(Waiting)[-1] == Waiting((), ())
+    await one.close()
+
+
+async def test_send_now_of_an_mcp_line_behind_an_image_mark_is_never_kept_or_steered(make, tmp_path):
+    png = tmp_path / "shot.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 64)
+    agent = ScriptedOrchestrator(ready(steer=True, mcp_edit=True), [turn()], delay=0.5)
+    one, window = await make(Starter(tmp_path, claude=[agent]))
+    await window.until(SessionReady)
+    mark = await one.attach_image(str(png), "")
+    await one.submit("first")
+    await window.until(TurnStarted)
+    try:
+        await one.send_now(f"{mark} /mcp add docs -- npx docs-server --token SECRET")
+    except OrchestratorError:
+        pass  # refused while the turn runs: what matters is where the line went
+    assert not [e for e in one.history.entries if "SECRET" in e]
+    assert "steer" not in [c.name for c in agent.calls] and "send_now" not in [c.name for c in agent.calls]
+    await one.close()
+
+
+async def test_send_now_with_nothing_to_send_leaves_the_turn_alone_and_one_refused_is_not_kept(make, tmp_path):
+    agent = ScriptedOrchestrator(READY, [turn("a"), turn("b")], delay=0.3)
+
+    async def refuse():
+        raise OrchestratorError("cannot stop now")
+
+    one, window = await make(Starter(tmp_path, claude=[agent]))
+    await window.until(SessionReady)
+    await one.submit("first")
+    await window.until(TurnStarted)
+    assert await one.send_now("") is True
+    agent.interrupt = refuse
+    with pytest.raises(OrchestratorError):  # the window keeps the text
+        await one.send_now("instead")
+    await window.until(TurnEnded)
+    await asyncio.sleep(0.2)
+    assert sent(agent) == ["first"] and "interrupt" not in [c.name for c in agent.calls]
+    await one.close()
+
+
+async def test_esc_while_a_fresh_start_is_made_ready_keeps_claude_codes_session(make, tmp_path, monkeypatch):
+    agent, gate = ScriptedOrchestrator(READY, [turn()]), asyncio.Event()
+
+    async def fresh_start(agent, text, tell, hold):  # in `handing.fresh_start`'s order: the handover, the hold, /clear
+        await gate.wait()
+        hold(handover.Clearing("s1"))
+        await agent.orchestrator.send(handover.CLEAR)
+        return text
+
+    monkeypatch.setattr(handing, "fresh_start", fresh_start)
+    monkeypatch.setattr(Session, "_fresh_due", lambda *_: True)
+    one, window = await make(Starter(tmp_path, claude=[agent]))
+    await window.until(SessionReady)
+    going = asyncio.create_task(one.submit("hello"))
+    await window.until(Working(True))
+    await one.interrupt()
+    gate.set()
+    with pytest.raises(OrchestratorError):
+        await going
+    assert sent(agent) == []
+    await one.close()
+
+
+async def test_a_clear_passed_to_the_agent_leaves_the_sessions_tasks_behind(make, tmp_path):
+    agent = ScriptedOrchestrator(ready(slash_passthrough=True), [turn()])
+    one, window = await make(Starter(tmp_path, claude=[agent], codex=[ScriptedOrchestrator(READY)]))
+    await window.until(SessionReady)
+    agent.push(TaskUpdated("t9", "started", kind="shell", label="tests"))
+    await window.until(TaskUpdated)
+    assert [c.refused for c in await one.agents() if c.agent == "codex"] == [session_mod.NO_MOVE_TASKS]
+    await one.submit("/clear")
+    await window.until(TurnEnded)
+    assert [c.refused for c in await one.agents() if c.agent == "codex"] == [""]
+    await one.close()
+
+
+async def test_a_save_answers_with_the_settings_after_it(make, tmp_path):
+    settings = Settings(path=None)
+    settings.save(("agents", "claude", "effort"), "xhigh")
+    one, window = await make(settings=settings)
+    await window.until(SessionReady)
+    assert await one.save(("agents", "claude", "model"), "m") == {"agents": {"claude": {"model": "m"}}}
+    await one.close()
+
+
+async def test_a_close_that_fails_leaves_none_of_the_rest_open_and_a_shell_says_it_stopped(make, tmp_path):
+    agent = ScriptedOrchestrator(dataclasses.replace(READY, cwd=str(tmp_path)))
+    one, window = await make(Starter(tmp_path, claude=[agent]))
+    await window.until(SessionReady)
+    await one.submit(f'!"{sys.executable}" -c "import time; time.sleep(20)"')
+    await window.until(Working(True))
+    real = one.jobs.close
+
+    async def broken():
+        await real()
+        raise RuntimeError("stuck")
+
+    one.jobs.close = broken
+    with pytest.raises(RuntimeError):
+        await one.close()
+    assert "close" in [c.name for c in agent.calls]
+    assert [e.event.status for e in window.of(Activity) if e.event.kind == "command_result"] == ["stopped"]
+
+
+async def test_a_long_job_log_with_one_event_too_many_for_its_prompt_is_shown_whole(tmp_path, monkeypatch):
+    monkeypatch.setattr(follow, "TAIL", 3)
+    steps = [StreamEvent("message", text=f"m{n}", item_id=f"m{n}") for n in range(3)]
+
+    class Log:
+        def __init__(self, state_dir, job_id):
+            self.path, self.ended = tmp_path / "job.log", True
+
+        def poll(self):
+            return [follow.JobPrompt("Do it."), *steps]
+
+    monkeypatch.setattr(follow, "JobLog", Log)
+    told = []
+    await follow.follow(tmp_path, "t", "job-1", lambda: False, told.append)
+    assert [e.event for e in told] == [UserMessage("Do it."), *steps]

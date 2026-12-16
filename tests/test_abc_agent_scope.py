@@ -112,3 +112,65 @@ def test_a_read_that_failed_opened_nothing_and_any_other_command_makes_the_count
     text = record.summary(scoping.count(given, str(tmp_path)))
     assert text.startswith("given 3 files, 30 lines; opened 1 of them, 10 lines.") and "Not opened: a.py, b.py." in text
     assert "1 shell command ran that abc cannot read for files (such as `cd src && python scan.py`)" in text
+
+
+def test_an_edit_that_was_refused_is_not_reported_as_a_change(tmp_path: Path) -> None:
+    record = ReadRecord(str(tmp_path))
+    for event in (
+        StreamEvent("tool_call", tool="Edit", input={"file_path": str(tmp_path / "x.py")}, item_id="e1"),
+        StreamEvent("tool_result", tool="Edit", item_id="e1", status="error", output="Permission to use Edit denied."),
+        StreamEvent("tool_call", tool="Write", input={"file_path": str(tmp_path / "y.py")}, item_id="e2"),
+        StreamEvent("file_edit", tool="Write", path=str(tmp_path / "y.py"), item_id="e2", status="ok"),
+    ):
+        record.note(event)
+    assert record.summary(None) == "given no files; opened no file. Changed: y.py."
+
+
+def test_each_command_of_a_line_is_counted_with_its_own_lines(tmp_path: Path) -> None:
+    given = files(tmp_path, a=50, b=50, c=50, d=50, e=50)
+    record = ReadRecord(str(tmp_path))
+    for n, line in enumerate(("cat a.py && head -n 5 b.py", "nl -ba c.py | sed -n '10,19p'",
+                              "head -n 3 d.py; sed -n '40,44p' d.py")):
+        record.note(StreamEvent("command", text=line, item_id=f"k{n}"))
+    text = record.summary(scoping.count(given, str(tmp_path)))
+    # a: all 50; b: 1-5; c: 10-19; d: 1-3 and 40-44
+    assert text == "given 5 files, 250 lines; opened 4 of them, 73 lines. Not opened: e.py."
+
+
+def test_a_command_whose_lines_abc_cannot_place_is_said_and_not_counted(tmp_path: Path) -> None:
+    given = files(tmp_path, a=50, b=50, c=50, d=50, e=50, f=50)
+    record = ReadRecord(str(tmp_path))
+    for n, line in enumerate(("tail -n 20 a.py", "cat b.py c.py | head -n 5", "cat d.py | grep token",
+                              "cat e.py | wc -l", "sed -n '1,5p;10,20p' f.py")):
+        record.note(StreamEvent("command", text=line, item_id=f"k{n}"))
+    text = record.summary(scoping.count(given, str(tmp_path)))
+    assert text.startswith("given 6 files, 300 lines; opened 0 of them, 0 lines. Not opened: a.py, b.py, c.py, d.py, "
+                           "e.py, f.py.")
+    assert "5 shell commands ran that abc cannot read for files (such as `tail -n 20 a.py`)" in text
+
+
+def test_the_files_of_a_command_after_a_cd_are_counted_from_where_it_moved(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    given = files(tmp_path / "sub", g=40)
+    record = ReadRecord(str(tmp_path))
+    record.note(StreamEvent("command", text="cd sub && head -n 10 g.py", item_id="k1"))
+    assert record.summary(scoping.count(given, str(tmp_path))) == "given 1 file, 40 lines; opened 1 of them, 10 lines."
+
+
+def test_an_edit_whose_result_says_it_was_made_is_a_change_with_or_without_a_diff(tmp_path: Path) -> None:
+    record = ReadRecord(str(tmp_path))
+    for event in (  # agy: a made edit with no diff comes back as a plain result
+        StreamEvent("tool_call", tool="write_to_file", input={"TargetFile": str(tmp_path / "x.py")}, item_id="e1"),
+        StreamEvent("tool_result", tool="write_to_file", item_id="e1", status="completed"),
+        StreamEvent("tool_call", tool="replace_file_content", input={"TargetFile": str(tmp_path / "y.py")},
+                    item_id="e2"),
+        StreamEvent("tool_result", tool="replace_file_content", item_id="e2", status="failed"),
+    ):
+        record.note(event)
+    assert record.summary(None) == "given no files; opened no file. Changed: x.py."
+
+
+def test_a_part_from_line_0_counts_from_line_1(tmp_path: Path) -> None:
+    files(tmp_path, a=20)
+    found = scoping.count(["a.py:0-10"], str(tmp_path))
+    assert found.total == 10 and found.files[0].named == "a.py:1-10"

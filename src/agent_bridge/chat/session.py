@@ -6,7 +6,14 @@ holds one agent at a time (`Agent`, made by the command line's `Starter`): its e
 the window's words and passed on, and every message, command and switch goes through here. Its state is few values:
 `busy` from a message sent until its turn ends, the `queue` of messages waiting for that end, the messages `steering`
 into the running turn, and the `switching` call on its way. A fault in this code ends the window and is raised then;
-only a refusal the user can act on (`OrchestratorError`) goes back to the window as a line."""
+only a refusal the user can act on (`OrchestratorError`) goes back to the window as a line.
+
+The session holds abc's own sub-agents for its life (`jobs`, an `agents.manager.AgentManager`): every lead is given
+its address, its jobs' events go out as the lead's tasks do, what an edit job asks comes to the window as an approval
+named for the job, and the lead is told when a job's run ends (`_job_ended`): into its running turn where the route
+steers, else in a turn of its own once the owner's queued messages have gone, as a `Notice`, never as the owner's
+words. The jobs go on when the window moves to another agent, and are stopped when the conversation is left
+(/clear, another session)."""
 
 from __future__ import annotations
 
@@ -23,8 +30,11 @@ from agent_bridge.chat import carry as carrying
 from agent_bridge.chat import clipboard, handing, handover, images, job_commands, launches, mcp_edit, models_seen
 from agent_bridge.chat import prompt_keys
 from agent_bridge.chat import trace as tracing
+from agent_bridge.chat.agents import replies as job_replies
+from agent_bridge.chat.agents.job import Job
+from agent_bridge.chat.agents.manager import AgentManager
 from agent_bridge.chat.contract import (
-    Activity, AgentColumn, ApprovalRequested, Busy, CallFailed, Choice, Cleared, GivenBack, Hello,
+    Activity, AgentColumn, ApprovalClosed, ApprovalRequested, Busy, CallFailed, Choice, Cleared, GivenBack, Hello,
     ImageAttachment, McpChanged, McpChangeReady, MessageGuess, Notice, OrchestratorError, RateLimit,
     SessionEnded, SessionHistory, SessionInfo, SessionList, SessionOptions, SessionReady, StateChanged,
     SteerDelivered, SteerReturned, TaskActivity, TaskUpdated, TurnEnded, TurnStarted, Unsupported, UsageUpdated,
@@ -38,6 +48,7 @@ from agent_bridge.stream_events import StreamEvent
 
 TITLES = {**carrying.ROUTE_NAMES, "nvidia": "Open models"}  # the agents' names, in the picker's order
 CLOSE_SECONDS, FINISH_SECONDS = 10.0, 1.0  # an agent's close; then its records' last rows
+TOLD_GATHER = 0.3  # jobs whose runs end within this of each other are told to the lead in one line
 
 STARTING = "The session is starting: send it once it is ready."
 PICK_FIRST = "Pick a session to reopen, or press Esc for a new one."
@@ -106,6 +117,11 @@ class Starter(Protocol):
         """The agent to start when nobody chose one and those `failed` did not start, with the line that says so."""
 
 
+def _mcp_kind(text: str) -> str | None:
+    """The kind of `/mcp` change a line asks for, image marks in front of it or not."""
+    return mcp_edit.mcp_kind(text) or mcp_edit.mcp_kind(images.without_marks(text))
+
+
 def settings_dict(settings: Any) -> dict[str, Any]:
     """abc's saved settings by their names in the file, what is not saved left out."""
     return {f.name: getattr(settings, f.name) for f in dataclasses.fields(settings)
@@ -128,7 +144,7 @@ class Session:
         self.agent: Agent | None = None  # the agent whose session the window shows
         self._coming: Agent | None = None  # one being moved to, until its session is ready
         self._agents: list[Agent] = []  # those started and not left behind, each closed at the end
-        self._closing: list[asyncio.Task[Any]] = []  # the closes of those left behind
+        self._closing: set[asyncio.Task[Any]] = set()  # the closes of those left behind, until each is over
         self.picked: list[SessionInfo] | None = None  # the saved sessions offered before the start
         self.busy, self._shown_working = False, False
         self._preparing = self._stopped = False  # a message being made ready to go, and whether Esc came meanwhile
@@ -158,6 +174,13 @@ class Session:
         self.failed: list[tuple[str, str | None]] = []
         self.update_wanted: tuple[Any, ...] = ()
         self.images = images.ImageStore(first=images.first_number(history.entries), recalled=lambda: history.entries)
+        self.jobs = AgentManager(self._job_event, cwd=starter.cwd, state_dir=self.state_dir, on_approval=self._job_asks,
+                                 on_ended=self._job_ended)
+        self._asks: dict[str, tuple[str, str]] = {}  # an edit job's question, as the window has it: (job, its id)
+        self._runs_ended: list[str] = []  # jobs whose runs ended, to tell the lead of
+        self._telling: asyncio.TimerHandle | None = None
+        self._lead_notes: list[str] = []  # lines for the lead, waiting for its turn to end or for it to be idle
+        self._note_steers: dict[str, str] = {}  # those steered into its running turn, by message id
 
     # --- the link ---
 
@@ -191,6 +214,7 @@ class Session:
     # --- start, and the agents' events ---
 
     async def start(self) -> None:
+        await self.jobs.open()
         agent = await self._open(self._first_agent)
         if agent is None:
             return
@@ -222,7 +246,14 @@ class Session:
             self._coming = agent
         elif agent is not self.agent:
             self._take(agent)
-        await agent.orchestrator.start(agent.options)
+        agent.options = dataclasses.replace(agent.options, env={**(agent.options.env or {}), **self.jobs.lead_env()})
+        self.jobs.base_options = agent.options
+        try:
+            await agent.orchestrator.start(agent.options)
+        except OrchestratorError as exc:
+            agent.ended = True
+            await self._not_started(agent.name, str(exc), agent)
+            return
         self._spawn(self._pump(agent))
 
     def _take(self, agent: Agent) -> None:
@@ -247,6 +278,8 @@ class Session:
         if agent is not None and agent is self._coming:
             self._coming = None
             self.tell(CallFailed("move", NOT_MOVED.format(title=TITLES.get(name, name), why=error or "It did not start.")))
+            if not self.busy:
+                self._go()  # what was typed meanwhile goes to the agent still here
             return
         if not self._chosen:
             self.failed.append((name, error))
@@ -262,6 +295,7 @@ class Session:
         self.tell(SessionEnded("failed_to_start", error=error))
 
     async def _pump(self, agent: Agent) -> None:
+        early: list[Any] = []  # what an agent being moved to says before its session is ready
         async for event in agent.orchestrator.events():
             if agent.trace is not None:
                 agent.trace.event(event)
@@ -272,20 +306,30 @@ class Session:
                     agent.ended = True
                     await self._not_started(agent.name, event.error, agent)
                     continue
+                if not isinstance(event, SessionReady):
+                    early.append(event)
+                    continue
                 old = self.agent
                 self._coming = None
                 self._take(agent)
+                for said in early:
+                    await self._heard(agent, said)
+                early.clear()
                 if old is not None:
                     self._agents.remove(old)
-                    self._closing.append(asyncio.create_task(self._finish(old)))  # waited for at the close
-            if agent is not self.agent:
-                continue  # an agent left behind: its records still get its events
-            asked = self.guesser.event(event) if self.guesser is not None else None
-            await self._on(agent, event)
-            for line in agent.record.take_lines() if agent.record is not None else ():
-                self.tell(Notice(line))
-            if asked is not None and not self.busy and not self.queue:
-                self.guesser.start(asked, self._guessed)  # type: ignore[union-attr]
+                    closing = asyncio.create_task(self._finish(old))  # waited for at the close
+                    self._closing.add(closing)
+                    closing.add_done_callback(self._closing.discard)
+            if agent is self.agent:  # else an agent left behind: its records still get its events
+                await self._heard(agent, event)
+
+    async def _heard(self, agent: Agent, event: Any) -> None:
+        asked = self.guesser.event(event) if self.guesser is not None else None
+        await self._on(agent, event)
+        for line in agent.record.take_lines() if agent.record is not None else ():
+            self.tell(Notice(line))
+        if asked is not None and not self.busy and not self.queue:
+            self.guesser.start(asked, self._guessed)  # type: ignore[union-attr]
 
     def _guessed(self, text: str) -> None:
         if not self.busy and not self.queue:
@@ -312,10 +356,8 @@ class Session:
             self._turn_ended(agent, event)
         elif isinstance(event, Activity):
             self.tell(Activity(self.tasks.worded(event.event)))
-        elif isinstance(event, TaskActivity):
-            step = event.event
-            self.tell(TaskActivity(event.task_id, self.tasks.worded(step, event.task_id) if isinstance(step, StreamEvent)
-                                   else step))
+        elif isinstance(event, (TaskActivity, TaskUpdated)):
+            self._task(event)
         elif isinstance(event, SessionHistory):
             self.tell(dataclasses.replace(event, turns=tuple(dataclasses.replace(turn, entries=tuple(
                 self.tasks.worded(e) if isinstance(e, StreamEvent) else e for e in turn.entries)) for turn in event.turns)))
@@ -325,8 +367,6 @@ class Session:
                 self.tell(launches.asked(event))
             else:
                 self._spawn(self._quietly("answer", agent.orchestrator.answer(event.request_id, yes)))
-        elif isinstance(event, TaskUpdated):
-            self.tell(self.tasks.update(event))
         elif isinstance(event, UsageUpdated):
             if event.answers == "read_limits":
                 self.limits.clear()  # a read's answer is the whole list (contract rule 15)
@@ -342,7 +382,9 @@ class Session:
             if (said := self.mcp.on(event)) is not None:
                 self.tell(said)
         elif isinstance(event, SteerDelivered):
-            if (entry := self.steering.pop(event.message_id, None)) is not None:
+            if (note := self._note_steers.pop(event.message_id, None)) is not None:
+                self.tell(Notice(note))
+            elif (entry := self.steering.pop(event.message_id, None)) is not None:
                 self._steer_notes.pop(event.message_id, None)
                 self._waiting()
                 self.tell(UserMessage(entry[1]))
@@ -373,8 +415,7 @@ class Session:
             if self.switching is not None:
                 self.reopenable = self.switching == "open_session"
                 self.switching = None
-                self._leave_session()
-                self.tell(Cleared())
+                self._cleared()
             self.mcp.gone(ended=False)
         self.tell(ready)
         if agent.name in self._names():
@@ -401,20 +442,35 @@ class Session:
                 self._after_history = True
             else:
                 self._spawn(self._send_first())
+        elif (self.queue or self._lead_notes) and not self.busy:
+            self._go()  # what waited for a move goes to the agent moved to
 
     async def _say(self, line: str) -> None:
         self.tell(Notice(line))
 
     def _leave_session(self) -> None:
-        """What belonged to the session left: its tasks, the transcripts followed, the turn and what waited for it."""
+        """What belonged to the session left: its tasks (abc's jobs, which go on with the next agent, aside), the
+        transcripts followed and the turn. What waits stays: after a move it goes to the agent moved to."""
+        jobs = {task_id: task for task_id, task in self.tasks.known.items() if task_id in self.jobs.jobs}
         self.tasks.clear()
-        if self.queue:
-            self.tell(GivenBack("\n".join(self.queue)))
-            self.queue.clear()
-            self._front.clear()
-            self._waiting()
+        self.tasks.known.update(jobs)
         self.busy, self.turn = False, None
         self._working()
+
+    def _cleared(self) -> None:
+        """A conversation left in the same agent (`/clear`, another session): its jobs, its session's rows and what
+        waited for it go, and the window clears."""
+        self._forget_jobs()
+        self._leave_session()
+        self._give_queue_back()
+        self.tell(Cleared())
+
+    def _give_queue_back(self, *before: str) -> None:
+        if before or self.queue:
+            self.tell(GivenBack("\n".join([*before, *self.queue])))
+        self.queue.clear()
+        self._front.clear()
+        self._waiting()
 
     def _turn_ended(self, agent: Agent, event: TurnEnded) -> None:
         self.turn = None
@@ -437,6 +493,9 @@ class Session:
             await agent.orchestrator.refresh_usage()
         except Unsupported:
             self._refresh_usage = False  # a route that only pushes its usage
+        except OrchestratorError as exc:
+            if not agent.ended:  # one that ended under it has no usage to read
+                self._call_failed(agent, CallFailed("refresh_usage", str(exc)))
 
     def _call_failed(self, agent: Agent, event: CallFailed) -> None:
         if event.call in (mcp_edit.PREPARE, mcp_edit.APPLY):
@@ -457,6 +516,11 @@ class Session:
             self.tell(Notice(SAVED_REFUSED.format(what=key, value=agent.saved[key])))
 
     def _steer_returned(self, event: SteerReturned) -> None:
+        if (note := self._note_steers.pop(event.message_id, None)) is not None:
+            self._lead_notes.insert(0, note)  # it goes in a turn of its own
+            if not self.busy:
+                self._go()
+            return
         entry = self.steering.pop(event.message_id, None)
         if entry is None:
             return
@@ -468,8 +532,7 @@ class Session:
             self.queue.insert(at, text)
             self._waiting()
             if not self.busy:
-                self.busy = True
-                self._next()
+                self._go()
             return
         self._waiting()
         self.tell(GivenBack(text))
@@ -490,7 +553,7 @@ class Session:
         for _, text in self.steering.values():  # rule 10 returns each before this; any a route left goes back too
             self.tell(GivenBack(text))
         self.steering.clear()
-        self._waiting()
+        self._give_queue_back()
         self.busy, self.turn = False, None
         self._working()
 
@@ -513,12 +576,21 @@ class Session:
         self.tell(Waiting(tuple(self.queue), tuple(text for _, text in self.steering.values())))
 
     def _next(self) -> None:
-        """The turn is over: the next queued message goes, else the window is at rest."""
-        if self.queue and self.agent is not None and not self.agent.ended and self.switching is None:
+        """The turn is over: the next queued message goes, else a line for the lead, else the window is at rest."""
+        live = self.agent is not None and not self.agent.ended and self.switching is None and self._coming is None
+        if self.queue and live:
             self._spawn(self._send_queued())
+        elif self._lead_notes and live and self.fresh is None:
+            self._spawn(self._send_note())
         else:
             self.busy = False
             self._working()
+
+    def _go(self) -> None:
+        """At rest: what waits goes now."""
+        self.busy = True
+        self._working()
+        self._next()
 
     async def _send_queued(self) -> None:
         text = self.queue.pop(0)
@@ -528,11 +600,18 @@ class Session:
         try:
             await self._send(text)
         except OrchestratorError as exc:  # it and those behind it go back to the prompt, unsent
-            self.tell(GivenBack("\n".join([text, *self.queue])))
-            self.queue.clear()
-            self._front.clear()
-            self._waiting()
+            self._give_queue_back(text)
             self.tell(CallFailed("send", str(exc)))
+            self._next()
+
+    async def _send_note(self) -> None:
+        text = "\n".join(self._lead_notes)
+        self._lead_notes.clear()
+        try:
+            await self._send(text, own=False)
+        except OrchestratorError as exc:
+            self.tell(CallFailed("send", str(exc)))
+            self._next()
 
     def _give_first_back(self) -> None:
         if self.first is not None:
@@ -544,7 +623,7 @@ class Session:
         if text is None:
             return
         try:
-            if await self.submit(text) is False:
+            if await self._message(text) is False:
                 return
         except OrchestratorError as exc:
             self.tell(GivenBack(text))
@@ -566,20 +645,30 @@ class Session:
         ready = self.agent.ready if self.agent else None
         return (ready.cwd if ready else "") or self.starter.cwd
 
+    def _taking(self) -> Agent:
+        """The agent, when a message can be given to it now."""
+        agent = self._live()
+        if self.switching is not None:
+            raise OrchestratorError(SWITCHING)
+        return agent
+
     async def submit(self, text: str) -> bool:
-        if (kind := mcp_edit.mcp_kind(text) or mcp_edit.mcp_kind(images.without_marks(text))) is not None:
+        if text.startswith("!") and text[1:].strip():
+            self.history.add(text)
+            self._shell(text[1:].strip())
+            return True
+        return await self._message(text)
+
+    async def _message(self, text: str) -> bool:
+        """A message typed, or given on the command line: a command, or the agent's now, later or while it works."""
+        if (kind := _mcp_kind(text)) is not None:
             await self._mcp_line(text, kind)  # never kept, queued, steered or sent: it may hold secret values
             return False
         self.history.add(text)
-        if text.startswith("!") and text[1:].strip():
-            self._shell(text[1:].strip())
-            return True
         if text.startswith("/") and await self._command(text):
             return True
-        self._live()
-        if self.switching is not None:
-            raise OrchestratorError(SWITCHING)
-        if not self.busy:
+        self._taking()
+        if not self.busy and self._coming is None:
             await self._send(text)
         elif self.turn is not None and self.fresh is None and self.agent.ready.capabilities.steer:  # type: ignore[union-attr]
             await self._steer(text)
@@ -589,17 +678,27 @@ class Session:
         return True
 
     async def send_now(self, text: str) -> bool:
-        agent = self.agent
+        """`text` (if any) and what is queued, into the running turn now; where the route takes nothing into a turn, the
+        turn is stopped and they go when it has ended. Outside a turn it is a message as `submit` takes it."""
         if (not self.busy or self.turn is None or self.fresh is not None or text.startswith(("/", "!"))
-                or mcp_edit.mcp_kind(text) or agent is None or agent.ready is None):
+                or _mcp_kind(text) is not None):
             return await self.submit(text) if text.strip() else True
-        caps = agent.ready.capabilities
+        agent = self._taking()
+        caps = agent.ready.capabilities  # type: ignore[union-attr]
         if text.strip():
             self.history.add(text)
             self.queue.append(text)
+        if not self.queue:
+            return True  # nothing to send: the turn goes on
         if not (caps.send_now or caps.steer):
             self._waiting()
-            await agent.orchestrator.interrupt()  # they go when the stopped turn has ended
+            try:
+                await agent.orchestrator.interrupt()  # they go when the stopped turn has ended
+            except OrchestratorError:
+                if text.strip() and self.queue[-1:] == [text]:
+                    self.queue.pop()  # the window keeps it, with the refusal
+                    self._waiting()
+                raise
             return True
         waiting, self.queue = self.queue, []
         self._front.clear()
@@ -609,9 +708,12 @@ class Session:
             except OrchestratorError as exc:
                 self.tell(GivenBack(one))
                 self.tell(CallFailed("send_now", str(exc)))
+        self._waiting()
         return True
 
-    async def _send(self, text: str, *, shown: bool = True) -> None:
+    async def _send(self, text: str, *, shown: bool = True, own: bool = True) -> None:
+        """`text` as the next turn: the owner's message, or, not `own`, abc's line for the lead (shown as a `Notice`,
+        never kept as the owner's words, and nothing of the owner's goes with it)."""
         agent = self._live()
         carried = images.for_message(self.images, text, agent.ready.capabilities.images)  # type: ignore[union-attr]
         if carried.refused:
@@ -619,20 +721,20 @@ class Session:
         self.busy = True
         self._preparing, self._stopped = True, False
         self._working()  # before anything slow
-        carrying = agent.carry is not None and not text.lstrip().startswith("/")
+        carrying = own and agent.carry is not None and not text.lstrip().startswith("/")
         try:
             sent = text
             if carrying:
                 sent = await handing.carried(agent, text, self.tell)
-            elif self._fresh_due(agent, text):
+            elif own and self._fresh_due(agent, text):
                 sent = await handing.fresh_start(agent, text, self.tell, self._hold_clear)
-            sent, notes = self._with_notes(sent)
+            sent, notes = self._with_notes(sent) if own else (sent, 0)
             await handing.lines_before_send(agent, self.tell)
             self._preparing = False
             if self._stopped:
                 raise OrchestratorError(NOT_SENT_YET)
-            owner = agent.record.owner(text) if agent.record is not None else None  # the owner's words, before its turn
-            guessed = self.guesser.owner(text) if self.guesser is not None else None
+            owner = agent.record.owner(text) if agent.record is not None and own else None  # before its turn
+            guessed = self.guesser.owner(text) if self.guesser is not None and own else None
             try:
                 await agent.orchestrator.send(sent, carried.attachments)
             except BaseException:
@@ -643,8 +745,11 @@ class Session:
                 raise
         except Busy:
             if self.turn is not None:  # a turn the route started that this side has not seen: it waits behind it
-                self.queue.insert(0, text)
-                self._waiting()
+                if own:
+                    self.queue.insert(0, text)
+                    self._waiting()
+                else:
+                    self._lead_notes.insert(0, text)
                 return
             self.busy = False
             self._working()
@@ -657,7 +762,9 @@ class Session:
         del self.notes[:notes]
         if carrying:
             agent.carry = None
-        if shown:
+        if not own:
+            self.tell(Notice(text))
+        elif shown:
             self.tell(UserMessage(text))
         if carried.line:
             self.tell(Notice(carried.line))
@@ -702,6 +809,10 @@ class Session:
                 and self.mcp.stage is None and not self.tasks.running())
 
     def _hold_clear(self, clearing: handover.Clearing | None) -> None:
+        """The fresh start's `/clear`, held while it is on its way; refused when Esc came while the handover was read,
+        so the session is not cleared for a message that is not going."""
+        if clearing is not None and self._stopped:
+            raise OrchestratorError(NOT_SENT_YET)
         self.fresh = clearing
 
     def _with_notes(self, sent: str) -> tuple[str, int]:
@@ -750,6 +861,9 @@ class Session:
     async def answer(self, request_id: str, option_id: str, edited_input: dict[str, Any] | str | None = None,
                      message: str | None = None, answers: Mapping[str, Sequence[str]] | None = None) -> None:
         extra = {"answers": answers} if answers is not None else {}
+        if (asked := self._asks.get(request_id)) is not None:  # an edit job's
+            await self.jobs.answer(*asked, option_id, edited_input=edited_input, message=message, **extra)
+            return
         await self._live().orchestrator.answer(request_id, option_id, edited_input=edited_input, message=message,
                                                **extra)
 
@@ -780,7 +894,7 @@ class Session:
             elif self.busy:
                 raise OrchestratorError(CLEAR_LATER)
             else:
-                self.tell(Cleared())
+                self._cleared()
                 if caps.slash_passthrough:
                     await self._send(text, shown=False)
             return True
@@ -862,7 +976,7 @@ class Session:
         return tuple(await asyncio.to_thread(tracing.usage_lines, trace.state_dir, trace.session_id,
                                              trace.pending_rows(), fold_first=True, also=(trace.results_session,)))
 
-    async def save(self, key: Sequence[str], value: str | bool | None) -> None:
+    async def save(self, key: Sequence[str], value: str | bool | None) -> dict[str, Any]:
         key = tuple(key)
         try:
             problem = self.settings.save(key, value)
@@ -872,12 +986,12 @@ class Session:
             self.guesser = None  # nothing more goes to NVIDIA from this window
         if problem:
             self.tell(Notice(problem))
-            return
-        if key[0] == "agents" and key[2] == "model" and isinstance(value, str):
+        elif key[0] == "agents" and key[2] == "model" and isinstance(value, str):
             effort, offered = self.settings.agent(key[1]).get("effort"), self._efforts_of(key[1], value)
             if effort and offered is not None and effort not in offered:  # the next start is not refused for it
                 self.tell(Notice(self.settings.save((*key[:2], "effort"), None)
                                  or STALE_EFFORT.format(effort=effort, model=value)))
+        return settings_dict(self.settings)
 
     def _efforts_of(self, agent: str, model: str) -> tuple[str, ...] | None:
         """The efforts `agent` lists for `model`, as it was last seen; None when it lists no such model."""
@@ -946,11 +1060,12 @@ class Session:
 
     def _no_move(self) -> str:
         agent = self.agent
-        if self.picked is not None or self.switching or agent is not None and agent.ready is None and not agent.ended:
+        if (self.picked is not None or self.switching or self._coming is not None
+                or agent is not None and agent.ready is None and not agent.ended):
             return NO_MOVE_STARTING
         if self.busy or self.queue or self.steering:
             return NO_MOVE_TURN
-        return NO_MOVE_TASKS if self.tasks.running() else ""
+        return NO_MOVE_TASKS if self.tasks.running(but=self.jobs.jobs) else ""
 
     async def agents(self) -> tuple[AgentColumn, ...]:
         agent, why, columns = self.agent, self._no_move(), []
@@ -1055,16 +1170,104 @@ class Session:
         self.tasks.close(task_id)
 
     async def stop_task(self, task_id: str) -> None:
+        if task_id in self.jobs.jobs:
+            await self.jobs.stop(task_id)
+            return
         await self._live().orchestrator.stop_task(task_id)
+
+    async def tell_task(self, task_id: str, text: str) -> None:
+        self.history.add(text)
+        line, went = await self.jobs.tell(task_id, text)
+        if not went:
+            self.tell(Notice(line))
+
+    # --- abc's own sub-agents ---
+
+    def _job_event(self, event: Any) -> None:
+        if event.task_id in self.jobs.jobs:  # not one of a conversation left, being stopped: its row is gone
+            self._task(event)
+
+    def _task(self, event: Any) -> None:
+        """A task's event, the lead's or a job's, as the window is told it."""
+        if isinstance(event, TaskUpdated):
+            self.tell(self.tasks.update(event))
+        elif isinstance(event, TaskActivity) and isinstance(event.event, StreamEvent):
+            self.tell(TaskActivity(event.task_id, self.tasks.worded(event.event, event.task_id)))
+        else:
+            self.tell(event)
+
+    def _job_asks(self, job_id: str, event: ApprovalRequested | ApprovalClosed) -> None:
+        """What an edit job asks, as the window's approval: named for the job, its id the job's and its own."""
+        request_id = f"{job_id}:{event.request_id}"
+        if isinstance(event, ApprovalClosed):
+            self._asks.pop(request_id, None)
+            self.tell(dataclasses.replace(event, request_id=request_id))
+            return
+        self._asks[request_id] = (job_id, event.request_id)
+        name = self.jobs.jobs[job_id].name
+        self.tell(dataclasses.replace(event, request_id=request_id,
+                                      heading=f"{name} ({job_id}): {event.heading or event.title}"))
+
+    def _job_ended(self, job: Job) -> None:
+        self._runs_ended.append(job.id)
+        if self._telling is None:
+            self._telling = asyncio.get_running_loop().call_later(TOLD_GATHER, self._tell_lead)
+
+    def _tell_lead(self) -> None:
+        """The jobs whose runs ended, in one line for the lead, unless it is reading them already."""
+        self._telling = None
+        ids, self._runs_ended = list(dict.fromkeys(self._runs_ended)), []
+        jobs = [job for i in ids if (job := self.jobs.jobs.get(i)) is not None and not job.lead_has_it()]
+        if not jobs:
+            return
+        self._lead_notes.append(job_replies.ended(jobs))
+        agent = self.agent
+        if (agent is None or agent.ready is None or agent.ended or self.switching is not None or self.fresh is not None
+                or self._coming is not None):
+            return  # it goes once the lead can take it (`_next`, or the agent moved to once it is ready)
+        if not self.busy:
+            self._go()
+        elif self.turn is not None and not self._preparing and agent.ready.capabilities.steer:
+            self._spawn(self._steer_note(agent))
+
+    async def _steer_note(self, agent: Agent) -> None:
+        text = "\n".join(self._lead_notes)
+        self._lead_notes.clear()
+        self._steered += 1
+        message_id = f"note-{self._steered}"
+        self._note_steers[message_id] = text
+        try:
+            await agent.orchestrator.steer(message_id, text)
+        except OrchestratorError:
+            if self._note_steers.pop(message_id, None) is not None:
+                self._lead_notes.insert(0, text)  # it goes when the turn ends
+
+    def _forget_jobs(self) -> None:
+        """The conversation is left: its jobs are stopped, and their rows and what waited to be told of them go."""
+        for task_id in self.jobs.jobs:
+            self.tasks.known.pop(task_id, None)
+        self._runs_ended.clear()
+        self._lead_notes.clear()
+        self._asks.clear()
+        self._spawn(self.jobs.forget())
 
     # --- the end ---
 
     async def close(self) -> None:
-        """Nothing left running: every task of this side, then each agent's session and its records' last rows."""
-        for task in list(self._tasks):
+        """Nothing left running: every task of this side and every job, then each agent's session and its records'
+        last rows."""
+        if self._telling is not None:
+            self._telling.cancel()
+        tasks = list(self._tasks)
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(*self._closing, *(self._finish(agent) for agent in self._agents))
+        await asyncio.gather(*tasks, return_exceptions=True)  # a shell's own clean-up, and a refused call's line
+        faults = await asyncio.gather(self.jobs.close(), *self._closing, *(self._finish(a) for a in self._agents),
+                                      return_exceptions=True)
         self.images.clear()
+        for fault in faults:
+            if isinstance(fault, BaseException):
+                raise fault  # once every one was closed
 
     @staticmethod
     async def _finish(agent: Agent) -> None:

@@ -1,5 +1,5 @@
-//! abc's settings as `/config` shows them: each a row with its values. What is saved is kept by abc (Python); this
-//! holds a copy, by the names in the file.
+//! abc's settings as `/config` shows them: each a row with its values. abc (Python) keeps and saves them;
+//! this shows them as it last gave them, by the names in the file.
 
 use crate::dialog::{Item, List, What};
 use crate::facts::Facts;
@@ -84,44 +84,40 @@ pub fn saved<S: AsRef<str>>(facts: &Facts, key: &[S]) -> Option<String> {
 
 impl Setting {
     /// The list of its values.
-    pub fn values(&self, n: usize, facts: &Facts) -> List {
+    pub fn values(&self, facts: &Facts) -> List {
         let mut items = vec![Item::new(NONE, "Nothing saved", self.usual)];
         items.extend(self.values.iter().cloned());
         let now = saved(facts, &self.key).unwrap_or_default();
-        let mut list = List::new(What::Setting(n), self.label, items, Some(now));
+        let mut list = List::new(What::Setting(self.id()), self.label, items, Some(now));
         if self.values.is_empty() {
             list.note = "This session lists none yet.".into();
         }
         list
     }
 
-    /// Takes a value into the copy; gives what abc is to save.
-    pub fn take(&self, picked: &str, facts: &mut Facts) -> Value {
+    /// What abc is to save for a value picked.
+    pub fn saves(&self, picked: &str) -> Value {
         let value = match (self.key[0].as_str(), picked) {
             (_, NONE) => Value::Null,
             ("vim", word) => json!(word == "on"),
             (_, word) => json!(word),
         };
-        let mut at = &mut facts.hello.settings;
-        for part in &self.key {
-            if !at.is_object() {
-                *at = json!({});
-            }
-            at = &mut at[part];
-        }
-        *at = value.clone();
         json!({"key": self.key, "value": value})
+    }
+    /// Its key as one word.
+    pub fn id(&self) -> String {
+        self.key.join("/")
     }
 }
 
-pub fn list(rows: &[Setting], facts: &Facts, at: usize) -> List {
+pub fn list(rows: &[Setting], facts: &Facts, at: &str) -> List {
     let item = |row: &Setting| {
         let now = saved(facts, &row.key);
         let value = now.as_ref().map(|v| row.values.iter().find(|i| i.id == *v).map_or(v.as_str(), |i| &i.label));
-        Item::new(&row.key.join("/"), row.label, value.unwrap_or(row.usual))
+        Item::new(&row.id(), row.label, value.unwrap_or(row.usual))
     };
     let mut list = List::new(What::Settings, "Settings", rows.iter().map(item).collect(), None);
-    list.at = at;
+    list.at = list.items.iter().position(|item| item.id == at).unwrap_or(0);
     list.note = "The look and vim keys change now, the rest from the next start.".into();
     list
 }
@@ -150,23 +146,23 @@ mod tests {
     }
 
     #[test]
-    fn a_value_taken_is_shown_and_given_to_abc_under_its_key() {
+    fn a_value_is_given_to_abc_under_its_key_and_shown_by_its_name() {
         let mut facts = facts();
-        let n = row(&facts, "Model");
         let rows = all(&facts, &Themes::read());
-        assert_eq!(rows[n].take("m", &mut facts), json!({"key": ["agents", "codex", "model"], "value": "m"}));
-        assert_eq!(list(&rows, &facts, n).items[n].description, "M");
-        assert_eq!(rows[n].take(NONE, &mut facts)["value"], Value::Null);
-        assert_eq!(saved(&facts, &rows[n].key), None);
-        let vim = row(&facts, "Vim keys");
+        let (model, vim) = (row(&facts, "Model"), row(&facts, "Vim keys"));
+        assert_eq!(rows[model].saves("m"), json!({"key": ["agents", "codex", "model"], "value": "m"}));
+        assert_eq!(rows[model].saves(NONE)["value"], Value::Null);
+        assert_eq!(rows[vim].saves("off")["value"], json!(false));
         assert_eq!(saved(&facts, &rows[vim].key).as_deref(), Some("on"));
-        assert_eq!(rows[vim].take("off", &mut facts)["value"], json!(false));
+        facts.hello.settings = json!({"agents": {"codex": {"model": "m"}}});
+        let list = list(&rows, &facts, "vim");
+        assert_eq!((list.items[model].description.as_str(), list.at), ("M", vim));
     }
 
     #[test]
     fn a_mode_that_asks_nothing_is_not_offered() {
         let facts = facts();
-        let modes = all(&facts, &Themes::read())[row(&facts, "Permission mode")].values(0, &facts);
+        let modes = all(&facts, &Themes::read())[row(&facts, "Permission mode")].values(&facts);
         assert!(modes.items.iter().any(|i| i.id == "ask") && !modes.items.iter().any(|i| i.id == "full-access"));
     }
 }

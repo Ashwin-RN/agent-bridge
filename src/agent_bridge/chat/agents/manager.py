@@ -10,16 +10,22 @@ gives one `TaskAnswer` before its end. The job's own sub-agents' task events are
 An approval a job asks for is not the window's: a read job's is refused here; an edit job's goes to the host's
 `on_approval(job_id, event)` and is answered with `answer()`, or is refused when the host gave none.
 
+Each message a job is sent (the brief, the lead's, the owner's from the window) is a `TaskActivity` with a
+`UserMessage` in its run, so an opened job reads as a conversation. `on_ended(job)` is called when a run ends, for
+the lead to be told (`session.py`).
+
 `tell()` puts a message into the running turn (`steer`, else `send_now`), else keeps it for when the turn ends; to an
 ended run it is a follow-up on the same session. An ended job's session is closed once it has sat idle for
 `IDLE_SECONDS`, or when more than `MAX_IDLE` sit idle; a message to it then reopens it by `resume` where the route
-can. `stop()` and `close()` leave no process behind.
+can. Every run waits for a place among `max_running`, a follow-up's and a reopened session's as a first start's.
+`stop()` and `close()` leave no process behind.
 
 Each run's answer is kept in `<state>/chat/agents/<window>/<job>-<run>.md`, with what the job was given and what it
 opened (`reads.py`), for `KEEP_DAYS`.
 
-The window: `AgentManager(emit=..., cwd=..., base_options=..., on_approval=...)`, `await open()`, `lead_env()` into
-the lead's `SessionOptions.env` (the only way the address and token reach a lead), and `await close()`.
+The window's session: `AgentManager(emit=..., cwd=..., on_approval=..., on_ended=...)`, `await open()`, `lead_env()`
+into each lead's `SessionOptions.env` (the only way the address and token reach a lead), `base_options` set to the
+lead's, `forget()` when its conversation is left, and `await close()`.
 """
 
 from __future__ import annotations
@@ -28,7 +34,7 @@ import asyncio
 import os
 import secrets
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -36,7 +42,7 @@ from agent_bridge.chat.agents import replies, routes, scope as scoping
 from agent_bridge.chat.agents.choose import ChooseError, Chosen, choose
 from agent_bridge.chat.agents.job import (ENDED, QUEUED, RUNNING, STARTING, WAITING, AgentError, Job, StartRequest,
                                           one_line, step_line)
-from agent_bridge.chat.agents.reads import ReadRecord
+from agent_bridge.chat.agents.reads import ReadRecord, count_sizes
 from agent_bridge.chat.contract import (
     Activity,
     ApprovalClosed,
@@ -55,6 +61,7 @@ from agent_bridge.chat.contract import (
     TurnEnded,
     TurnStarted,
     UsageUpdated,
+    UserMessage,
 )
 from agent_bridge.config import Settings
 from agent_bridge.stream_events import StreamEvent
@@ -92,6 +99,7 @@ class AgentManager:
         state_dir: Path | None = None,
         settings: Settings | None = None,
         on_approval: Callable[[str, ApprovalRequested | ApprovalClosed], None] | None = None,
+        on_ended: Callable[[Job], None] | None = None,
         line_limit: int = scoping.LINE_LIMIT,
         max_running: int = MAX_RUNNING,
     ) -> None:
@@ -110,14 +118,16 @@ class AgentManager:
         self.routes = tuple(routes_run)
         self.state_dir = Path(state_dir)
         self._settings = settings
-        self.on_approval = on_approval
+        self.on_approval, self.on_ended = on_approval, on_ended
         self.line_limit = line_limit
         self.max_running = max_running
         self.window_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
         self.jobs: dict[str, Job] = {}
+        self._count = 0
+        self._left: list[Job] = []  # the jobs of conversations left (`forget`), stopped
         self._closed = False
         self._server: Any = None
-        self._closing: set[asyncio.Task[None]] = set()  # idle sessions being closed
+        self._tasks: set[asyncio.Task[None]] = set()  # idle sessions being closed, queued messages being sent
 
     @property
     def settings(self) -> Settings:
@@ -130,11 +140,11 @@ class AgentManager:
 
     async def open(self) -> None:
         """Delete answers older than `KEEP_DAYS`, then start the server the command talks to (`server.py`)."""
-        from agent_bridge.chat.agents.server import AgentServer
+        from agent_bridge.chat.agents.server import DROP_FOLDER, AgentServer
 
         await asyncio.to_thread(self._drop_old_answers)
         if self._server is None:
-            self._server = AgentServer(self)
+            self._server = AgentServer(self, Path(self.cwd) / DROP_FOLDER)
             await self._server.start()
 
     def _drop_old_answers(self) -> None:
@@ -187,7 +197,8 @@ class AgentManager:
             if refusal:
                 raise AgentError(refusal)
         chosen = await asyncio.to_thread(self._choose, request.kind, request.size, request.model)
-        job = Job(f"a{len(self.jobs) + 1}", name, request.kind, request.size, request.mode, request.brief, cwd, given,
+        self._count += 1
+        job = Job(f"a{self._count}", name, request.kind, request.size, request.mode, request.brief, cwd, given,
                   chosen, ReadRecord(cwd))
         self.jobs[job.id] = job
         job.detail = QUEUED
@@ -196,18 +207,31 @@ class AgentManager:
         return job
 
     def _launch_waiting(self) -> None:
+        """Give each free place to the next queued run, in the order the jobs were started: a job's first, one on a
+        session to reopen, or a message to its open session. Every run starts here, so `max_running` holds for all."""
         running = sum(1 for job in self.jobs.values() if job.state in (STARTING, RUNNING, WAITING))
         for job in self.jobs.values():
             if self._closed or running >= self.max_running:
                 return
-            if job.state == QUEUED and job.pump is None and not job.stopping:
-                running += 1
-                job.state, job.detail = STARTING, "starting"
+            if job.state != QUEUED or job.stopping:
+                continue
+            running += 1
+            if job.pump is None or job.pump.done():
+                job.state, job.detail = STARTING, "reopening its session" if job.reopen else "starting"
                 self._emit_task(job, "progress")
                 self._launch(job)
+            else:
+                job.state, job.detail = RUNNING, "sent a message"
+                self._emit_task(job, "progress")
+                self._keep(self._send_queued(job))
 
     def _launch(self, job: Job) -> None:
         job.pump = asyncio.get_running_loop().create_task(self._run(job), name=f"abc-agent-{job.id}")
+
+    def _keep(self, work: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.get_running_loop().create_task(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     def _brief(self, job: Job) -> str:
         chosen = routes.route_mode(job.chosen.route, job.mode)
@@ -245,17 +269,23 @@ class AgentManager:
                 job.orchestrator, job.detail = None, f"trying {job.chosen.label}"
                 self._emit_task(job, "progress")
         except Exception as exc:  # noqa: BLE001 - abc's own fault: the job fails, saying what it was
-            await self._close(job)
-            if not job.run_open:  # the fault came between runs, or as one ended: it is told as a run of its own
-                self._open_run(job, "abc's own fault")
-            job.texts, job.last_text = {}, ""  # an answer whose keeping may be what failed is not kept again
-            self._end_run(job, "failed", f"abc could not run the job: {type(exc).__name__}: {exc}")
+            await self._fault(job, exc)
         finally:
             job.session_over, job.reopen = True, False
+            for message_id in job.steering:  # a session that ended without settling a steer (contract rule 10)
+                job.steer_outcome[message_id] = "its session ended first"
+            job.steering.clear()
             self._end_run(job, "stopped" if job.stopping else "failed",
                           None if job.stopping else "the job's session ended")
             self._touch(job)
             self._launch_waiting()
+
+    async def _fault(self, job: Job, exc: Exception) -> None:
+        await self._close(job)
+        if not job.run_open:  # the fault came between runs, or as one ended: it is told as a run of its own
+            self._open_run(job, "abc's own fault")
+        job.texts, job.last_text = {}, ""  # an answer whose keeping may be what failed is not kept again
+        self._end_run(job, "failed", f"abc could not run the job: {type(exc).__name__}: {exc}")
 
     async def _session(self, job: Job) -> str | None:
         """Run the job's session until it ends. A line saying why when it did not start. A job stopped before its
@@ -285,6 +315,7 @@ class AgentManager:
                 if isinstance(event, SessionEnded):
                     if job.ready is None and event.reason == "failed_to_start":
                         return event.error or "it failed to start"
+                    await self._count_read(job)  # for what it read, kept with the answer
                     if not job.stopping:
                         self._end_run(job, "failed", event.error or f"the session ended ({event.reason})")
                     break
@@ -322,27 +353,30 @@ class AgentManager:
             if event.tokens:
                 job.run_tokens = dict(event.tokens)
         elif isinstance(event, SteerDelivered):
-            if job.steering.pop(event.message_id, None) is not None:
+            if (text := job.steering.pop(event.message_id, None)) is not None:
                 job.steer_outcome[event.message_id] = "delivered"
+                self._said(job, text)
         elif isinstance(event, SteerReturned):
             text = job.steering.pop(event.message_id, None)
             if text is None:
                 return
-            if event.reason == "no_turn":
+            if event.reason == "no_turn" and not job.stopping:  # a stopped job takes no next message
                 job.next_messages.append(text)
                 job.steer_outcome[event.message_id] = "queued"
                 if not job.turn_open and not job.run_open:
-                    await self._send_next(job)
+                    self._send_next(job)
             else:
-                job.steer_outcome[event.message_id] = f"returned ({event.reason}" + (
+                reason = "stopped" if job.stopping else event.reason
+                job.steer_outcome[event.message_id] = f"returned ({reason}" + (
                     f": {event.error})" if event.error else ")")
         elif isinstance(event, TurnEnded):
             job.turn_open = False
             if not job.run_tokens and event.usage:
                 job.run_tokens = dict(event.usage)
+            await self._count_read(job)  # for what it read, kept with the answer
             self._end_run(job, RUN_END.get(event.status, "failed"), event.error)
             if not job.stopping:
-                await self._send_next(job)
+                self._send_next(job)
 
     async def _ready(self, job: Job, ready: SessionReady) -> None:
         if job.stopping or self._closed:
@@ -360,7 +394,7 @@ class AgentManager:
             return
         job.detail = "sent the brief"
         self._emit_task(job, "progress")
-        await self._send(job, self._brief(job))
+        await self._send(job, self._brief(job), shown=job.brief)
 
     def _step(self, job: Job, event: StreamEvent) -> None:
         if not job.run_open:
@@ -403,25 +437,50 @@ class AgentManager:
         deny = next((option for option in event.options if option.kind == "deny"), None)
         if deny is None:
             job.refused.append(f"{title} (could not be refused, so the turn was stopped)")
-            await job.orchestrator.interrupt()
-            return
-        job.refused.append(title)
-        why = "a read job asks for nothing" if job.mode == routes.READ else "no one can answer a job's question here"
-        job.notes.append(f"refused: {title} ({why})")
-        await job.orchestrator.answer(event.request_id, deny.id)
+        else:
+            job.refused.append(title)
+            why = ("a read job asks for nothing" if job.mode == routes.READ
+                   else "no one can answer a job's question here")
+            job.notes.append(f"refused: {title} ({why})")
+        try:
+            if deny is None:
+                await job.orchestrator.interrupt()
+            else:
+                await job.orchestrator.answer(event.request_id, deny.id)
+        except OrchestratorError:
+            pass  # the question closed before the refusal reached it: it asks nothing any more
 
-    async def _send_next(self, job: Job) -> None:
+    def _send_next(self, job: Job) -> None:
+        """The next message kept for the job goes as a run of its own, queued as any start (`_launch_waiting`)."""
         if job.next_messages and not job.session_over and job.ready is not None:
-            self._open_run(job, "sent a message")
-            await self._send(job, job.next_messages.pop(0))
+            self._queue_run(job)
 
-    async def _send(self, job: Job, text: str) -> None:
+    def _queue_run(self, job: Job) -> None:
+        self._open_run(job, QUEUED)
+        job.state = QUEUED
+        self._launch_waiting()
+
+    async def _send_queued(self, job: Job) -> None:
+        if job.stopping or job.session_over or not job.next_messages:
+            return  # stopped, or its session ended, while it waited for this
+        try:
+            await self._send(job, job.next_messages.pop(0))
+        except Exception as exc:  # noqa: BLE001 - abc's own fault, which `_run` does not see here
+            await self._fault(job, exc)
+
+    async def _send(self, job: Job, text: str, shown: str | None = None) -> None:
         try:
             await job.orchestrator.send(text)
         except Busy:
             job.next_messages.insert(0, text)  # a turn of the agent's own is running: it goes when that ends
         except OrchestratorError as exc:
             self._end_run(job, "failed", f"the message could not be sent: {exc}")
+        else:
+            self._said(job, shown or text)
+
+    def _said(self, job: Job, text: str) -> None:
+        if job.run_open:  # contract rule 14
+            self.emit(TaskActivity(job.id, UserMessage(text)))
 
     def _open_run(self, job: Job, detail: str) -> None:
         """The job's next run (contract rule 14: a `started` after an end), on the same session."""
@@ -443,14 +502,16 @@ class AgentManager:
             job.past_tokens[key] = job.past_tokens.get(key, 0) + value
         job.run_tokens = {}
         job.approvals.clear()
+        job.answer = answer or None  # the last ended run's, and none when that run gave none
+        job.answer_path = self._save(job, answer) if answer else None
         if answer:
-            job.answer = answer
-            job.answer_path = self._save(job, answer)
             self.emit(TaskAnswer(job.id, answer, name=job.name, label=self._label(job)))
         job.detail = outcome + (f": {one_line(error, 80)}" if error else "")
         self._emit_task(job, outcome)
         self._touch(job)
         self._launch_waiting()  # a job whose run ended no longer holds a place
+        if self.on_ended is not None:
+            self.on_ended(job)
         if not job.session_over:
             job.idle_timer = asyncio.get_running_loop().call_later(IDLE_SECONDS, self._rest_if_idle, job)
             idle = sorted((one for one in self.jobs.values() if one.idle()), key=lambda one: one.ended_at or 0.0)
@@ -468,9 +529,7 @@ class AgentManager:
             job.idle_timer.cancel()
             job.idle_timer = None
         job.rested = True
-        task = asyncio.get_running_loop().create_task(self._close(job))
-        self._closing.add(task)
-        task.add_done_callback(self._closing.discard)
+        self._keep(self._close(job))
 
     def _save(self, job: Job, answer: str) -> str | None:
         folder = self.answers_root() / self.window_id
@@ -501,7 +560,7 @@ class AgentManager:
     def _emit_task(self, job: Job, state: Any) -> None:
         self.emit(TaskUpdated(task_id=job.id, state=state, kind="agent", label=self._label(job),
                               detail=job.detail or None, backend=job.chosen.route, usage=job.tokens() or None,
-                              name=job.name, model=job.chosen.label, activity=True))
+                              name=job.name, model=job.chosen.label, activity=True, messages=job.takes_messages()))
 
     @staticmethod
     def _touch(job: Job) -> None:
@@ -531,42 +590,62 @@ class AgentManager:
         return job
 
     async def settle(self, job_id: str, seconds: float) -> Job:
-        """The job, once its run has ended or it waits for the owner, or after `seconds`."""
+        """The job for `read`, once its run has ended or it waits for the owner, or after `seconds`. A run whose end
+        is read, or waited for, is not told to the lead again (`Job.lead_has_it`)."""
         job = self.job(job_id)
-        await self._wait(job, lambda: job.state in (ENDED, WAITING), seconds)
+        job.reading += 1
+        try:
+            await self._wait(job, lambda: job.state in (ENDED, WAITING), seconds)
+        finally:
+            job.reading -= 1
+        if job.state == ENDED:
+            job.read_run = job.run
+        await self._count_read(job)
         return job
 
-    async def tell(self, job_id: str, text: str) -> str:
-        """Send a job a message. The line says what happened to it."""
+    @staticmethod
+    async def _count_read(job: Job) -> None:
+        """Count the lines of the files the job opened, off the event loop, before what it read is told."""
+        if paths := job.reads.unsized(job.scope):
+            job.reads.sizes.update(await asyncio.to_thread(count_sizes, paths))
+
+    async def tell(self, job_id: str, text: str) -> tuple[str, bool]:
+        """Send a job a message: the line that says what happened to it, and whether it simply went (into the running
+        turn, or as a follow-up)."""
         job = self.job(job_id)
         if not text.strip():
             raise AgentError("abc agent: the message is empty.", 2)
-        if job.rested and job.pump is not None:
-            await asyncio.wait([job.pump], timeout=CLOSE_SECONDS)  # its idle close may still be under way
-        if job.session_over:
-            if not job.rested:
-                raise AgentError(f"abc agent: {job.id} has ended and its session is closed, so it takes no more "
-                                 "messages. Start a new job.")
+        if job.rested:
+            if job.pump is not None:
+                closed, _ = await asyncio.wait([job.pump], timeout=CLOSE_SECONDS)  # its idle close may be under way
+                if not closed:
+                    raise AgentError(f"abc agent: {job.id}'s session is still closing after sitting idle; send the "
+                                     "message again in a moment.")
             if not (job.can_resume and job.session_id):
                 raise AgentError(f"abc agent: {job.id}'s session was closed after sitting idle, and "
                                  f"{job.route_name()} cannot reopen it. Start a new job.")
             job.rested, job.session_over, job.reopen, job.ready = False, False, True, None
             job.next_messages.insert(0, text)
-            self._open_run(job, "reopening its session")
-            job.state = STARTING
-            self._launch(job)
+            self._queue_run(job)
+            if job.state == QUEUED:
+                return self._queued(job), False
             return (f"{job.id}'s session was closed after sitting idle: abc reopens it ({job.route_name()} resume) "
-                    f"and sends the message as run {job.run}.")
+                    f"and sends the message as run {job.run}."), False
+        if job.session_over:
+            raise AgentError(f"abc agent: {job.id} has ended and its session is closed, so it takes no more "
+                             "messages. Start a new job.")
         if job.ready is None or job.state in (QUEUED, STARTING):
             job.next_messages.append(text)
-            return f"{job.id} has not started yet: the message goes after what it was given first."
+            return f"{job.id} has not started its run yet: the message goes after what it was given first.", False
         if not job.turn_open and not job.run_open:
             job.next_messages.insert(0, text)
-            await self._send_next(job)
-            return f"Sent to {job.id} as a follow-up on the same session (run {job.run})."
+            self._send_next(job)
+            if job.state == QUEUED:
+                return self._queued(job), False
+            return f"Sent to {job.id} as a follow-up on the same session (run {job.run}).", True
         if not job.turn_open:
             job.next_messages.append(text)
-            return f"Kept for {job.id}: it goes as the next message when its turn ends."
+            return f"Kept for {job.id}: it goes as the next message when its turn ends.", False
         caps = job.ready.capabilities
         job.messages += 1
         message_id = f"{job.id}-m{job.messages}"
@@ -582,17 +661,22 @@ class AgentManager:
         if message_id not in job.steering and message_id not in job.steer_outcome:
             job.next_messages.append(text)
             return (f"Kept for {job.id}: {job.route_name()} cannot take a message into a running turn, so it goes as "
-                    "the next message when this turn ends.")
+                    "the next message when this turn ends."), False
         await self._wait(job, lambda: message_id in job.steer_outcome, TELL_WAIT)
         outcome = job.steer_outcome.get(message_id)
         if outcome == "delivered":
-            return f"Delivered to {job.id} in its running turn: the agent reads it at its next step."
+            return f"Delivered to {job.id} in its running turn: the agent reads it at its next step.", True
         if outcome == "queued":
-            return f"Kept for {job.id}: its turn ended before the message went in, so it goes as the next message."
+            return (f"Kept for {job.id}: its turn ended before the message went in, so it goes as the next "
+                    "message."), False
         if outcome is not None:
-            return f"Not delivered to {job.id}: {outcome}."
+            return f"Not delivered to {job.id}: {outcome}.", False
         return (f"Sent into {job.id}'s running turn; not yet confirmed. If the turn ends before it goes in, it goes as "
-                "the next message.")
+                "the next message."), False
+
+    def _queued(self, job: Job) -> str:
+        return (f"Queued for {job.id}: {self.max_running} jobs are running; the message goes as run {job.run} when "
+                "one ends.")
 
     async def stop(self, job_id: str) -> str:
         job = self.job(job_id)
@@ -628,6 +712,22 @@ class AgentManager:
             raise AgentError(f"abc agent: {job.id} has no open question {request_id!r}.")
         await job.orchestrator.answer(request_id, option_id, **kwargs)
 
+    def forget(self) -> Coroutine[Any, Any, list[BaseException | None]]:
+        """The conversation the jobs belong to is left: the list starts again empty at once, and each job is stopped
+        by what this gives, to be awaited."""
+        left = list(self.jobs.values())
+        self.jobs.clear()
+        self._left += left
+        return self._stop_all(left)
+
+    async def _stop_all(self, jobs: list[Job]) -> list[BaseException | None]:
+        for job in jobs:
+            job.stopping = True
+            if job.idle_timer is not None:
+                job.idle_timer.cancel()
+        return await asyncio.gather(*(self._stop(job) for job in jobs if not job.session_over),
+                                    return_exceptions=True)  # every close runs to its end before a fault is raised
+
     async def close(self) -> None:
         """Close the server and every job's session, each within a bound. Safe to call twice."""
         if self._closed:
@@ -635,14 +735,9 @@ class AgentManager:
         self._closed = True
         if self._server is not None:
             await self._server.close()
-        for job in self.jobs.values():
-            job.stopping = True
-            if job.idle_timer is not None:
-                job.idle_timer.cancel()
-        stopped = await asyncio.gather(*(self._stop(job) for job in self.jobs.values() if not job.session_over),
-                                       return_exceptions=True)  # every close runs to its end before a fault is raised
-        if self._closing:
-            await asyncio.wait(self._closing, timeout=CLOSE_SECONDS)
+        stopped = await self._stop_all([*self.jobs.values(), *self._left])
+        if self._tasks:
+            await asyncio.wait(self._tasks, timeout=CLOSE_SECONDS)
         for fault in stopped:
             if isinstance(fault, BaseException):
                 raise fault

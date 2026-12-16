@@ -97,7 +97,8 @@ pub enum What {
     FirstSession,
     Settings,
     /// The values of one setting, by its place in the settings list.
-    Setting(usize),
+    /// A setting, by its key as its row has it.
+    Setting(String),
     Mcp(String),
 }
 
@@ -356,10 +357,16 @@ impl Models {
         let shown = if wide { 0..self.columns.len() } else { self.at..self.at + 1 };
         let each = (width - COLUMN_GAP * (shown.len() - 1)) / shown.len();
         if !wide {
-            let name = |(n, c): (usize, &Column)| {
-                (format!("{}   ", c.agent.title), if n == self.at { "ACCENT b" } else { "DIM" })
-            };
-            sheet.say(palette, &self.columns.iter().enumerate().map(name).collect::<Vec<Run>>());
+            let mut names: Vec<Run> = Vec::new();
+            let mut from = 0;
+            for (n, column) in self.columns.iter().enumerate() {
+                let name = format!("{}   ", column.agent.title);
+                let to = from + name.width();
+                sheet.spots.push((sheet.lines.len(), from..to, n * COLUMN_SPOT));
+                names.push((name, if n == self.at { "ACCENT b" } else { "DIM" }));
+                from = to;
+            }
+            sheet.say(palette, &names);
         }
         // the names of a narrow one stand over it already
         let named = usize::from(!wide);

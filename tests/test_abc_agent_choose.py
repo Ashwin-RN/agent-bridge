@@ -3,7 +3,9 @@ the owner's own choice, a named model, and never a backend that bills by use unl
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -103,3 +105,27 @@ async def test_with_no_model_listed_and_scored_nothing_is_picked(tmp_path: Path)
         await manager.start(request(tmp_path, model=None))
     assert manager.jobs == {}
     await manager.close()
+
+
+async def test_a_model_named_on_a_route_the_window_does_not_run_says_so(tmp_path: Path) -> None:
+    from agent_bridge.chat.agents.manager import AgentManager
+    from test_surface import _settings
+
+    manager = AgentManager(lambda event: None, cwd=str(tmp_path), make_orchestrator=Routes(), routes_run=("claude",),
+                           state_dir=tmp_path / "state", settings=_settings(tmp_path))
+    with pytest.raises(AgentError, match="runs on agy, which this window does not run jobs on"):
+        await manager.start(request(tmp_path, model="agy:gemini-4-neon"))
+    await manager.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="names of variables are told apart by case only off Windows")
+def test_the_nvidia_key_named_in_lower_case_still_reaches_nvidia_jobs(tmp_path: Path) -> None:
+    from agent_bridge.chat.agents import routes
+    from test_surface import _settings
+
+    settings = dataclasses.replace(_settings(tmp_path), nvidia_key_env="nvidia_api_key")
+    outer = {"NVIDIA_API_KEY": "nv-3", "CODEX_API_KEY": "sk-1"}
+    nvidia = routes.job_env(None, "a1", route="nvidia", settings=settings, environ=outer)
+    codex = routes.job_env(None, "a1", route="codex", settings=settings, environ=outer)
+    assert "NVIDIA_API_KEY" not in nvidia and nvidia["CODEX_API_KEY"] == ""
+    assert codex["NVIDIA_API_KEY"] == ""

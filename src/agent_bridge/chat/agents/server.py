@@ -15,6 +15,8 @@ Rules kept here:
 - a random token per window (`secrets.token_urlsafe`), compared in constant time; a request without it gets nothing
   but a refusal, and nothing of the request is acted on;
 - one request line of at most `wire.MAX_REQUEST` bytes, read within `wire.READ_SECONDS`; one reply;
+- the same requests as files in the drop folder (`wire.DROP_ENV`, `.abc-agent` in the window's folder, ignored by
+  Git), for a lead whose sandbox keeps it off the loopback; looked for every `DROP_POLL`, and gone at the close;
 - the address and the token go to the lead only through `env()`; nothing here logs or writes either;
 - what a client sends wrong is answered with a line (`AgentError`); a client that goes away is let go.
 """
@@ -24,7 +26,9 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import os
 import secrets
+from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat.agents import replies, wire
@@ -32,13 +36,16 @@ from agent_bridge.chat.agents.job import AgentError, StartRequest
 from agent_bridge.chat.agents.manager import AgentManager
 
 HOST = "127.0.0.1"
+DROP_FOLDER = ".abc-agent"
+DROP_POLL = 0.1
+IGNORED = ".gitignore"
 OPS = frozenset({"start", "list", "read", "tell", "stop"})
 NO_TOKEN = "abc agent: refused: the request did not carry this window's token."
 
 
 class AgentServer:
-    def __init__(self, manager: AgentManager) -> None:
-        self.manager = manager
+    def __init__(self, manager: AgentManager, drop: Path) -> None:
+        self.manager, self.drop = manager, drop
         self._token = secrets.token_urlsafe(32)
         self._server: asyncio.base_events.Server | None = None
         self._port: int | None = None
@@ -47,13 +54,18 @@ class AgentServer:
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._client, HOST, 0, limit=wire.MAX_REQUEST + 2)
         self._port = self._server.sockets[0].getsockname()[1]
+        self.drop.mkdir(exist_ok=True)
+        (self.drop / IGNORED).write_text("*\n", encoding="utf-8")
+        self._own(self._watch())
 
     @property
     def address(self) -> str:
         return f"tcp:{HOST}:{self._port}"
 
     def env(self) -> dict[str, str]:
-        return {wire.ADDR_ENV: self.address, wire.TOKEN_ENV: self._token} if self._port is not None else {}
+        if self._port is None:
+            return {}
+        return {wire.ADDR_ENV: self.address, wire.TOKEN_ENV: self._token, wire.DROP_ENV: str(self.drop)}
 
     async def close(self) -> None:
         if self._server is not None:
@@ -65,11 +77,46 @@ class AgentServer:
             except TimeoutError:
                 pass  # a client still writing: its task was cancelled above
             self._server = None
+            try:
+                (self.drop / IGNORED).unlink()
+                self.drop.rmdir()
+            except OSError:
+                pass  # a request dropped since, or a file of someone else's: the folder stays
+
+    def _own(self, work: Any) -> None:
+        task = asyncio.get_running_loop().create_task(work)
+        self._clients.add(task)
+        task.add_done_callback(self._clients.discard)
+
+    async def _watch(self) -> None:
+        taken: set[str] = set()
+        while True:
+            for path in self.drop.glob("*.req"):
+                if path.name not in taken:
+                    taken.add(path.name)
+                    self._own(self._dropped(path))
+            await asyncio.sleep(DROP_POLL)
+
+    async def _dropped(self, path: Path) -> None:
+        """A request dropped as a file: answered as one over the loopback, in `<id>.res` beside it."""
+        try:
+            line = path.read_bytes()
+            path.unlink()
+        except OSError:
+            return  # gone again: the command gave up on it
+        reply = await self._answer(line) if len(line) <= wire.MAX_REQUEST + 2 else _error(
+            f"abc agent: the request is over {wire.MAX_REQUEST:,} bytes.")
+        temp = path.with_suffix(".out")
+        try:
+            temp.write_text(json.dumps(reply, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(temp, path.with_suffix(".res"))
+        except OSError:
+            pass  # the folder is gone: the command says the window did not answer
 
     async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
-        if task is not None:
-            self._clients.add(task)
+        assert task is not None
+        self._clients.add(task)  # cancelled at the close
         try:
             reply = await self._reply(reader)
             writer.write(json.dumps(reply, ensure_ascii=False).encode("utf-8") + b"\n")
@@ -77,8 +124,7 @@ class AgentServer:
         except (OSError, TimeoutError):
             pass  # the client went away
         finally:
-            if task is not None:
-                self._clients.discard(task)
+            self._clients.discard(task)
             writer.close()
 
     async def _reply(self, reader: asyncio.StreamReader) -> dict[str, Any]:
@@ -88,6 +134,9 @@ class AgentServer:
             return _error("abc agent: the request did not come in time.")
         except ValueError:  # the stream's limit overrun
             return _error(f"abc agent: the request is over {wire.MAX_REQUEST:,} bytes.")
+        return await self._answer(line)
+
+    async def _answer(self, line: bytes) -> dict[str, Any]:
         try:
             request = json.loads(line.decode("utf-8"))
         except ValueError:  # bad UTF-8 or bad JSON
@@ -129,9 +178,11 @@ class AgentServer:
             job = await manager.settle(job_id, max(0.0, min(float(wait), wire.MAX_WAIT)))
             return replies.read(job, full=bool(args.get("full")), offset=offset)
         if op == "tell":
-            line = await manager.tell(job_id, _text(args, "text"))
+            line, _ = await manager.tell(job_id, _text(args, "text"))
             return line, {"id": job_id, "result": line}
         line = await manager.stop(job_id)
+        job = manager.job(job_id)
+        job.read_run = job.run  # the lead stopped it: it is not told the end again
         return line, {"id": job_id, "result": line}
 
 

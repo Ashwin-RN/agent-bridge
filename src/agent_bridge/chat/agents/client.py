@@ -142,7 +142,8 @@ def main(argv: Sequence[str] | None = None, *, environ: Any = None, stdin: Any =
         return 2
     timeout = float(sent.get("wait") or 0.0) + SLACK_SECONDS + (60.0 if args.op == "start" else 0.0)
     try:
-        reply = wire.request(address, token, args.op, sent, cwd=os.getcwd(), timeout=timeout)
+        reply = wire.request(address, token, args.op, sent, cwd=os.getcwd(), timeout=timeout,
+                             drop=(environ.get(wire.DROP_ENV) or "").strip())
     except wire.WireError as exc:
         print(str(exc), file=stderr)
         return 1

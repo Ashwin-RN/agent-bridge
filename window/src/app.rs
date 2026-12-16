@@ -68,11 +68,12 @@ enum Asked {
     Files,
     Counts,
     Limits,
-    /// An image, with the pasted path that named it.
     /// With the path it was pasted as, and the message it is for (`Prompt::message`).
     Image(String, usize),
     /// An approval's answer, after which this is sent.
     Note(String),
+    /// The settings, once this one is saved.
+    Saved(String),
 }
 
 pub struct App {
@@ -185,6 +186,18 @@ impl App {
                 None => {}
             },
             Some(Asked::Note(text)) => self.submit(text),
+            Some(Asked::Saved(id)) => {
+                self.facts.hello.settings = value;
+                match id.as_str() {
+                    "theme" | "scene" => self.look(),
+                    "vim" => self.vim(),
+                    "guess_nvidia" => self.prompt.guess.clear(),
+                    _ => {}
+                }
+                if matches!(&self.dialog, Some(Dialog::List(list)) if matches!(list.what, What::Setting(_))) {
+                    self.settings(&id);
+                }
+            }
             Some(Asked::Message(_) | Asked::Limits) | None => {}
         }
     }
@@ -215,6 +228,7 @@ impl App {
             Event::SessionList(list) => self.session_list(list),
             Event::Cleared {} => {
                 (self.tasks, self.answered) = (Tasks::default(), Vec::new());
+                self.hits.clear();
                 (self.facts.usage, self.facts.counts) = Default::default();
                 self.fresh();
             }
@@ -258,7 +272,10 @@ impl App {
                 }
             }
             Event::ApprovalRequested(request) => self.asks.push_back(Ask::new(*request, !self.asks.is_empty())),
-            Event::ApprovalClosed { request_id } => self.asks.retain(|a| a.request.request_id != request_id),
+            Event::ApprovalClosed { request_id } => {
+                self.asks.retain(|a| a.request.request_id != request_id);
+                self.hits.clear();
+            }
             Event::TaskUpdated(task) => self.task(*task),
             Event::TaskActivity { task_id, event } => self.tasks.did(&task_id, &event),
             Event::TaskAnswer(answer) => {
@@ -293,11 +310,10 @@ impl App {
             Event::McpChangeReady(change) => {
                 let yes_no = vec![Item::new("yes", "Yes, do it", ""), Item::new("no", "No", "")];
                 let mut list = List::new(What::Mcp(change.change_id), "Change the agent's MCP servers?", yes_no, None);
-                let replaces = (change.replaces == Some(true)).then(|| "Replaces the server of that name.".to_string());
                 let loads =
                     (!change.loads.is_empty()).then(|| format!("In use from: {}.", change.loads.replace('_', " ")));
-                list.note = change.lines.into_iter().chain(replaces).chain(loads).collect::<Vec<_>>().join("\n");
-                self.dialog = Some(Dialog::List(list));
+                list.note = change.lines.into_iter().chain(loads).collect::<Vec<_>>().join("\n");
+                self.open(Dialog::List(list));
             }
             Event::McpChanged { lines } => self.painter.notice(&lines.join("\n")),
             Event::SteerDelivered {} | Event::SteerReturned {} => {}
@@ -409,9 +425,9 @@ impl App {
         let items = self.sessions.iter().map(item).chain(more).collect();
         let what = if first { What::FirstSession } else { What::Sessions };
         let mut list = List::new(what, "Open a saved session", items, None);
-        list.at = at;
+        list.at = at.min(list.items.len() - 1); // the last page may be empty
         list.note = if first { "Esc starts a new one." } else { "Newest first." }.into();
-        self.dialog = Some(Dialog::List(list));
+        self.open(Dialog::List(list));
     }
 
     // --- the look ---
@@ -584,18 +600,18 @@ impl App {
                 let items = can.modes.iter().map(|m| Item::new(&m.id, &m.label, &m.description)).collect();
                 self.list(List::new(What::Mode, "Select permission mode", items, self.facts.ready.mode.clone()));
             }
-            "help" => self.dialog = Some(Dialog::Panel(Panel::Help, 0)),
-            "status" => self.dialog = Some(Dialog::Panel(Panel::Status, 0)),
-            "mcp" => self.dialog = Some(Dialog::Panel(Panel::Mcp, 0)),
+            "help" => self.open(Dialog::Panel(Panel::Help, 0)),
+            "status" => self.open(Dialog::Panel(Panel::Status, 0)),
+            "mcp" => self.open(Dialog::Panel(Panel::Mcp, 0)),
             "usage" => {
-                self.dialog = Some(Dialog::Panel(Panel::Usage, 0));
+                self.open(Dialog::Panel(Panel::Usage, 0));
                 self.ask("counts", json!({}), Asked::Counts);
                 if !self.facts.ended {
                     self.facts.reading = true;
                     self.ask("read_limits", json!({}), Asked::Limits);
                 }
             }
-            "config" => self.settings(0),
+            "config" => self.settings(""),
             "resume" => _ = self.call("list_sessions", json!({"cursor": null})),
             "tasks" if self.tasks.list.is_empty() => self.say("No background tasks"),
             "tasks" => {
@@ -605,10 +621,15 @@ impl App {
             _ => self.quit = true,
         }
     }
-    fn list(&mut self, list: List) {
-        self.dialog = Some(Dialog::List(list));
+    fn open(&mut self, dialog: Dialog) {
+        self.dialog = Some(dialog);
+        self.hits.clear(); // a click made before it is drawn is not for it
     }
-    fn settings(&mut self, at: usize) {
+    fn list(&mut self, list: List) {
+        self.open(Dialog::List(list));
+    }
+    /// The list of the settings, at one of them.
+    fn settings(&mut self, at: &str) {
         let rows = settings::all(&self.facts, &self.themes);
         self.list(settings::list(&rows, &self.facts, at));
     }
@@ -673,7 +694,7 @@ impl App {
         }
         match self.dialog.take() {
             Some(Dialog::List(list)) => match list.what {
-                What::Setting(n) => return self.settings(n),
+                What::Setting(id) => return self.settings(&id),
                 What::FirstSession => {
                     self.call("open_session", json!({"session_id": null}));
                     return;
@@ -703,12 +724,15 @@ impl App {
     }
 
     fn ctrl_c(&mut self) {
-        let picked = self.prompt.editor.selection().map(|(a, b)| self.prompt.editor.text[a..b].to_string());
-        let painter = self.tasks.open.map_or(&self.painter, |n| &self.tasks.list[n].painter);
         let art = Art { picture: &[], scene: None, scene_rows: 0 };
-        if let Some(text) = painter.view.picked_text(&self.skin.palette, &art).or(picked) {
-            self.copied = Some(text);
+        let painter = self.tasks.open.map_or(&self.painter, |n| &self.tasks.list[n].painter);
+        let of_view = painter.view.picked_text(&self.skin.palette, &art);
+        let editor = self.asks.front_mut().map_or(&mut self.prompt.editor, |ask| &mut ask.editor);
+        let picked = editor.selection().map(|(from, to)| editor.text[from..to].to_string());
+        if let Some(text) = of_view.or(picked) {
+            editor.go(editor.at, false);
             self.view().unpick();
+            self.copied = Some(text);
             return self.say("Copied");
         }
         if self.last_ctrl_c.replace(Instant::now()).is_some_and(|t| t.elapsed() < TWICE) {
@@ -748,6 +772,13 @@ impl App {
                 self.dialog = None;
                 self.model(picked);
             }
+            // its list stays until abc has saved it and the settings are shown anew
+            Some(Done::Item(What::Setting(id), item)) => {
+                let rows = settings::all(&self.facts, &self.themes);
+                if let Some(row) = rows.iter().find(|row| row.id() == id) {
+                    self.ask("save", row.saves(&item.id), Asked::Saved(id));
+                }
+            }
             Some(Done::Item(what, item)) => {
                 self.dialog = None;
                 self.picked(what, item);
@@ -781,22 +812,11 @@ impl App {
             }
             What::Settings => {
                 let rows = settings::all(&self.facts, &self.themes);
-                if let Some(n) = rows.iter().position(|row| row.key.join("/") == item.id) {
-                    self.list(rows[n].values(n, &self.facts));
+                if let Some(row) = rows.iter().find(|row| row.id() == item.id) {
+                    self.list(row.values(&self.facts));
                 }
             }
-            What::Setting(n) => {
-                let rows = settings::all(&self.facts, &self.themes);
-                let params = rows[n].take(&item.id, &mut self.facts);
-                self.call("save", params);
-                match rows[n].key[0].as_str() {
-                    "theme" | "scene" => self.look(),
-                    "vim" => self.vim(),
-                    "guess_nvidia" => self.prompt.guess.clear(),
-                    _ => {}
-                }
-                self.settings(n);
-            }
+            What::Setting(_) => {} // `done` keeps its list open
         }
     }
 
@@ -806,6 +826,7 @@ impl App {
         let at = Position::new(event.column, event.row);
         let hit = self.hits.iter().find(|(area, _)| area.contains(at)).copied();
         let of_view = self.hits.iter().find(|(_, hit)| matches!(hit, Hit::Conversation)).map(|(area, _)| *area);
+        let of_view = of_view.filter(|area| !area.is_empty());
         match event.kind {
             MouseEventKind::ScrollUp => self.view().scroll(-WHEEL),
             MouseEventKind::ScrollDown => self.view().scroll(WHEEL),

@@ -683,6 +683,9 @@ ROUTE_ARGS: tuple[str, ...] = ("app-server", "--stdio")
 # against 10 of 10 with it off and 10 of 10 for `codex exec`; Codex 0.177.3, gpt-6.3-astra). abc has no screen for a
 # plugin suggestion, so it is switched off. It goes before every other `-c`, so one given later wins.
 NO_TOOL_SUGGEST = "features.tool_suggest=false"
+# Codex's own sub-agents, off without `SessionOptions.own_agents`. Its `multi_agent` features do not take them away: a
+# gpt-6 thread had `spawn_agent` with both off, and none with this (Codex 0.177.4), and about 1,400 fewer tokens a call.
+NO_OWN_AGENTS = "agents.enabled=false"
 CLIENT_NAME = "abc"
 NOT_LOGGED_IN = "Codex is not logged in. Run `codex login` in a terminal, then start abc again."
 DECLINED_NOTICE = "Codex asked for approval ({what}); it was declined, because abc does not handle {method} yet."
@@ -970,6 +973,11 @@ _IMAGE_SUFFIX = {"image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg",
 IMAGE_NO_BYTES = "The image {name} is empty."
 IMAGE_TOO_LARGE = "The image {name} is larger than abc sends ({size} bytes; the limit is {limit})."
 _TURN_STATUS = {"completed": "completed", "interrupted": "interrupted", "failed": "failed"}
+
+
+def own_agents_off(options: SessionOptions) -> tuple[str, ...]:
+    """The `-c` value that turns Codex's own sub-agents off, for a session without `own_agents`."""
+    return () if options.own_agents else (NO_OWN_AGENTS,)
 
 
 def mode_problem(mode: str) -> str:
@@ -1480,7 +1488,8 @@ class CodexOrchestrator:
         """The argv and the environment Codex is started with: `base`, the route's arguments, `NO_TOOL_SUGGEST`
         and each of `config_overrides` as `-c <value>`, then the session's extra arguments; and `child_env`. A route built on
         this one (`nvidia.py`) gives its own."""
-        overrides = [part for value in (NO_TOOL_SUGGEST, *self._config_overrides) for part in ("-c", value)]
+        overrides = [part for value in (NO_TOOL_SUGGEST, *self._config_overrides, *own_agents_off(options))
+                     for part in ("-c", value)]
         env = tools_launch.clean_env(tools_launch.absolute_state(child_env(self._base_env, options.env)))
         if self.name in options.tools_routes:
             # the constructor's own `-c` values reach Codex too, so they are checked with the user's
@@ -2798,13 +2807,13 @@ class CodexOrchestrator:
         self._after_account_and_models()
 
     def _ask_instructions(self) -> None:
-        """With the standing line to send (`share_note`), `config/read` for the session's folder, written beside
+        """With a standing line to send (`_standing`), `config/read` for the session's folder, written beside
         `account/read` and `model/list`. Codex replaces the owner's own `developer_instructions` with any
         `developerInstructions` a thread is opened with, so abc sends theirs with its line after it
         (`_developer_instructions`). The start waits for the answer within the bound (`SETUP` in `_holds`): an error,
         an answer that cannot be read or none in time sends no line (nothing of theirs is replaced), and one line
         says so once the session is ready. Read once: a change to the file in the window's life is not seen."""
-        if self._options is None or not self._options.share_note:
+        if not self._standing():
             return
         key = object()
 
@@ -2828,7 +2837,7 @@ class CodexOrchestrator:
     def _after_account_and_models(self) -> None:
         if self._account is None or self._model_list is None:
             return
-        if self._options is not None and self._options.share_note and not self._instructions_read:
+        if self._standing() and not self._instructions_read:
             return  # the owner's own developer instructions are not known yet (`_ask_instructions`)
         if self._account.get("account") is None and self._account.get("requiresOpenaiAuth") is True:
             self._fail_start(NOT_LOGGED_IN)
@@ -2876,16 +2885,26 @@ class CodexOrchestrator:
             params["model"] = model
         return params
 
-    def _developer_instructions(self) -> str | None:
-        """What a thread is opened with as `developerInstructions`, which Codex puts in place of the owner's own
-        `developer_instructions`: theirs, then abc's standing line (`record_cli.STANDING_LINE`), or the line alone when
-        they have none. None, and nothing is sent, without the line to send or when theirs could not be read."""
-        if self._options is None or not self._options.share_note or self._own_instructions is None:
-            return None
+    def _standing(self) -> list[str]:
+        """abc's standing lines for the model: the work record's (`record_cli.STANDING_LINE`) when it is on and shared,
+        and how a lead starts sub-agents (`SessionOptions.agents_note`)."""
         from agent_bridge.chat.record_cli import STANDING_LINE
 
+        options = self._options
+        if options is None:
+            return []
+        return [*((STANDING_LINE,) if options.share_note else ()),
+                *((options.agents_note,) if options.agents_note else ())]
+
+    def _developer_instructions(self) -> str | None:
+        """What a thread is opened with as `developerInstructions`, which Codex puts in place of the owner's own
+        `developer_instructions`: theirs, then abc's standing lines (`_standing`), or the lines alone when they have
+        none. None, and nothing is sent, without a line to send or when theirs could not be read."""
+        standing = self._standing()
+        if not standing or self._own_instructions is None:
+            return None
         own = self._own_instructions.rstrip()
-        return f"{own}\n\n{STANDING_LINE}" if own.strip() else STANDING_LINE
+        return "\n\n".join(([own] if own.strip() else []) + standing)
 
     def _open_thread(self, method: str, extra: dict[str, Any], thread_id: str | None = None, *,
                      base: dict[str, Any] | None = None, on_started: Callable[[Reply], Any] | None = None,

@@ -1574,13 +1574,19 @@ class AgyOrchestrator:
                                   **self._standing(switch)}, loaded, refused, fail=self._fail_of(switch))
 
     def _standing(self, switch: _Switch) -> dict[str, Any]:
-        """What `session/new` and `session/load` carry for abc's standing line (`record_cli.AGY_STANDING_LINE`), with
-        the work record on and shared (`share_note`): `_meta.antigravity.systemPrompt.append`, which agy appends to
+        """What `session/new` and `session/load` carry for abc's standing lines: the work record's
+        (`record_cli.AGY_STANDING_LINE`) when it is on and shared (`share_note`), and how a lead starts sub-agents
+        (`SessionOptions.agents_note`): `_meta.antigravity.systemPrompt.append`, which agy appends to
         the session's own instructions (seen on agy 1.5.30, on both calls; on `initialize` and `session/prompt` it was
         not taken). Only when agy's `initialize` reply offers it (`agentCapabilities._meta.antigravity.systemPrompt.
         append`); when it does not, nothing is sent and one notice after the session's `SessionReady` says so, once
         in the window's life."""
-        if self._options is None or not self._options.share_note:
+        from agent_bridge.chat.record_cli import AGY_STANDING_LINE
+
+        options = self._options
+        standing = [] if options is None else [*((AGY_STANDING_LINE,) if options.share_note else ()),
+                                                *((options.agents_note,) if options.agents_note else ())]
+        if not standing:
             return {}
         meta = self._agent_capabilities.get("_meta")
         ours = meta.get("antigravity") if isinstance(meta, dict) else None
@@ -1590,9 +1596,7 @@ class AgyOrchestrator:
                 self._standing_told = True
                 switch.after.append(Notice(NO_STANDING_LINE))
             return {}
-        from agent_bridge.chat.record_cli import AGY_STANDING_LINE
-
-        return {"_meta": {"antigravity": {"systemPrompt": {"append": AGY_STANDING_LINE}}}}
+        return {"_meta": {"antigravity": {"systemPrompt": {"append": "\n\n".join(standing)}}}}
 
     def _switch_started(self, switch: _Switch, reply: Reply) -> None:
         """The reply of `session/new` or `session/load`: what it says of the session is kept in `switch`, then the

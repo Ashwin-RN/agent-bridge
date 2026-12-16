@@ -120,6 +120,9 @@ impl Facts {
         if !now.tokens.is_empty() {
             usage.tokens = now.tokens;
         }
+        if now.answers.as_deref() == Some("read_limits") {
+            usage.limits.clear(); // it gives all there are
+        }
         for limit in now.limits {
             match usage.limits.iter_mut().find(|l| l.name == limit.name) {
                 Some(old) => *old = limit,
@@ -313,12 +316,13 @@ mod tests {
         assert!(facts.reading);
         let read = Some("read_limits".into());
         facts.used(UsageUpdated {
-            limits: vec![limit("b", 2.0), limit("a", 3.0)],
-            answers: read,
+            limits: vec![limit("b", 2.0), limit("c", 3.0)],
+            answers: read, // all there are: "a" is one no more
             ..Default::default()
         });
+        facts.used(UsageUpdated { limits: vec![limit("c", 4.0)], ..Default::default() });
         assert_eq!((facts.context_left(), facts.reading), (Some(75), false));
-        assert_eq!(facts.usage.limits.iter().map(|l| l.used_percent.unwrap()).collect::<Vec<_>>(), [3.0, 2.0]);
+        assert_eq!(facts.usage.limits.iter().map(|l| l.used_percent.unwrap()).collect::<Vec<_>>(), [2.0, 4.0]);
     }
 
     #[test]

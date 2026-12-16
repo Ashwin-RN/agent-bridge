@@ -35,6 +35,7 @@ from agent_bridge.chat.contract import (
     TurnEnded,
     TurnStarted,
     UsageUpdated,
+    UserMessage,
 )
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.stream_events import StreamEvent
@@ -145,7 +146,8 @@ async def test_a_job_runs_on_its_own_session_and_gives_the_window_its_events(tmp
     last = [e for e in events if isinstance(e, TaskUpdated)][-1]
     assert last.state == "finished" and last.usage == {"input_tokens": 1200, "output_tokens": 80}
     assert last.model == "opus" and last.backend == "claude"
-    assert sum(isinstance(e, TaskActivity) for e in events) == 5
+    steps = [e.event for e in events if isinstance(e, TaskActivity)]
+    assert steps[0] == UserMessage("Review it.") and len(steps) == 6  # the brief as the lead wrote it, then the steps
     assert "given 3 files, 45 lines; opened 2 of them, 30 lines" in text and "Not opened: c.py" in text
     assert "The answer is 42." in text and "ended (finished" in text
     saved = Path(job.answer_path or "")
@@ -212,7 +214,8 @@ async def test_tell_steers_into_a_running_turn(tmp_path: Path) -> None:
     told = asyncio.ensure_future(manager.tell(job.id, "Also check b."))
     await asyncio.sleep(0.05)
     route.push(SteerDelivered(f"{job.id}-m1"))
-    assert "Delivered" in await told
+    line, plain = await told
+    assert "Delivered" in line and plain
     assert [call.args[1] for call in route.called("steer")] == ["Also check b."]
     await manager.close()
 
@@ -223,8 +226,8 @@ async def test_tell_keeps_a_message_for_a_route_that_cannot_steer_and_sends_it_n
     manager = make_manager(tmp_path, Routes(claude=[route]), events)
     job = await manager.start(request(tmp_path))
     await manager._wait(job, lambda: job.turn_open, 5)
-    line = await manager.tell(job.id, "Then look at c.")
-    assert line.startswith("Kept") and "next message" in line
+    line, plain = await manager.tell(job.id, "Then look at c.")
+    assert line.startswith("Kept") and "next message" in line and not plain
     await manager._wait(job, lambda: job.run == 2 and job.state == "ended", 10)
     assert [call.args[0] for call in route.called("send")][1] == "Then look at c."
     assert [e.text for e in events if isinstance(e, TaskAnswer)] == ["First.", "Second."]
@@ -239,8 +242,8 @@ async def test_tell_to_an_ended_job_is_a_follow_up_on_the_same_session(tmp_path:
     manager = make_manager(tmp_path, routes, events)
     job = await manager.start(request(tmp_path))
     await settle(manager, job.id)
-    line = await manager.tell(job.id, "Go on.")
-    assert "follow-up" in line and "run 2" in line
+    line, plain = await manager.tell(job.id, "Go on.")
+    assert "follow-up" in line and "run 2" in line and plain
     text = await settle(manager, job.id)
     assert len(routes.made) == 1 and "More." in text and "run 2" in text
     states = [e.state for e in events if isinstance(e, TaskUpdated)]
@@ -457,7 +460,7 @@ async def test_a_steered_message_the_route_returns_goes_as_the_next_one(tmp_path
     told = asyncio.ensure_future(manager.tell(job.id, "Late note."))
     await asyncio.sleep(0.05)
     route.push(SteerReturned(f"{job.id}-m1", "no_turn"))
-    assert "goes as the next message" in await told
+    assert "goes as the next message" in (await told)[0]
     await manager._wait(job, lambda: job.run == 2 and job.state == "ended", 10)
     assert [call.args[0] for call in route.called("send")][1] == "Late note."
     check_rule_14(events, job.id)
@@ -476,7 +479,7 @@ async def test_tell_uses_send_now_on_a_route_that_offers_it(tmp_path: Path) -> N
     manager = make_manager(tmp_path, Routes(claude=[route]), [])
     job = await manager.start(request(tmp_path))
     await manager._wait(job, lambda: job.turn_open, 5)
-    assert "Delivered" in await manager.tell(job.id, "Now.")
+    assert "Delivered" in (await manager.tell(job.id, "Now."))[0]
     assert [call.args for call in route.called("send_now")] == [(f"{job.id}-m1", "Now.")]
     await manager.close()
 
@@ -522,7 +525,7 @@ async def test_an_idle_session_is_closed_and_a_message_reopens_it_by_resume(
     job = await manager.start(request(tmp_path))
     await manager._wait(job, lambda: job.session_over, 5)
     assert first.called("close") and job.rested and "reopens on a message" in replies.listing([job])[0]
-    reply = await manager.tell(job.id, "And the rest?")
+    reply, _ = await manager.tell(job.id, "And the rest?")
     assert "reopens it (Claude Code resume)" in reply
     text = await settle(manager, job.id)
     assert "Second answer." in text and "run 2" in text

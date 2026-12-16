@@ -11,7 +11,7 @@ from agent_bridge.chat.agents import routes
 from agent_bridge.chat.agents.choose import Chosen
 from agent_bridge.chat.agents.reads import ReadRecord
 from agent_bridge.chat.agents.scope import Scope
-from agent_bridge.chat.contract import ApprovalRequested, SessionReady
+from agent_bridge.chat.contract import ApprovalRequested, OrchestratorError, SessionReady
 from agent_bridge.stream_events import StreamEvent
 
 DETAIL_MOST = 100
@@ -19,7 +19,7 @@ ROUTE_NAMES = {"claude": "Claude Code", "codex": "Codex", "agy": "agy", "nvidia"
 QUEUED, STARTING, RUNNING, WAITING, ENDED = "queued", "starting", "running", "waiting for an answer", "ended"
 
 
-class AgentError(Exception):
+class AgentError(OrchestratorError):
     """A request abc refuses or cannot carry out. The message is fit to show; `code` is the command's exit code."""
 
     def __init__(self, message: str, code: int = 1) -> None:
@@ -85,6 +85,8 @@ class Job:
     steering: dict[str, str] = field(default_factory=dict)  # message id -> text, waiting for its outcome
     steer_outcome: dict[str, str] = field(default_factory=dict)
     messages: int = 0
+    reading: int = 0  # `read --wait` calls waiting on it now
+    read_run: int = 0  # the last run whose end a `read` gave
     tried: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -100,6 +102,13 @@ class Job:
 
     def route_name(self) -> str:
         return ROUTE_NAMES.get(self.chosen.route, self.chosen.route)
+
+    def takes_messages(self) -> bool:
+        return not self.session_over or (self.rested and self.can_resume and self.session_id is not None)
+
+    def lead_has_it(self) -> bool:
+        """The lead is reading this run's end already, or has read it."""
+        return self.reading > 0 or (self.state == ENDED and self.read_run == self.run)
 
     def idle(self) -> bool:
         """Its run ended and its session is open with nothing to do."""

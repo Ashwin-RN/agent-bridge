@@ -281,7 +281,8 @@ fn a_session_that_did_not_start_offers_another_agent() {
 /// Every state there is, on every small terminal: nothing is drawn outside it.
 #[test]
 fn no_size_of_the_terminal_is_too_small() {
-    let states: [fn(&mut Window); 6] = [
+    let states: [fn(&mut Window); 7] = [
+        |w| w.app.open_task(Some(0)),
         |w| w.say("Working", json!({"on": true})),
         |w| w.write("a long line that is wrapped\tin the prompt 漢字漢字漢字漢字"),
         |w| w.approval("one"),
@@ -299,6 +300,7 @@ fn no_size_of_the_terminal_is_too_small() {
             for height in 0..16 {
                 w.size = (width, height);
                 w.screen();
+                w.mouse(MouseEventKind::Drag(MouseButton::Left), (3, 3));
             }
         }
     }
@@ -359,4 +361,61 @@ fn a_search_that_finds_nothing_is_not_sent() {
     w.write("!nothing like it");
     w.press(KeyCode::Enter);
     assert!(w.calls().is_empty());
+}
+
+#[test]
+fn a_setting_is_shown_as_abc_saved_it() {
+    let mut w = Window::new();
+    w.app.command("config");
+    w.press(KeyCode::Down); // the agent's model
+    w.press(KeyCode::Enter);
+    w.press(KeyCode::Down);
+    w.press(KeyCode::Enter);
+    let (id, method, params) = w.only_call();
+    assert_eq!((method.as_str(), params), ("save", json!({"key": ["agents", "codex", "model"], "value": "m"})));
+    assert!(w.shows("Nothing saved"), "its values stay until it is saved");
+    w.answer(json!({"id": id, "result": {"theme": "light", "agents": {"codex": {"model": "m", "effort": "high"}}}}));
+    assert!(w.screen().iter().any(|line| line.contains("Effort") && line.contains("high")), "what abc changed with it");
+}
+
+#[test]
+fn ctrl_c_copies_what_is_picked_where_the_keys_go_and_then_leaves() {
+    let mut w = Window::new();
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    w.write("words");
+    w.app.key(KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT));
+    w.app.key(ctrl_c);
+    assert_eq!(w.app.copied.take().as_deref(), Some("words"));
+    w.app.key(ctrl_c);
+    assert!(w.app.copied.is_none(), "nothing is picked any more");
+    w.app.key(ctrl_c);
+    assert!(w.app.quit);
+}
+
+#[test]
+fn a_last_page_of_sessions_with_none_on_it_leaves_the_list_as_it_was() {
+    let mut w = Window::new();
+    let one = json!({"session_id": "a", "preview": "the first"});
+    w.say("SessionList", json!({"sessions": [one], "next_cursor": "2"}));
+    w.say("SessionList", json!({"sessions": [], "cursor": "2"}));
+    w.press(KeyCode::Enter);
+    assert_eq!(w.only_call().2, json!({"session_id": "a"}));
+}
+
+#[test]
+fn a_question_with_no_answers_to_pick_is_answered_in_words() {
+    let mut w = Window::new();
+    let question = json!({"id": "q", "text": "Which port?", "options": [], "allow_text": false});
+    w.say(
+        "ApprovalRequested",
+        json!({"request_id": "r", "kind": "question", "title": "Which port?", "questions": [question],
+        "options": [{"id": "yes", "label": "Yes", "kind": "allow_once"}]}),
+    );
+    w.screen();
+    w.look();
+    w.press(KeyCode::Down);
+    w.press(KeyCode::Enter);
+    w.write("8080");
+    w.press(KeyCode::Enter);
+    assert_eq!(w.only_call().2["answers"], json!({"q": ["8080"]}));
 }

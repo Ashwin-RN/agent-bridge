@@ -227,6 +227,8 @@ LEFT_OUT_TOOLS: dict[str, tuple[str, ...]] = {
 DISALLOWED_FLAGS = ("--disallowedTools", "--disallowed-tools")  # Claude Code's two names for the one flag
 ALLOWED_FLAGS = ("--allowedTools", "--allowed-tools")  # the same, for the tools approved in advance
 MCP_CONFIG_FLAG = "--mcp-config"
+AGENT_TOOL = "Agent"  # Claude Code's own sub-agents, refused without `SessionOptions.own_agents`
+BRIDGE_TOOLS = "mcp__agent-bridge"  # every tool of the bridge's server, refused without `SessionOptions.bridge_server`
 TOOLS_ROUTE = "claude"  # this route's name in `SessionOptions.tools_routes`
 # abc's hook for big shell results (see the module's docstring): its callback id and the tools it is given.
 RESULTS_HOOK = "abc_big_results"
@@ -504,6 +506,7 @@ def build_args(options: SessionOptions, *, session_id: str | None = None, tools_
     args = list(ROUTE_ARGS)
     extra = list(options.extra_args)
     tools = [tool for part, names in LEFT_OUT_TOOLS.items() if part in options.left_out for tool in names]
+    tools += [*(() if options.own_agents else (AGENT_TOOL,)), *(() if options.bridge_server else (BRIDGE_TOOLS,))]
     if tools:
         extra, theirs = _split_disallowed(extra)
         args.append(f"{DISALLOWED_FLAGS[0]}=" + ",".join([*tools, *(value for value in theirs if value)]))
@@ -531,15 +534,18 @@ def build_args(options: SessionOptions, *, session_id: str | None = None, tools_
         args += ["--session-id", session_id]
     if options.chrome:
         args.append("--chrome")
-    if options.share_note:  # the work record on and shared: the standing line (`record_cli.STANDING_LINE`)
-        from agent_bridge.chat.record_cli import STANDING_LINE
+    from agent_bridge.chat.record_cli import STANDING_LINE
 
-        # One flag: the user's own appended texts first, then the line, so neither is lost to the other. With the
+    # abc's standing lines: the work record's when it is on and shared, and how a lead starts sub-agents
+    standing = [*((STANDING_LINE,) if options.share_note else ()),
+                *((options.agents_note,) if options.agents_note else ())]
+    if standing:
+        # One flag: the user's own appended texts first, then the lines, so neither is lost to the other. With the
         # user's own `--append-system-prompt-file` abc adds nothing: how Claude Code takes both is not known.
         rest, theirs, from_file = _split_appended(extra)
         if not from_file:
             extra = rest
-            args += [APPEND_SYSTEM_PROMPT_FLAG, "\n\n".join([*(text for text in theirs if text), STANDING_LINE])]
+            args += [APPEND_SYSTEM_PROMPT_FLAG, "\n\n".join([*(text for text in theirs if text), *standing])]
     args += extra
     return args
 

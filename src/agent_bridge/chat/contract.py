@@ -324,9 +324,16 @@ class SessionOptions:
     # runs without asking in the modes that ask. Off, as here; `cli.record_reach` turns it on when the record is
     # there.
     recall_unasked: bool = False
-    # Codex and NVIDIA only: the thread gets the bridge's MCP server, its tools approved in advance. Off for abc's own
-    # jobs (`agents/`): the server is left out of their threads, so a job cannot start bridge jobs.
+    # The bridge's MCP server: on Codex and NVIDIA given to each thread with its tools approved in advance, on Claude
+    # Code and agy as the owner registered it. Off for abc's own jobs and leads (`agents/`): left out of Codex's and
+    # NVIDIA's threads, its tools refused on Claude Code; agy has no switch for it.
     bridge_server: bool = True
+    # The agent's own sub-agents: Claude Code's Agent tool, Codex's (`agents.enabled`). Off for abc's leads, which
+    # start sub-agents with `abc agent`; agy has no switch for them.
+    own_agents: bool = True
+    # A line for the model's standing instructions, beside the record's (`share_note`): how a lead starts sub-agents
+    # (`agents.routes.LEAD_NOTE`). Sent where the route sends the record's line.
+    agents_note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -471,6 +478,7 @@ class TaskUpdated:
     name: str | None = None  # the name the sub-agent was given (a bridge job's label), when known
     model: str | None = None  # the model asked for, when known
     activity: bool = False  # the route sends this task's own work as `TaskActivity` events (rule 14)
+    messages: bool = False  # the task takes the user's messages (`WindowCalls.tell_task`)
     # A bridge job's model as the bridge last said the job runs on it (a result, the job's log, its status line), once
     # it has said one: agy's resolver can move a job to another maker's model than the one asked for. Never sent by
     # itself. The task's row shows `model`; the work record files the job at this one (`record.py`).
@@ -480,10 +488,11 @@ class TaskUpdated:
 @dataclass(frozen=True)
 class TaskActivity:
     """One step of a task's own work (rule 14), in the shape `Activity` carries. Never part of the
-    conversation: the screen keeps it for the task and shows it in the task's transcript."""
+    conversation: the screen keeps it for the task and shows it in the task's transcript. A `UserMessage` is a
+    message the task was sent."""
 
     task_id: str
-    event: StreamEvent
+    event: StreamEvent | UserMessage
 
 
 @dataclass(frozen=True)
@@ -957,9 +966,10 @@ class WindowCalls(Protocol):
     async def counts(self) -> tuple[str, ...]:
         """What abc's own record says of this session's use, a line each, for `/usage`."""
 
-    async def save(self, key: Sequence[str], value: str | bool | None) -> None:
-        """Saves one of abc's settings; None removes it. Nothing is told when it was saved, but a `Notice` when it was
-        not written, or when the effort saved for an agent was removed because the model saved now lacks it."""
+    async def save(self, key: Sequence[str], value: str | bool | None) -> dict[str, Any]:
+        """Saves one of abc's settings; None removes it. Answers with abc's settings after it, as `Hello.settings` gives
+        them, the effort saved for an agent removed when the model saved now lacks it; a `Notice` says when the setting
+        was not written, or that effort was removed."""
 
     async def apply_mcp_change(self, change_id: str) -> None: ...
 
@@ -983,6 +993,10 @@ class WindowCalls(Protocol):
     async def close_task(self, task_id: str) -> None: ...
 
     async def stop_task(self, task_id: str) -> None: ...
+
+    async def tell_task(self, task_id: str, text: str) -> None:
+        """Sends a message to a task whose `TaskUpdated.messages` is on. Shown in the task's transcript as a
+        `UserMessage`; a `Notice` says what happened to it when it did not simply go."""
 
 
 @dataclass

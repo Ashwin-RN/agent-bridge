@@ -114,10 +114,9 @@ def count(entries: list[str], cwd: str) -> Scope:
     for entry in entries:
         start = end = None
         match = _PART.match(entry)
-        if match and not os.path.exists(entry):
+        if match and not os.path.exists(os.path.join(cwd, os.path.expanduser(entry))):
             entry, start, end = match["path"], int(match["start"]), int(match["end"])
-            if end < start:
-                start, end = end, start
+            start, end = max(1, min(start, end)), max(1, start, end)  # lines count from 1
         path = os.path.normpath(os.path.join(cwd, os.path.expanduser(entry)))
         paths = _walk(path) if os.path.isdir(path) else [path] if os.path.isfile(path) else None
         if paths is None:

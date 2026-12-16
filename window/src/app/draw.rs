@@ -101,9 +101,9 @@ impl App {
         let rows = self.scene.as_ref().map_or(0, |s| s.rows(area.width, area.height)) as usize;
         let (scene, scene_rows) = if self.tasks.open.is_some() { (None, 0) } else { (self.scene.as_ref(), rows) };
         let art = Art { picture: self.skin.picture(self.frame), scene, scene_rows };
-        if let Some(n) = self.tasks.open {
+        if let Some(n) = self.tasks.open.filter(|_| !view.is_empty()) {
             self.tasks.head(n, width, palette).draw(buf, view.x, view.y, view.width);
-            (view.y, view.height) = (view.y + 1, view.height.saturating_sub(1));
+            (view.y, view.height) = (view.y + 1, view.height - 1);
         }
         let painter = match self.tasks.open {
             Some(n) => &mut self.tasks.list[n].painter,

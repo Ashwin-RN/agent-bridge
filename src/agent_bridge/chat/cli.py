@@ -625,6 +625,17 @@ def record_reach(options: Any, agent: str) -> Any:
         return options
 
 
+def lead_options(options: Any) -> Any:
+    """A lead of abc's own window: `abc agent` reachable from its shell (the launchers first on its PATH) and named in
+    its standing instructions, and the other ways to start sub-agents off: the bridge's server and the agent's own."""
+    from agent_bridge.chat import record_cli
+    from agent_bridge.chat.agents.routes import LEAD_NOTE
+    from agent_bridge.config import state_dir_from_env
+
+    env = record_cli.path_env(options.env, record_cli.launchers(state_dir_from_env()))
+    return dataclasses.replace(options, env=env, bridge_server=False, own_agents=False, agents_note=LEAD_NOTE)
+
+
 def trace_off_line(options: Any = None) -> str | None:
     """The /usage line that says why abc's own record is not recording (`trace.off_line`): turned off by the
     `tracing` setting or `--tracing`, else no table."""
@@ -861,6 +872,7 @@ class _Starter:
         orchestrator, problem = load_orchestrator(agent)
         if orchestrator is None:
             raise OrchestratorError(_problem_words(problem) or NOT_STARTED.format(agent=agent))
+        options = lead_options(options)
         trace = session_trace(orchestrator, agent, options)
         made = Agent(agent, orchestrator, options, trace=trace, trace_off=None if trace else trace_off_line(options),
                      record=session_record(orchestrator, agent, options), carry=carried, saved=dict(used),
