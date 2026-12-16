@@ -16,7 +16,9 @@ record has no handover, and so no fresh start.
 
 What was set aside is searched with every message of the owner's after that (`earlier`), by abc, not the model: a
 question about an early turn is answered also where the owner asked for no command to be run, and without a step of
-the model's. The entries that match best go before the message, whole, each once to a session.
+the model's. A message and
+its reply go together, since the reply seldom repeats the words it is asked about by. The exchanges that match best go
+before the message, whole, each once to a session.
 
 The decision (`decide`), from counts abc already keeps (`trace.py`, `trace_events` in `bridge.db`, read only), for
 the session asked for alone since its last start (the newest `session`/`start` row of it that is not a reopened one:
@@ -96,7 +98,7 @@ LAST_REPLY_OLD = ("The last reply on record, which may not be your latest (the o
 
 # What abc finds in the part set aside, for one message: about 2,000 tokens at most, where a call saved 100,000.
 EARLIER_MOST = 8000
-EARLIER_ENTRIES = 5
+EARLIER_SEARCHED = 40  # the entries looked at, best first, for the exchanges they are of
 EARLIER_WORDS = 3  # a message with fewer words to search for ("yes, go on") asks nothing of what was set aside
 EARLIER = ("[abc searched the part of this conversation that was set aside with the owner's new message, and found "
            "this, the best match first. Where it differs from what the owner says now, the owner's words win.]")
@@ -326,8 +328,8 @@ def was_set_aside(trace_state: Path, session_id: str) -> bool:
 
 
 def earlier(record_state: Path, session_id: str, message: str, given: set[int]) -> str | None:
-    """What the conversation's other sessions have on record that matches the owner's `message` best, or None. The
-    entries in `given` are in the session already; those found are added to it."""
+    """The exchanges of the conversation's other sessions that match the owner's `message` best, or None. Those in
+    `given` (the numbers of the owner's messages) are in the session already; those found are added to it."""
     from agent_bridge.chat.record_cli import search, words
 
     if message.lstrip().startswith("/") or len(words(message)) < EARLIER_WORDS:
@@ -338,21 +340,38 @@ def earlier(record_state: Path, session_id: str, message: str, given: set[int]) 
         if conn is None:
             return None
         try:
-            found = search(conn, conversation, message, 4 * EARLIER_ENTRIES + len(given))
+            found = search(conn, conversation, message, EARLIER_SEARCHED)
+            asked = dict.fromkeys(_asked(conn, row) for row in found if row["session_id"] != session_id)
+            exchanges = [(number, _exchange(conn, number)) for number in asked if number and number not in given]
         finally:
             conn.close()
     except (sqlite3.Error, OSError):
         return None  # the model can still look it up
     parts, room = [EARLIER], EARLIER_MOST
-    for row in found:
-        if row["session_id"] == session_id or row["id"] in given:
-            continue
-        if len(row["text"]) > room or len(parts) > EARLIER_ENTRIES:
-            break
-        parts.append(f"{row['kind']}, turn {row['turn']}:\n{row['text']}")
-        room -= len(row["text"])
-        given.add(row["id"])
+    for number, text in exchanges:
+        if len(text) <= room:
+            parts.append(text)
+            room -= len(text)
+            given.add(number)
     return "\n\n".join(parts) if len(parts) > 1 else None
+
+
+def _asked(conn: sqlite3.Connection, row: sqlite3.Row) -> int | None:
+    """The number of the owner's message the entry `row` came after, or is."""
+    got = conn.execute("SELECT MAX(id) FROM entries WHERE session_id = ? AND kind = 'owner' AND status = 'current' "
+                       "AND id <= ?", (row["session_id"], row["id"])).fetchone()
+    return got[0]
+
+
+def _exchange(conn: sqlite3.Connection, number: int) -> str:
+    """The owner's message `number` and the last reply before their next one."""
+    session, asked = conn.execute("SELECT session_id, text FROM entries WHERE id = ?", (number,)).fetchone()
+    reply = conn.execute(
+        "SELECT text FROM entries WHERE session_id = ? AND kind = 'reply' AND source = 'model' AND status = 'current' "
+        "AND id > ? AND id < IFNULL((SELECT MIN(id) FROM entries WHERE session_id = ? AND kind = 'owner' "
+        "AND status = 'current' AND id > ?), 1e18) ORDER BY id DESC LIMIT 1",
+        (session, number, session, number)).fetchone()
+    return f"The owner:\n{asked}" + (f"\n\nThe reply:\n{reply[0]}" if reply else "")
 
 
 def marked(text: str, *before: str | None) -> str:

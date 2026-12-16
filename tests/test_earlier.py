@@ -12,8 +12,8 @@ import pytest
 from agent_bridge.chat import handing, handover, record, trace
 from test_chat_fresh_start import S1, S2, StandIn, _print, project, seed_counts, seed_record, settle_record, state  # noqa: F401
 
-FIXED = ("Two bugs, one line changed in each of two files. " + "Nothing in the tests was touched. " * 40
-         + "In src/types.py the word on was missing; in src/utils.py the length left out the suffix.")
+# The reply shares no word with the question about it: it is found by the message it answers.
+FIXED = "src/types.py: the word on was missing. src/utils.py: the length left out the suffix."
 ASKS = ("Answer from our conversation only, without running anything: in the turn where you fixed the failing tests, "
         "which files did you change?")
 
