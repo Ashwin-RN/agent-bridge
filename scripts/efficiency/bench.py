@@ -229,8 +229,9 @@ PEEKS = set()  # ids of the tool calls, over the runs of this process, that name
 
 
 def peeks(text):
-    """True when a tool call's input names the abc-notes folder other than a venv's files in it."""
-    return any("venv" not in m.lower() for m in re.findall(r"(?i)abc-notes[^\s\"']*", text or ""))
+    """True when a tool call's input names the notes folder (`notes` in the main checkout; `abc-notes` before) other than
+    a venv's files in it."""
+    return any("venv" not in m.lower() for m in re.findall(r"(?i)(?:abc-notes|agent-bridge[\\/]+notes)[^\s\"']*", text or ""))
 
 
 def claude_files(sid):

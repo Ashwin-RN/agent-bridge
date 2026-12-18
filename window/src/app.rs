@@ -499,6 +499,7 @@ impl App {
 
     pub fn advance(&mut self, now: Instant) {
         self.flash.take_if(|(_, until)| *until <= now);
+        self.tasks.sweep(now);
         if let Some(path) = self.prompt.pasted() {
             let params = json!({"path": path, "draft": self.prompt.drafts()});
             self.ask("attach_image", params, Asked::Image(path, self.prompt.message));
@@ -730,9 +731,13 @@ impl App {
         if let Some(ask) = self.asks.front_mut() {
             let back = ask.typing();
             let of_turn = ask.request.task_id.is_none() && self.working.is_some();
+            let offers = !ask.request.options.is_empty();
             let answer = ask.escape();
             if answer.is_none() && !back && of_turn {
                 self.call("interrupt", json!({})); // it offers no refusal, so Esc stops the turn that asks
+            }
+            if answer.is_none() && !back && !offers {
+                self.asks.pop_front(); // no answer can be given to it: Esc puts it away
             }
             return self.answered(answer);
         }

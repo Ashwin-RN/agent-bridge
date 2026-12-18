@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from agent_bridge import model_names, paid, pick
-from agent_bridge.backends.codex import codex_family_model
+from agent_bridge.backends.codex import build_codex_args, codex_family_model, job_prompt
 from agent_bridge.chat import launches
 from agent_bridge.jobs import JobManager
 from agent_bridge.models import RunRequest, RunResult
@@ -193,11 +193,11 @@ def test_the_window_says_whose_model_was_picked() -> None:
 
 async def test_a_read_only_codex_job_is_told_that_it_can_read(world: Any) -> None:
     manager, folder = world
-    codex = manager.registry.get("codex")
 
     def sent(**given: Any) -> str:
         request = ask(manager, folder, backend="codex", prompt="count the files", **given)
-        return codex.build_command(request, cmd=["codex"]).stdin_text or ""
+        _argv, use_stdin = build_codex_args(request, base=["codex"], effective_model=None, effective_effort=None)
+        return job_prompt(request, request.model) if use_stdin else ""
 
     assert sent(model="gpt-6-luna").startswith("count the files\n") and "can be read" in sent(model="gpt-6-luna")
     assert sent(mode="edit") == "count the files"

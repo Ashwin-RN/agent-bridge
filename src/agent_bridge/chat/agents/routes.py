@@ -52,6 +52,9 @@ LEAD_NOTE = ("Sub-agents: in the shell, `abc agent start --kind " + "|".join(KIN
 # own shell. A job that edits asks the user before it runs a command, and on Claude Code and agy that shell reaches
 # the network; Codex's and NVIDIA's sandboxes keep it off, and a job that only reads runs no command it is not let.
 PAGE_ROUTES = ("claude", "agy")
+# What a variable a job must not have is given in its `SessionOptions.env`: None, which takes the name out of the
+# child's environment (`contract.add_env`), so the job's CLI sees no such variable, not an empty one.
+REMOVED = None
 
 
 @dataclass(frozen=True)
@@ -97,19 +100,18 @@ def parent_job(job_id: str) -> str:
 
 
 def job_env(base: Mapping[str, str] | None, job_id: str, *, route: str, settings: Settings,
-            environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """A job's own environment additions. A route adds `SessionOptions.env` over abc's own environment, so a variable
-    can only be blanked here, not removed:
+            environ: Mapping[str, str] | None = None) -> dict[str, str | None]:
+    """A job's own environment additions; a variable the job must not have is given `REMOVED`:
 
-    - the window's address, token and drop folder, blank: a job cannot reach the window;
+    - the window's address, token and drop folder: a job cannot reach the window;
     - the job's id (`wire.JOB_ENV`), under which the command refuses to work, and the bridge's nesting marker
       (`nesting.ENV_PARENT_JOB`), under which a bridge server the job's agent starts with its own environment refuses
       to start jobs;
-    - what the bridge leaves out of its own jobs' environments, blank (`runners.job_env`): names that look like
-      credentials unless `child_env` is `inherit` or `child_env_keep` names them (the NVIDIA route keeps its key), and
+    - what the bridge leaves out of its own jobs' environments (`runners.job_env`): names that look like
+      credentials unless `child_env` is `inherit` or `child_env_keep` names them (the NVIDIA route keeps its key,
+      the Claude Code route its plan's sign-in token), and
       Claude Code's API credentials unless `claude_auth` is `inherit`. `paid.py` decides on the same settings, so a
-      key that would make a job bill by use is not handed to it. Whether every CLI takes an empty value for none is
-      NOT CHECKED on the real CLIs."""
+      key that would make a job bill by use is not handed to it."""
     from agent_bridge.backends.nvidia import env_name_matches
     from agent_bridge.nesting import ENV_PARENT_JOB, credential_env_names
 
@@ -117,15 +119,18 @@ def job_env(base: Mapping[str, str] | None, job_id: str, *, route: str, settings
     env = {key: value for key, value in (base or {}).items() if key not in WINDOW_ENV}
     blank: list[str] = []
     if settings.child_env != "inherit":
+        from agent_bridge.backends.claude import CLAUDE_PLAN_CREDENTIAL_ENV
+
         blank += [name for name in credential_env_names({**source, **env}) if name not in settings.child_env_keep
-                  and not (route == "nvidia" and env_name_matches(name, settings.nvidia_key_env))]
+                  and not (route == "nvidia" and env_name_matches(name, settings.nvidia_key_env))
+                  and not (route == "claude" and name.upper() in CLAUDE_PLAN_CREDENTIAL_ENV)]
     if settings.claude_auth != "inherit":
         from agent_bridge.backends.claude import CLAUDE_API_CREDENTIAL_ENV
 
         blank += [name for name in {**source, **env} if name.upper() in CLAUDE_API_CREDENTIAL_ENV]
-    env.update({name: "" for name in blank})
-    env.update({**dict.fromkeys(WINDOW_ENV, ""), wire.JOB_ENV: job_id, ENV_PARENT_JOB: parent_job(job_id)})
-    return env
+    out = {**env, **dict.fromkeys([*blank, *WINDOW_ENV], REMOVED)}
+    out.update({wire.JOB_ENV: job_id, ENV_PARENT_JOB: parent_job(job_id)})
+    return out
 
 
 def job_options(base: SessionOptions | None, *, route: str, mode: str, cwd: str, model: str | None,

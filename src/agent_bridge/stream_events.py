@@ -34,26 +34,6 @@ STREAMS_DIRNAME = "streams"
 STREAM_SUFFIX = ".jsonl"
 DEFAULT_POLL_SECONDS = 0.25
 
-EVENT_KINDS = frozenset(
-    {
-        "session",
-        "message",
-        "message_delta",
-        "thinking",
-        "thinking_delta",
-        "tool_call",
-        "tool_result",
-        "command",
-        "command_output",
-        "command_result",
-        "file_edit",
-        "error",
-        "notice",
-        "usage",
-        "done",
-    }
-)
-
 
 # --- Reading the stream log ---------------------------------------------------------------------
 
@@ -706,7 +686,6 @@ class _AgyParser:
 # --- The parser ---------------------------------------------------------------------------------
 
 _PARSERS: dict[str, Callable[[], Any]] = {"codex": _CodexParser, "claude": _ClaudeParser, "agy": _AgyParser}
-KNOWN_CLIS = frozenset(_PARSERS)
 
 
 class StreamParser:
@@ -738,6 +717,10 @@ class StreamParser:
         if not isinstance(obj, dict):
             return [StreamEvent("notice", text=text, raw_type="text")]
         return self._impl.feed(obj)
+
+    def feed_object(self, obj: dict[str, Any]) -> list[StreamEvent]:
+        """`feed` for a line its reader has already parsed: the same events, with no second parse."""
+        return self._impl.feed(obj) if self._impl is not None else []
 
 
 def parse_lines(cli: str | None, lines: Iterable[str]) -> list[StreamEvent]:

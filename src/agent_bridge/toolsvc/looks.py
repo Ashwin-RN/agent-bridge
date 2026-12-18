@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.toolsvc import text as tx
-from agent_bridge.toolsvc.gate import Gate, Refused, as_text, is_binary, is_link_entry, is_secret
+from agent_bridge.toolsvc.gate import Gate, Refused, as_text, is_binary, is_link_entry, is_secret, secret_place
 from agent_bridge.toolsvc.searcher import Searcher
 
 SEARCH_LIMIT = 50  # matching lines shown by default
@@ -253,7 +253,8 @@ def _listing(gate: Gate, real: Path, look: Any, budget: tx.Budget, label: str) -
             if gate.is_denied(path):
                 skipped["denied"] += 1
                 continue
-            if is_secret(path.parts[len(gate.root.parts):]):
+            below = path.parts[len(gate.root.parts):]
+            if is_secret(below) or secret_place(gate.root.parts, below):  # as `Gate.check` judges a read
                 skipped["secret"] += 1
                 continue
             if is_link_entry(entry):

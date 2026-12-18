@@ -1,11 +1,12 @@
 """The jobs of one abc window: abc's own sub-agents, each on a live session of its own.
 
-`AgentManager` lives on the window's asyncio loop. `start()` counts a job's files (`scope.py`), refuses a load over
-the limit unless the whole of it is asked for, chooses the model (`choose.py`), and runs the job on an `Orchestrator`
-of the chosen route, started with the job's own options (`routes.job_options`); the brief goes once the session is
-ready in the mode asked for. The window gets the job's events through `emit`, by contract rule 14: `TaskUpdated`
-(kind `agent`, with `activity`) opens and ends each run, `TaskActivity` carries each step, and a run with an answer
-gives one `TaskAnswer` before its end. The job's own sub-agents' task events are not passed on.
+`AgentManager` lives on the window's asyncio loop. `start()` counts a job's files (`scope.py`, which leaves out any
+file that may hold secrets, by where it leads too: whatever let the command through, this is judged again before
+anything is read or briefed), refuses a load over the limit unless the whole of it is asked for, chooses the model
+(`choose.py`), and runs the job on an `Orchestrator` of the chosen route, started with the job's own options
+(`routes.job_options`); the brief goes once the session is ready in the mode asked for. The window gets the job's events through `emit`, by contract rule 14:
+`TaskUpdated` (kind `agent`, with `activity`) opens and ends each run, `TaskActivity` carries each step, and a run with
+an answer gives one `TaskAnswer` before its end. The job's own sub-agents' task events are not passed on.
 
 An approval a job asks for is not the window's: a read job's is refused here; an edit job's goes to the host's
 `on_approval(job_id, event)` and is answered with `answer()`, or is refused when the host gave none.
@@ -50,6 +51,7 @@ from agent_bridge.chat.contract import (
     ApprovalClosed,
     ApprovalRequested,
     Busy,
+    Notice,
     OrchestratorError,
     SendsNow,
     SessionEnded,
@@ -362,6 +364,8 @@ class AgentManager:
                 self._open_run(job, "working on its own")
         elif isinstance(event, Activity):
             self._step(job, event.event)
+        elif isinstance(event, Notice):  # what its session says of itself (agy: it keeps its own sub-agents)
+            self._step(job, StreamEvent("notice", text=event.text, raw_type="session"))
         elif isinstance(event, ApprovalRequested):
             await self._approval(job, event)
         elif isinstance(event, ApprovalClosed):

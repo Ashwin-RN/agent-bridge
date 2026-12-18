@@ -94,7 +94,7 @@ NOT_NESTED = Nesting(nested=False)
 UNKNOWN_NESTING = Nesting(nested=None)
 
 
-# A Codex or agy job is not given variables whose names look like credentials (AGENT_BRIDGE_CHILD_ENV=trim).
+# A bridge job is not given variables whose names look like credentials (AGENT_BRIDGE_CHILD_ENV=trim).
 CREDENTIAL_NAME_RE = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
 # What a subagent's own tools need to work, though the name matches: handles that point at an agent or a
 # keyring (git over SSH, a keyring-backed credential helper), and settings that hold no secret. Git's

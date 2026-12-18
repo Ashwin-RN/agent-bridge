@@ -761,8 +761,9 @@ def _vscode_user(platform: str, home: Path, appdata: Path, xdg: Path) -> Path:
 
 
 def is_shim(path: str) -> bool:
-    """A launcher that only stands in for a missing CLI, like VS Code's `copilot-shim`."""
-    return "shim" in Path(path).parent.name.lower()
+    """A launcher that only stands in for a missing CLI: VS Code's, in its `copilot-shim` folder. The `shims` folders
+    of Scoop, mise, asdf and pyenv hold real programs, so they count."""
+    return Path(path).parent.name.lower() == "copilot-shim"
 
 
 def is_batch_launcher(path: str) -> bool:

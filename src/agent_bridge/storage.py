@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
+import re
 import sqlite3
 import time
 from collections.abc import Callable, Iterator
@@ -20,6 +22,11 @@ from agent_bridge.config import classify_quota_pool
 from agent_bridge.models import TERMINAL_STATUSES, JobRecord
 
 logger = logging.getLogger("agent_bridge.storage")
+
+# What the bridge names a job (`jobs.py`: the backend, then eight hex digits): only files so named are its to delete.
+JOB_FILE_ID = re.compile(r"[\w.-]+-[0-9a-f]{8}")
+REPLIES = "replies"  # under the state folder: the saved replies, `<job>.md`
+JOB_FILES_MAX_AGE_SECONDS = 30 * 86400  # a finished job's stream log and saved reply are kept this long
 
 UsagePeriod = Literal["session", "today", "7d", "30d", "all"]
 
@@ -726,260 +733,289 @@ class BridgeStore:
         )
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout={max(50, int(busy_timeout_ms))}")
-        for attempt in range(6):
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-                break
-            except sqlite3.OperationalError as exc:
-                if is_sqlite_lock_error(exc) and attempt < 5:
-                    time.sleep(0.05 * (attempt + 1))
-                    continue
-                raise
         conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     def _init_db(self) -> None:
-        # Execute ALL DDL checks, column migrations, and backfills inside ONE atomic BEGIN IMMEDIATE
-        # transaction so concurrent windows upgrading an older DB never race on ALTER TABLE or partial backfill.
-        with self._tx(write=True) as cur:
-            for stmt in _SCHEMA_STATEMENTS:
-                cur.execute(stmt)
+        # WAL is kept in the file itself, so it is set once here, not on every connection.
+        conn = self._connect()
+        try:
+            for attempt in range(6):
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if is_sqlite_lock_error(exc) and attempt < 5:
+                        time.sleep(0.05 * (attempt + 1))
+                        continue
+                    raise
+            # Most starts find the schema current. The set-up then only reads, in a deferred transaction that
+            # takes no write lock; if it has something to write and another process holds the lock, it is
+            # rolled back and run again below, whole, under BEGIN IMMEDIATE.
+            conn.execute("BEGIN")
+            try:
+                self._set_up_schema(conn.cursor())
+                conn.execute("COMMIT")
+                done = True
+            except sqlite3.OperationalError as exc:
+                conn.execute("ROLLBACK")
+                if not is_sqlite_lock_error(exc):
+                    raise
+                done = False
+        finally:
+            conn.close()
+        if not done:
+            with self._tx(write=True) as cur:
+                self._set_up_schema(cur)
+        self._import_legacy_files_if_needed()
 
-            wm_cols = {
-                str(r["name"])
-                for r in cur.execute("PRAGMA table_info(session_usage_watermarks)").fetchall()
-            }
-            if "last_job_id" not in wm_cols:
-                cur.execute("ALTER TABLE session_usage_watermarks ADD COLUMN last_job_id TEXT")
+    def _set_up_schema(self, cur: sqlite3.Cursor) -> None:
+        # ALL DDL checks, column migrations, and backfills run inside ONE transaction so concurrent windows
+        # upgrading an older DB never race on ALTER TABLE or partial backfill. Each step writes only when needed.
+        for stmt in _SCHEMA_STATEMENTS:
+            cur.execute(stmt)
 
-            job_cols = {
-                str(r["name"])
-                for r in cur.execute("PRAGMA table_info(jobs)").fetchall()
-            }
-            if "quota_pool" not in job_cols:
-                cur.execute("ALTER TABLE jobs ADD COLUMN quota_pool TEXT")
-            if "provider_invoked" not in job_cols:
-                cur.execute("ALTER TABLE jobs ADD COLUMN provider_invoked INTEGER NOT NULL DEFAULT 0")
-                cur.execute("UPDATE jobs SET provider_invoked = 1 WHERE started_at IS NOT NULL")
-            if "cleanup_seconds" not in job_cols:
-                cur.execute("ALTER TABLE jobs ADD COLUMN cleanup_seconds REAL")
-            if "last_activity_at" not in job_cols:
-                cur.execute("ALTER TABLE jobs ADD COLUMN last_activity_at REAL")
-            if "model_source" not in job_cols:
-                cur.execute("ALTER TABLE jobs ADD COLUMN model_source TEXT")
-            if "response_chars" not in job_cols:
-                cur.execute("ALTER TABLE jobs ADD COLUMN response_chars INTEGER")
+        wm_cols = {
+            str(r["name"])
+            for r in cur.execute("PRAGMA table_info(session_usage_watermarks)").fetchall()
+        }
+        if "last_job_id" not in wm_cols:
+            cur.execute("ALTER TABLE session_usage_watermarks ADD COLUMN last_job_id TEXT")
 
-            # Always backfill any NULL quota_pool rows atomically (recovers interrupted prior migrations too).
-            if cur.execute("SELECT 1 FROM jobs WHERE quota_pool IS NULL LIMIT 1").fetchone() is not None:
-                cur.execute(
-                    """
-                    UPDATE jobs SET quota_pool = CASE
-                        WHEN backend = 'codex' THEN 'codex'
-                        WHEN backend = 'claude' THEN 'claude'
-                        WHEN LOWER(COALESCE(model, requested_model, '')) LIKE '%claude%'
-                          OR LOWER(COALESCE(model, requested_model, '')) LIKE '%gpt%'
-                          OR LOWER(COALESCE(model, requested_model, '')) LIKE '%opus%'
-                          OR LOWER(COALESCE(model, requested_model, '')) LIKE '%sonnet%'
-                          OR LOWER(COALESCE(model, requested_model, '')) LIKE '%haiku%'
-                          OR LOWER(COALESCE(model, requested_model, '')) LIKE '%oss%'
-                        THEN 'agy_claude_gpt'
-                        ELSE 'agy_gemini'
-                    END
-                    WHERE quota_pool IS NULL
-                    """
+        job_cols = {
+            str(r["name"])
+            for r in cur.execute("PRAGMA table_info(jobs)").fetchall()
+        }
+        if "quota_pool" not in job_cols:
+            cur.execute("ALTER TABLE jobs ADD COLUMN quota_pool TEXT")
+        if "provider_invoked" not in job_cols:
+            cur.execute("ALTER TABLE jobs ADD COLUMN provider_invoked INTEGER NOT NULL DEFAULT 0")
+            cur.execute("UPDATE jobs SET provider_invoked = 1 WHERE started_at IS NOT NULL")
+        if "cleanup_seconds" not in job_cols:
+            cur.execute("ALTER TABLE jobs ADD COLUMN cleanup_seconds REAL")
+        if "last_activity_at" not in job_cols:
+            cur.execute("ALTER TABLE jobs ADD COLUMN last_activity_at REAL")
+        if "model_source" not in job_cols:
+            cur.execute("ALTER TABLE jobs ADD COLUMN model_source TEXT")
+        if "response_chars" not in job_cols:
+            cur.execute("ALTER TABLE jobs ADD COLUMN response_chars INTEGER")
+
+        # Always backfill any NULL quota_pool rows atomically (recovers interrupted prior migrations too).
+        if cur.execute("SELECT 1 FROM jobs WHERE quota_pool IS NULL LIMIT 1").fetchone() is not None:
+            cur.execute(
+                """
+                UPDATE jobs SET quota_pool = CASE
+                    WHEN backend = 'codex' THEN 'codex'
+                    WHEN backend = 'claude' THEN 'claude'
+                    WHEN backend = 'nvidia' THEN 'nvidia'
+                    WHEN LOWER(COALESCE(model, requested_model, '')) LIKE '%claude%'
+                      OR LOWER(COALESCE(model, requested_model, '')) LIKE '%gpt%'
+                      OR LOWER(COALESCE(model, requested_model, '')) LIKE '%opus%'
+                      OR LOWER(COALESCE(model, requested_model, '')) LIKE '%sonnet%'
+                      OR LOWER(COALESCE(model, requested_model, '')) LIKE '%haiku%'
+                      OR LOWER(COALESCE(model, requested_model, '')) LIKE '%oss%'
+                    THEN 'agy_claude_gpt'
+                    ELSE 'agy_gemini'
+                END
+                WHERE quota_pool IS NULL
+                """
+            )
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_jobs_quota_pool ON jobs(quota_pool)")
+
+        usage_cols = {
+            str(r["name"])
+            for r in cur.execute("PRAGMA table_info(usage_events)").fetchall()
+        }
+        if "quota_pool" not in usage_cols:
+            cur.execute("ALTER TABLE usage_events ADD COLUMN quota_pool TEXT")
+
+        # Upgrade older `usage_events` tables that had single-column `job_id TEXT UNIQUE`
+        # into `UNIQUE(job_id, attempt_number)` atomically inside this BEGIN IMMEDIATE tx.
+        usage_ddl_row = cur.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'usage_events'"
+        ).fetchone()
+        usage_ddl = str(usage_ddl_row["sql"] or "") if usage_ddl_row is not None else ""
+        if "attempt_number" not in usage_cols or "job_id TEXT UNIQUE" in usage_ddl:
+            cur.execute(
+                """
+                CREATE TABLE usage_events_migrated (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL,
+                    attempt_number INTEGER NOT NULL DEFAULT 1,
+                    is_final_attempt INTEGER NOT NULL DEFAULT 1,
+                    owner_id TEXT NOT NULL,
+                    ts REAL NOT NULL,
+                    iso_time TEXT NOT NULL,
+                    backend TEXT NOT NULL,
+                    quota_pool TEXT,
+                    model TEXT,
+                    effort TEXT,
+                    mode TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    duration_seconds REAL NOT NULL,
+                    cwd TEXT NOT NULL,
+                    parent_run TEXT,
+                    label TEXT,
+                    session_id TEXT,
+                    usage_status TEXT NOT NULL,
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    cached_tokens INTEGER,
+                    cache_write_tokens INTEGER,
+                    reasoning_tokens INTEGER,
+                    total_tokens INTEGER,
+                    provider_metrics_json TEXT,
+                    UNIQUE(job_id, attempt_number)
                 )
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_jobs_quota_pool ON jobs(quota_pool)")
+                """
+            )
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO usage_events_migrated (
+                    job_id, attempt_number, is_final_attempt, owner_id, ts, iso_time, backend,
+                    quota_pool, model, effort, mode, status, duration_seconds, cwd, parent_run,
+                    label, session_id, usage_status, input_tokens, output_tokens, cached_tokens,
+                    cache_write_tokens, reasoning_tokens, total_tokens, provider_metrics_json
+                )
+                SELECT
+                    CASE
+                        WHEN INSTR(u.job_id, '#attempt-') > 0
+                        THEN SUBSTR(u.job_id, 1, INSTR(u.job_id, '#attempt-') - 1)
+                        ELSE u.job_id
+                    END,
+                    CASE
+                        WHEN INSTR(u.job_id, '#attempt-') > 0
+                        THEN COALESCE(CAST(SUBSTR(u.job_id, INSTR(u.job_id, '#attempt-') + 9) AS INTEGER), 1)
+                        ELSE 1 + COALESCE((
+                            SELECT MAX(CAST(SUBSTR(u2.job_id, INSTR(u2.job_id, '#attempt-') + 9) AS INTEGER))
+                            FROM usage_events u2
+                            WHERE u2.job_id LIKE u.job_id || '#attempt-%'
+                        ), 0)
+                    END,
+                    CASE WHEN INSTR(u.job_id, '#attempt-') > 0 THEN 0 ELSE 1 END,
+                    u.owner_id, u.ts, u.iso_time, u.backend, u.quota_pool, u.model, u.effort, u.mode,
+                    u.status, u.duration_seconds, u.cwd, u.parent_run, u.label, u.session_id,
+                    u.usage_status, u.input_tokens, u.output_tokens, u.cached_tokens,
+                    u.cache_write_tokens, u.reasoning_tokens, u.total_tokens, u.provider_metrics_json
+                FROM usage_events u
+                ORDER BY u.id ASC
+                """
+            )
+            cur.execute("DROP TABLE usage_events")
+            cur.execute("ALTER TABLE usage_events_migrated RENAME TO usage_events")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts DESC)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_owner ON usage_events(owner_id)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_backend ON usage_events(backend)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_cwd ON usage_events(cwd)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_parent_run ON usage_events(parent_run)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_job_attempt ON usage_events(job_id, attempt_number)")
 
-            usage_cols = {
-                str(r["name"])
-                for r in cur.execute("PRAGMA table_info(usage_events)").fetchall()
-            }
-            if "quota_pool" not in usage_cols:
-                cur.execute("ALTER TABLE usage_events ADD COLUMN quota_pool TEXT")
+        if cur.execute("SELECT 1 FROM usage_events WHERE quota_pool IS NULL LIMIT 1").fetchone() is not None:
+            cur.execute(
+                """
+                UPDATE usage_events SET quota_pool = CASE
+                    WHEN backend = 'codex' THEN 'codex'
+                    WHEN backend = 'claude' THEN 'claude'
+                    WHEN backend = 'nvidia' THEN 'nvidia'
+                    WHEN LOWER(COALESCE(model, '')) LIKE '%claude%'
+                      OR LOWER(COALESCE(model, '')) LIKE '%gpt%'
+                      OR LOWER(COALESCE(model, '')) LIKE '%opus%'
+                      OR LOWER(COALESCE(model, '')) LIKE '%sonnet%'
+                      OR LOWER(COALESCE(model, '')) LIKE '%haiku%'
+                      OR LOWER(COALESCE(model, '')) LIKE '%oss%'
+                    THEN 'agy_claude_gpt'
+                    ELSE 'agy_gemini'
+                END
+                WHERE quota_pool IS NULL
+                """
+            )
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_quota_pool ON usage_events(quota_pool)")
 
-            # Upgrade older `usage_events` tables that had single-column `job_id TEXT UNIQUE`
-            # into `UNIQUE(job_id, attempt_number)` atomically inside this BEGIN IMMEDIATE tx.
-            usage_ddl_row = cur.execute(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'usage_events'"
+        # Always reconcile any latest-uncertain terminal rows in `jobs` into durable
+        # `session_safety_state` (covers initial upgrade AND mixed-version older writers).
+        uncertain_rows = cur.execute(
+            """
+            SELECT j.backend, j.session_id, j.job_id, j.provider_state,
+                   COALESCE(j.finished_at, j.created_at) AS ts
+            FROM jobs j
+            WHERE j.session_id IS NOT NULL
+              AND j.status IN ('completed', 'failed', 'cancelled', 'timed_out')
+              AND j.provider_state IN ('possibly_running', 'unknown')
+              AND (
+                  j.provider_invoked = 1
+                  OR j.started_at IS NOT NULL
+                  OR j.provider_state IN ('possibly_running', 'unknown')
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM jobs j2
+                  WHERE j2.backend = j.backend
+                    AND j2.session_id = j.session_id
+                    AND j2.status IN ('completed', 'failed', 'cancelled', 'timed_out')
+                    AND (
+                        j2.provider_invoked = 1
+                        OR j2.started_at IS NOT NULL
+                        OR j2.provider_state IN ('possibly_running', 'unknown')
+                    )
+                    AND (
+                        COALESCE(j2.finished_at, j2.created_at) > COALESCE(j.finished_at, j.created_at)
+                        OR (
+                            COALESCE(j2.finished_at, j2.created_at) = COALESCE(j.finished_at, j.created_at)
+                            AND j2.rowid > j.rowid
+                        )
+                    )
+              )
+            """
+        ).fetchall()
+        now = time.time()
+        reconciled = False
+        for urow in uncertain_rows:
+            u_backend = str(urow["backend"])
+            u_sid = str(urow["session_id"])
+            u_jid = str(urow["job_id"])
+            u_state = str(urow["provider_state"])
+            u_ts = float(urow["ts"] or now)
+            existing = cur.execute(
+                """
+                SELECT blocking_job_id, updated_at
+                FROM session_safety_state
+                WHERE backend = ? AND session_id = ?
+                """,
+                (u_backend, u_sid),
             ).fetchone()
-            usage_ddl = str(usage_ddl_row["sql"] or "") if usage_ddl_row is not None else ""
-            if "attempt_number" not in usage_cols or "job_id TEXT UNIQUE" in usage_ddl:
+            if existing is None:
                 cur.execute(
                     """
-                    CREATE TABLE usage_events_migrated (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        job_id TEXT NOT NULL,
-                        attempt_number INTEGER NOT NULL DEFAULT 1,
-                        is_final_attempt INTEGER NOT NULL DEFAULT 1,
-                        owner_id TEXT NOT NULL,
-                        ts REAL NOT NULL,
-                        iso_time TEXT NOT NULL,
-                        backend TEXT NOT NULL,
-                        quota_pool TEXT,
-                        model TEXT,
-                        effort TEXT,
-                        mode TEXT NOT NULL,
-                        status TEXT NOT NULL,
-                        duration_seconds REAL NOT NULL,
-                        cwd TEXT NOT NULL,
-                        parent_run TEXT,
-                        label TEXT,
-                        session_id TEXT,
-                        usage_status TEXT NOT NULL,
-                        input_tokens INTEGER,
-                        output_tokens INTEGER,
-                        cached_tokens INTEGER,
-                        cache_write_tokens INTEGER,
-                        reasoning_tokens INTEGER,
-                        total_tokens INTEGER,
-                        provider_metrics_json TEXT,
-                        UNIQUE(job_id, attempt_number)
-                    )
-                    """
-                )
-                cur.execute(
-                    """
-                    INSERT OR REPLACE INTO usage_events_migrated (
-                        job_id, attempt_number, is_final_attempt, owner_id, ts, iso_time, backend,
-                        quota_pool, model, effort, mode, status, duration_seconds, cwd, parent_run,
-                        label, session_id, usage_status, input_tokens, output_tokens, cached_tokens,
-                        cache_write_tokens, reasoning_tokens, total_tokens, provider_metrics_json
-                    )
-                    SELECT
-                        CASE
-                            WHEN INSTR(u.job_id, '#attempt-') > 0
-                            THEN SUBSTR(u.job_id, 1, INSTR(u.job_id, '#attempt-') - 1)
-                            ELSE u.job_id
-                        END,
-                        CASE
-                            WHEN INSTR(u.job_id, '#attempt-') > 0
-                            THEN COALESCE(CAST(SUBSTR(u.job_id, INSTR(u.job_id, '#attempt-') + 9) AS INTEGER), 1)
-                            ELSE 1 + COALESCE((
-                                SELECT MAX(CAST(SUBSTR(u2.job_id, INSTR(u2.job_id, '#attempt-') + 9) AS INTEGER))
-                                FROM usage_events u2
-                                WHERE u2.job_id LIKE u.job_id || '#attempt-%'
-                            ), 0)
-                        END,
-                        CASE WHEN INSTR(u.job_id, '#attempt-') > 0 THEN 0 ELSE 1 END,
-                        u.owner_id, u.ts, u.iso_time, u.backend, u.quota_pool, u.model, u.effort, u.mode,
-                        u.status, u.duration_seconds, u.cwd, u.parent_run, u.label, u.session_id,
-                        u.usage_status, u.input_tokens, u.output_tokens, u.cached_tokens,
-                        u.cache_write_tokens, u.reasoning_tokens, u.total_tokens, u.provider_metrics_json
-                    FROM usage_events u
-                    ORDER BY u.id ASC
-                    """
-                )
-                cur.execute("DROP TABLE usage_events")
-                cur.execute("ALTER TABLE usage_events_migrated RENAME TO usage_events")
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts DESC)")
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_owner ON usage_events(owner_id)")
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_backend ON usage_events(backend)")
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_cwd ON usage_events(cwd)")
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_parent_run ON usage_events(parent_run)")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_job_attempt ON usage_events(job_id, attempt_number)")
-
-            if cur.execute("SELECT 1 FROM usage_events WHERE quota_pool IS NULL LIMIT 1").fetchone() is not None:
-                cur.execute(
-                    """
-                    UPDATE usage_events SET quota_pool = CASE
-                        WHEN backend = 'codex' THEN 'codex'
-                        WHEN backend = 'claude' THEN 'claude'
-                        WHEN LOWER(COALESCE(model, '')) LIKE '%claude%'
-                          OR LOWER(COALESCE(model, '')) LIKE '%gpt%'
-                          OR LOWER(COALESCE(model, '')) LIKE '%opus%'
-                          OR LOWER(COALESCE(model, '')) LIKE '%sonnet%'
-                          OR LOWER(COALESCE(model, '')) LIKE '%haiku%'
-                          OR LOWER(COALESCE(model, '')) LIKE '%oss%'
-                        THEN 'agy_claude_gpt'
-                        ELSE 'agy_gemini'
-                    END
-                    WHERE quota_pool IS NULL
-                    """
-                )
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_quota_pool ON usage_events(quota_pool)")
-
-            # Always reconcile any latest-uncertain terminal rows in `jobs` into durable
-            # `session_safety_state` (covers initial upgrade AND mixed-version older writers).
-            uncertain_rows = cur.execute(
-                """
-                SELECT j.backend, j.session_id, j.job_id, j.provider_state,
-                       COALESCE(j.finished_at, j.created_at) AS ts
-                FROM jobs j
-                WHERE j.session_id IS NOT NULL
-                  AND j.status IN ('completed', 'failed', 'cancelled', 'timed_out')
-                  AND j.provider_state IN ('possibly_running', 'unknown')
-                  AND (
-                      j.provider_invoked = 1
-                      OR j.started_at IS NOT NULL
-                      OR j.provider_state IN ('possibly_running', 'unknown')
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM jobs j2
-                      WHERE j2.backend = j.backend
-                        AND j2.session_id = j.session_id
-                        AND j2.status IN ('completed', 'failed', 'cancelled', 'timed_out')
-                        AND (
-                            j2.provider_invoked = 1
-                            OR j2.started_at IS NOT NULL
-                            OR j2.provider_state IN ('possibly_running', 'unknown')
-                        )
-                        AND (
-                            COALESCE(j2.finished_at, j2.created_at) > COALESCE(j.finished_at, j.created_at)
-                            OR (
-                                COALESCE(j2.finished_at, j2.created_at) = COALESCE(j.finished_at, j.created_at)
-                                AND j2.rowid > j.rowid
-                            )
-                        )
-                  )
-                """
-            ).fetchall()
-            now = time.time()
-            for urow in uncertain_rows:
-                u_backend = str(urow["backend"])
-                u_sid = str(urow["session_id"])
-                u_jid = str(urow["job_id"])
-                u_state = str(urow["provider_state"])
-                u_ts = float(urow["ts"] or now)
-                existing = cur.execute(
-                    """
-                    SELECT blocking_job_id, updated_at
-                    FROM session_safety_state
-                    WHERE backend = ? AND session_id = ?
+                    INSERT INTO session_safety_state (
+                        backend, session_id, blocking_job_id, provider_state, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
                     """,
-                    (u_backend, u_sid),
+                    (u_backend, u_sid, u_jid, u_state, u_ts),
+                )
+                reconciled = True
+            elif str(existing["blocking_job_id"]) != u_jid:
+                ex_job = cur.execute(
+                    "SELECT 1 FROM jobs WHERE job_id = ?",
+                    (str(existing["blocking_job_id"]),),
                 ).fetchone()
-                if existing is None:
+                if ex_job is not None or u_ts >= float(existing["updated_at"]):
                     cur.execute(
                         """
-                        INSERT INTO session_safety_state (
+                        INSERT OR REPLACE INTO session_safety_state (
                             backend, session_id, blocking_job_id, provider_state, updated_at
                         ) VALUES (?, ?, ?, ?, ?)
                         """,
                         (u_backend, u_sid, u_jid, u_state, u_ts),
                     )
-                elif str(existing["blocking_job_id"]) != u_jid:
-                    ex_job = cur.execute(
-                        "SELECT 1 FROM jobs WHERE job_id = ?",
-                        (str(existing["blocking_job_id"]),),
-                    ).fetchone()
-                    if ex_job is not None or u_ts >= float(existing["updated_at"]):
-                        cur.execute(
-                            """
-                            INSERT OR REPLACE INTO session_safety_state (
-                                backend, session_id, blocking_job_id, provider_state, updated_at
-                            ) VALUES (?, ?, ?, ?, ?)
-                            """,
-                            (u_backend, u_sid, u_jid, u_state, u_ts),
-                        )
+                    reconciled = True
+        if reconciled or cur.execute(
+            "SELECT 1 FROM meta WHERE key = 'session_safety_backfilled'"
+        ).fetchone() is None:
             cur.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('session_safety_backfilled', ?)",
                 (str(now),),
             )
 
-            self._migrate_owner_process_identity_cur(cur)
-
-        self._import_legacy_files_if_needed()
+        self._migrate_owner_process_identity_cur(cur)
 
     @staticmethod
     def _migrate_owner_process_identity_cur(cur: sqlite3.Cursor) -> None:
@@ -1498,10 +1534,6 @@ class BridgeStore:
                 (now, owner_id),
             )
             return "claimed", None, None
-
-    def release_session_claims(self, job_id: str) -> None:
-        with self._tx(write=True) as cur:
-            cur.execute("DELETE FROM session_claims WHERE job_id = ?", (job_id,))
 
     def session_backends(self, session_id: str) -> set[str]:
         """Return every backend that owns a recorded job or usage row for `session_id`."""
@@ -2057,6 +2089,7 @@ class BridgeStore:
             # Only after the commit, and never at the cost of the finalize: a pruned job's stream file goes
             # too, with any file an earlier prune could not delete (one held open on Windows).
             self.remove_orphan_stream_files()
+        self.remove_old_job_files()
 
         shared_record.quota_pool = record.quota_pool
         shared_record.provider_invoked = record.provider_invoked
@@ -2085,6 +2118,57 @@ class BridgeStore:
             return found
 
         return stream_log.remove_orphan_stream_files(self.state_dir, _existing)
+
+    def remove_old_job_files(self, *, now: float | None = None) -> int:
+        """Delete the stream logs and saved replies last written over `JOB_FILES_MAX_AGE_SECONDS` ago, except a
+        queued or running job's. Only files named as a job's are touched (`JOB_FILE_ID`), and a folder that is a
+        link is left alone: neither is the bridge's own. The job rows stay, and with them the usage figures. Never
+        raises."""
+        cutoff = (time.time() if now is None else now) - JOB_FILES_MAX_AGE_SECONDS
+        removed = 0
+        try:
+            old: dict[str, list[str]] = {}
+            for folder, suffix in ((stream_log.streams_dir(self.state_dir), stream_log.SUFFIX),
+                                   (self.state_dir / REPLIES, ".md")):
+                try:
+                    if folder.is_symlink() or folder.is_junction():
+                        continue
+                    entries = list(os.scandir(folder))
+                except OSError:
+                    continue
+                for entry in entries:
+                    try:
+                        if (entry.name.endswith(suffix) and JOB_FILE_ID.fullmatch(entry.name[: -len(suffix)])
+                                and entry.is_file(follow_symlinks=False)
+                                and entry.stat(follow_symlinks=False).st_mtime < cutoff):
+                            old.setdefault(entry.name[: -len(suffix)], []).append(entry.path)
+                    except OSError:
+                        continue
+            if not old:
+                return 0
+            ids = sorted(old)
+            active: set[str] = set()
+            with self._tx(write=False) as cur:
+                for start in range(0, len(ids), 500):
+                    chunk = ids[start : start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    rows = cur.execute(
+                        f"SELECT job_id FROM jobs WHERE job_id IN ({marks}) AND status IN ('queued', 'running')",
+                        chunk,
+                    ).fetchall()
+                    active.update(str(row["job_id"]) for row in rows)
+            for job_id in ids:
+                if job_id in active:
+                    continue
+                for path in old[job_id]:
+                    try:
+                        os.remove(path)
+                        removed += 1
+                    except OSError as exc:  # held open on Windows: the next sweep takes it
+                        logger.debug("Could not delete old job file %s yet: %s", path, exc)
+        except Exception as exc:
+            logger.debug("Old job file cleanup in %s skipped: %s", self.state_dir, exc)
+        return removed
 
     def delete_aborted_queued_job(self, job_id: str, *, lock_timeout: float = 2.0) -> bool:
         """Remove a queued job row whose submission was cancelled before execution started."""
@@ -2272,24 +2356,6 @@ class BridgeStore:
             by_backend[b] = by_backend.get(b, 0) + c
             by_pool[p] = by_pool.get(p, 0) + c
         return by_backend, by_pool
-
-    def count_in_flight(
-        self,
-        *,
-        backend: str | None = None,
-        quota_pool: str | None = None,
-        cwd: str | None = None,
-        parent_run: str | None = None,
-    ) -> dict[str, int]:
-        with self._tx(write=False) as cur:
-            by_backend, _ = self._count_in_flight_cur(
-                cur,
-                backend=backend,
-                quota_pool=quota_pool,
-                cwd=cwd,
-                parent_run=parent_run,
-            )
-            return by_backend
 
     def get_session_watermark(self, backend: str, session_id: str) -> dict[str, Any] | None:
         with self._tx(write=False) as cur:

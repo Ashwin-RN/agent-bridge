@@ -21,12 +21,14 @@ from agent_bridge.backends.base import (
     BackendAdapter,
     BackendDefaults,
     Capabilities,
-    CommandSpec,
-    ParsedStream,
     QuotaPoolSpec,
+    cli_health,
+    stderr_reader,
+    stdout_reader,
     to_int,
     unhealthy_payload,
 )
+from agent_bridge.status_text import MODEL_FACTS
 
 if TYPE_CHECKING:
     from agent_bridge.config import Settings
@@ -600,28 +602,7 @@ class NeonRunner:
         return resolve_agy_command(self._settings.agy_bin)
 
     async def check_health(self) -> dict[str, Any]:
-        from agent_bridge.runners import _check_cli_health, probe_env
-
-        try:
-            cmd = self.resolve_command()
-        except Exception as exc:
-            return {
-                "command_found": False,
-                "healthy": False,
-                "available": False,
-                "command": None,
-                "version": None,
-                "error": str(exc),
-            }
-        healthy, version, err = await _check_cli_health(cmd, env=probe_env(self._settings))
-        return {
-            "command_found": True,
-            "healthy": healthy,
-            "available": healthy,
-            "command": cmd,
-            "version": version,
-            "error": err,
-        }
+        return await cli_health(self)
 
     async def _fetch_live_models(self) -> list[dict[str, str]]:
         import asyncio
@@ -895,40 +876,6 @@ class NeonRunner:
                     if on_session:
                         on_session(cid)
 
-        async def _read_stdout() -> None:
-            assert proc.stdout is not None
-            buf = bytearray()
-            try:
-                while True:
-                    chunk = await proc.stdout.read(65536)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    while True:
-                        nl_idx = buf.find(b"\n")
-                        if nl_idx == -1:
-                            break
-                        raw_line = bytes(buf[: nl_idx + 1])
-                        del buf[: nl_idx + 1]
-                        _handle_line(raw_line.decode("utf-8", errors="replace"))
-            except asyncio.CancelledError:
-                if buf:
-                    tail = bytes(buf)
-                    buf.clear()
-                    _handle_line(tail.decode("utf-8", errors="replace"))
-                raise
-            if buf:
-                _handle_line(bytes(buf).decode("utf-8", errors="replace"))
-
-        async def _read_stderr() -> None:
-            assert proc.stderr is not None
-            while True:
-                chunk = await proc.stderr.read(8192)
-                if not chunk:
-                    break
-                stderr_chunks.append(chunk)
-                slog.err_chunk(chunk)
-
         cancelled = False
         timed_out_locally = False
         too_many_agents = False
@@ -943,8 +890,8 @@ class NeonRunner:
                 process_stopped = await run_managed_process_io(
                     proc,
                     managed,
-                    read_stdout=_read_stdout,
-                    read_stderr=_read_stderr,
+                    read_stdout=stdout_reader(proc, _handle_line),
+                    read_stderr=stderr_reader(proc, stderr_chunks, slog),
                     timeout=wait_budget,
                 )
         except asyncio.TimeoutError:
@@ -1655,8 +1602,6 @@ class AgyAdapter(BackendAdapter):
         "agy_gpt": "gpt-oss",
     }
     dashboard_order = 20
-    advisory_order = 30
-    missing_terminal_event_name = "a result event with a status"
     capabilities = Capabilities(
         resume=True,
         worktree=False,
@@ -1665,7 +1610,7 @@ class AgyAdapter(BackendAdapter):
         fast_tier=False,
         extra_dirs=True,
         extra_dirs_on_resume=True,
-        reports_observed_model=True,
+        reports_observed_model=MODEL_FACTS["neon"].reports_observed,
         model_encodes_effort=True,
         cumulative_session_usage=True,
         tracks_native_subagents=False,
@@ -1690,10 +1635,6 @@ class AgyAdapter(BackendAdapter):
         ),
     )
 
-    @property
-    def default_model_label(self) -> str:
-        return "agy's default model"
-
     def classify_quota_pool(self, model: str | None = None) -> str:
         return classify_agy_quota_pool(model)
 
@@ -1706,114 +1647,6 @@ class AgyAdapter(BackendAdapter):
 
     def resolve_command(self, settings: Settings) -> list[str]:
         return resolve_agy_command(settings.agy_bin)
-
-    def build_command(
-        self,
-        request: RunRequest,
-        *,
-        cmd: list[str],
-        model: str | None = None,
-        effort: str | None = None,
-        **kwargs: Any,
-    ) -> CommandSpec:
-        _ = effort
-        prompt_text = kwargs.get("prompt_text", request.prompt)
-        extra_dirs = kwargs.get("extra_dirs", list(request.extra_dirs))
-        remaining_seconds = float(kwargs.get("remaining_seconds", request.timeout_seconds))
-        argv = build_agy_args(
-            request,
-            base=cmd,
-            resolved_model=model,
-            prompt_text=prompt_text,
-            extra_dirs=extra_dirs,
-            remaining_seconds=remaining_seconds,
-        )
-        return CommandSpec(argv=argv, stdin_text=None)
-
-    def parse_stream(
-        self,
-        lines: list[str],
-        *,
-        request: RunRequest | None = None,
-    ) -> ParsedStream:
-        _ = request
-        session_id: str | None = None
-        model: str | None = None
-        partial_parts: list[str] = []
-        step_usages: dict[int, dict[str, Any]] = {}
-        result_envelope: dict[str, Any] | None = None
-        plain_envelope: dict[str, Any] | None = None
-
-        for line in lines:
-            stripped = line.strip()
-            if not stripped.startswith("{"):
-                continue
-            try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            ev_type = obj.get("event")
-            if ev_type == "init":
-                cid = obj.get("conversation_id")
-                if isinstance(cid, str) and cid:
-                    session_id = cid
-                init_obj = obj.get("init")
-                if isinstance(init_obj, dict) and isinstance(init_obj.get("model"), str) and init_obj["model"]:
-                    model = init_obj["model"]
-            elif ev_type == "step_update":
-                su = obj.get("step_update")
-                if isinstance(su, dict):
-                    if isinstance(su.get("conversation_id"), str) and su["conversation_id"] and not session_id:
-                        session_id = su["conversation_id"]
-                    if isinstance(su.get("text_delta"), str) and su["text_delta"]:
-                        partial_parts.append(su["text_delta"])
-                    if su.get("state") == "DONE" and isinstance(su.get("usage"), dict):
-                        idx = su.get("step_index")
-                        key = int(idx) if isinstance(idx, int) else len(step_usages)
-                        step_usages[key] = su["usage"]
-            else:
-                env = _agy_result_envelope(obj)
-                if env is not None:
-                    if ev_type == "result":
-                        result_envelope = env
-                    else:
-                        plain_envelope = env
-                    cid = env.get("conversation_id")
-                    if isinstance(cid, str) and cid:
-                        session_id = cid
-
-        envelope = result_envelope or plain_envelope or parse_agy_json_output("".join(lines))
-        raw_status = str(envelope.get("status") or "").strip().upper() if isinstance(envelope, dict) else ""
-        partial_text = "".join(partial_parts).strip()
-        response = (
-            str(envelope.get("response", "")).strip() or partial_text
-            if isinstance(envelope, dict)
-            else partial_text
-        )
-        usage = sum_agy_step_usages(list(step_usages.values()))
-        if usage is None and isinstance(envelope, dict) and _has_valid_agy_token_counters(envelope.get("usage")):
-            usage = envelope.get("usage")
-        is_error = bool(raw_status and raw_status not in {"SUCCESS", "OK"})
-        err_val = envelope.get("error") if isinstance(envelope, dict) else None
-        errors = (str(err_val),) if err_val else ()
-        return ParsedStream(
-            session_id=session_id,
-            model=model,
-            response=response,
-            usage=usage,
-            terminal_event_seen=bool(raw_status),
-            is_error=is_error,
-            errors=errors,
-            extra={"envelope": envelope, "raw_status": raw_status},
-        )
-
-    def normalize_usage(
-        self,
-        raw_usage: dict[str, Any] | None,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        return normalize_agy_usage(raw_usage)
 
     async def probe_backend(
         self,
@@ -1936,47 +1769,6 @@ class AgyAdapter(BackendAdapter):
                 g["pool"] = g.get("pool") or _infer_agy_group_pool(str(g.get("name") or ""), wins)
                 g["windows"] = [enrich_window(w) for w in wins]
         return reading
-
-    def advisory_pools(
-        self,
-        reading: dict[str, Any],
-        *,
-        neon_pool_models: dict[str, list[str]] | None = None,
-        default_label: str | None = None,
-    ) -> list[dict[str, Any]]:
-        _ = default_label
-        if not isinstance(reading, dict) or reading.get("status") != "ok":
-            return []
-        agy_grouped: dict[str, dict[str, Any]] = {}
-        for group in reading.get("groups") or []:
-            if not isinstance(group, dict):
-                continue
-            pool_name = group.get("pool")
-            if pool_name not in _AGY_POOLS:
-                continue
-            bucket = agy_grouped.setdefault(
-                str(pool_name),
-                {
-                    "label": str(group.get("name") or pool_name),
-                    "windows": [],
-                    "models": list((neon_pool_models or {}).get(str(pool_name)) or []),
-                },
-            )
-            bucket["windows"].extend(w for w in group.get("windows") or [] if isinstance(w, dict))
-            if not bucket["models"] and group.get("models"):
-                bucket["models"] = list(group["models"])
-        return [
-            {
-                "pool": pool_name,
-                "backend": "neon",
-                "label": bucket["label"],
-                "windows": bucket["windows"],
-                "models": bucket["models"],
-                "rate_limit_reached": False,
-                "shared_with_own_use": False,
-            }
-            for pool_name, bucket in agy_grouped.items()
-        ]
 
     def classify_failure(
         self,

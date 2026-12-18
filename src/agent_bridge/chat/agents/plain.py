@@ -52,18 +52,21 @@ def unwrapped(line: str) -> str:
 
 
 def inside(path: str, folder: str) -> bool:
-    """Whether `path`, or the file of a part (`PATH:START-END`), lies in `folder` and holds no secrets, by its text
-    only: no disk is read."""
+    """Whether `path`, or the file of a part (`PATH:START-END`), lies in `folder` and holds no secrets: by its text,
+    and by where it leads once links are resolved, so a link in `folder` that leads out of it is not inside."""
     if (part := PART.match(path)) is not None:
         path = part["path"]
     drive, rest = os.path.splitdrive(path)
     if drive and rest[:1] not in ("/", "\\"):
         return False  # `C:name` is wherever that drive's own folder is
-    home = os.path.normcase(os.path.abspath(folder))
-    there = os.path.normcase(os.path.abspath(os.path.join(home, path)))
-    if there != home and not there.startswith(home.rstrip(os.sep) + os.sep):
-        return False
-    return not is_secret(PureWindowsPath(os.path.relpath(there, home)).parts)
+    given = os.path.abspath(os.path.join(folder, path))
+    for home, there in ((os.path.abspath(folder), given), (os.path.realpath(folder), os.path.realpath(given))):
+        home, there = os.path.normcase(home), os.path.normcase(there)
+        if there != home and not there.startswith(home.rstrip(os.sep) + os.sep):
+            return False
+        if is_secret(PureWindowsPath(os.path.relpath(there, home)).parts):
+            return False
+    return True
 
 
 def plain(line: object, folder: str, pages: Path) -> bool:

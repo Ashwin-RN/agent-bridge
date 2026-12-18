@@ -15,9 +15,8 @@ from agent_bridge.backends.base import (
     BackendAdapter,
     BackendDefaults,
     Capabilities,
-    CommandSpec,
-    ParsedStream,
     QuotaPoolSpec,
+    cli_health,
     unhealthy_payload,
 )
 from agent_bridge.backends.codex import (
@@ -25,11 +24,10 @@ from agent_bridge.backends.codex import (
     _redact_text,
     bridge_env_flags,
     build_codex_args,
-    normalize_codex_usage,
-    parse_codex_jsonl_events,
     resolve_codex_command,
     run_codex_turn,
 )
+from agent_bridge.status_text import MODEL_FACTS
 
 if TYPE_CHECKING:
     from agent_bridge.config import EffortLevel, Settings
@@ -259,28 +257,7 @@ class NvidiaRunner:
         return resolve_codex_command(self._settings.codex_bin)
 
     async def check_health(self) -> dict[str, Any]:
-        from agent_bridge.runners import _check_cli_health, probe_env
-
-        try:
-            cmd = self.resolve_command()
-        except Exception as exc:
-            return {
-                "command_found": False,
-                "healthy": False,
-                "available": False,
-                "command": None,
-                "version": None,
-                "error": str(exc),
-            }
-        healthy, version, err = await _check_cli_health(cmd, env=probe_env(self._settings))
-        return {
-            "command_found": True,
-            "healthy": healthy,
-            "available": healthy,
-            "command": cmd,
-            "version": version,
-            "error": err,
-        }
+        return await cli_health(self)
 
     def build_args(
         self,
@@ -441,9 +418,6 @@ class NvidiaAdapter(BackendAdapter):
     cli_name = "codex"
     aliases = ("nemotron", "nim")
     dashboard_order = 40
-    advisory_order = 40
-    default_model_placeholder = "nvidia-default"
-    missing_terminal_event_name = "turn.completed"
     capabilities = Capabilities(
         resume=True,
         worktree=True,
@@ -452,7 +426,7 @@ class NvidiaAdapter(BackendAdapter):
         fast_tier=False,
         extra_dirs=True,
         extra_dirs_on_resume=False,
-        reports_observed_model=False,
+        reports_observed_model=MODEL_FACTS["nvidia"].reports_observed,
         model_encodes_effort=False,
         cumulative_session_usage=False,
         tracks_native_subagents=False,
@@ -466,14 +440,9 @@ class NvidiaAdapter(BackendAdapter):
             dashboard_label="NVIDIA free tier",
             no_reading_reason=NVIDIA_NO_READING_REASON,
             quota_view_no_reading=NVIDIA_NO_READING_REASON,
-            advisory_models_fallback=(f"{DEFAULT_NVIDIA_MODEL} ({DEFAULT_NVIDIA_EFFORT})",),
             quota_display_order=50,
         ),
     )
-
-    @property
-    def default_model_label(self) -> str:
-        return "NVIDIA's default model"
 
     def defaults(self, settings: Settings) -> BackendDefaults:
         return BackendDefaults(
@@ -499,54 +468,6 @@ class NvidiaAdapter(BackendAdapter):
     def resolve_command(self, settings: Settings) -> list[str]:
         return resolve_codex_command(settings.codex_bin)
 
-    def build_command(
-        self,
-        request: RunRequest,
-        *,
-        cmd: list[str],
-        model: str | None = None,
-        effort: str | None = None,
-        **kwargs: Any,
-    ) -> CommandSpec:
-        settings: Settings | None = kwargs.get("settings")
-        is_windows: bool | None = kwargs.get("is_windows")
-        argv, use_stdin = build_nvidia_args(
-            request,
-            base=cmd,
-            settings=settings,
-            effective_model=model,
-            effective_effort=effort,
-            is_windows=is_windows,
-        )
-        return CommandSpec(argv=argv, stdin_text=request.prompt if use_stdin else None)
-
-    def build_env(self, settings: Settings, request: RunRequest) -> dict[str, str]:
-        return build_nvidia_env(settings, request)
-
-    def parse_stream(
-        self,
-        lines: list[str],
-        *,
-        request: RunRequest | None = None,
-    ) -> ParsedStream:
-        parsed = parse_codex_jsonl_events(lines, backend="nvidia")
-        response = parsed["response"]
-        builtin_review = bool(
-            request is not None
-            and request.review_scope is not None
-            and not request.prompt.strip()
-            and response
-        )
-        return ParsedStream(
-            session_id=parsed["session_id"],
-            model=None,
-            response=response,
-            usage=parsed["usage"],
-            terminal_event_seen=bool(parsed["turn_completed"] or builtin_review),
-            is_error=bool(parsed["errors"]),
-            errors=tuple(parsed["errors"]),
-        )
-
     def describe_event(self, event: dict[str, Any]) -> str | None:
         return _describe_codex_event(event)
 
@@ -557,12 +478,6 @@ class NvidiaAdapter(BackendAdapter):
             return None
         secrets = (key_value,)
         return lambda text: _redact_text(text, secrets)
-
-    def normalize_usage(
-        self,
-        raw_usage: dict[str, Any] | None,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        return normalize_codex_usage(raw_usage, provider="nvidia")
 
     async def probe_backend(
         self,

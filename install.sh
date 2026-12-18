@@ -19,8 +19,8 @@
 # agy mcp remove agent-bridge; docs/install.md, Uninstall), then: uv tool uninstall agent-bridge
 #
 # For tests only: ABC_INSTALL_UV_INSTALLER, when set, is the shell command run in place of uv's official installer,
-# so tests never fetch it. ABC_INSTALL_TTY, when set, is the file read in place of /dev/tty for the connect question
-# and for agent-bridge install, so tests can answer it. Leave both unset.
+# so tests never fetch it. ABC_INSTALL_TTY, when set, is the file read in place of /dev/tty for the two questions and
+# for agent-bridge install, so tests can answer them. Leave both unset.
 #
 # Everything runs inside main, called on the last line, so under `curl | sh` the whole script is read before any
 # command can read stdin.
@@ -384,11 +384,50 @@ main() {
         esac
     fi
 
-    # 7. Check. Its rows say what is missing; the install itself worked.
+    # 7. abc's work record (abc recall) and its usage counts (/usage) are off until abc migrate --apply makes their
+    # files. abc migrate lists what is pending and changes nothing: the question is asked only when something is, on
+    # the terminal as the one above.
+    records=on
+    migrate_code=0
+    listed=$("$abc" migrate </dev/null) || migrate_code=$?
+    if [ "$migrate_code" -ne 0 ]; then
+        records=unknown
+    elif printf '%s\n' "$listed" | grep -q '^Pending for '; then
+        records=off
+        question="Turn on abc's work record (abc recall) and usage counts (/usage) now? It makes their files in abc's state folder. [y/N]"
+        if ! [ -t 0 ] && ! (: <"$tty") 2>/dev/null; then
+            say "==> No terminal to ask whether to turn on abc's work record and usage counts, so they stay off."
+        else
+            printf '%s ' "$question"
+            if ! [ -t 1 ]; then
+                { printf '%s ' "$question" >>"$tty"; } 2>/dev/null || true
+            fi
+            answer=
+            if [ -t 0 ]; then
+                read -r answer || answer=
+            else
+                read -r answer <"$tty" || answer=
+            fi
+            case $answer in
+                y | Y | yes | Yes | YES) if "$abc" migrate --apply </dev/null; then records=on; fi ;;
+            esac
+        fi
+    fi
+
+    # 8. Check. Its rows say what is missing; the install itself worked.
     say "==> abc doctor (checks your setup; writes nothing itself)"
     doctor_code=0
     "$abc" doctor </dev/null || doctor_code=$?
-    say "$start: abc (Claude Code) or abc --orchestrator codex|nvidia|agy."
+    if on_windows; then
+        say "$start: abc (Claude Code) or abc --orchestrator codex|nvidia|agy."
+    else
+        # The package holds abc-window.exe only: no window for macOS or Linux yet (chat/cli.py NO_WINDOW).
+        say "$start: abc -p \"MESSAGE\" (Claude Code) or abc --orchestrator codex|nvidia|agy -p \"MESSAGE\". abc's window is built for Windows only so far, so abc without -p does not open here; abc -p and the bridge in your agent CLIs work."
+    fi
+    case $records in
+        off) say "abc's work record (abc recall) and usage counts (/usage) are off: abc migrate --apply turns them on." ;;
+        unknown) say "abc migrate ended with exit $migrate_code, so it is not known whether abc's work record (abc recall) and usage counts (/usage) are on: abc migrate tells, and abc migrate --apply turns them on." ;;
+    esac
     say "To update, close abc and every agent window, then run this script again. To uninstall, remove the bridge from each agent CLI (claude mcp remove agent-bridge, codex mcp remove agent-bridge, agy mcp remove agent-bridge), then: uv tool uninstall agent-bridge"
     [ "$doctor_code" -eq 0 ] ||
         say "abc doctor reported a failure above: abc may not start until you do what its To fix lines say."

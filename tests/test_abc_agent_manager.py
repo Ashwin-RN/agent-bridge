@@ -338,7 +338,7 @@ async def test_a_job_gets_no_way_back_to_the_window(tmp_path: Path) -> None:
     options = route.called("start")[0].args[0]
     # abc's own environment holding the lead's (abc started from a lead's shell): the job's process still has none
     child = codex_route.child_env({**os.environ, **lead}, options.env)
-    assert child[wire.ADDR_ENV] == "" and child[wire.TOKEN_ENV] == "" and child[wire.JOB_ENV] == manager.job_key(job)
+    assert wire.ADDR_ENV not in child and wire.TOKEN_ENV not in child and child[wire.JOB_ENV] == manager.job_key(job)
     out: list[str] = []
 
     class Sink:
@@ -429,8 +429,8 @@ async def test_a_job_is_not_handed_keys_that_would_bill_by_use(tmp_path: Path) -
     for route in ("codex", "claude", "nvidia"):
         extra = routes.job_env(None, "a1", route=route, settings=settings, environ=outer)
         child = (claude_route.host_env if route == "claude" else codex_route.child_env)(outer, extra)
-        assert child["CODEX_API_KEY"] == "" and child["ANTHROPIC_API_KEY"] == "", route
-        assert child["NVIDIA_API_KEY"] == ("nv-3" if route == "nvidia" else ""), route
+        assert "CODEX_API_KEY" not in child and "ANTHROPIC_API_KEY" not in child, route
+        assert child.get("NVIDIA_API_KEY") == ("nv-3" if route == "nvidia" else None), route
         assert child[ENV_PARENT_JOB] == "abc-a1"
 
 

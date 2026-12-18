@@ -69,8 +69,15 @@ pub struct Prompt {
 
 impl Prompt {
     pub fn set(&mut self, text: &str) {
-        self.editor.set(text);
+        self.replace(text);
         self.changed();
+    }
+    /// Other text in place of the prompt's, which vim's insertion under way was not about.
+    fn replace(&mut self, text: &str) {
+        self.editor.set(text);
+        if let Some(vim) = &mut self.vim {
+            vim.replaced();
+        }
     }
     /// Puts a message that did not go before what was typed since.
     /// A message that did not go: ahead of what was typed since, behind those that came back before it.
@@ -234,13 +241,14 @@ impl Prompt {
         }
         match self.history.get(to) {
             Some(text) => {
-                self.editor.set(text);
+                let text = text.clone();
+                self.replace(&text);
                 if way < 0 {
                     self.editor.go(self.editor.line_end(0), false); // so that Up goes on to the one before
                 }
                 self.past = Some((to, typed));
             }
-            None => self.editor.set(&typed),
+            None => self.replace(&typed),
         }
         self.menu = None;
     }
@@ -287,6 +295,9 @@ impl Prompt {
             return self.menu_key(KeyCode::Down).unwrap_or(Act::Done);
         }
         self.search = Some(self.editor.take());
+        if let Some(vim) = &mut self.vim {
+            vim.replaced(); // what is typed now is what to look for
+        }
         self.changed()
     }
 
@@ -321,7 +332,7 @@ impl Prompt {
             }
             Lists::Earlier => {
                 self.search = None;
-                self.editor.set(name);
+                self.replace(name);
             }
         }
         Act::Done
@@ -583,5 +594,29 @@ mod tests {
         assert_eq!(p.editor.text, "now");
         p.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
         assert_eq!(p.editor.text.len(), 2);
+    }
+
+    #[test]
+    fn with_vim_on_a_message_put_in_from_outside_ends_the_insertion_under_way() {
+        let mut p = prompt();
+        p.editor.layout(40, 9);
+        p.vim = Some(Vim::default());
+        p.escape();
+        write(&mut p, "3iab");
+        press(&mut p, KeyCode::Up);
+        p.escape();
+        assert_eq!(p.editor.text, "second\nline", "what was typed before is not put in again");
+        write(&mut p, "i");
+        p.set("given back");
+        write(&mut p, "x");
+        p.escape();
+        write(&mut p, "0.");
+        assert_eq!(p.editor.text, "xgiven backx", "`.` does again what was typed since");
+        write(&mut p, "3i");
+        p.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        write(&mut p, "fir");
+        press(&mut p, KeyCode::Enter);
+        p.escape();
+        assert_eq!(p.editor.text, "first", "a message found by its words");
     }
 }

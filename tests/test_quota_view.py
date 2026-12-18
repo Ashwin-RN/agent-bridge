@@ -13,7 +13,6 @@ from agent_bridge import process_control as process_control_module
 from agent_bridge import quota as quota_module
 from agent_bridge.quota import (
     CLAUDE_QUOTA_NOTE,
-    build_quota_advisory,
     build_quota_view,
     claude_quota_from_rate_limit,
     fetch_codex_quota,
@@ -315,7 +314,7 @@ def test_unrecognised_agy_group_not_counted_as_gemini_and_no_duplicate_order() -
     assert any("Experimental Video Models" in u["reason"] for u in view["unread"])
     assert "Experimental Video Models" in view["summary"]
 
-    # Two groups for the same pool must never produce a duplicate entry in order or advisory recommended_order.
+    # Two groups for the same pool must never produce a duplicate entry in order.
     neon_dup = {
         "backend": "neon",
         "status": "ok",
@@ -327,8 +326,6 @@ def test_unrecognised_agy_group_not_counted_as_gemini_and_no_duplicate_order() -
     }
     view_dup = build_quota_view({"neon": neon_dup}, now=NOW)
     assert view_dup["order"] == ["agy_gemini"]
-    adv_dup = build_quota_advisory({"neon": neon_dup}, now_utc=NOW_DT)
-    assert adv_dup["recommended_order"] == ["agy_gemini"]
 
 
 def test_use_before_reset_requires_at_least_20_percent_weekly_left() -> None:
@@ -472,74 +469,3 @@ async def test_fetch_codex_quota_timeout_reports_wait_duration(monkeypatch: pyte
     assert res["error"] != "TimeoutError: "
     assert "0.1s" in res["error"]
     assert "timed out" in res["error"].lower()
-
-
-def test_advisory_tie_order_matches_legacy_pool_order() -> None:
-    same_reset = _iso_offset(days=3)
-    readings = {
-        "claude": {
-            "backend": "claude",
-            "pool": "claude",
-            "status": "ok",
-            "fetched_at": _iso_offset(minutes=-1),
-            "windows": [
-                {"id": "seven_day", "window": "weekly", "remaining_percent": 55.0, "reset_time": same_reset},
-            ],
-        },
-        "neon": {
-            "backend": "neon",
-            "status": "ok",
-            "fetched_at": _iso_offset(minutes=-1),
-            "groups": [
-                {
-                    "name": "Gemini Models",
-                    "windows": [
-                        {"id": "gemini-weekly", "window": "weekly", "remaining_percent": 55.0, "reset_time": same_reset},
-                    ],
-                },
-            ],
-        },
-    }
-    adv = build_quota_advisory(readings, now_utc=NOW_DT)
-    assert adv["summary"] == "Best available pool: agy_gemini (55.0% effective remaining). Next reset: claude weekly in 3d."
-    assert [r["pool"] for r in adv["upcoming_resets"]] == ["claude", "agy_gemini"]
-    assert [p["pool"] for p in adv["pools"]] == ["claude", "agy_gemini"]
-    assert adv["recommended_order"] == ["agy_gemini"]
-
-    expiring_reset = _iso_offset(hours=12)
-    expiring_readings = {
-        "codex": {
-            "backend": "codex",
-            "status": "ok",
-            "fetched_at": _iso_offset(minutes=-1),
-            "windows": [
-                {"window": "weekly", "remaining_percent": 55.0, "reset_time": expiring_reset},
-            ],
-        },
-        "claude": {
-            "backend": "claude",
-            "pool": "claude",
-            "status": "ok",
-            "fetched_at": _iso_offset(minutes=-1),
-            "windows": [
-                {"id": "seven_day", "window": "weekly", "remaining_percent": 55.0, "reset_time": expiring_reset},
-            ],
-        },
-        "neon": {
-            "backend": "neon",
-            "status": "ok",
-            "fetched_at": _iso_offset(minutes=-1),
-            "groups": [
-                {
-                    "name": "Gemini Models",
-                    "windows": [
-                        {"id": "gemini-weekly", "window": "weekly", "remaining_percent": 55.0, "reset_time": expiring_reset},
-                    ],
-                },
-            ],
-        },
-    }
-    exp_adv = build_quota_advisory(expiring_readings, now_utc=NOW_DT)
-    assert exp_adv["recommended_order"] == ["codex", "agy_gemini"]
-    assert [r["pool"] for r in exp_adv["upcoming_resets"]] == ["codex", "claude", "agy_gemini"]
-    assert [a.split(":")[0] for a in exp_adv["expiring_weekly_alerts"]] == ["codex", "agy_gemini"]

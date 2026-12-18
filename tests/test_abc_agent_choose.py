@@ -127,8 +127,8 @@ def test_the_nvidia_key_named_in_lower_case_still_reaches_nvidia_jobs(tmp_path: 
     outer = {"NVIDIA_API_KEY": "nv-3", "CODEX_API_KEY": "sk-1"}
     nvidia = routes.job_env(None, "a1", route="nvidia", settings=settings, environ=outer)
     codex = routes.job_env(None, "a1", route="codex", settings=settings, environ=outer)
-    assert "NVIDIA_API_KEY" not in nvidia and nvidia["CODEX_API_KEY"] == ""
-    assert codex["NVIDIA_API_KEY"] == ""
+    assert "NVIDIA_API_KEY" not in nvidia and nvidia["CODEX_API_KEY"] is None
+    assert codex["NVIDIA_API_KEY"] is None
 
 
 async def test_a_codex_family_picked_before_the_plans_lists_are_read_runs_as_the_id_codex_lists(

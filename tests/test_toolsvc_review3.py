@@ -87,21 +87,14 @@ async def test_the_deny_list_is_read_at_each_call_and_must_lie_in_the_state_fold
         before = text(await client.call_tool("inspect", {"requests": [{"path": "a.txt"}]}))
         _deny(state, [f"{root.as_posix()}/a.txt"])
         after = text(await client.call_tool("inspect", {"requests": [{"path": "a.txt"}]}))
-        batch = text(await client.call_tool("batch", {"steps": [{"inspect": {"path": "a.txt"}}]}))
     async with tools_server(root, state, extra={"ABC_TOOLS_DENY_FILE": str(outside)}) as client:
         elsewhere = await client.call_tool("inspect", {"requests": [{"path": "a.txt"}]})
     assert "1: plain-text" in before
     assert "plain-text" not in after and "deny reading this path" in after
-    assert "plain-text" not in batch and "deny reading this path" in batch
     assert elsewhere.is_error and "plain-text" not in text(elsewhere)
 
 
 # --- B. the session pointer -------------------------------------------------------------------------------------
-
-def _python(script: Path) -> str:
-    quoted = " ".join(f'"{a}"' for a in (sys.executable, str(script)))
-    return f"& {quoted}" if WINDOWS else quoted
-
 
 async def test_recall_and_storing_follow_the_session_pointer_read_at_each_call(tmp_path: Path) -> None:
     root, state = project(tmp_path)
@@ -110,7 +103,6 @@ async def test_recall_and_storing_follow_the_session_pointer_read_at_each_call(t
         (state / "results" / session / f"{name}.txt").write_text(body + "\n", encoding="utf-8")
     pointer = state / "session.txt"
     pointer.write_text("s1", encoding="utf-8")
-    (root / "many.py").write_text("for i in range(1000):\n    print('row', i)\n", encoding="utf-8")
     extra = {"ABC_TOOLS_SESSION_FILE": str(pointer)}
     async with tools_server(root, state, session="s1", extra=extra) as client:
         first = text(await client.call_tool("recall", {}))
@@ -120,7 +112,6 @@ async def test_recall_and_storing_follow_the_session_pointer_read_at_each_call(t
         os.replace(swap, pointer)
         second = text(await client.call_tool("recall", {}))
         old = await client.call_tool("recall", {"id": "call_1"})
-        stored = text(await client.call_tool("execute", {"command": _python(root / "many.py")}))
         pointer.write_text("../s1", encoding="utf-8")
         malformed = await client.call_tool("recall", {})
         pointer.unlink()
@@ -129,8 +120,6 @@ async def test_recall_and_storing_follow_the_session_pointer_read_at_each_call(t
     assert "1: first-session" in own
     assert "call_2" in second and "call_1" not in second
     assert old.is_error and "first-session" not in text(old)
-    kept = re.search(r'recall \(id="(x[0-9-a-f]+)"', stored)
-    assert kept and (state / "results" / "s2" / f"{kept.group(1)}.txt").exists()
     for result in (malformed, missing):
         assert not result.is_error
         assert "call_" not in text(result)
@@ -198,25 +187,6 @@ async def test_a_45000_character_line_comes_back_whole_and_is_searched_to_its_en
         assert "1 matching lines" in out
         assert re.search(rf"^2: …\[from character [\d,]+\] .*NEEDLE-HERE", out, re.M)
         assert f"match at character {MARK_AT:,}" in out
-
-
-# --- 2. PowerShell leaves $LASTEXITCODE alone ----------------------------------------------------------------
-
-@pytest.mark.skipif(not WINDOWS, reason="PowerShell is the default shell on Windows only")
-async def test_powershell_leaves_the_scripts_own_last_exit_code_alone(tmp_path: Path) -> None:
-    root, state = project(tmp_path)
-    async with tools_server(root, state) as client:
-        async def run(command: str) -> str:
-            return text(await client.call_tool("execute", {"command": command, "shell": "powershell"}))
-
-        passed_on = await run("cmd.exe /d /c exit 7; exit $LASTEXITCODE")
-        read_last = await run("cmd.exe /d /c exit 7; \"code=$LASTEXITCODE\"")
-        stale = await run("cmd.exe /d /c exit 7; Write-Error failed")
-        native = await run("cmd.exe /d /c exit 7")
-    assert passed_on.startswith("exit 7, ")
-    assert read_last.startswith("exit 0, ") and read_last.endswith("code=7")
-    assert stale.startswith("exit 1, ")
-    assert native.startswith("exit 7, ")
 
 
 # --- 3. a counts file that cannot be written ------------------------------------------------------------------

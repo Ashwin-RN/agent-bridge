@@ -52,8 +52,7 @@ async def test_a_deny_rule_of_a_root_denies_every_read_under_it_and_never_fails_
         for rule in rules:
             deny.write_text(json.dumps(rule), encoding="utf-8")
             out = text(await client.call_tool("inspect", {"requests": [{"path": "a.txt"}, {"path": "."}]}))
-            batch = text(await client.call_tool("batch", {"steps": [{"inspect": {"path": "a.txt"}}]}))
-            assert "plain-text" not in out and "plain-text" not in batch, rule
+            assert "plain-text" not in out, rule
             assert "the user's own permission rules deny reading this path" in out, (rule, out)
         if other is not None:  # another drive's root denies nothing here, and refuses nothing else
             deny.write_text(json.dumps([f"{other}/"]), encoding="utf-8")

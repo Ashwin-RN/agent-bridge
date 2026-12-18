@@ -598,6 +598,13 @@ NO_STANDING_LINE = ("This agy does not take abc's line about the work record, so
 # The same, for a lead of abc's window, whose line says how to start sub-agents (`SessionOptions.agents_note`)
 NO_LEAD_LINE = ("This agy does not take abc's standing lines, so the model is not told to start sub-agents with abc "
                 "agent{recall}: ask it to when it matters.")
+# A session started without the bridge's tools or the agent's own sub-agents (`SessionOptions.bridge_server` and
+# `own_agents` off, as for a lead of abc's window and its jobs): no way to leave either out of one session was found
+# (`agy acp --help` names none, nor does its `initialize` reply; `agy mcp disable` changes every session; whether
+# `--agent` or `--settings`, which `agy acp` does not list, could do it is NOT CHECKED), so it is said.
+KEEPS_ITS_OWN = ("agy cannot start a session without the MCP servers its settings name (the bridge's too, where it "
+                 "is added) or without its own sub-agents, so this session has them. abc stops a turn that opens "
+                 f"more than {AGY_AGENT_LIMIT} of agy's sub-agents.")
 HELD_FOR_MODE = "agy did not switch to {mode} mode, so your message waits. Pick a mode with /mode."
 FOLDER_UNCONFIRMED = "agy did not say which folder this session works in, so your message went without it."
 FOLDER_UNKNOWN = "agy did not say which folder this session works in."  # the same, with no message waiting
@@ -824,6 +831,7 @@ class AgyOrchestrator:
         self._program: list[str] = []  # the argv agy was started with, before the route's arguments
         self._child_env: dict[str, str] = {}  # the environment it was started in
         self._standing_told = False  # the line saying agy takes no standing line was shown (`_standing`)
+        self._kept_told = False  # `KEEPS_ITS_OWN` was shown
         self._limits: asyncio.Task[None] | None = None  # the read of the limits running (see Limits)
         self._shutting = False  # `close()` has begun, before `_closing`: it waits for a Stop and for a read's end
         self._limits_ending: asyncio.Task[None] | None = None  # one agy's exit cancelled, until its process is gone
@@ -1776,6 +1784,9 @@ class AgyOrchestrator:
             self._emit(event)
         if self._options.skip_permissions:
             self._emit(Notice(SKIPPING))
+        if not (self._options.bridge_server and self._options.own_agents) and not self._kept_told:
+            self._kept_told = True
+            self._emit(Notice(KEEPS_ITS_OWN))
         if moved:
             self._emit(Notice(MOVED.format(folder=self._cwd)))
         elif lookup is not None and lookup.done and lookup.folder is None:

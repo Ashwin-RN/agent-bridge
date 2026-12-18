@@ -49,7 +49,7 @@ pub fn all(facts: &Facts, themes: &Themes) -> Vec<Setting> {
                 "guess",
                 "Next-message guess",
                 on_off("A small extra request of your Claude plan after each reply"),
-                "on",
+                "off",
             )
         } else {
             let about = "Sends your last message and the end of each reply to a free NVIDIA model";

@@ -170,7 +170,6 @@ from agent_bridge.chat.contract import (
     Choice,
     CommandsChanged,
     ImageAttachment,
-    MAX_IMAGE_BYTES,
     McpChange,
     McpChanged,
     McpChangeReady,
@@ -195,8 +194,10 @@ from agent_bridge.chat.contract import (
     TurnStarted,
     Unsupported,
     UsageUpdated,
+    add_env,
 )
-from agent_bridge.chat.images import IMAGE_NO_BYTES, IMAGE_TOO_LARGE, elsewhere
+from agent_bridge.chat.images import IMAGE_NO_BYTES, IMAGE_TOO_LARGE  # noqa: F401 - the route's refusals
+from agent_bridge.chat.images import ImageError, attachment_bytes, elsewhere
 from agent_bridge.chat.settings import CLAUDE_SUBAGENT_ADVISER
 from agent_bridge.nesting import CLAUDE_SESSION_ENV, ENV_PARENT_JOB, ENV_PARENT_OWNER
 from agent_bridge.status_text import line_model
@@ -243,7 +244,10 @@ SUBAGENT_NOTE = ("Do the task you were given yourself. Do not consult the adviso
                  "to.")
 
 # User settings that start with CLAUDE_CODE_ but do not mark a running session; they are kept.
-_KEEP_CLAUDE_CODE_ENV = frozenset({"CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"})
+# What a session sets for its children goes; what the owner set stays: where Git Bash is, the provider switches,
+# and the plan's sign-in token (without it a plan signed in by that token cannot start Claude Code at all).
+_KEEP_CLAUDE_CODE_ENV = frozenset({"CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                                   "CLAUDE_CODE_OAUTH_TOKEN"})
 
 # Permission modes in the order Shift+Tab cycles them in Claude Code. `auto` is offered when a model
 # supports it, `bypassPermissions` only when the session was started with it allowed.
@@ -297,8 +301,8 @@ LIMITS_UNREADABLE = "Claude Code reported the limits in a form abc cannot read, 
 # The faster tier (contract rule 17): Claude Code's fast mode is not offered here.
 NO_FAST = ("abc does not offer Claude Code's fast mode: it runs on usage credits bought apart, and Claude Code gives "
            "abc no way to read or set it.")
-# An image held in memory that is empty or larger than `MAX_IMAGE_BYTES` is refused before a turn opens, in the
-# words the agy route uses.
+# An image that is empty or larger than `MAX_IMAGE_BYTES` is refused before a turn opens, in the words the agy route
+# uses (`images.attachment_bytes`); a file given by its path is read off the event loop.
 # The agent's own MCP servers (see MCP servers): where Claude Code keeps them, and every line the two calls send.
 MCP_STATUS = "mcp_status"
 MCP_SCOPES: tuple[Choice, ...] = (
@@ -354,13 +358,14 @@ _STDERR_KEPT = 20
 _READ_CHUNK = 1 << 16
 
 
-def host_env(base: Mapping[str, str] | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+def host_env(base: Mapping[str, str] | None = None,
+             extra: Mapping[str, str | None] | None = None) -> dict[str, str]:
     """The child's environment: `base` (this process's own by default) as a host, not a nested session.
 
     Drops what marks a running Claude Code session (`CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT` and the
     `CLAUDE_CODE_*` variables a session sets for its children) and what marks a bridge job
     (`AGENT_BRIDGE_PARENT_JOB`, `AGENT_BRIDGE_PARENT_OWNER`). Everything else is kept, the two
-    background-task variables are set, and `extra` is added last.
+    background-task variables are set, and `extra` is put over it last (`contract.add_env`).
     """
     env = dict(os.environ if base is None else base)
     drop = {"CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", ENV_PARENT_JOB, ENV_PARENT_OWNER, *CLAUDE_SESSION_ENV}
@@ -369,9 +374,7 @@ def host_env(base: Mapping[str, str] | None = None, extra: Mapping[str, str] | N
         if upper in drop or (upper.startswith("CLAUDE_CODE_") and upper not in _KEEP_CLAUDE_CODE_ENV):
             env.pop(key)
     env.update(CHILD_ENV)
-    if extra:
-        env.update(extra)
-    return env
+    return add_env(env, extra)
 
 
 def small_start_env(env: dict[str, str], left_out: frozenset[str]) -> dict[str, str]:
@@ -625,6 +628,7 @@ class ClaudeOrchestrator:
         self._wire_log = wire_log
         self._close_grace = close_grace_seconds
         self._interrupt_grace = interrupt_grace_seconds
+        self.stop_bound = interrupt_grace_seconds  # a stopped turn has ended by then, confirmed or not
         self._limits_wait = limits_seconds
         self._limits_timer: asyncio.TimerHandle | None = None  # the bound of the `get_usage` on its way
         self._stale = False
@@ -952,7 +956,7 @@ class ClaudeOrchestrator:
         self._require_running()
         if self._turn_id is not None:
             raise Busy("A turn is still running.")
-        content: list[dict[str, Any]] = [_image_block(a) for a in attachments]
+        content = await _image_blocks(attachments)
         content.append({"type": "text", "text": text})
         await self._rules_before_turn()  # the user's rules as they are now reach the server before the turn
         if self._turn_id is not None:
@@ -978,8 +982,11 @@ class ClaudeOrchestrator:
         if self._interrupting:
             self._emit(SteerReturned(message_id, "stopped"))
             return
-        content: list[dict[str, Any]] = [_image_block(a) for a in attachments]
+        content = await _image_blocks(attachments)
         content.append({"type": "text", "text": text})
+        if self._turn_id is None or self._interrupting:  # it ended, or is being stopped, while a file was read
+            self._emit(SteerReturned(message_id, "no_turn" if self._turn_id is None else "stopped"))
+            return
         sent = str(uuid.uuid4())
         self._sent_now[sent] = message_id
         try:
@@ -1459,13 +1466,13 @@ class ClaudeOrchestrator:
         elif etype in {"assistant", "stream_event"} or (etype == "user" and _has_tool_result(obj)):
             self._ensure_turn()
             self._track_tools(obj)
-            self._activity(self._parser.feed(json.dumps(obj)))
+            self._activity(self._parser.feed_object(obj))
         elif etype == "user":
             # A prompt echoed back, or a local command's output (`set_model` writes one between turns):
             # not agent work, so it opens no turn.
-            self._activity(self._parser.feed(json.dumps(obj)))
+            self._activity(self._parser.feed_object(obj))
         elif self._turn_id is not None:
-            self._activity(self._parser.feed(json.dumps(obj)))
+            self._activity(self._parser.feed_object(obj))
 
     # --- control lines ------------------------------------------------------------------------
 
@@ -1754,7 +1761,7 @@ class ClaudeOrchestrator:
                     info.kind = info.kind or _task_kind(task)
                     info.label = info.label or _str(task.get("description"))
         elif self._turn_id is not None:
-            self._activity(self._parser.feed(json.dumps(obj)))
+            self._activity(self._parser.feed_object(obj))
 
     def _on_init(self, obj: dict[str, Any]) -> None:
         facts = self._facts
@@ -1809,7 +1816,7 @@ class ClaudeOrchestrator:
             )
             self._emit(UsageUpdated(limits=limits))
         if self._turn_id is not None:
-            self._activity(self._parser.feed(json.dumps(obj)))
+            self._activity(self._parser.feed_object(obj))
 
     def _on_result(self, obj: dict[str, Any]) -> None:
         usage = _counts(obj.get("usage"))
@@ -1817,7 +1824,7 @@ class ClaudeOrchestrator:
         cost_usd = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
         if self._turn_id is not None:
             interrupted = self._interrupting
-            events = [e for e in self._parser.feed(json.dumps(obj)) if e.kind not in {"usage", "done"}]
+            events = [e for e in self._parser.feed_object(obj) if e.kind not in {"usage", "done"}]
             if interrupted:
                 events = [e for e in events if e.kind != "error"]
             self._activity(events)
@@ -2462,22 +2469,15 @@ def _edited(approval: _Approval, edited: dict[str, Any] | str | None) -> dict[st
     raise OrchestratorError("Edited input for this tool must be a JSON object.")
 
 
-def _image_block(attachment: ImageAttachment) -> dict[str, Any]:
-    if attachment.data is not None:
-        data = attachment.data
-        if not data:
-            raise OrchestratorError(IMAGE_NO_BYTES.format(name="given"))
-        if len(data) > MAX_IMAGE_BYTES:
-            raise OrchestratorError(IMAGE_TOO_LARGE.format(name="given", size=len(data), limit=MAX_IMAGE_BYTES))
-    elif attachment.path:
-        try:
-            data = Path(attachment.path).read_bytes()
-        except OSError as exc:
-            raise OrchestratorError(f"Could not read the image {attachment.path}: {exc}") from exc
-    else:
-        raise OrchestratorError("An image attachment needs a path or data.")
-    return {
-        "type": "image",
-        "source": {"type": "base64", "media_type": attachment.media_type, "data": base64.b64encode(data).decode("ascii")},
-    }
+async def _image_blocks(attachments: Sequence[ImageAttachment]) -> list[dict[str, Any]]:
+    """The message's image blocks, each image checked (`images.attachment_bytes`); a file given by its path is read
+    off the event loop, and only then is there anything to wait for."""
+    try:
+        return [{"type": "image", "source": {
+            "type": "base64", "media_type": attachment.media_type,
+            "data": base64.b64encode(attachment_bytes(attachment) if attachment.data is not None else
+                                     await asyncio.to_thread(attachment_bytes, attachment)).decode("ascii")}}
+            for attachment in attachments]
+    except ImageError as exc:
+        raise OrchestratorError(str(exc)) from exc
 

@@ -25,7 +25,7 @@ from agent_bridge.config import Settings
 from agent_bridge.jobs import JobManager
 from agent_bridge.models import JobRecord
 from agent_bridge.nesting import NOT_NESTED
-from agent_bridge.runners import CodexRunner
+from agent_bridge.backends.codex import CodexRunner
 from agent_bridge.server import create_server
 
 # Reads its prompt, then acts on the words in it: `SLEEP:<s>` works that long, `SIZE:<n>` answers with
@@ -417,7 +417,7 @@ async def test_codex_fast_is_opt_in_on_each_turn(tmp_path: Path, monkeypatch: py
             assert reply["status"] == "completed"
             argv = json.loads(reply["response"])["argv"]
             assert all(not arg.startswith("service_tier=") for arg in argv)
-            assert argv.count("-c") == bool(resume)  # resume still overrides sandbox_mode
+            assert argv.count("-c") == 1 + bool(resume)  # resume still overrides sandbox_mode
     finally:
         await manager.shutdown()
 

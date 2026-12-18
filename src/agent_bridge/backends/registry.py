@@ -64,14 +64,6 @@ class BackendRegistry:
             )
         )
 
-    def advisory_backends(self) -> tuple[BackendAdapter, ...]:
-        return tuple(
-            sorted(
-                self._adapters.values(),
-                key=lambda adapter: adapter.advisory_order,
-            )
-        )
-
     def quota_pools(self) -> tuple[QuotaPoolSpec, ...]:
         specs: list[QuotaPoolSpec] = []
         for adapter in self._adapters.values():

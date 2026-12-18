@@ -174,11 +174,10 @@ async def test_inspect_and_recall_never_start_a_process(tmp_path: Path) -> None:
         await client.call_tool("recall", {})
         await client.call_tool("recall", {"id": "call_1", "find": "b"})
         read_only = log.read_text(encoding="utf-8") if log.exists() else ""
-        await client.call_tool("execute", {"command": "echo started"})
     # The one process the read-only tools may start is the search worker, our own fixed source, for regexes.
     assert set(read_only.split()) <= {"search", "worker"}
-    assert "subprocess.Popen" in log.read_text(encoding="utf-8")  # the hook does see a process when one starts
-    assert len(counts(state)) == 4
+    assert "search worker" in read_only  # the hook does see a process when one starts
+    assert len(counts(state)) == 3
 
 
 async def test_recall_reads_a_path_as_words_and_never_opens_one_elsewhere(tmp_path: Path) -> None:

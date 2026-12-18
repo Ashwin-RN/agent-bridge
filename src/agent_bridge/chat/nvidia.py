@@ -218,6 +218,7 @@ from agent_bridge.chat.codex import (
     BRIDGE_SERVER,
     BRIDGE_TOOLS,
     HELD_ELSEWHERE,
+    NO_TOOL_SUGGEST,
     ROUTE_ARGS,
     CodexOrchestrator,
     child_env,
@@ -503,10 +504,12 @@ class NvidiaOrchestrator(CodexOrchestrator):
         return self._codex_bin or (self._nvidia_settings.codex_bin if self._nvidia_settings is not None else None)
 
     def _launch(self, base: list[str], options: SessionOptions) -> tuple[list[str], dict[str, str]]:
+        """The Codex route's launch less abc's tool server and big-results hook, which this route runs without
+        (`docs/install.md`), and with `NO_TOOL_SUGGEST` first among the `-c` values, as there."""
         assert self._nvidia_settings is not None
         environ = tools_launch.clean_env(tools_launch.absolute_state(child_env(self._base_env, options.env)))
         return launch(self._nvidia_settings, base, environ=environ,
-                      config_overrides=(*self._config_overrides, *own_agents_off(options)),
+                      config_overrides=(NO_TOOL_SUGGEST, *self._config_overrides, *own_agents_off(options)),
                       extra_args=options.extra_args)
 
     def _bridge_config(self) -> dict[str, Any]:

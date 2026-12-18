@@ -23,6 +23,7 @@ from test_chat_codex import STANDIN, WAIT, Session, _activity, _of, until
 
 from agent_bridge.backends.nvidia import nvidia_config_flags
 from agent_bridge.chat import cli
+from agent_bridge.chat.codex import NO_TOOL_SUGGEST
 from agent_bridge.chat.contract import (
     ApprovalRequested,
     CallFailed,
@@ -227,7 +228,7 @@ async def test_codex_is_launched_with_its_own_home_and_the_provider_flags_and_no
     assert not (tmp_path / "codex-nvidia").exists()  # not at construction
     await s.ready(extra_args=("--flag",))
     flags = [f for f in nvidia_config_flags(key_env="NVIDIA_API_KEY") if f != "-c"]
-    expected = ["app-server", "--stdio", *(p for v in [*flags, "suppress_unstable_features_warning=true", "extra=1"]
+    expected = ["app-server", "--stdio", *(p for v in [*flags, "suppress_unstable_features_warning=true", NO_TOOL_SUGGEST, "extra=1"]
                                           for p in ("-c", v)), "--flag"]
     assert s.records("start")[0]["argv"] == expected
     assert "CODEX_HOME" in {n.upper() for n in s.records("start")[0]["env_names"]}

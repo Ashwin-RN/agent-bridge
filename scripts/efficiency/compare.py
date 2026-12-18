@@ -15,7 +15,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-NOTES = Path(os.environ.get("ABC_NOTES", Path.home() / "abc-notes")) / "efficiency"
+NOTES = Path(os.environ.get("ABC_NOTES", Path(__file__).resolve().parents[2] / "notes")) / "efficiency"
 
 
 def rows(rnd, config):

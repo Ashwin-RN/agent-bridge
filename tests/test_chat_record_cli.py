@@ -278,3 +278,50 @@ def _git_sh() -> str:
             if candidate.is_file():
                 return str(candidate)
     pytest.fail(f"no sh.exe beside {git}")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell and cmd.exe are Windows'")
+def test_powershell_hands_abc_its_arguments_as_typed_and_an_old_batch_launcher_is_gone(tmp_path: Path) -> None:
+    if len(record_cli.abc_command()) != 1:
+        pytest.skip("this Python has no abc.exe beside it")
+    state = tmp_path / "state"
+    (state / record_cli.BIN).mkdir(parents=True)
+    (state / record_cli.BIN / "abc.cmd").write_text("@echo off\r\necho old launcher\r\n", encoding="ascii")
+    folder = record_cli.launchers(state)
+    assert sorted(path.name for path in folder.iterdir()) == ["abc", "abc.exe"]
+    system32 = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+    shell = system32 / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    done = subprocess.run([str(shell), "-NoProfile", "-Command", "abc recall 'a&whoami>marker.txt'"],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                          cwd=tmp_path, stdin=subprocess.DEVNULL,
+                          env={**_plain_env(state), "PATH": f"{folder}{os.pathsep}{system32}"})
+    assert "abc recall" in done.stdout + done.stderr, done.stdout + done.stderr  # abc itself answered
+    assert not (tmp_path / "marker.txt").exists()  # and no shell ran what followed the &
+
+
+def test_without_an_abc_program_only_the_sh_launcher_is_written(tmp_path: Path) -> None:
+    folder = tmp_path / "state" / record_cli.BIN
+    folder.mkdir(parents=True)
+    (folder / "abc.exe").write_bytes(b"an abc of another install")
+    record_cli.launchers(tmp_path / "state", [sys.executable, "-I", "-m", "agent_bridge.chat.cli"])
+    assert [path.name for path in folder.iterdir()] == ["abc"]
+
+
+def test_a_launcher_that_cannot_be_replaced_is_left_as_it_is(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = tmp_path / "state" / record_cli.BIN
+    folder.mkdir(parents=True)
+    (folder / "abc").write_bytes(b"#!/bin/sh\nexec abc-of-another-start \"$@\"\n")
+
+    def in_use(source: object, target: object) -> None:
+        raise PermissionError(13, "the file is in use")
+
+    monkeypatch.setattr(record_cli.os, "replace", in_use)
+    assert record_cli.launchers(tmp_path / "state", ["abc-here"]) == folder.resolve()
+    assert [path.name for path in folder.iterdir()] == ["abc"] and b"another" in (folder / "abc").read_bytes()
+
+
+def test_a_second_start_in_the_same_process_does_not_write_the_launchers_again(tmp_path: Path) -> None:
+    folder = record_cli.launchers(tmp_path / "state", ["abc-here"])
+    (folder / "abc").unlink()
+    assert record_cli.launchers(tmp_path / "state", ["abc-here"]) == folder
+    assert list(folder.iterdir()) == []

@@ -14,7 +14,7 @@ import pytest
 from agent_bridge.config import Settings
 from agent_bridge.jobs import JobManager
 from agent_bridge.models import JobRecord, RunRequest
-from agent_bridge.runners import NeonRunner
+from agent_bridge.backends.agy import NeonRunner
 from agent_bridge.storage import BridgeStore
 
 

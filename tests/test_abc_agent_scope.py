@@ -73,3 +73,65 @@ def test_the_folder_of_the_windows_own_requests_is_not_counted(tmp_path: Path) -
     (own.parent / ".gitignore").write_text("*\n", encoding="utf-8")
     (own / "1.req").write_text("{}\n", encoding="utf-8")
     assert [one.shown for one in scoping.count(["."], str(tmp_path)).files] == ["a.py"]
+
+
+def _junction(link: Path, target: Path) -> None:
+    """A link to a folder that needs no privilege on Windows (a junction); a symlink elsewhere."""
+    import sys
+
+    target.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+async def test_a_read_job_given_its_folder_is_never_given_the_files_that_may_hold_secrets(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("x\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("TOKEN=1\n", encoding="utf-8")
+    (tmp_path / "keys").mkdir()
+    (tmp_path / "keys" / "server.pem").write_text("-----BEGIN-----\n", encoding="utf-8")
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "credentials.json").write_text("{}\n", encoding="utf-8")
+    route = ScriptedOrchestrator(ready("dontAsk"), [turn("t1", "ok")])
+    manager = make_manager(tmp_path, Routes(claude=[route]), [])
+    job = await manager.start(request(tmp_path, files=(str(tmp_path),), mode="read"))
+    await settle(manager, job.id)
+    assert [one.shown for one in job.scope.files] == ["a.py"]
+    brief = route.called("send")[0].args[0]
+    assert "a.py" in brief and "3 files that may hold secrets, left out" in brief
+    assert not any(name in brief for name in (".env", "server.pem", "credentials.json"))
+    with pytest.raises(AgentError, match="1 file that may hold secrets, left out"):
+        await manager.start(request(tmp_path, files=(str(tmp_path / ".env"),), mode="read"))
+    await manager.close()
+
+
+def test_a_link_that_leads_out_of_the_folder_is_not_inside_it_and_a_walk_does_not_follow_it(tmp_path: Path) -> None:
+    from agent_bridge.chat.agents.plain import inside
+
+    project, away = tmp_path / "project", tmp_path / "away"
+    project.mkdir()
+    (project / "a.py").write_text("x\n", encoding="utf-8")
+    _junction(project / "notes", away)
+    (away / "plan.md").write_text("y\n", encoding="utf-8")
+    assert inside("a.py", str(project)) and not inside("notes/plan.md", str(project))
+    assert not inside("notes", str(project))
+    found = scoping.count(["."], str(project))
+    assert [one.shown for one in found.files] == ["a.py"] and found.links == 1
+    assert "1 link in a folder, not followed" in found.words()
+
+
+def test_a_named_file_is_judged_by_where_its_link_leads(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    _junction(project / "notes", tmp_path / "home" / ".ssh")
+    (tmp_path / "home" / ".ssh" / "known").write_text("host\n", encoding="utf-8")
+    found = scoping.count(["notes/known"], str(project))
+    assert found.files == [] and found.secret == 1
+    _junction(project / "settings", tmp_path / "home" / ".codex")
+    (tmp_path / "home" / ".codex" / "config.toml").write_text("token = 1\n", encoding="utf-8")
+    (tmp_path / "home" / ".codex" / "notes.md").write_text("n\n", encoding="utf-8")
+    walked = scoping.count(["settings"], str(project))
+    assert [Path(one.shown).name for one in walked.files] == ["notes.md"] and walked.secret == 1

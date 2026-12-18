@@ -636,3 +636,12 @@ def test_calls_and_tokens_after_clear_are_counted_for_the_new_conversation(run: 
     assert total(SECOND, "calls") == 1 and total(SECOND, "cached_read") > 0 and total(SECOND, "cache_write") > 0
     assert total(FIRST, "calls") == 0 and total(FIRST, "cached_read") == 0 and total(FIRST, "cache_write") == 0
     assert {r.session_id for r in rows if r.name == "start" and r.kind == "session"} == {FIRST, SECOND}
+
+
+async def test_a_folder_listed_in_a_clis_own_folder_does_not_name_its_credential_store(tmp_path: Path) -> None:
+    home, state = project(tmp_path)
+    for name in (".codex/config.toml", ".codex/notes.md"):
+        _write(home / name, "x\n")
+    async with tools_server(home / ".codex", state) as client:
+        listed = text(await client.call_tool("inspect", {"requests": [{"path": "."}]}))
+    assert "notes.md" in listed and "config.toml" not in listed

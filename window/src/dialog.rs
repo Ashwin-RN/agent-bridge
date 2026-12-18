@@ -61,8 +61,11 @@ pub fn in_view(at: usize, all: usize, most: usize) -> Range<usize> {
     first..(first + most).min(all)
 }
 
+/// One row down or up, round from the last to the first; nowhere in a list of none.
 fn step(at: &mut usize, all: usize, down: bool) {
-    *at = (*at + if down { 1 } else { all - 1 }) % all;
+    if all > 0 {
+        *at = (*at + if down { 1 } else { all - 1 }) % all;
+    }
 }
 
 fn digit(key: &KeyEvent) -> Option<usize> {
@@ -575,7 +578,7 @@ impl Ask {
     /// Esc: back from a line being typed (None), else the refusing answer, when the agent offers one.
     pub fn escape(&mut self) -> Option<Answer> {
         match self.stage {
-            Stage::Options | Stage::Question => self.refusal().map(|n| self.choose(n, None)),
+            Stage::Options | Stage::Question => self.refusal().and_then(|n| self.choose(n, None)),
             _ => {
                 self.stage = if self.request.questions.is_empty() { Stage::Options } else { Stage::Question };
                 None
@@ -587,12 +590,13 @@ impl Ask {
         matches!(self.stage, Stage::Note(_) | Stage::Edit | Stage::Own)
     }
 
-    fn choose(&self, n: usize, message: Option<String>) -> Answer {
-        let option = &self.request.options[n];
+    /// The answer that takes option `n`; None when the agent offers none, which leaves Esc as the one way out.
+    fn choose(&self, n: usize, message: Option<String>) -> Option<Answer> {
+        let option = self.request.options.get(n)?;
         let (edited, message, note) =
             if option.allows() { (self.edited.clone(), None, message) } else { (Value::Null, message, None) };
         let (request, option) = (self.request.request_id.clone(), option.id.clone());
-        Answer { request, option, edited, message, answers: None, note }
+        Some(Answer { request, option, edited, message, answers: None, note })
     }
 
     /// A note goes with a refusal as what to do instead, and after a yes as the user's next words, which would not
@@ -622,7 +626,7 @@ impl Ask {
             }
             _ if self.stage == Stage::Question => return self.question_key(key),
             KeyCode::Up | KeyCode::Down => step(&mut self.at, self.request.options.len(), key.code == KeyCode::Down),
-            KeyCode::Enter => return Some(self.choose(self.at, None)),
+            KeyCode::Enter => return self.choose(self.at, None),
             KeyCode::Char('e') if self.request.can_edit_input => {
                 let from = if self.edited.is_null() { &self.request.input } else { &self.edited };
                 let text = match &self.request.edit_text {
@@ -639,7 +643,7 @@ impl Ask {
             KeyCode::Tab if self.takes_note(self.at) => self.type_line(Stage::Note(self.at), ""),
             _ => {
                 self.at = digit(key).filter(|d| *d < self.request.options.len())?;
-                return Some(self.choose(self.at, None));
+                return self.choose(self.at, None);
             }
         }
         None
@@ -649,7 +653,7 @@ impl Ask {
     fn typed(&mut self) -> Option<Answer> {
         let text = self.editor.text.trim().to_string();
         match self.stage {
-            Stage::Note(n) => return Some(self.choose(n, (!text.is_empty()).then_some(text))),
+            Stage::Note(n) => return self.choose(n, (!text.is_empty()).then_some(text)),
             Stage::Own if text.is_empty() => self.stage = Stage::Question,
             Stage::Own => {
                 let mut chosen = self.ticks();
@@ -732,14 +736,15 @@ impl Ask {
             return None;
         }
         let allows = self.request.options.iter().position(ApprovalOption::allows).unwrap_or(0);
-        Some(Answer { answers: Some(std::mem::take(&mut self.answers)), ..self.choose(allows, None) })
+        let answer = self.choose(allows, None)?;
+        Some(Answer { answers: Some(std::mem::take(&mut self.answers)), ..answer })
     }
 
     pub fn click(&mut self, spot: usize) -> Option<Answer> {
         self.at = spot;
         match self.stage {
             Stage::Question => self.take(self.question().multi_select),
-            Stage::Options => Some(self.choose(spot, None)),
+            Stage::Options => self.choose(spot, None),
             _ => None,
         }
     }

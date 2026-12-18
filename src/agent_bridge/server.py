@@ -35,6 +35,7 @@ from agent_bridge.models import DEFAULT_RESPONSE_CHARS, JobRecord
 from agent_bridge.nesting import UNKNOWN_NESTING, NestedBridgeError, Nesting, detect_nesting
 from agent_bridge.quota import build_quota_view
 from agent_bridge.status_text import format_summary_line
+from agent_bridge.storage import REPLIES
 
 UsagePeriodName = Literal["today", "7d", "30d", "all", "session"]
 ResponseFile = Annotated[bool, Field(description="Save the finished reply to a file and return a preview.")]
@@ -45,6 +46,8 @@ MAX_WAIT_SECONDS = 300
 FALLBACK_NEXT_WAIT_SECONDS = 50
 # How often a waiting call reports progress, and re-reads a job another window runs.
 PROGRESS_INTERVAL_SECONDS = 5.0
+# Characters of model names in `run`'s description: with more, the five tools outgrow what a host is given for them.
+RUN_MODELS_MOST = 105
 
 SERVER_INSTRUCTIONS = """
 agent-bridge runs the other AI coding CLIs on this machine as subagent jobs, whichever CLI you \
@@ -54,23 +57,11 @@ starts one job and returns at once; `jobs` collects replies, or lists jobs; `can
 `backends` checks the CLIs. Default mode is read_only. `completed` only means a job ended: read \
 its `response`.
 
-- Models by `backend`: {models}. Claude Code starts Claude models with its own Agent tool, all others with `run`. Give each \
-job a short `label` naming its task. To the user, name the model, not this server.
-- Fan out by calling `run` once per job, in parallel. Give `kind` and `size`: the bridge picks a model with quota left.
-- Collect a job with the call in its receipt's `next`: `jobs(job_ids=[...], wait_seconds=...)`. A \
-long reply comes in pages: call again with its `next_offset`. `response_file=True` keeps a \
-long reply out of the conversation.
-- `resume_from` takes a job_id or session_id and inherits cwd, worktree, model, effort and \
-parent_run. Pass `cwd` on new jobs only.
-- `mode="edit"` lets a job change files; `worktree=True` (codex, claude, nvidia) gives it its own Git worktree.
-- To show the user the quota and what the bridge ran, call `usage(view="dashboard")` and show its \
-`text` unchanged.
+- Claude Code starts Claude models with its own Agent tool, all others with `run`. Give each job a short `label` \
+naming its task. To the user, name the model, not this server.
+- Collect a job with the call in its receipt's `next`. `response_file=True` keeps a long reply out of the conversation.
 - A job the bridge started cannot start bridge jobs: there `run` is refused with `nested_bridge`.
 """.strip()
-
-INSTRUCTIONS_MOST = 1_600  # characters, whatever the plans list
-INSTRUCTIONS_TEMPLATE, SERVER_INSTRUCTIONS = SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS.replace(
-    "{models}", model_names.FALLBACK)
 
 NESTED_INSTRUCTIONS = """
 agent-bridge is running inside one of its own jobs: you are a subagent that another session started \
@@ -78,26 +69,28 @@ through the bridge. `run` is refused here with `nested_bridge`: do the work your
 answer in your reply. `jobs`, `cancel`, `usage` and `backends` still work.
 """.strip()
 
+# Each thing is said once: what every host must know in the instructions' first paragraph (Codex keeps only their
+# first 512 characters), the rest in the description of the tool it is about.
 RUN_DESCRIPTION = (
-    "Start ONE subagent job and return a receipt at once; collect its reply with `jobs`. Give `kind` "
-    "and `size`, and no backend or model unless the user named one: the bridge picks. For several "
-    "jobs, call `run` once per job, in parallel. `wait_seconds` (max 300) waits that long first: a job "
-    "that ends in time is returned in full, one still running gets a receipt. `review` makes it a "
-    "read-only code review by this backend (`prompt` is then optional). "
-    "`resume_from` continues a session and inherits its cwd, worktree, model, effort and parent_run."
+    "Start ONE subagent job. Give `kind` and `size`, and no backend or model unless the user named one: the "
+    "bridge picks a model with quota left. For several jobs, call `run` once per job, in parallel. "
+    "`wait_seconds` waits that long first: a job that ends in time is returned in full, one still running gets "
+    "a receipt. `review` makes it a read-only code review by this backend (`prompt` is then optional). "
+    "`resume_from` continues a session and inherits its cwd, worktree, model, effort and parent_run; pass `cwd` "
+    "on new jobs only."
 )
 JOBS_DESCRIPTION = (
     "With `job_ids`: each job in full, after waiting up to `wait_seconds` (max 300) for all or any of "
     "them to end; a job still queued or running carries on. `response` is cut to `response_chars` from "
-    "`response_offset`; a cut reply gives `next_offset`. `completed` only means the job ended: read "
-    "`response`. Without `job_ids`: recent jobs, filtered by `status`, `backend`, `cwd`, `parent_run`."
+    "`response_offset`; a cut reply gives `next_offset`. Without `job_ids`: recent jobs, filtered by "
+    "`status`, `backend`, `cwd`, `parent_run`."
 )
 CANCEL_DESCRIPTION = "Stop a queued or running job that this window started, and return it."
 USAGE_DESCRIPTION = (
     "What the bridge ran in a period: `period`, or `since`/`until` as a date or ISO time. `quota=True` "
-    "adds what is left in each subscription pool and the order to use them in (about 10 s; read it "
-    "before a fan-out). `view=\"dashboard\"` returns `text` to show the user unchanged; `verbose` adds "
-    "its figures. `backend`, `cwd` and `parent_run` filter the summary view."
+    "adds what is left in each subscription pool and the order to use them in (about 10 s). "
+    "`view=\"dashboard\"` returns `text`, the quota and what the bridge ran, to show the user unchanged; "
+    "`verbose` adds its figures. `backend`, `cwd` and `parent_run` filter the summary view."
 )
 BACKENDS_DESCRIPTION = (
     "Each CLI's health and version, backend defaults, agy's model shortcuts, the host and its wait cap "
@@ -132,7 +125,7 @@ def _next_call(job_id: str, wait_cap: int | None, *, response_file: bool) -> str
 def _write_reply_file(state_dir: Path, record: JobRecord) -> str:
     if not _JOB_ID_RE.fullmatch(record.job_id):
         raise ValueError("Invalid job ID")
-    path = (state_dir / "replies" / f"{record.job_id}.md").absolute()
+    path = (state_dir / REPLIES / f"{record.job_id}.md").absolute()
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     temp_path = Path(temp.name)
@@ -313,6 +306,17 @@ async def _report_while_waiting(ctx: Context, lines: _LiveLines, stop: asyncio.E
         refresher.cancel()
 
 
+def forget_finished(wanted: dict[str, None], most: int, local: Callable[[str], Any]) -> None:
+    """Cuts `wanted` (job ids, in the order added) back to `most`, the oldest first, and never one this server still
+    runs (`local` gives its record): its wish for a saved reply is needed when it ends."""
+    over = len(wanted) - most
+    for job_id in list(wanted) if over > 0 else ():
+        record = local(job_id)
+        if over > 0 and (record is None or record.is_terminal):
+            del wanted[job_id]
+            over -= 1
+
+
 def create_server(
     settings: Settings | None = None,
     manager: JobManager | None = None,
@@ -324,10 +328,10 @@ def create_server(
     """
     cfg = settings or Settings.from_env()
     job_manager = manager or JobManager(cfg)
+    job_manager.store.remove_old_job_files()  # the age limit, once at start; also after each job's end
     nest = nesting if nesting is not None else _detect_nesting(job_manager)
     job_manager.nesting = nest
-    models_now = model_names.names(  # as abc last read them: fixed for this server's life
-        cfg.state_dir, INSTRUCTIONS_MOST - len(INSTRUCTIONS_TEMPLATE) + len("{models}"))
+    models_now = model_names.names(cfg.state_dir, RUN_MODELS_MOST)  # as abc last read them: fixed for this server's life
     host_lookup: asyncio.Task[tuple[Host | None, int | None, str | None]] | None = None
 
     async def _host_details(ctx: Context) -> tuple[Host | None, int | None, str | None]:
@@ -396,7 +400,7 @@ def create_server(
 
     # --- MCP tasks: a host that declares the extension gets each `run` as a task row ---
 
-    task_reply_files: set[str] = set()
+    task_reply_files: dict[str, None] = {}  # in the order added; finished jobs past the store's cap go from it
 
     def _job_id_from_result(result: Any) -> str | None:
         data = result.get("structuredContent") if isinstance(result, dict) else getattr(
@@ -448,7 +452,7 @@ def create_server(
             "NVIDIA-hosted subagents from any MCP host, with shared SQLite state, dynamic models, "
             "and usage/quota visibility."
         ),
-        instructions=NESTED_INSTRUCTIONS if nest.nested else INSTRUCTIONS_TEMPLATE.replace("{models}", models_now),
+        instructions=NESTED_INSTRUCTIONS if nest.nested else SERVER_INSTRUCTIONS,
         lifespan=lifespan,
         extensions=[job_tasks],
     )
@@ -456,7 +460,7 @@ def create_server(
     # Not marked read-only: a job may edit, and a review on `agy` is read-only by its prompt, not a sandbox.
     @mcp.tool(
         name="run",
-        # Codex keeps only the start of the instructions, so the models are named here too.
+        # The models are named here, where a job is started, and not in the instructions, which Codex cuts.
         description=f"{RUN_DESCRIPTION} Models: {models_now}.",
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True),
     )
@@ -544,7 +548,8 @@ def create_server(
             for task in progress:
                 task.cancel()
         if as_task and response_file:
-            task_reply_files.add(record.job_id)
+            task_reply_files[record.job_id] = None
+            forget_finished(task_reply_files, job_manager.store.max_stored_jobs, job_manager.peek_local)
         if record.is_terminal and wait > 0:
             reply = await _reply(record, response_file=response_file)
         else:

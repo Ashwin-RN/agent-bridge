@@ -4,7 +4,7 @@ size is the first call's context as the CLI reports it. A part's size is the dif
 import json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
-NOTES = Path(os.environ.get("ABC_NOTES", Path.home() / "abc-notes"))
+NOTES = Path(os.environ.get("ABC_NOTES", Path(__file__).resolve().parents[2] / "notes"))
 ASK = "Reply with the one word OK."
 CLAUDE = {
     "as its owner uses it": [],

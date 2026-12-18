@@ -97,15 +97,26 @@ async def fresh_start(agent: Any, text: str, tell: Callable[[Any], None],
         except OrchestratorError as exc:
             tell(Notice(handover.NO_CLEAR.format(why=str(exc) or type(exc).__name__)))
             return text
-        try:
-            await asyncio.wait_for(clearing.ended.wait(), handover.CLEAR_WAIT_SECONDS)
-        except TimeoutError:
+        # Sent before the clear's turn ends, the message would go into the new session with no handover, or be
+        # refused while that turn runs: it waits, for a bound, or until Esc; then the clear's turn is stopped.
+        if not await _clear_ended(clearing, handover.CLEAR_WAIT_SECONDS) and not clearing.stop.is_set():
             tell(Notice(handover.CLEAR_LATE.format(seconds=round(handover.CLEAR_WAIT_SECONDS))))
-            await clearing.ended.wait()  # sent now, it would go into the new session with no handover
+            await _clear_ended(clearing, handover.CLEAR_LATE_SECONDS)
+        given_up = not clearing.ended.is_set()
+        if given_up:
+            try:
+                await agent.orchestrator.interrupt()
+            except OrchestratorError:
+                pass  # the send below says what is wrong
+            # Claude Code ends a stopped turn itself after its own bound (`stop_bound`): waited past, so the
+            # message is not sent into a turn that is still running.
+            bound = getattr(agent.orchestrator, "stop_bound", 0.0) + handover.CLEAR_STOP_SECONDS
+            await _clear_ended(clearing, max(handover.CLEAR_STOP_SECONDS, bound), esc=False)
         if agent.ended or clearing.lost:
             return text  # the session ended meanwhile, and the send says so
-        if clearing.new_session is None:
-            tell(Notice(handover.NO_CLEAR.format(why="Claude Code started no new session")))
+        if clearing.new_session is None or not clearing.ended.is_set():  # the second: its turn would not even stop
+            why = handover.CLEAR_GIVEN_UP if given_up else "Claude Code started no new session"
+            tell(Notice(handover.NO_CLEAR.format(why=why)))
             return text
         filed = await asyncio.to_thread(handover.ensure_joined, work.state_dir, clearing.new_session, plan.conversation,
                                         writer=work.writer, model=ready.model,
@@ -121,3 +132,16 @@ async def fresh_start(agent: Any, text: str, tell: Callable[[Any], None],
         return plan.message(text, await _earlier(agent, clearing.new_session, text) if filed else None)
     finally:
         hold(None)
+
+
+async def _clear_ended(clearing: handover.Clearing, seconds: float, *, esc: bool = True) -> bool:
+    """Whether the clear's turn ended within `seconds`; with `esc`, the wait ends at once when Esc gave it up."""
+    waits = [asyncio.ensure_future(clearing.ended.wait())]
+    if esc:
+        waits.append(asyncio.ensure_future(clearing.stop.wait()))
+    try:
+        await asyncio.wait(waits, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for wait in waits:
+            wait.cancel()
+    return clearing.ended.is_set()

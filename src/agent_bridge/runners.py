@@ -10,7 +10,8 @@ import os
 import re
 import shutil
 import time
-from collections.abc import Awaitable, Callable, Mapping
+import weakref
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -98,17 +99,24 @@ def job_env(
     cli: str,
     allow_nvidia_key: bool = False,
     base: Mapping[str, str] | None = None,
+    drop: Iterable[str] = (),
+    keep: Iterable[str] = (),
 ) -> dict[str, str]:
     """Build a marked subagent environment, filtering by variable name in trim mode.
 
     The filter logs exclusions and explicit exceptions by name. It does not inspect values such as
-    URLs. Backends with custom credential policies may override `build_env` on their adapter.
+    URLs. A backend's own policy adds names to `drop` always, and to `keep` past the filter.
     """
     from agent_bridge.backends.nvidia import env_name_matches, strip_env_var
 
     source = os.environ if base is None else base
     nvidia_key_env = settings.nvidia_key_env
-    candidates = credential_env_names(source) if settings.child_env != "inherit" else []
+    own_keep = {name.upper() for name in keep}
+    candidates = (
+        [name for name in credential_env_names(source) if name.upper() not in own_keep]
+        if settings.child_env != "inherit"
+        else []
+    )
     if allow_nvidia_key:
         candidates = [name for name in candidates if not env_name_matches(name, nvidia_key_env)]
         kept = [name for name in candidates if name in settings.child_env_keep]
@@ -137,7 +145,7 @@ def job_env(
             request.job_id,
             ", ".join(dropped),
         )
-    env = subagent_env(job_id=request.job_id, owner_id=request.owner_id, base=source, drop=dropped)
+    env = subagent_env(job_id=request.job_id, owner_id=request.owner_id, base=source, drop=[*dropped, *drop])
     if not allow_nvidia_key:
         strip_env_var(env, nvidia_key_env)
     return env
@@ -151,7 +159,8 @@ async def _maybe_await(cb: Callable[..., Any] | None, *args: Any) -> None:
         await res
 
 
-_WORKTREE_REPO_LOCKS: dict[str, asyncio.Lock] = {}
+# Held only while a job waits for or holds one, so a lock goes when its last job is done.
+_WORKTREE_REPO_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
 _QUOTA_PATTERNS = (
     re.compile(r"\b(quota|rate\s*limit|usage\s*limit|limit\s*reached|too\s+many\s+requests|429)\b", re.I),
@@ -424,32 +433,6 @@ def classify_failure(
         local_state,
         "Inspect error and stderr_tail; for edit tasks verify repository state before retrying.",
     )
-
-
-def _parse_git_worktree_porcelain(output: str) -> list[dict[str, str | None]]:
-    entries: list[dict[str, str | None]] = []
-    current: dict[str, str | None] = {}
-    for raw_line in output.splitlines():
-        line = raw_line.strip()
-        if not line:
-            if current.get("path"):
-                entries.append(current)
-            current = {}
-            continue
-        if line.startswith("worktree "):
-            if current.get("path"):
-                entries.append(current)
-            current = {"path": line[len("worktree "):].strip(), "commit": None, "branch": None}
-        elif line.startswith("HEAD "):
-            current["commit"] = line[len("HEAD "):].strip()
-        elif line.startswith("branch "):
-            ref = line[len("branch "):].strip()
-            if ref.startswith("refs/heads/"):
-                ref = ref[len("refs/heads/"):]
-            current["branch"] = ref
-    if current.get("path"):
-        entries.append(current)
-    return entries
 
 
 async def _run_git(
@@ -725,10 +708,6 @@ async def prepare_job_worktree(
     }
 
 
-# The name this had while only Codex could use a worktree.
-prepare_codex_worktree = prepare_job_worktree
-
-
 async def _check_cli_health(
     cmd: list[str],
     *,
@@ -767,27 +746,3 @@ async def _check_cli_health(
         if managed is not None:
             await managed.terminate()
         raise
-
-
-_COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
-    "AGY_MAX_INLINE_PROMPT_CHARS": ("agent_bridge.backends.agy", "AGY_MAX_INLINE_PROMPT_CHARS"),
-    "AGY_READ_ONLY_GUARD": ("agent_bridge.backends.agy", "AGY_READ_ONLY_GUARD"),
-    "NeonRunner": ("agent_bridge.backends.agy", "NeonRunner"),
-    "agy_reports_turn_still_running": ("agent_bridge.backends.agy", "agy_reports_turn_still_running"),
-    "parse_agy_json_output": ("agent_bridge.backends.agy", "parse_agy_json_output"),
-    "resolve_agy_command": ("agent_bridge.backends.agy", "resolve_agy_command"),
-    "CodexRunner": ("agent_bridge.backends.codex", "CodexRunner"),
-    "parse_codex_jsonl_events": ("agent_bridge.backends.codex", "parse_codex_jsonl_events"),
-    "read_codex_local_defaults": ("agent_bridge.backends.codex", "read_codex_local_defaults"),
-    "resolve_codex_command": ("agent_bridge.backends.codex", "resolve_codex_command"),
-}
-
-
-def __getattr__(name: str) -> Any:
-    target = _COMPAT_EXPORTS.get(name)
-    if target is not None:
-        import importlib
-
-        mod = importlib.import_module(target[0])
-        return getattr(mod, target[1])
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

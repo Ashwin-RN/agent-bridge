@@ -702,16 +702,16 @@ def check_state(state_dir: Path) -> list[Check]:
     return checks
 
 
-def check_settings(state_dir: Path) -> Check:
-    """abc's own settings file (`settings.py`), read as abc reads it at start and only read. A problem in it is a
-    warning: abc starts with its own defaults for what it could not read."""
+def check_settings(state_dir: Path, loaded: Any = None) -> Check:
+    """abc's own settings file (`settings.py`), read as abc reads it at start and only read, or as `loaded` already
+    holds it. A problem in it is a warning: abc starts with its own defaults for what it could not read."""
     from agent_bridge import install_cmd
     from agent_bridge.chat import settings
 
     path = state_dir.expanduser().resolve() / "chat" / settings.FILE_NAME
     if not install_cmd._exists(path):
         return Check("settings", "ok", f"{path} (not there yet: /config in abc makes it)")
-    loaded = settings.load_settings(path)
+    loaded = settings.load_settings(path) if loaded is None else loaded
     if loaded.problem:
         return Check("settings", "warn", loaded.problem, "change the setting with /config in abc, or fix the file")
     return Check("settings", "ok", f"{path} reads")
@@ -723,14 +723,16 @@ SERVER_OFF = ("  abc's tool server (a trial): off on {routes}; to turn it on, se
               "file, or start with {flags}.")
 
 
-def mechanism_lines(state_dir: Path) -> list[str]:
+def mechanism_lines(state_dir: Path, saved: Any = None) -> list[str]:
     """What abc's settings turn on for each route: the tool server, the big-results hook and, on Claude Code, the
-    sub-agent hook and the small start. Read as abc reads its settings at start; nothing is written or started."""
+    sub-agent hook and the small start. Read as abc reads its settings at start, or as `saved` already holds them;
+    nothing is written or started."""
     import argparse as _argparse
 
     from agent_bridge.chat import cli, settings
 
-    saved = settings.load_settings(state_dir.expanduser().resolve() / "chat" / settings.FILE_NAME)
+    if saved is None:
+        saved = settings.load_settings(state_dir.expanduser().resolve() / "chat" / settings.FILE_NAME)
     none = _argparse.Namespace()
     routes = cli.tools_routes(none, saved)
     left_out = cli.claude_left_out(none, saved)
@@ -860,15 +862,24 @@ def run(
 
         checks.extend(check_nvidia(ctx["env"], settings_from_env or Settings.from_env, found["codex"]))
 
+    def state_dir() -> Path:  # worked out once, as abc works it out, for every row that reads the state folder
+        if "state_dir" not in ctx:
+            raw_state = (ctx["env"].get("AGENT_BRIDGE_STATE_DIR") or "").strip()
+            ctx["state_dir"] = Path(raw_state).expanduser() if raw_state else roots().home / ".agent-bridge"
+        return ctx["state_dir"]
+
+    def saved() -> Any:  # abc's settings file, read once for every row that needs it
+        if "saved" not in ctx:
+            from agent_bridge.chat import settings
+
+            ctx["saved"] = settings.load_settings(state_dir().expanduser().resolve() / "chat" / settings.FILE_NAME)
+        return ctx["saved"]
+
     def state() -> None:
-        raw_state = (ctx["env"].get("AGENT_BRIDGE_STATE_DIR") or "").strip()
-        state_dir = Path(raw_state).expanduser() if raw_state else roots().home / ".agent-bridge"
-        checks.extend(check_state(state_dir))
+        checks.extend(check_state(state_dir()))
 
     def settings_file() -> None:
-        raw_state = (ctx["env"].get("AGENT_BRIDGE_STATE_DIR") or "").strip()
-        state_dir = Path(raw_state).expanduser() if raw_state else roots().home / ".agent-bridge"
-        checks.append(check_settings(state_dir))
+        checks.append(check_settings(state_dir(), saved()))
 
     def nesting() -> None:
         from agent_bridge import install_cmd
@@ -902,12 +913,9 @@ def run(
 
         import argparse as _argparse
 
-        from agent_bridge.chat import cli, settings
+        from agent_bridge.chat import cli
 
-        raw_state = (ctx["env"].get("AGENT_BRIDGE_STATE_DIR") or "").strip()
-        state_dir = Path(raw_state).expanduser() if raw_state else roots().home / ".agent-bridge"
-        saved = settings.load_settings(state_dir.expanduser().resolve() / "chat" / settings.FILE_NAME)
-        ctx["tracing"] = trace.doctor_lines(state_dir, off=not cli.tracing_on(_argparse.Namespace(), saved))
+        ctx["tracing"] = trace.doctor_lines(state_dir(), off=not cli.tracing_on(_argparse.Namespace(), saved()))
 
     try:
         tracing()
@@ -917,28 +925,23 @@ def run(
     def work_record() -> None:  # abc's work record (`record.py`): one line, read only
         import argparse as _argparse
 
-        from agent_bridge.chat import cli, record, settings
+        from agent_bridge.chat import cli, record
 
-        raw_state = (ctx["env"].get("AGENT_BRIDGE_STATE_DIR") or "").strip()
-        state_dir = Path(raw_state).expanduser() if raw_state else roots().home / ".agent-bridge"
-        saved = settings.load_settings(state_dir.expanduser().resolve() / "chat" / settings.FILE_NAME)
-        record_on = cli.record_on(_argparse.Namespace(), saved)
-        ctx["record"] = [record.doctor_line(state_dir, off=not record_on)]
+        record_on = cli.record_on(_argparse.Namespace(), saved())
+        ctx["record"] = [record.doctor_line(state_dir(), off=not record_on)]
         from agent_bridge.chat import handover, trace
 
         ctx["record"].append(handover.doctor_line(  # the fresh start on Claude Code, which needs both records
-            setting=cli.fresh_start_on(_argparse.Namespace(), saved),
-            record_on=record_on and record.recording(state_dir),
-            tracing_on=cli.tracing_on(_argparse.Namespace(), saved) and trace.recording(state_dir)))
+            setting=cli.fresh_start_on(_argparse.Namespace(), saved()),
+            record_on=record_on and record.recording(state_dir()),
+            tracing_on=cli.tracing_on(_argparse.Namespace(), saved()) and trace.recording(state_dir())))
 
     try:
         work_record()
     except Exception as exc:  # noqa: BLE001 - doctor never raises
         ctx["record"] = [f"Work record: could not be read: {type(exc).__name__}"]
     try:
-        raw_state = (ctx["env"].get("AGENT_BRIDGE_STATE_DIR") or "").strip()
-        ctx["mechanisms"] = mechanism_lines(Path(raw_state).expanduser() if raw_state
-                                            else roots().home / ".agent-bridge")
+        ctx["mechanisms"] = mechanism_lines(state_dir(), saved())
     except Exception as exc:  # noqa: BLE001 - doctor never raises
         ctx["mechanisms"] = [f"abc's own additions: could not be read: {type(exc).__name__}"]
 

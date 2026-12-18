@@ -36,5 +36,8 @@ def test_a_window_asks_for_guesses_print_mode_and_a_saved_off_do_not(tmp_path: P
         return session_options(build_parser().parse_args(argv), str(tmp_path), saved).guess
 
     file = load_settings(tmp_path / "config.json")
+    assert not asks(file)  # off until `/config` turns it on
+    assert file.save(("guess",), "on") is None
+    file = load_settings(tmp_path / "config.json")
     assert asks(file) and not asks(file, "-p", "hello")
     assert file.save(("guess",), "off") is None and not asks(load_settings(tmp_path / "config.json"))

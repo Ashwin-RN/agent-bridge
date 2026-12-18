@@ -28,12 +28,12 @@ Also true in every mode:
 
 ## Child environment
 
-By default (`AGENT_BRIDGE_CHILD_ENV=trim`), `codex`, `neon` and `nvidia` jobs drop environment variables whose names look like credentials (`KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, case-insensitive). Dropped and explicitly kept variable names are logged on stderr.
+By default (`AGENT_BRIDGE_CHILD_ENV=trim`), `codex`, `neon`, `nvidia` and `claude` jobs drop environment variables whose names look like credentials (`KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, case-insensitive). Dropped and explicitly kept variable names are logged on stderr.
 
 Built-in exemptions kept so local tools work: `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `GPG_AGENT_INFO`, `GNOME_KEYRING_CONTROL`, `GNOME_KEYRING_PID`, `GCM_CREDENTIAL_STORE`, and `GIT_CONFIG_KEY_<n>`.
 
 - If you use key-based sign-in for `codex` or `neon`, list that sign-in variable in `AGENT_BRIDGE_CHILD_ENV_KEEP` (comma-separated) or set `AGENT_BRIDGE_CHILD_ENV=inherit`.
-- `AGENT_BRIDGE_CLAUDE_AUTH` controls `claude` jobs. The default `plan` drops `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and Claude Code's session variables. `inherit` keeps the Claude API credentials.
+- `AGENT_BRIDGE_CLAUDE_AUTH` controls which of Claude's own credentials a `claude` job gets, on top of the name filter above; the plan's sign-in token (`CLAUDE_CODE_OAUTH_TOKEN`) is always kept. The default `plan` drops `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and Claude Code's session variables. `inherit` keeps the Claude API credentials.
 - The variable selected by `AGENT_BRIDGE_NVIDIA_KEY_ENV` goes only to `nvidia` job CLI processes. The bridge server drops it from every other child, including version, model and quota probes and Git worktree commands. This applies even with `AGENT_BRIDGE_CHILD_ENV=inherit`, `AGENT_BRIDGE_CHILD_ENV_KEEP` or `AGENT_BRIDGE_CLAUDE_AUTH=inherit`. abc on `--orchestrator nvidia` sends the key itself once a session is ready, in one `GET <base URL>/models` to the configured endpoint for the models the key can use; it follows no redirect, so the key goes nowhere else, and abc neither logs nor keeps it. The backend's Codex shell policy also leaves it out of the environment of the model's commands. A command may still be able to read it from where you saved it: on Windows, commands in the MXC and `unelevated` sandboxes could read a saved user variable in testing. See [Settings](../README.md#settings).
 - The general name filter cannot find credentials inside variable values, Git configuration or agent sockets. It does not apply to the bridge's Git worktree commands. The separate `doctor` command's version checks inherit its terminal environment.
 

@@ -155,13 +155,12 @@ def test_the_server_tells_those_names_within_its_budget(tmp_path: Path) -> None:
 
     from agent_bridge.config import Settings
     from agent_bridge.nesting import Nesting
-    from agent_bridge.server import INSTRUCTIONS_MOST, create_server
+    from agent_bridge.server import create_server
 
     models_seen.refreshed(tmp_path, "codex", models("GPT-7-Zephyr", *(f"GPT-7-Family{c * 12}" for c in "abcde")).models)
     server, _ = create_server(dataclasses.replace(Settings.from_env(), state_dir=tmp_path), nesting=Nesting(nested=False))
     run = next(tool for tool in asyncio.run(server.list_tools()) if tool.name == "run")
-    assert "Zephyr 7" in (server.instructions or "") and "Zephyr 7" in (run.description or "")
-    assert len(server.instructions or "") <= INSTRUCTIONS_MOST
+    assert "Zephyr 7" in (run.description or "") and "Zephyr 7" not in (server.instructions or "")
 
 
 def test_agys_lines_are_one_model_with_its_levels() -> None:

@@ -29,7 +29,8 @@ from agent_bridge.nesting import (
     parse_ps_table,
     subagent_env,
 )
-from agent_bridge.runners import CodexRunner, NeonRunner
+from agent_bridge.backends.agy import NeonRunner
+from agent_bridge.backends.codex import CodexRunner
 from agent_bridge.server import create_server
 from agent_bridge.storage import BridgeStore
 

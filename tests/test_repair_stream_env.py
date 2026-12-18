@@ -11,7 +11,9 @@ import pytest
 
 from agent_bridge.config import BackendName, Settings
 from agent_bridge.models import RunRequest
-from agent_bridge.runners import CLI_OUTPUT_CUT_SHORT_ERROR, CodexRunner, NeonRunner, job_env
+from agent_bridge.backends.agy import NeonRunner
+from agent_bridge.backends.codex import CodexRunner
+from agent_bridge.runners import CLI_OUTPUT_CUT_SHORT_ERROR, job_env
 
 
 BOOT_ID = "e7eeead9-616e-43b2-b6f7-88aa20288b36"

@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from agent_bridge.stop_requests import valid_job_id
 from agent_bridge.stream_events import StreamEvent, StreamLogReader, StreamParser, stream_path
 
 PROMPT_LINES = 12  # a longer prompt is cut to this many lines in the view
@@ -45,10 +46,6 @@ class JobFacts:
 
 
 JobItem = StreamEvent | JobPrompt | JobNote
-
-
-def valid_job_id(job_id: str) -> bool:
-    return bool(job_id) and all(c.isalnum() or c in "-_." for c in job_id) and not job_id.startswith(".")
 
 
 def _text(value: Any) -> str | None:

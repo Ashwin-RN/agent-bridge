@@ -39,19 +39,19 @@ Bridge state lives under `~/.agent-bridge` (or `AGENT_BRIDGE_STATE_DIR`).
 |---|---|
 | `bridge.db` | A SQLite database shared by every window of every host: jobs, sessions, usage and the last quota reading |
 | `agy_models_cache.json` | The last model list from `agy` |
-| `replies/` | Full replies written as `<job_id>.md` when a call passes `response_file=True` |
-| `streams/` | Each job's raw CLI stream as `<job_id>.jsonl`, written while it runs. See [Stream log](#stream-log) |
+| `replies/` | Full replies written as `<job_id>.md` when a call passes `response_file=True`. Deleted 30 days after they were last written |
+| `streams/` | Each job's raw CLI stream as `<job_id>.jsonl`, written while it runs and deleted 30 days after the job's last line. See [Stream log](#stream-log) |
 | `worktrees/` | Worktrees made for edit jobs on `codex`, `claude` and `nvidia`. They stay until you remove them |
 | `chat/config.json`, `chat/history.jsonl` | abc's own settings and its prompt history (text only) |
 | `record.db` | abc's work record: its own SQLite file, made only by `abc migrate --apply`. See [What abc adds to a session](#what-abc-adds-to-a-session) |
 | `results/` | The whole text of each big command result abc shortened, under `results/<id>/`, with `counts.jsonl` and `tools.jsonl` (counts only). Kept until you delete them |
-| `bin/` | Two small launchers, `abc.cmd` and an sh script `abc`, so that an agent's shell can run `abc recall` |
+| `bin/` | Two launchers, a copy of `abc.exe` (Windows) and an sh script `abc`, so that an agent's shell can run `abc recall` and `abc agent` |
 | `tools/<launch id>/` | Files of a running session that has abc's tool server on (a trial, off by default). Removed when the session ends |
 
 What to know about the database:
 
 - Each job's full reply is stored in plain text (up to 200,000 characters), with the first 120 characters of its prompt, any error text, the folder paths and the token counts. The full prompt is not stored.
-- The newest 500 jobs are kept; older finished ones are deleted. Usage counts are kept for good.
+- The newest 500 jobs are kept; older finished ones are deleted. A finished job's stream log and saved reply are deleted once they are 30 days old, after each job ends and when a server starts; a queued or running job's files are left alone. Usage counts are kept for good.
 - abc's tracing adds one table, `trace_events`, made only by `abc migrate --apply`: counts and fixed names, never content.
 - The CLI sends requests to its provider or configured endpoint. CLI histories live in their own folders. The `nvidia` backend uses `~/.codex-nvidia` by default.
 - Do not share `bridge.db`, `replies/` or `streams/` if your prompts or replies hold anything private.
@@ -81,7 +81,7 @@ Start-up asks. `abc "MESSAGE"` is sent through the same path as a typed message,
 
 Send now (rule 10, `Capabilities.send_now`, Claude Code only). `send_now()` writes `background_tasks`, then the message with `priority: "now"`. Claude Code ends its turn with a `result` and starts another whose `init` line means it has taken up every waiting message; the adapter holds the two together as one turn. An interrupt before that takes the messages back with `cancel_async_message`. Seen on Claude Code 2.1.347.
 
-The guess (`SessionOptions.guess`, `MessageGuess`). A window starts Claude Code with `--prompt-suggestions true`; the `prompt_suggestion` line it sends after a turn is shown as the prompt's placeholder, and goes when a turn starts. Print mode never asks for it. On Codex, agy and NVIDIA abc makes its own (`guess.py`, `SessionOptions.guess_nvidia`, off by default): after a turn that ended `completed`, and that the work record's rule would not cut to the owner's message, a thread of its own posts the owner's last message and the reply's end, scrubbed and capped, to `guess.MODEL` on NVIDIA's endpoint; an answer later than 3 seconds, or one that comes after a turn started, a message was sent or the owner typed, is dropped, and a rate limit pauses it.
+The guess (`SessionOptions.guess`, `MessageGuess`). A window whose settings have `guess` on (off by default) starts Claude Code with `--prompt-suggestions true`; the `prompt_suggestion` line it sends after a turn is shown as the prompt's placeholder, and goes when a turn starts. Print mode never asks for it. On Codex, agy and NVIDIA abc makes its own (`guess.py`, `SessionOptions.guess_nvidia`, off by default): after a turn that ended `completed`, and that the work record's rule would not cut to the owner's message, a thread of its own posts the owner's last message and the reply's end, scrubbed and capped, to `guess.MODEL` on NVIDIA's endpoint; an answer later than 3 seconds, or one that comes after a turn started, a message was sent or the owner typed, is dropped, and a rate limit pauses it.
 
 Commands (rule 12). A slash command is one of three kinds. The screen's own (`/model`, `/effort`, `/mode`, `/status`, `/usage`, `/fast`, `/mcp`, `/tasks`, `/config`, `/help`, `/clear`, `/exit`) run on the screen whatever the route, and win over a route command of the same name, as the menu already showed them first: a route that wants to add to one of them does it the way `/clear` already passes through on Claude Code. A route's commands are the ones it lists in `SessionReady.slash_commands`, and they reach the menu and `/help` from there, so the screen holds no code for any route. On a route with `slash_passthrough` (Claude Code) such a command goes to the agent as a message, as before. On a route with `Capabilities.run_command` (Codex) the screen calls `run_command(name, argument)` instead, the argument being the text after the name and the one space that follows it, as typed, so a route can tell `/rename` from `/rename` followed by spaces. The call returns at once, and every call that did not raise ends in exactly one of three events: a `Notice` naming the command (`Notice.command`; other notices that come meanwhile do not end it), the `TurnEnded` of a turn the command started (its `TurnStarted` queued before the call returns, and Stop ending it as any turn), or `CallFailed("run_command")`. A repeated `SessionReady` with what the command changed comes before its `Notice`. A command that must wait for the running turn raises `Busy`, which the screen shows as a plain line; any other refusal is an error line. A route with neither flag refuses a listed command with "This session cannot run /name from here.", as before. A capability flag names its method, as `steer` and `stop_task` do. `SessionReady.name` is the session's own name, when it has one.
 
@@ -414,7 +414,7 @@ The Efficiency phase's parts. Each module's docstring is its specification; [ins
 - **Tracing** (`chat/trace.py`). One table, `trace_events`, in `bridge.db`: a kind and a name from fixed lists and an object of numbers under fixed keys; the writer refuses anything else. Each `abc agent` job has a `SessionTrace` of its own, whose rows name the lead's session as their parent. Made by `abc migrate --apply`. `/usage` and `abc doctor` read it. `tests/test_chat_trace.py`, `test_chat_trace_switch.py`, `test_chat_trace_window.py`.
 - **The tool server** (`toolsvc/`, `chat/tools_policy.py`). The `abc-tools` MCP server over stdio, started as `python -I -m agent_bridge.toolsvc`; `tools_policy` decides at launch whether a session gets it. A trial, off by default. `tests/test_toolsvc_*.py`, `test_chat_tools_wiring.py`.
 - **The work record** (`chat/record.py`). `record.db`, its own SQLite file, made by `abc migrate --apply`. `SessionRecord` follows one window's events and writes, through one writer, the owner's messages, each turn's final reply, and what the tools reported; `ROUTES` names the routes recorded (`claude`, `codex`, `agy`). A turn that used a connector or read a secrets file keeps only the owner's message. `tests/test_chat_record.py`, `test_chat_record_review.py`, `test_chat_agy_record.py`.
-- **`abc recall` and `abc record`** (`chat/record_cli.py`), caught by `cli.main` before its parser as `abc doctor` is. `abc recall` answers from one conversation only, the one the calling session belongs to: it reads the session id the CLI gives its shell (`SESSION_ENV`: `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`), or the bridge job's id (`AGENT_BRIDGE_PARENT_JOB`). `launchers` writes `abc.cmd` and `abc` to `bin/` in the state folder, which abc puts first on the agent's PATH. abc takes an outer session's ids out of its own environment before it starts a session. `tests/test_chat_record_cli.py`.
+- **`abc recall` and `abc record`** (`chat/record_cli.py`), caught by `cli.main` before its parser as `abc doctor` is. `abc recall` answers from one conversation only, the one the calling session belongs to: it reads the session id the CLI gives its shell (`SESSION_ENV`: `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`), or the bridge job's id (`AGENT_BRIDGE_PARENT_JOB`). `launchers` writes a copy of `abc.exe` and an sh script `abc` to `bin/` (and deletes an older `abc.cmd`, which passed a question through cmd) in the state folder, which abc puts first on the agent's PATH. abc takes an outer session's ids out of its own environment before it starts a session. `tests/test_chat_record_cli.py`.
 - **Recall without asking** (`record_cli.plain_recall`, `ClaudeOrchestrator._plain_recall`). With `SessionOptions.recall_unasked`, a `can_use_tool` request for the Bash tool whose command is exactly one `abc recall` lookup is allowed by abc, with nothing shown. `tests/test_chat_recall_unasked.py`.
 - **Sharing with sub-agents** (`chat/record.py`, `chat/claude.py`, `chat/codex.py`). Codex's own sub-agents and bridge jobs are filed under the conversation when abc sees them start. Each session gets one standing line at its start: on Claude Code as one `--append-system-prompt`, on Codex after the user's own `developer_instructions`, read with `config/read`. `record_share` turns it off. `tests/test_chat_record_share.py`.
 - **Carrying a conversation on** (`chat/carry.py`, `abc --carry-on`). `resolve` picks the conversation and refuses what cannot be carried; the new session is filed under the conversation before its first message goes with a handover. `ROUTES` there is `claude` and `codex`: a conversation held on agy is refused. `tests/test_chat_carry_on.py`.
@@ -424,7 +424,7 @@ The Efficiency phase's parts. Each module's docstring is its specification; [ins
 - **agy.** The record is built there as on the other two routes: written, read back with `abc recall` from agy's shell (the session's id is `ANTIGRAVITY_CONVERSATION_ID`), carried on to and from the other routes, and told of in one standing line sent as `_meta.antigravity.systemPrompt.append` when agy offers it. agy gets no small start and no shortening of big results.
 - **The provider line.** `record.providers` says where a route and model send their input (on agy: Google and the model's maker). Every insert or change of a session row's route or model goes through `record._row`, which decides in the same transaction what that puts the conversation on for the first time; the owner is shown one line for it (`record.SHARED`, or `carry.CROSS` for a carry-on).
 - **A bridge job's own bridge server.** A bridge given a state folder hands it to the bridge server a Codex or NVIDIA job starts (`backends.codex.bridge_env_flags`), only when the Codex home's config names `agent-bridge` with a command.
-- **NVIDIA.** The route builds its own launch (`nvidia.py`, `_launch`), so it gets neither the `tool_suggest` setting nor the big-results hook, and its sessions are not recorded.
+- **NVIDIA.** The route builds its own launch (`nvidia.py`, `_launch`), so it gets the `tool_suggest` setting but not the big-results hook, and its sessions are not recorded.
 
 ## Configuration
 
@@ -456,7 +456,7 @@ AGENT_BRIDGE_DEFAULT_TIMEOUT = "900"
 | `AGENT_BRIDGE_NVIDIA_KEY_ENV` | `NVIDIA_API_KEY` | Name of the key variable. An invalid name stops the bridge from starting |
 | `AGENT_BRIDGE_NVIDIA_BASE_URL` | `https://integrate.api.nvidia.com/v1` | Base URL of the Responses API endpoint |
 | `AGENT_BRIDGE_NVIDIA_CODEX_HOME` | `~/.codex-nvidia` | Separate `CODEX_HOME` for `nvidia` jobs |
-| `AGENT_BRIDGE_CHILD_ENV` | `trim` | `trim` drops credential-named variables from `codex`, `neon` and `nvidia` jobs. `inherit` skips that name filter. Both modes reserve the configured hosted API key for `nvidia` jobs. An unknown value stops the bridge from starting. See [Child environment](safety.md#child-environment) |
+| `AGENT_BRIDGE_CHILD_ENV` | `trim` | `trim` drops credential-named variables from `codex`, `neon`, `nvidia` and `claude` jobs. `inherit` skips that name filter. Both modes reserve the configured hosted API key for `nvidia` jobs. An unknown value stops the bridge from starting. See [Child environment](safety.md#child-environment) |
 | `AGENT_BRIDGE_CHILD_ENV_KEEP` | unset | Comma-separated exact names to keep under `trim` (matched case-insensitively on Windows). The `nvidia` key variable stays reserved for its own backend |
 | `AGENT_BRIDGE_DEFAULT_TIMEOUT` | `300` | The job deadline in seconds when a call gives none. Kept within 10 to 3600 |
 | `AGENT_BRIDGE_MAX_CONCURRENT` | `8` | Jobs running at once in one window. At least 1 |
@@ -517,12 +517,11 @@ The test suite uses stand-ins for the CLIs, a throwaway state folder, and spends
 | `jobs.py` | Requests, queueing, sessions, waiting and cancelling |
 | `backends/base.py`, `backends/registry.py` | What a backend adapter states (names, pools, defaults, capability flags, command line, output reduction, usage mapping, quota reading, health) and the registry core code asks |
 | `backends/agy.py`, `backends/codex.py`, `backends/claude.py`, `backends/nvidia.py` | One adapter per backend. `codex` and `nvidia` share the Codex turn runner |
-| `runners.py` | What every backend shares: the child environment, retries, failure classes, Git worktrees. Also re-exports the moved names |
-| `claude_runner.py` | Re-exports only; the code is in `backends/claude.py` |
+| `runners.py` | What every backend shares: the child environment, retries, failure classes, Git worktrees. |
 | `nesting.py` | Nesting detection, process identity, and child-environment filtering |
 | `process_control.py` | Starting and stopping subprocess trees |
 | `model_resolver.py` | Model shortcuts and the `agy` model list |
-| `quota.py`, `usage.py` | Quota readings, unified quota view, advice and token counts |
+| `quota.py` | Quota readings and the unified quota view |
 | `storage.py` | The SQLite database |
 | `stream_log.py` | The per-job stream log writer and the clean-up of pruned jobs' stream files |
 | `config.py` | Environment variables and name aliases |

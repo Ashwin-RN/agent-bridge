@@ -158,30 +158,6 @@ async def test_a_slow_search_does_not_hold_up_another(tmp_path: Path) -> None:
     assert took["fast"] < 3, f"the second search waited {took['fast']:.1f}s behind the first"
 
 
-# --- 4 and 5. PowerShell: nothing loaded first, and the exit code -------------------------------------------
-
-@pytest.mark.skipif(not WINDOWS, reason="PowerShell is the default shell on Windows only")
-async def test_powershell_loads_nothing_before_the_script_and_reports_named_blocks(tmp_path: Path) -> None:
-    root, state = project(tmp_path)
-    async with tools_server(root, state) as client:
-        async def run(command: str) -> str:
-            return text(await client.call_tool("execute", {"command": command, "shell": "powershell"}))
-
-        own = await run("$global:m = @(Get-Module Microsoft.PowerShell.Archive).Count\n"
-                        "function Expand-Archive { \"loaded=$global:m\" }\nExpand-Archive")
-        end_block = await run("end { Write-Error failed }")
-        process_block = await run("process { Write-Error failed }")
-        named = await run("$abcNative = $true; $abcOk = $true; Write-Error failed")
-        native_end = await run("end { cmd.exe /d /c exit 6 }")
-        fine_end = await run("end { cmd.exe /d /c exit 6; 'fine' }")
-    assert own.startswith("exit 0, ") and own.endswith("loaded=0")
-    assert end_block.startswith("exit 1, ")
-    assert process_block.startswith("exit 1, ")
-    assert named.startswith("exit 1, ")
-    assert native_end.startswith("exit 6, ")
-    assert fine_end.startswith("exit 0, ") and fine_end.endswith("fine")
-
-
 # --- 6. the root in other forms -----------------------------------------------------------------------------
 
 @pytest.mark.skipif(not WINDOWS, reason="extended paths and junctions are Windows'")

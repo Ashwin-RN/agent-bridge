@@ -23,12 +23,14 @@ from agent_bridge.backends.base import (
     BackendAdapter,
     BackendDefaults,
     Capabilities,
-    CommandSpec,
-    ParsedStream,
     QuotaPoolSpec,
+    cli_health,
+    stderr_reader,
+    stdout_reader,
     to_int,
     unhealthy_payload,
 )
+from agent_bridge.status_text import MODEL_FACTS
 
 if TYPE_CHECKING:
     from agent_bridge.config import EffortLevel, Settings
@@ -174,20 +176,17 @@ def resolve_codex_command(configured: str | None = None) -> list[str]:
     """Locate the Codex CLI, bypassing Windows `.cmd` shims when possible."""
     if configured:
         cand = Path(configured).expanduser()
-        if cand.exists():
-            return [str(cand)]
-        found_cfg = shutil.which(configured)
-        if found_cfg:
-            return [found_cfg]
-        raise FileNotFoundError(
-            f"Configured AGENT_BRIDGE_CODEX_BIN does not exist: {configured!r}"
-        )
-
-    found = shutil.which("codex")
-    if not found:
-        raise FileNotFoundError(
-            "Could not find `codex` CLI in PATH. Install `@openai/codex` or set AGENT_BRIDGE_CODEX_BIN."
-        )
+        found = str(cand) if cand.exists() else shutil.which(configured)
+        if not found:
+            raise FileNotFoundError(
+                f"Configured AGENT_BRIDGE_CODEX_BIN does not exist: {configured!r}"
+            )
+    else:
+        found = shutil.which("codex")
+        if not found:
+            raise FileNotFoundError(
+                "Could not find `codex` CLI in PATH. Install `@openai/codex` or set AGENT_BRIDGE_CODEX_BIN."
+            )
 
     found_path = Path(found)
     if sys.platform == "win32" and found_path.suffix.lower() in {".cmd", ".bat", ".ps1"}:
@@ -394,7 +393,11 @@ def build_codex_args(
     allow_fast: bool = True,
 ) -> tuple[list[str], bool]:
     """Build Codex argv and return `(argv, use_stdin_prompt)`."""
+    from agent_bridge.chat.codex import NO_OWN_AGENTS
+
     sandbox = "read-only" if request.mode == "read_only" else "workspace-write"
+    # Codex's own sub-agents are off, as in abc's sessions: a job is one agent, and they cost tokens every call.
+    extra_config_flags = ["-c", NO_OWN_AGENTS, *extra_config_flags]
 
     if request.review_scope is not None and not request.prompt.strip():
         args = [
@@ -552,10 +555,11 @@ async def fetch_codex_quota(
     import asyncio
 
     from agent_bridge import process_control, runners
+    from agent_bridge.one_shot import LINE_MAX
     from agent_bridge.quota import _iso_now
 
     ts = _iso_now()
-    managed = None
+    proc = managed = None
     deadline = time.monotonic() + max(0.1, timeout_seconds)
     proc_env = env if env is not None else runners.probe_env()
     try:
@@ -567,6 +571,7 @@ async def fetch_codex_quota(
             stderr=asyncio.subprocess.PIPE,
             timeout=max(0.05, deadline - time.monotonic()),
             env=proc_env,
+            limit=LINE_MAX,  # the 64 KB default fails on one long line before the answer
         )
         assert proc.stdin is not None and proc.stdout is not None
 
@@ -645,6 +650,8 @@ async def fetch_codex_quota(
     finally:
         if managed is not None:
             await managed.terminate()
+        if proc is not None:
+            process_control.close_transport(proc)
 
 
 def _redact_text(text: str, secrets: Sequence[str]) -> str:
@@ -749,7 +756,7 @@ async def run_codex_turn(
     # Fallback worktree provisioning when the runner is invoked directly without JobManager.
     if request.worktree and not request.worktree_path:
         wt_job_id = request.job_id or f"{backend}-{int(time.time() * 1000)}"
-        wt_info = await runners.prepare_codex_worktree(
+        wt_info = await runners.prepare_job_worktree(
             job_id=wt_job_id,
             cwd=request.cwd,
             state_dir=settings.state_dir,
@@ -880,40 +887,6 @@ async def run_codex_turn(
                     if activity:
                         on_activity(_redact_text(activity, redact_values))
 
-    async def _read_stdout() -> None:
-        assert proc.stdout is not None
-        buf = bytearray()
-        try:
-            while True:
-                chunk = await proc.stdout.read(65536)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                while True:
-                    nl_idx = buf.find(b"\n")
-                    if nl_idx == -1:
-                        break
-                    raw_line = bytes(buf[: nl_idx + 1])
-                    del buf[: nl_idx + 1]
-                    _handle_stdout_line(raw_line.decode("utf-8", errors="replace"))
-        except asyncio.CancelledError:
-            if buf:
-                tail = bytes(buf)
-                buf.clear()
-                _handle_stdout_line(tail.decode("utf-8", errors="replace"))
-            raise
-        if buf:
-            _handle_stdout_line(bytes(buf).decode("utf-8", errors="replace"))
-
-    async def _read_stderr() -> None:
-        assert proc.stderr is not None
-        while True:
-            chunk = await proc.stderr.read(8192)
-            if not chunk:
-                break
-            stderr_chunks.append(chunk)
-            slog.err_chunk(chunk)
-
     cancelled = False
     timed_out_locally = False
     process_stopped = True
@@ -927,8 +900,8 @@ async def run_codex_turn(
             process_stopped = await run_managed_process_io(
                 proc,
                 managed,
-                read_stdout=_read_stdout,
-                read_stderr=_read_stderr,
+                read_stdout=stdout_reader(proc, _handle_stdout_line),
+                read_stderr=stderr_reader(proc, stderr_chunks, slog),
                 write_stdin=_write_stdin if prompt_bytes is not None else None,
                 timeout=wait_budget,
             )
@@ -1134,31 +1107,7 @@ class CodexRunner:
         return resolve_codex_command(self._settings.codex_bin)
 
     async def check_health(self) -> dict[str, Any]:
-        from agent_bridge.runners import _check_cli_health, probe_env
-
-        local_defaults = read_codex_local_defaults()
-        try:
-            cmd = self.resolve_command()
-        except Exception as exc:
-            return {
-                "command_found": False,
-                "healthy": False,
-                "available": False,
-                "command": None,
-                "version": None,
-                "local_config_defaults": local_defaults,
-                "error": str(exc),
-            }
-        healthy, version, err = await _check_cli_health(cmd, env=probe_env(self._settings))
-        return {
-            "command_found": True,
-            "healthy": healthy,
-            "available": healthy,
-            "command": cmd,
-            "version": version,
-            "local_config_defaults": local_defaults,
-            "error": err,
-        }
+        return {**await cli_health(self), "local_config_defaults": read_codex_local_defaults()}
 
     def _effective_model(
         self,
@@ -1341,9 +1290,6 @@ class CodexAdapter(BackendAdapter):
     cli_name = "codex"
     aliases = ("gpt", "openai")
     dashboard_order = 10
-    advisory_order = 10
-    default_model_placeholder = "codex-default"
-    missing_terminal_event_name = "turn.completed"
     capabilities = Capabilities(
         resume=True,
         worktree=True,
@@ -1352,7 +1298,7 @@ class CodexAdapter(BackendAdapter):
         fast_tier=True,
         extra_dirs=True,
         extra_dirs_on_resume=False,
-        reports_observed_model=False,
+        reports_observed_model=MODEL_FACTS["codex"].reports_observed,
         model_encodes_effort=False,
         cumulative_session_usage=False,
         tracks_native_subagents=False,
@@ -1363,14 +1309,9 @@ class CodexAdapter(BackendAdapter):
             backend="codex",
             label="Codex CLI",
             dashboard_label="Codex",
-            advisory_models_fallback=(f"{DEFAULT_CODEX_MODEL} ({DEFAULT_CODEX_EFFORT})",),
             quota_display_order=10,
         ),
     )
-
-    @property
-    def default_model_label(self) -> str:
-        return "Codex's default model"
 
     def defaults(self, settings: Settings) -> BackendDefaults:
         return BackendDefaults(
@@ -1397,53 +1338,8 @@ class CodexAdapter(BackendAdapter):
     def resolve_command(self, settings: Settings) -> list[str]:
         return resolve_codex_command(settings.codex_bin)
 
-    def build_command(
-        self,
-        request: RunRequest,
-        *,
-        cmd: list[str],
-        model: str | None = None,
-        effort: str | None = None,
-        **kwargs: Any,
-    ) -> CommandSpec:
-        _ = kwargs
-        argv, use_stdin = build_codex_args(
-            request, base=cmd, effective_model=model, effective_effort=effort,
-        )
-        return CommandSpec(argv=argv, stdin_text=job_prompt(request, model or request.model) if use_stdin else None)
-
-    def parse_stream(
-        self,
-        lines: list[str],
-        *,
-        request: RunRequest | None = None,
-    ) -> ParsedStream:
-        parsed = parse_codex_jsonl_events(lines)
-        response = parsed["response"]
-        builtin_review = bool(
-            request is not None
-            and request.review_scope is not None
-            and not request.prompt.strip()
-            and response
-        )
-        return ParsedStream(
-            session_id=parsed["session_id"],
-            model=None,
-            response=response,
-            usage=parsed["usage"],
-            terminal_event_seen=bool(parsed["turn_completed"] or builtin_review),
-            is_error=bool(parsed["errors"]),
-            errors=tuple(parsed["errors"]),
-        )
-
     def describe_event(self, event: dict[str, Any]) -> str | None:
         return _describe_codex_event(event)
-
-    def normalize_usage(
-        self,
-        raw_usage: dict[str, Any] | None,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        return normalize_codex_usage(raw_usage)
 
     async def probe_backend(
         self,

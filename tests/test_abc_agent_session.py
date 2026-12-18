@@ -223,7 +223,7 @@ def test_a_lead_of_the_window_reaches_abc_agent_and_its_other_ways_to_start_sub_
     options = cli.lead_options(SessionOptions(cwd=".", env={"PATH": "elsewhere"}))
     assert not options.bridge_server and not options.own_agents and options.agents_note == LEAD_NOTE
     first = options.env["PATH"].split(os.pathsep)[0]
-    assert Path(first) == (tmp_path / "state" / record_cli.BIN).resolve() and (Path(first) / "abc.cmd").is_file()
+    assert Path(first) == (tmp_path / "state" / record_cli.BIN).resolve() and (Path(first) / "abc").is_file() and not (Path(first) / "abc.cmd").exists()
 
 
 def test_claude_code_as_a_lead_is_told_of_abc_agent_and_has_neither_its_agent_tool_nor_the_bridges_tools():
@@ -586,3 +586,18 @@ async def test_what_a_job_used_is_counted_under_its_lead_and_usage_says_it(make,
         rows = conn.execute("SELECT session_id, route, kind, name FROM trace_events WHERE parent_session_id = ?",
                             (lead_id,)).fetchall()
     assert (job_id, "agy", "usage", "turn") in rows and (job_id, "agy", "session", "end") in rows
+
+
+async def test_agy_says_plainly_that_a_lead_keeps_its_mcp_servers_and_its_own_sub_agents(tmp_path):
+    from test_chat_agy import AgySession, _steps
+
+    from agent_bridge.chat.agy import KEEPS_ITS_OWN
+
+    lead = AgySession(tmp_path / "lead", _steps("new_session"))
+    await lead.ready(bridge_server=False, own_agents=False)
+    assert (await lead.until(lambda e: isinstance(e, Notice)))[-1:] == [Notice(KEEPS_ITS_OWN)]
+    await lead.close()
+    plain = AgySession(tmp_path / "plain", _steps("new_session"))
+    await plain.ready()
+    assert Notice(KEEPS_ITS_OWN) not in await plain.until(lambda e: isinstance(e, Notice), 1.0)
+    await plain.close()

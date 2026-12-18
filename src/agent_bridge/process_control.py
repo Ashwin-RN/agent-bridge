@@ -834,6 +834,7 @@ async def spawn_managed_process(
     tracker: ProcessTracker | None = None,
     timeout: float | None = None,
     env: dict[str, str] | None = None,
+    limit: int | None = None,
 ) -> tuple[asyncio.subprocess.Process, ManagedProcess]:
     """Spawn and register a contained subprocess as one deadline-bounded, cancellation-safe operation.
 
@@ -928,6 +929,7 @@ async def spawn_managed_process(
                 stdout=stdout,
                 stderr=stderr,
                 env=env,
+                **({} if limit is None else {"limit": limit}),
                 **subprocess_creation_kwargs(suspended=use_suspended),
             )
         finally:

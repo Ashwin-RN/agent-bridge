@@ -37,7 +37,8 @@ is the same for the first counted turn after the start. On Claude Code a turn's 
 before its `usage`/`turn` row (that row has no `calls` of its own). A turn with no call (a `/clear`) is passed over.
 
 Doing it: the window (`app.py`) sends `/clear` to Claude Code, waits for the new session's id and the end of that
-turn (`CLEAR_WAIT_SECONDS`), makes sure the new session is in the conversation in the record (`ensure_joined`), then
+turn (`CLEAR_WAIT_SECONDS`, then `CLEAR_LATE_SECONDS` more, or until Esc; then the clear's turn is stopped and the
+message goes, with the handover when Claude Code gave the new session's id, else as typed), makes sure the new session is in the conversation in the record (`ensure_joined`), then
 sends the handover and the message as one message; print mode (`printmode.py`, `cli.py`) starts a new session in
 place of the one asked for, filed under its conversation, at the old session's model and effort (as its counts'
 rows name them) unless the command line gives them, and sends the same; never for a session a bridge job holds, which
@@ -83,6 +84,8 @@ WARM_CALLS = 11
 WARM_ABOVE = 100_000
 
 CLEAR_WAIT_SECONDS = 30.0  # after this long without Claude Code's new session after `/clear`, the window says so
+CLEAR_LATE_SECONDS = 120.0  # and after this long more the wait is given up, as Esc gives it up
+CLEAR_STOP_SECONDS = 10.0  # how long the clear's turn, stopped, is given to end past the agent's own bound on a stop
 JOIN_WAIT_SECONDS = 2.0  # how long the record's writer is given to file the new session before abc files it itself
 
 HEAD = ("[abc wrote this handover. The earlier sessions of this conversation were set aside to keep it small, so "
@@ -112,7 +115,9 @@ PRINT_LINE = ("started a new session ({session}) from a short handover in place 
 NOT_READ = "abc could not read its work record to start the session again, so your message went to the session as it was."
 NO_CLEAR = "abc could not start the session again ({why}), so your message went to the session as it was."
 CLEAR_LATE = ("abc asked Claude Code to start the session again and it has not finished after {seconds} seconds. "
-              "Your message is held until it has, and then goes with the handover.")
+              "Your message is held until it has, and then goes with the handover; Esc, or "
+              f"{round(CLEAR_LATE_SECONDS)} seconds more, stops the wait and sends it.")
+CLEAR_GIVEN_UP = "Claude Code did not finish it"  # the `why` of NO_CLEAR when the wait for the clear was given up
 PRINT_NOT_FILED = ("the new session could not be filed under this conversation's record, so it was left and the "
                    "session asked for goes on with your message as it was.")
 PRINT_NOT_READ = "could not read the work record to start the session again, so the session asked for goes on."
@@ -495,13 +500,14 @@ def print_plan(options: Any, agent: str, message: str, *, now: float) -> Plan | 
 
 @dataclass
 class Clearing:
-    """The window's `/clear` on its way: the session it leaves, the new one once Claude Code gives its id, and the
-    end of the clear's turn."""
+    """The window's `/clear` on its way: the session it leaves, the new one once Claude Code gives its id, the end
+    of the clear's turn, and Esc, which gives up the wait for it."""
 
     old_session: str
     new_session: str | None = None
     ended: asyncio.Event = field(default_factory=asyncio.Event)
     lost: bool = False  # the session's events stopped before the clear's turn ended
+    stop: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 def doctor_line(*, setting: bool, record_on: bool, tracing_on: bool) -> str:

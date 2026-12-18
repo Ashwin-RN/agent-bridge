@@ -6,7 +6,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from agent_bridge.backends.claude import (
     CLAUDE_MODEL_ALIASES,
@@ -64,14 +64,6 @@ EFFORT_ALIASES: dict[str, EffortLevel] = {
 
 MIN_TIMEOUT_SECONDS = 10
 MAX_TIMEOUT_SECONDS = 3600
-
-
-def __getattr__(name: str) -> Any:
-    if name == "BACKEND_ALIASES":
-        return get_default_registry().aliases_map()
-    if name == "BACKEND_DEFAULT_MODEL_HINTS":
-        return get_default_registry().alias_model_hints_map()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def normalize_backend(value: str) -> BackendName:
@@ -152,13 +144,11 @@ class Settings:
     # "plan": leave API credentials out of a Claude job's environment, so it runs on the signed-in plan.
     # "inherit": pass the environment on as it is.
     claude_auth: str = "plan"
-    # "trim": leave variables whose names look like credentials out of a Codex or agy job's environment.
+    # "trim": leave variables whose names look like credentials out of a job's environment.
     # "inherit": pass the environment on as it is.
     child_env: str = "trim"
     # Exact variable names exempted from trimming, using Windows' uppercase environment keys there.
     child_env_keep: frozenset[str] = frozenset()
-    # Optional per-backend settings map for additional adapters.
-    backend_options: Mapping[str, Any] | None = None
     default_nvidia_model: str = DEFAULT_NVIDIA_MODEL
     default_nvidia_effort: EffortLevel | None = DEFAULT_NVIDIA_EFFORT
     nvidia_key_env: str = DEFAULT_NVIDIA_KEY_ENV

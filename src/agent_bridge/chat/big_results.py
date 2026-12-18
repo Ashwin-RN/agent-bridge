@@ -35,8 +35,10 @@ Codex runs a hook only once the user has trusted it in Codex's own `/hooks` scre
 `--dangerously-bypass-hook-trust` and never writes Codex's trust state: it asks `hooks/list` at the start of a
 session, and when its hook is there and not trusted it says so in one line (`not_trusted_line`).
 
-The hook imports nothing of abc's at the top, so a small result costs only Python's start; the state folder's rule
-(`config.state_dir_from_env`) is loaded when a line is written.
+The hook imports nothing of abc's but `toolsvc/launch.py`, which needs only the standard library and holds the state
+folder's rule (`state_dir_of`, the rule of `config.state_dir_from_env`), so a result costs little more than Python's
+start. The session's folder is listed only for a command that names a `.txt` file, abc's tool server is looked for
+only for a result to shorten, and with tracing off a small result is left at once.
 
 The hook always keeps a result under Codex's own session id, so a thread reopened later, in any window, recalls
 its earlier results. With abc's tool server on (`toolsvc/launch.py`), abc puts its launch folder in the Codex
@@ -572,8 +574,8 @@ def named_results(state_dir: Path, session: Any, command: Any) -> list[int]:
     when none, or when the session has saved none. Only numbers leave here."""
     if isinstance(command, list):
         command = " ".join(word for word in command if isinstance(word, str))
-    if not isinstance(command, str) or not command:
-        return []
+    if not isinstance(command, str) or ".txt" not in command.lower():
+        return []  # it names no saved result (`_saved_named` wants `<stem>.txt`), so the folder is not listed
     try:
         folder = state_dir.resolve() / RESULTS / _name(session)
         if not folder.is_dir():
@@ -630,16 +632,19 @@ def recall_ready(state_dir: Path, given: Any) -> bool:
 def main() -> int:
     try:
         given = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-        from agent_bridge.config import state_dir_from_env
+        from agent_bridge.toolsvc import launch  # the standard library only
 
-        state_dir = state_dir_from_env()
-        short, counts = handle(given, state_dir, recall_ready(state_dir, given))
+        response = given.get("tool_response") if isinstance(given, dict) else None
+        big = isinstance(response, str) and len(response) > LIMIT
+        counting = (os.environ.get(launch.COUNTS_ENV) or "").strip().lower() != launch.COUNTS_OFF  # tracing off: none
+        if not big and not counting:
+            return 0  # nothing to shorten and no line to write
+        state_dir = launch.state_dir_of(os.environ)  # `config.state_dir_from_env`'s rule, without its imports
+        short, counts = handle(given, state_dir, big and recall_ready(state_dir, given))
     except Exception:  # noqa: BLE001 - whatever went wrong, the result goes to the model whole
         return 0
     try:
-        from agent_bridge.toolsvc import launch
-
-        if (os.environ.get(launch.COUNTS_ENV) or "").strip().lower() != launch.COUNTS_OFF:  # tracing off: no line
+        if counting:
             number = launch.launch_key(os.environ.get(launch.RUN_ENV))  # the window abc started this Codex in
             count_line(state_dir, {**counts, "launch": number} if number is not None else counts)
     except Exception:  # noqa: BLE001 - the counts are for abc's own use: their loss changes nothing for the model

@@ -23,6 +23,7 @@ from typing import Any, TextIO
 
 from agent_bridge.config import state_dir_from_env
 from agent_bridge.status_text import sanitize, truncate
+from agent_bridge.stop_requests import valid_job_id
 from agent_bridge.stream_events import (
     DEFAULT_POLL_SECONDS,
     STREAM_SUFFIX,
@@ -47,10 +48,6 @@ OUTPUT_TAIL_LINES = 3
 
 
 # --- Choosing the file --------------------------------------------------------------------------
-
-
-def _valid_job_id(job_id: str) -> bool:
-    return bool(job_id) and all(c.isalnum() or c in "-_." for c in job_id) and not job_id.startswith(".")
 
 
 def _started_at(path: Path) -> float:
@@ -302,14 +299,14 @@ def run(
     folder = streams_dir(state_dir)
 
     if args.job_id is not None:
-        if not _valid_job_id(args.job_id):
+        if not valid_job_id(args.job_id):
             err.write(f"agent-bridge watch: {sanitize(args.job_id)!r} is not a job id.\n")
             return EXIT_UNKNOWN_JOB
         path = stream_path(state_dir, args.job_id)
         if not path.is_file():
             err.write(
                 f"agent-bridge watch: no stream log for job {sanitize(args.job_id)!r} in {sanitize(folder)}. "
-                "The id is wrong, the job has not started yet, or it ran before stream logs existed.\n"
+                "The id is wrong, the job has not started yet, or its log was deleted after 30 days.\n"
             )
             return EXIT_UNKNOWN_JOB
     else:

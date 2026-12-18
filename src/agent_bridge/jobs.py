@@ -54,14 +54,6 @@ from agent_bridge.storage import (
 logger = logging.getLogger("agent_bridge.jobs")
 
 
-def __getattr__(name: str) -> Any:
-    if name == "ALL_BACKENDS":
-        return get_default_registry().backend_names()
-    if name == "WORKTREE_BACKENDS":
-        return frozenset(a.name for a in get_default_registry().adapters() if a.capabilities.worktree)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 def _is_path_within(candidate: str, root: str) -> bool:
     try:
         Path(candidate).resolve().relative_to(Path(root).resolve())
@@ -2040,12 +2032,8 @@ class JobManager:
                 tracker.terminate_all_sync()
             if acquired_sem is not None:
                 acquired_sem.release()
-            # Only release session_claims and drop local state once SQLite terminal write has committed!
+            # Only drop local state once the terminal write, which also released the session claims, has committed.
             if finalized_committed:
-                try:
-                    await self._db(self.store.release_session_claims, record.job_id)
-                except Exception:
-                    pass
                 self._notify_session_waiters(record.backend, request.session_id)
                 if record.session_id and record.session_id != request.session_id:
                     self._notify_session_waiters(record.backend, record.session_id)

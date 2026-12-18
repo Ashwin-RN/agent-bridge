@@ -17,9 +17,25 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
-from agent_bridge.backends.registry import get_adapter_optional
+
+class ModelFacts(NamedTuple):
+    """What a job's line needs to know of a backend to name its model."""
+
+    placeholder: str | None  # the model id that stands for the CLI's own default
+    default_label: str  # how the line names that default
+    reports_observed: bool  # whether the CLI says which model it ran
+
+
+# Kept here, so that a line imports no backend; each adapter reads its own facts from this table. A backend not in
+# it (one registered at run time) is asked through the registry.
+MODEL_FACTS: dict[str, ModelFacts] = {
+    "codex": ModelFacts("codex-default", "Codex's default model", False),
+    "nvidia": ModelFacts("nvidia-default", "NVIDIA's default model", False),
+    "claude": ModelFacts(None, "Claude's default model", True),
+    "neon": ModelFacts(None, "agy's default model", True),
+}
 
 SEP = " · "
 ELLIPSIS = "…"
@@ -91,18 +107,30 @@ def _num(value: Any) -> float | None:
         return None
 
 
+def model_facts(backend: str) -> ModelFacts | None:
+    """`backend`'s facts, None for a name no backend has."""
+    facts = MODEL_FACTS.get(backend)
+    if facts is None:
+        from agent_bridge.backends.registry import get_adapter_optional
+
+        adapter = get_adapter_optional(backend)
+        if adapter is not None:
+            facts = ModelFacts(adapter.default_model_placeholder, adapter.default_model_label,
+                               adapter.capabilities.reports_observed_model)
+    return facts
+
+
 def model_label(job: Mapping[str, Any]) -> str:
     """The model as the bridge actually knows it: observed, requested, or the CLI's default."""
-    backend = sanitize(job.get("backend")).lower()
-    adapter = get_adapter_optional(backend)
+    facts = model_facts(sanitize(job.get("backend")).lower())
     reported = sanitize(job.get("model"))
     model = reported or sanitize(job.get("requested_model"))
-    placeholder = adapter.default_model_placeholder if adapter is not None else None
+    placeholder = facts.placeholder if facts is not None else None
     if placeholder and model == placeholder:
         model = ""
     source = sanitize(job.get("model_source")).lower()
     if source not in {"observed", "requested", "default"}:
-        reports_observed = adapter.capabilities.reports_observed_model if adapter is not None else True
+        reports_observed = facts.reports_observed if facts is not None else True
         if not reports_observed:
             source = "requested" if model else "default"
         elif reported:
@@ -112,7 +140,7 @@ def model_label(job: Mapping[str, Any]) -> str:
         else:
             return ""
     if source == "default":
-        return adapter.default_model_label if adapter is not None else "default model"
+        return facts.default_label if facts is not None else "default model"
     if not model:
         return ""
     if source == "requested":
@@ -132,14 +160,14 @@ def line_model(line: Any) -> str | None:
     from agent_bridge.models import JobStatus
 
     parts = line.split(SEP) if isinstance(line, str) else []
-    adapter = get_adapter_optional(parts[0].strip().lower()) if len(parts) >= 3 else None
-    if adapter is None:
+    facts = model_facts(parts[0].strip().lower()) if len(parts) >= 3 else None
+    if facts is None:
         return None
     label = parts[1].strip()
     if label.startswith(REQUESTED):
         return label[len(REQUESTED):].strip() or None
     statuses = {*get_args(JobStatus), WINDOW_CLOSED.split(" ", 1)[0]}
-    if label == adapter.default_model_label or label in get_args(EffortLevel) or label.split(" ", 1)[0] in statuses:
+    if label == facts.default_label or label in get_args(EffortLevel) or label.split(" ", 1)[0] in statuses:
         return None
     return label or None
 

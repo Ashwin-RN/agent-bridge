@@ -13,17 +13,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_bridge.backends.agy import NeonRunner, parse_agy_json_output
+from agent_bridge.backends.claude import ClaudeRunner
+from agent_bridge.backends.codex import CodexRunner, parse_codex_jsonl_events
 from agent_bridge.config import DEFAULT_CODEX_MODEL, Settings
-from agent_bridge.claude_runner import ClaudeRunner
 from agent_bridge.jobs import JobManager
 from agent_bridge.models import RunRequest
-from agent_bridge.runners import (
-    CodexRunner,
-    NeonRunner,
-    _parse_git_worktree_porcelain,
-    parse_agy_json_output,
-    parse_codex_jsonl_events,
-)
 from agent_bridge.server import create_server
 
 
@@ -185,22 +180,6 @@ def test_parse_agy_json_output_and_codex_jsonl() -> None:
     assert c["session_id"] == "thr-42"
     assert c["response"] == "Part 1\n\nPart 2"
     assert c["errors"] == []
-
-
-def test_parse_git_worktree_porcelain() -> None:
-    sample = (
-        "worktree C:/repo\n"
-        "HEAD 1111111111111111111111111111111111111111\n"
-        "branch refs/heads/main\n\n"
-        "worktree C:/repo/.codex/worktrees/wt-1\n"
-        "HEAD 2222222222222222222222222222222222222222\n"
-        "branch refs/heads/codex/wt-1\n"
-    )
-    wts = _parse_git_worktree_porcelain(sample)
-    assert len(wts) == 2
-    assert wts[1]["path"] == "C:/repo/.codex/worktrees/wt-1"
-    assert wts[1]["branch"] == "codex/wt-1"
-    assert wts[1]["commit"] == "2222222222222222222222222222222222222222"
 
 
 async def test_agy_stream_json_per_turn_usage_no_double_count_and_wall_time(tmp_path: Path) -> None:
@@ -1345,7 +1324,7 @@ async def test_worktree_lock_respects_deadline_and_cancel_mid_checkout_reports_p
     try:
         t0 = time.monotonic()
         with pytest.raises(asyncio.TimeoutError, match="worktree lock"):
-            await runners_mod.prepare_codex_worktree(
+            await runners_mod.prepare_job_worktree(
                 job_id="codex-lock-test",
                 cwd=str(repo),
                 state_dir=tmp_path / "state",
@@ -1671,7 +1650,7 @@ async def test_worktree_probes_obey_deadline_and_dead_owner_queued_recovery_keep
 
     monkeypatch.setattr(runners_mod, "_run_git", slow_git)
     t0 = time.monotonic()
-    info = await runners_mod.prepare_codex_worktree(
+    info = await runners_mod.prepare_job_worktree(
         job_id="codex-reuse-dl",
         cwd=str(wt_dir),
         state_dir=tmp_path / "state",
@@ -3667,7 +3646,7 @@ print(json.dumps({"event": "result", "result": {"conversation_id": "conv-args", 
 """.strip(),
         encoding="utf-8",
     )
-    from agent_bridge.runners import AGY_READ_ONLY_GUARD
+    from agent_bridge.backends.agy import AGY_READ_ONLY_GUARD
 
     class GuardedStub(StubAgyRunner):
         read_only_guard = AGY_READ_ONLY_GUARD

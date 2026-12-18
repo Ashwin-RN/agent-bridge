@@ -15,9 +15,10 @@ from typing import Any
 
 import pytest
 
-from agent_bridge.claude_runner import (
+from agent_bridge.backends.claude import (
     CLAUDE_EDIT_DENY_RULES,
     ClaudeRunner,
+    normalize_claude_usage,
     parse_claude_stream_events,
 )
 from agent_bridge.config import (
@@ -30,7 +31,6 @@ from agent_bridge.jobs import JobManager
 from agent_bridge.models import RunRequest
 from agent_bridge.quota import claude_quota_from_rate_limit, merge_claude_quota
 from agent_bridge.server import create_server
-from agent_bridge.usage import normalize_usage
 
 FAKE_CLAUDE = r'''
 import json, os, sys, time, uuid
@@ -246,8 +246,7 @@ async def test_rows_left_without_a_pool_are_filled_in_by_backend_first(tmp_path:
 
 
 async def test_claude_usage_row_counts_cache_tokens_as_input(tmp_path: Path) -> None:
-    usage, metrics = normalize_usage(
-        "claude",
+    usage, metrics = normalize_claude_usage(
         {
             "input_tokens": 4,
             "cache_creation_input_tokens": 1000,
@@ -485,7 +484,7 @@ def test_claude_cmd_shim_is_never_started_through_a_shell(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import agent_bridge.claude_runner as cr
+    import agent_bridge.backends.claude as cr
 
     monkeypatch.setattr(cr.sys, "platform", "win32")
     shim = tmp_path / "npm" / "claude.cmd"
@@ -519,7 +518,7 @@ def test_claude_cmd_shim_is_never_started_through_a_shell(
 async def test_claude_cli_too_old_for_the_flags_the_bridge_passes_is_reported_unavailable(
     tmp_path: Path,
 ) -> None:
-    from agent_bridge.claude_runner import parse_claude_version
+    from agent_bridge.backends.claude import parse_claude_version
 
     assert parse_claude_version("2.1.332 (Claude Code)") == (2, 1, 332)
     assert parse_claude_version("no version here") is None
@@ -601,38 +600,36 @@ def test_advisory_never_urges_spending_the_claude_plan_before_its_reset() -> Non
     """25% left with a day to go reads "use it before reset" on the other pools. Not on this one."""
     from datetime import datetime, timedelta, timezone
 
-    from agent_bridge.quota import build_quota_advisory
+    from agent_bridge.quota import build_quota_view
 
     now = datetime(2026, 11, 26, 14, 0, tzinfo=timezone.utc)
     reset = (now + timedelta(hours=21)).isoformat(timespec="seconds")
     window = {"window": "weekly", "used_percent": 75.0, "remaining_percent": 25.0, "reset_time": reset}
 
-    claude_only = build_quota_advisory(
+    claude_only = build_quota_view(
         {"claude": {"backend": "claude", "pool": "claude", "status": "ok", "windows": [dict(window, id="seven_day")]}},
-        now_utc=now,
+        now=now.timestamp(),
     )
-    pool = claude_only["pools"][0]
-    assert pool["pool"] == "claude"
-    assert pool["weekly"]["signal"] == "expiring_soon_use_it"
+    pool = next(p for p in claude_only["pools"] if p["pool"] == "claude")
+    assert pool["weekly"]["state"] == "expiring"
     assert pool["priority"] == "normal"
-    assert "same allowance" in pool["recommendation"]
-    assert claude_only["expiring_weekly_alerts"] == []
-    assert "WEEKLY RESET PRIORITY" not in claude_only["summary"]
+    assert "your own Claude sessions" in pool["note"]
+    assert not claude_only["summary"].startswith("Use claude first")
 
-    # The same numbers on Codex do raise the alert: the rule is unchanged for the other pools.
-    codex_only = build_quota_advisory(
+    # The same numbers on Codex do put it first: the rule is unchanged for the other pools.
+    codex_only = build_quota_view(
         {"codex": {"backend": "codex", "pool": "codex", "status": "ok", "windows": [dict(window, slot="secondary")]}},
-        now_utc=now,
+        now=now.timestamp(),
     )
-    assert codex_only["pools"][0]["priority"] == "use_before_reset"
-    assert len(codex_only["expiring_weekly_alerts"]) == 1
+    assert next(p for p in codex_only["pools"] if p["pool"] == "codex")["priority"] == "use_before_reset"
+    assert codex_only["summary"].startswith("Use codex first")
 
 
 def test_claude_pool_is_never_in_the_recommended_order() -> None:
     """A full Claude plan beside a half-used Codex one: the order still names Codex only."""
     from datetime import datetime, timedelta, timezone
 
-    from agent_bridge.quota import build_quota_advisory
+    from agent_bridge.quota import build_quota_view
 
     now = datetime(2026, 11, 26, 14, 0, tzinfo=timezone.utc)
     reset = (now + timedelta(days=6)).isoformat(timespec="seconds")
@@ -641,15 +638,15 @@ def test_claude_pool_is_never_in_the_recommended_order() -> None:
     claude = {"backend": "claude", "pool": "claude", "status": "ok", "windows": [dict(full, id="seven_day")]}
     codex = {"backend": "codex", "pool": "codex", "status": "ok", "windows": [dict(half, slot="secondary")]}
 
-    both = build_quota_advisory({"claude": claude, "codex": codex}, now_utc=now)
-    assert both["recommended_order"] == ["codex"]
-    assert "Best available pool: codex" in both["summary"]
+    both = build_quota_view({"claude": claude, "codex": codex}, now=now.timestamp())
+    assert both["order"] == ["codex"]
+    assert both["summary"].startswith("Route to codex first")
     # The pool is still reported, with its reading, for a host that wants to name it.
-    assert {p["pool"] for p in both["pools"]} == {"claude", "codex"}
+    assert next(p for p in both["pools"] if p["pool"] == "claude")["weekly"]["left_percent"] == 99
 
-    claude_only = build_quota_advisory({"claude": claude}, now_utc=now)
-    assert claude_only["recommended_order"] == []
-    assert "No pool to route to" in claude_only["summary"]
+    claude_only = build_quota_view({"claude": claude}, now=now.timestamp())
+    assert claude_only["order"] == []
+    assert "No routable pool" in claude_only["summary"]
     assert "exhausted" not in claude_only["summary"]
 
 

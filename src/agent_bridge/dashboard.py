@@ -43,7 +43,7 @@ from typing import Any
 
 from agent_bridge.backends.claude import CLAUDE_NO_READING, CLAUDE_SHARED_NOTE
 from agent_bridge.backends.registry import get_adapter_optional, get_default_registry
-from agent_bridge.quota import build_quota_advisory
+from agent_bridge.quota import build_quota_view
 
 NAMED_PERIODS: tuple[str, ...] = ("today", "7d", "30d", "all", "session")
 TOKEN_FIELDS: tuple[str, ...] = (
@@ -292,7 +292,7 @@ def build_quota_section(readings: dict[str, Any], *, now_ts: float) -> dict[str,
                 windows_by_pool.setdefault(pool_name, []).extend(wins)
 
     try:
-        priorities = {p["pool"]: p["priority"] for p in build_quota_advisory(readings)["pools"]}
+        priorities = {p["pool"]: p["priority"] for p in build_quota_view(readings)["pools"]}
     except (AttributeError, KeyError, TypeError, ValueError):
         priorities = {}  # the windows are still shown; only the notes that rest on a priority are lost
 

@@ -1,16 +1,46 @@
-# agent-bridge
+# abc, the Agent Base Console
 
-Use more than one AI coding assistant without switching windows.
+One terminal window for your AI coding agents. `abc` talks to Claude Code, Codex, Antigravity (`agy`) or a hosted model, using the subscriptions you already have, and shows each sub-agent the agent starts as a row you can open, write to and stop. It runs on your PC; there is no web app and no background service.
 
-agent-bridge lets the coding CLI you're working in hand a task to another one on your machine and brings the answer back into the same chat. That task might be a review, a second opinion, some research or a contained edit.
+## Install
 
-It runs locally and uses the subscriptions you already have. You can also use a [hosted model API](#hosted-model-apis) with a key. You don't need a web app or a background service. The bridge starts when your CLI opens and stops when it closes.
+On Windows, in PowerShell:
 
-## abc, the Agent Base Console
+```
+irm https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.ps1 | iex
+```
 
-`abc` is the terminal chat app that comes with the bridge. One window talks to Claude Code, Codex, Antigravity (`agy`) or a hosted model, and shows each sub-agent the agent starts as a row you can open and stop. `abc -p "message"` runs one message with no screen. Install it with [one line](docs/install.md#install-abc-with-one-line); everything it does is in [Chat app](docs/install.md#chat-app).
+It needs Git on your PATH. If Git is missing, run `winget install Git.Git` first and open a new terminal. On macOS, Linux or Git Bash the line is `curl -LsSf https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.sh | sh` (written, but not yet run on a real machine: see [known limits](docs/known-limits.md)).
 
-abc also tries to spend less of your plan than the agent's own CLI does on the same work. What it adds, all of it on your PC and each with its own switch:
+The script installs `uv` if it is missing, installs abc with no admin rights, asks once whether to connect the bridge to your agent CLIs, and ends with `abc doctor`, which checks your setup and writes nothing. Its options are in [Install abc with one line](docs/install.md#install-abc-with-one-line).
+
+## Sign in to your agents
+
+abc drives the agent CLIs you have, so each one you want has to be installed and signed in: open `claude`, `codex` or `agy` once in a terminal and follow its sign-in. `abc doctor` says which are not ready and what to do about each. A CLI you don't have shows as unavailable, and the rest keep working.
+
+## Start
+
+Open a new terminal, so that it has the new PATH, then:
+
+```
+abc
+```
+
+To let the agent act without asking before each step:
+
+```
+abc --dangerously-skip-permissions
+```
+
+`abc --orchestrator codex` (or `agy`, `claude`, `nvidia`) picks the agent, `abc -c` reopens the last session, `abc -p "message"` runs one message with no window, and `abc --demo` shows the window on a scripted session that spends no quota. Everything else is in [Chat app](docs/install.md#chat-app).
+
+## Update
+
+Close abc and every agent window that runs the bridge (Claude Code, Codex, agy), then run the install line again. If an update fails because a window was still open, close them all and follow [the note on updating](docs/install.md#install-abc-with-one-line).
+
+## What abc adds
+
+abc tries to spend less of your plan than the agent's own CLI does on the same work. What it adds, all of it on your PC and each with its own switch:
 
 - **A smaller start on Claude Code**: the account connectors and three rarely used tool groups are left out until you put them back.
 - **Big command results kept outside the conversation** on Claude Code and Codex: the model gets the start and the end, and the whole text stays in a file.
@@ -21,7 +51,13 @@ abc also tries to spend less of your plan than the agent's own CLI does on the s
 
 How far this goes today: on the tasks it is measured on, abc sent about a fifth fewer tokens than Claude Code by itself and 3% fewer than Codex by itself, at 17% to 18% less list price on both, and is level with agy by itself. The dated runs are in the [verification log](docs/verification-log.md), and what is missing in [known limits](docs/known-limits.md).
 
-## How it works
+## agent-bridge, abc's lite version
+
+The same thing used from inside another CLI: agent-bridge lets the coding CLI you're working in hand a task to another one on your machine and brings the answer back into the same chat. That task might be a review, a second opinion, some research or a contained edit. The one-line install above includes it; the rest of this page is about using it without abc's window.
+
+It runs locally and uses the subscriptions you already have. You can also use a [hosted model API](#hosted-model-apis) with a key. The bridge starts when your CLI opens and stops when it closes.
+
+### How it works
 
 The bridge is a small MCP server that your CLI calls like any other tool. It starts the other CLI, hands over the task and passes the reply back.
 
@@ -70,7 +106,7 @@ Tried one? [Open an issue](https://github.com/Ashwin-RN/agent-bridge/issues/new)
 
 You do this once on each machine. Follow [Hosted model APIs](#hosted-model-apis) to set up key-based jobs.
 
-To install the bridge with abc (Agent Base Console), its terminal chat app that talks to an agent through the bridge, in one line instead, see [Install abc with one line](docs/install.md#install-abc-with-one-line).
+The [one-line install](#install) at the top already does this. The steps below set up the bridge alone, from a clone.
 
 1. **Install `uv`.** It installs and runs the bridge, and fetches Python 3.12 if the machine doesn't have it. Get it from the [uv install page](https://docs.astral.sh/uv/getting-started/installation/). You also need `git`.
 

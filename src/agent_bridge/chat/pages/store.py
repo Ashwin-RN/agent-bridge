@@ -28,6 +28,7 @@ from agent_bridge.chat.big_results import LIMIT
 from agent_bridge.chat.pages.extract import Doc, clean
 
 KEEP_DAYS = 7
+REPLACE_TRIES, REPLACE_PAUSE = 10, 0.02  # a page's file put in place: times tried, and seconds between them
 BUDGET = LIMIT - 1000  # characters of page text in one answer at most; `_room` says how many fit beside the rest
 CHUNK = 500  # characters a passage is cut at, at a line's end
 PER_SECTION = 2  # passages from one section in one answer, so that two places both fit
@@ -82,7 +83,17 @@ def keep(folder: Path, kept: Kept) -> None:
                    (kept.source, kept.url, kept.via, kept.why, kept.read_at, doc.title, doc.kind,
                     "\n".join(doc.lines), json.dumps(doc.heads), json.dumps(doc.pages)))
         db.commit()
-    temp.replace(path)
+    for attempt in range(REPLACE_TRIES):  # Windows refuses while another shell has the page open
+        try:
+            temp.replace(path)
+            return
+        except PermissionError:
+            if attempt == REPLACE_TRIES - 1:
+                temp.unlink(missing_ok=True)
+                if not path.is_file():
+                    raise
+                return  # another shell kept the same page meanwhile: its file stands
+            time.sleep(REPLACE_PAUSE)
 
 
 def _open(path: Path | str) -> closing[sqlite3.Connection]:

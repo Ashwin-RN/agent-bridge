@@ -2,9 +2,9 @@
 
 Nothing here writes a CLI's own config: Claude Code gets the server as `--mcp-config` JSON on its command line
 (`claude_mcp_config`), Codex in the `config` of each `thread/start` and `thread/resume` beside the bridge's server
-(`codex_config`). Both offer only `OFFER`, the two tools that only look; `execute` and `batch` are not offered on
-either route here. The two are approved in advance by their full names only (`claude_names`; Codex's per-tool
-`approval_mode`), never by the server's name or a pattern, so no other tool gains approval.
+(`codex_config`). Both offer `OFFER`, the server's two tools, which only look. The two are approved in advance by
+their full names only (`claude_names`; Codex's per-tool `approval_mode`), never by the server's name or a pattern, so
+no other tool gains approval.
 
 The server's environment: `ABC_TOOLS_ROOT` the session's folder, `ABC_TOOLS_OFFER` the two tools,
 `AGENT_BRIDGE_STATE_DIR` the state folder (absolute, `state_dir_of`), and two files abc keeps for the launch in

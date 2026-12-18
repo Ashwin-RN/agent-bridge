@@ -669,6 +669,7 @@ from agent_bridge.chat.contract import (
     TurnStarted,
     Unsupported,
     UsageUpdated,
+    add_env,
 )
 from agent_bridge.chat.images import IMAGE_NO_BYTES, IMAGE_TOO_LARGE
 from agent_bridge.chat.rpc import METHOD_NOT_FOUND, Reply, RequestId, RpcClosed, RpcError, RpcPeer, RpcStartError
@@ -1119,17 +1120,16 @@ class _Gate:
     deadline: float | None = None  # when the wait for unanswered switches ends (`TURN` in `_holds`), once it waits
 
 
-def child_env(base: Mapping[str, str] | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+def child_env(base: Mapping[str, str] | None = None,
+              extra: Mapping[str, str | None] | None = None) -> dict[str, str]:
     """The child's environment: `base` (this process's own by default) without the two bridge-job markers,
-    then `extra`. Nothing else is dropped or added."""
+    then `extra` (`contract.add_env`). Nothing else is dropped or added."""
     env = dict(os.environ if base is None else base)
     drop = {ENV_PARENT_JOB, ENV_PARENT_OWNER}
     for key in list(env):
         if key.upper() in drop:
             env.pop(key)
-    if extra:
-        env.update(extra)
-    return env
+    return add_env(env, extra)
 
 
 def item_events(method: str, item: dict[str, Any]) -> list[StreamEvent]:
@@ -1342,6 +1342,7 @@ class CodexOrchestrator:
         self._turn_owners: dict[str, str] = {}
         self._spawn_lines: dict[str, str] = {}  # the sub-agents whose step line was shown, and the item shape it came from
         self._interrupt_wanted = False
+        self._stopped_turn: str | None = None  # the last turn to end, when it ended stopped
         self._interrupt_sent = False
         self._turn_tokens: dict[str, int] | None = None
         self._turn_base: dict[str, int] | None = None  # the thread's counts before the turn's first request
@@ -1526,6 +1527,17 @@ class CodexOrchestrator:
                 return
 
     async def send(self, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
+        self._can_send()
+        items = await self._input(text, attachments)
+        peer = self._can_send()  # again: the images were written off the event loop
+        asked = self._mode_asked()
+        turn = self._open_turn()
+        try:
+            self._gate(turn, asked, lambda: self._start_codex_turn(peer, turn, items))
+        except RpcClosed as exc:
+            raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
+
+    def _can_send(self) -> Any:
         peer = self._require_running()
         if not self._ready or self._thread_id is None:
             raise OrchestratorError("The Codex session is still starting.")
@@ -1533,13 +1545,7 @@ class CodexOrchestrator:
             raise Busy(SWITCHING)  # a turn would go to the thread the window is leaving
         if self._turn_id is not None:
             raise Busy("A turn is still running.")  # the plan approval's dialog too: its turn is still open
-        items = self._input(text, attachments)
-        asked = self._mode_asked()
-        turn = self._open_turn()
-        try:
-            self._gate(turn, asked, lambda: self._start_codex_turn(peer, turn, items))
-        except RpcClosed as exc:
-            raise OrchestratorError(f"Codex is not running: {exc}") from exc  # on_exit ends the turn
+        return peer
 
     def _mode_asked(self) -> str:
         """The mode a turn asked for now is to run in: the one the user's latest `set_mode` asked for while it is
@@ -1732,16 +1738,19 @@ class CodexOrchestrator:
         self._emit(TurnStarted(turn, "user"))
         return turn
 
-    def _input(self, text: str, attachments: Sequence[ImageAttachment]) -> list[dict[str, Any]]:
+    async def _input(self, text: str, attachments: Sequence[ImageAttachment]) -> list[dict[str, Any]]:
         """Codex's input items for a message: the images as `localImage` items, then the text. `turn/start` and
-        `turn/steer` take the same. Every image is checked before any is written."""
+        `turn/steer` take the same. Every image is checked before any is written, and those held in memory are
+        written to files off the event loop."""
         for attachment in attachments:
             data = attachment.data
             if data is not None and not data:
                 raise OrchestratorError(IMAGE_NO_BYTES.format(name="given"))
             if data is not None and len(data) > MAX_IMAGE_BYTES:
                 raise OrchestratorError(IMAGE_TOO_LARGE.format(name="given", size=len(data), limit=MAX_IMAGE_BYTES))
-        items: list[dict[str, Any]] = [{"type": "localImage", "path": self._image_path(a)} for a in attachments]
+        paths = ([await asyncio.to_thread(self._image_path, a) for a in attachments]
+                 if any(not a.path for a in attachments) else [a.path for a in attachments])
+        items: list[dict[str, Any]] = [{"type": "localImage", "path": path} for path in paths]
         items.append({"type": "text", "text": text})
         return items
 
@@ -1757,7 +1766,15 @@ class CodexOrchestrator:
             # A compaction or review turn takes no message: it waits, and goes out as the next one (see Commands).
             self._emit(SteerReturned(message_id, "no_turn"))
             return
-        self._add_steer(Steer(message_id, text, self._input(text, attachments), self._turn_id))
+        turn = self._turn_id
+        items = await self._input(text, attachments)
+        if self._turn_id != turn:  # it ended while images were written; one that was stopped takes its message back
+            self._emit(SteerReturned(message_id, "stopped" if self._stopped_turn == turn else "no_turn"))
+            return
+        if self._compacting or self._review is not None:
+            self._emit(SteerReturned(message_id, "no_turn"))
+            return
+        self._add_steer(Steer(message_id, text, items, self._turn_id))
 
     def _add_steer(self, steer: Steer) -> None:
         """Writes a steer into the running Codex turn, or holds it while none can take it: no Codex turn id yet
@@ -4328,6 +4345,7 @@ class CodexOrchestrator:
                     duration_s: float | None = None) -> None:
         if self._turn_id is None:
             return
+        self._stopped_turn = self._turn_id if status == "interrupted" else None
         if self._gated is not None and self._gated.turn == self._turn_id:
             self._holds.release(TURN, self._gated.turn)  # held at the gate: nothing is written for it now
             self._gated = None

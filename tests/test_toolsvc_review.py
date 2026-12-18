@@ -13,11 +13,6 @@ from toolsvc_client import counts, project, text, tools_server
 WINDOWS = sys.platform == "win32"
 
 
-def _python(script: Path, *args: str) -> str:
-    quoted = " ".join(f'"{a}"' for a in (sys.executable, str(script), *args))
-    return f"& {quoted}" if WINDOWS else quoted
-
-
 # --- 1. a results folder or stored file that is a link -------------------------------------------------
 
 @pytest.mark.skipif(not WINDOWS, reason="a junction is Windows'")
@@ -186,69 +181,6 @@ async def test_reads_and_searches_of_huge_files_stay_small_in_memory(tmp_path: P
     assert "1: " in found and "more matching lines left out" in found
     assert sliced.splitlines()[1:4] == ["5: y", "6: y", "7: y"]
     assert peak - base < 250 * 1024 * 1024, f"the server grew by {(peak - base) // 2**20} MiB"
-
-
-# --- 7. the offer switch and batch steps ------------------------------------------------------------------
-
-async def test_a_batch_step_of_a_tool_not_offered_is_refused(tmp_path: Path) -> None:
-    root, state = project(tmp_path)
-    (root / "a.txt").write_text("alpha-text\n", encoding="utf-8")
-    stored = state / "results" / "sess-1"
-    stored.mkdir(parents=True)
-    (stored / "call_1.txt").write_text("stored-text\n", encoding="utf-8")
-    async with tools_server(root, state, offer="batch") as client:
-        listed = {tool.name: tool for tool in (await client.list_tools()).tools}
-        recall_step = await client.call_tool("batch", {"steps": [{"recall": {"id": "call_1"}}]})
-        inspect_step = await client.call_tool("batch", {"steps": [{"inspect": {"path": "a.txt"}}]})
-    assert list(listed) == ["batch"]
-    assert listed["batch"].input_schema["properties"]["steps"]["items"]["properties"] == {}
-    for result in (recall_step, inspect_step):
-        assert result.is_error
-        assert "stored-text" not in text(result) and "alpha-text" not in text(result)
-    async with tools_server(root, state, offer="recall,batch") as client:
-        inspect_step = await client.call_tool("batch", {"steps": [{"inspect": {"path": "a.txt"}}]})
-        recall_step = await client.call_tool("batch", {"steps": [{"recall": {"id": "call_1"}}]})
-    assert inspect_step.is_error and "alpha-text" not in text(inspect_step)
-    assert "1: stored-text" in text(recall_step)
-
-
-# --- 8. PowerShell: the exit code, `using`, and the command as written -------------------------------------
-
-@pytest.mark.skipif(not WINDOWS, reason="PowerShell is the default shell on Windows only")
-async def test_powershell_reports_the_scripts_own_result_and_runs_the_command_as_written(tmp_path: Path) -> None:
-    root, state = project(tmp_path)
-    (root / "one.txt").write_text("x", encoding="utf-8")
-    async with tools_server(root, state) as client:
-        async def run(command: str) -> str:
-            return text(await client.call_tool("execute", {"command": command, "shell": "powershell"}))
-
-        stale = await run("cmd.exe /d /c exit 7; Write-Error failed")
-        native = await run("cmd.exe /d /c exit 7")
-        recovered = await run("cmd.exe /d /c exit 7; Write-Output fine")
-        using = await run("using namespace System.Text\n[StringBuilder]::new('built-ok').ToString()")
-        literal = await run("$v = 'dollar'\n@'\n\"quoted\" `tick $v\n'@\n\"$v\"")
-        table = await run("Get-ChildItem -Name | Select-Object -First 1; exit 4")
-    assert stale.startswith("exit 1, ")
-    assert native.startswith("exit 7, ")
-    assert recovered.startswith("exit 0, ") and recovered.endswith("fine")
-    assert using.startswith("exit 0, ") and using.endswith("built-ok")
-    assert literal.splitlines()[1:] == ['"quoted" `tick $v', "dollar"]
-    assert table.startswith("exit 4, ") and "one.txt" in table
-
-
-# --- 9. a character split between two reads -----------------------------------------------------------------
-
-async def test_a_character_split_between_reads_is_kept_whole(tmp_path: Path) -> None:
-    root, state = project(tmp_path)
-    script = root / "split.py"
-    script.write_text("import sys\nsys.stdout.buffer.write(b'a' * 4194303 + 'é'.encode() + b'\\nend\\n')\n",
-                      encoding="utf-8")
-    async with tools_server(root, state) as client:
-        out = text(await client.call_tool("execute", {"command": _python(script)}))
-    stored = out.split('id="')[1].split('"')[0]
-    kept = (state / "results" / "sess-1" / f"{stored}.txt").read_text(encoding="utf-8")
-    assert "\ufffd" not in kept and "\ufffd" not in out
-    assert kept.endswith("aé\nend\n")
 
 
 # --- 10. counts never carry a free file name -------------------------------------------------------------

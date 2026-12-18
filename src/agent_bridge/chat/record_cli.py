@@ -16,12 +16,13 @@ can run it; a record busy with a write is waited for briefly, then one plain lin
 `abc record delete --all` delete, asking first unless `--yes` is given (with no terminal to ask on and no `--yes`,
 nothing is deleted).
 
-`launchers` writes the two small files that let a model's shell reach abc as `abc`, in `<state folder>/bin`, and
+`launchers` writes the small files that let a model's shell reach abc as `abc`, in `<state folder>/bin`, and
 `path_env` puts that folder first on the PATH of the agent's process (Claude Code, Codex and agy).
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import sqlite3
@@ -531,19 +532,35 @@ def abc_command() -> list[str]:
     return [str(exe), "-I", "-m", "agent_bridge.chat.cli"]
 
 
+_LAUNCHED: set[tuple[Path, tuple[str, ...]]] = set()  # the folders this process has written, with what for
+
+
 def launchers(state_dir: Path, command: Sequence[str] | None = None) -> Path:
-    """Writes `abc.cmd` (for PowerShell and cmd) and `abc` (an sh script with LF line ends, for Git Bash and other sh)
-    in `<state folder>/bin`, each starting abc with the arguments passed through; a file already as it should be is
-    left alone. The folder."""
+    """Writes the launchers that start abc from a model's shell, in `<state folder>/bin`, and gives the folder: `abc`,
+    an sh script with LF line ends (Git Bash and other sh), and, for PowerShell and cmd, a copy of `abc.exe` when abc
+    is started by one (`abc_command`). A program takes its arguments as the shell gave them; a batch file would be read
+    by cmd.exe, which runs `&` and fills in `%NAME%` inside them, so none is written, and one an older abc left is
+    deleted. abc run as `python -m` has no `abc.exe`, and then PowerShell and cmd cannot reach it as `abc`: nothing but
+    a batch file could start a Python module from there.
+
+    A file already as it should be is left alone, and a folder this process wrote is not written again. A launcher
+    that another start is writing or a shell is running cannot be replaced on Windows: it is left as it is, as it
+    still starts abc."""
     command = list(command or abc_command())
     folder = Path(state_dir).expanduser().resolve() / BIN
+    if (folder, tuple(command)) in _LAUNCHED:
+        return folder
     folder.mkdir(parents=True, exist_ok=True)
-    cmd_line = " ".join(f'"{part}"' for part in command)
     sh_line = " ".join("'" + part.replace("\\", "/").replace("'", "'\\''") + "'" for part in command)
-    files = {"abc.cmd": f"@echo off\r\n{cmd_line} %*\r\n", "abc": f'#!/bin/sh\nexec {sh_line} "$@"\n'}
-    for name, text in files.items():
+    files = {"abc": f'#!/bin/sh\nexec {sh_line} "$@"\n'.encode("utf-8")}
+    if len(command) == 1 and Path(command[0]).name.lower() == "abc.exe":
+        files["abc.exe"] = Path(command[0]).read_bytes()
+    for name in ("abc.cmd", "abc.exe"):
+        if name not in files:
+            with contextlib.suppress(OSError):
+                (folder / name).unlink(missing_ok=True)  # it would come before the sh script, or start another abc
+    for name, data in files.items():
         path = folder / name
-        data = text.encode("utf-8")
         try:
             if path.read_bytes() == data:
                 continue
@@ -551,9 +568,15 @@ def launchers(state_dir: Path, command: Sequence[str] | None = None) -> Path:
             pass
         temp = path.with_name(f".{name}.{os.getpid()}.new")
         temp.write_bytes(data)
-        os.replace(temp, path)
+        try:
+            os.replace(temp, path)
+        except OSError:
+            temp.unlink(missing_ok=True)
+            if not path.is_file():
+                raise
         if name == "abc" and sys.platform != "win32":
             path.chmod(0o755)
+    _LAUNCHED.add((folder, tuple(command)))
     return folder
 
 
@@ -568,7 +591,7 @@ def path_env(env: Mapping[str, str] | None, folder: Path, base: Mapping[str, str
         key = next((name for name in base if name.upper() == "PATH"), "PATH")
         current = base.get(key, "")
     else:
-        current = out[key]
+        current = out[key] or ""
     parts = [part for part in current.split(os.pathsep) if part and os.path.normcase(part) != os.path.normcase(
         str(folder))]
     out[key] = os.pathsep.join([str(folder), *parts])

@@ -357,6 +357,8 @@ def test_plain_codex_argv_and_env_unchanged(tmp_path: Path, monkeypatch: pytest.
         "-C",
         str(tmp_path),
         "-c",
+        "agents.enabled=false",
+        "-c",
         'model_reasoning_effort="high"',
         "-c",
         'service_tier="fast"',

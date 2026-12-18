@@ -36,7 +36,7 @@ A host that declares the MCP tasks extension (`io.modelcontextprotocol/tasks`) r
 | `effort` | `None` | `"low"`, `"medium"`, `"high"` or `"xhigh"`. Defaults to the backend's |
 | `timeout_seconds` | `None` | The job's own deadline in seconds, clamped to 10 through 3600 (defaults to `AGENT_BRIDGE_DEFAULT_TIMEOUT`, 300) |
 | `wait_seconds` | `0` | Wait up to this many seconds before answering (max 300, also capped by the host's limit). Ignored on MCP task calls |
-| `response_file` | `False` | Save a finished non-empty reply to `<state_dir>/replies/<job_id>.md` and return a preview instead of `response`. Applies to the final task result and is forwarded into `next` on a receipt |
+| `response_file` | `False` | Save a finished non-empty reply to `<state_dir>/replies/<job_id>.md` and return a preview instead of `response`. The file is deleted after 30 days. Applies to the final task result and is forwarded into `next` on a receipt |
 | `fast` | `False` | The `codex` backend can request the faster service tier at about twice the quota. Pass it on each turn that needs it. Other backends, including `nvidia`, run as usual and return a `warning` |
 | `kind` | none | The kind of job: `look-up`, `read`, `edit`, `writing`, `build`, `review` or `hard`. With no `model`, the bridge picks the cheapest one good enough, with what is left of each plan weighed in, or the one you gave that kind with `/jobs`; the reply's `picked` says why. A `backend` given with it narrows the pick to that backend |
 | `size` | `normal` | `small`, `normal` or `large`, for the same pick |

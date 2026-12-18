@@ -1,7 +1,9 @@
 """The files a job is given, counted without any model, and how to split a load too big for one agent.
 
 `count` takes what `--files` named (files, folders, `PATH:START-END` for a part of a file), walks the folders (leaving
-out `SKIP_DIRS` and files that are not text) and counts the lines. `over_limit` says, when the total is over
+out `SKIP_DIRS` and files that are not text) and counts the lines. A file that may hold secrets
+(`toolsvc.gate.is_secret`, by its path and by the path a link leads to) is never given, named or found in a folder,
+and a walk follows no link: what a job is given may go to another provider. `over_limit` says, when the total is over
 `LINE_LIMIT`, how to split it into balanced groups by lines; a file over the limit alone is cut into parts of itself.
 """
 
@@ -11,8 +13,10 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
+from pathlib import PureWindowsPath
 
 from agent_bridge.chat.agents.wire import DROP_FOLDER
+from agent_bridge.toolsvc.gate import is_secret
 
 # The most lines one job is given unless `--whole` is passed. NOT MEASURED YET: to be set by measurement (the share of
 # its files a job really opens, by size, on the routes abc runs). The Lean Tests run gave four agents about 70,000 lines
@@ -48,6 +52,8 @@ class Scope:
     files: list[Given] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
     not_text: int = 0
+    secret: int = 0  # files that may hold secrets, left out
+    links: int = 0  # links found in a folder, not followed
     cut: bool = False  # more than FILES_MOST files
 
     @property
@@ -62,6 +68,10 @@ class Scope:
             extra.append(f"not found: {listed(self.missing)}")
         if self.not_text:
             extra.append(f"{plural(self.not_text, 'file')} not text, left out")
+        if self.secret:
+            extra.append(f"{plural(self.secret, 'file')} that may hold secrets, left out")
+        if self.links:
+            extra.append(f"{plural(self.links, 'link')} in a folder, not followed")
         if self.cut:
             extra.append(f"counted the first {FILES_MOST:,} files only")
         return text + (f" ({'; '.join(extra)})" if extra else "")
@@ -100,11 +110,45 @@ def count_lines(path: str) -> int | None:
     return lines + (1 if last and last != b"\n" else 0)
 
 
-def _walk(folder: str) -> list[str]:
+def _parts(path: str, cwd: str) -> tuple[str, ...]:
+    """The parts of `path` below `cwd` where it lies there, else all of its parts."""
+    try:
+        relative = os.path.relpath(path, cwd)
+    except ValueError:  # another drive
+        return PureWindowsPath(path).parts
+    if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+        return PureWindowsPath(path).parts
+    return PureWindowsPath(relative).parts
+
+
+def secret(path: str, cwd: str) -> bool:
+    """Whether the file at `path` may hold secrets (`toolsvc.gate.is_secret`), by its path and by the path it resolves
+    to (where a link leads): each by its parts below `cwd` where it lies there, else by all of them."""
+    return is_secret(_parts(path, cwd)) or is_secret(_parts(os.path.realpath(path), os.path.realpath(cwd)))
+
+
+def _link(path: str, scope: Scope) -> bool:
+    if os.path.islink(path) or os.path.isjunction(path):
+        scope.links += 1
+        return True
+    return False
+
+
+def _walk(folder: str, cwd: str, scope: Scope) -> list[str]:
+    """The files under `folder`: no link followed, no folder of `SKIP_DIRS`, no file that may hold secrets."""
     found: list[str] = []
+    real, real_cwd = os.path.realpath(folder), os.path.realpath(cwd)  # where the folder leads; nothing below is a link
     for root, dirs, files in os.walk(folder):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        found += [os.path.join(root, name) for name in sorted(files)]
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not _link(os.path.join(root, d), scope))
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            if _link(path, scope):
+                continue
+            if is_secret(_parts(path, cwd)) or is_secret(_parts(os.path.join(real, os.path.relpath(path, folder)),
+                                                                real_cwd)):
+                scope.secret += 1
+                continue
+            found.append(path)
         if len(found) > FILES_MOST:
             break
     return found
@@ -120,10 +164,13 @@ def count(entries: list[str], cwd: str) -> Scope:
             entry, start, end = match["path"], int(match["start"]), int(match["end"])
             start, end = max(1, min(start, end)), max(1, start, end)  # lines count from 1
         path = os.path.normpath(os.path.join(cwd, os.path.expanduser(entry)))
-        paths = _walk(path) if os.path.isdir(path) else [path] if os.path.isfile(path) else None
-        if paths is None:
+        if not (os.path.isdir(path) or os.path.isfile(path)):
             scope.missing.append(shown_path(path, cwd))
             continue
+        if secret(path, cwd):  # named, or the folder named: by where it leads too
+            scope.secret += 1
+            continue
+        paths = _walk(path, cwd, scope) if os.path.isdir(path) else [path]
         for one in paths:
             if len(scope.files) >= FILES_MOST:
                 scope.cut = True

@@ -386,7 +386,7 @@ def session_options(args: argparse.Namespace, cwd: str | None = None, saved: Any
         fresh_start=fresh_start_on(args, saved),
         fresh_start_warm=fresh_start_value(args, saved) == "warm",
         record_share=record_share_on(args, saved) if saved is not None else True,
-        guess=saved is not None and not getattr(args, "print_mode", False) and getattr(saved, "guess", None) != "off",
+        guess=saved is not None and not getattr(args, "print_mode", False) and getattr(saved, "guess", None) == "on",
         guess_nvidia=(saved is not None and not getattr(args, "print_mode", False)
                       and getattr(saved, "guess_nvidia", None) == "on"),
     )
@@ -609,12 +609,17 @@ WINDOW_COMMANDS = {"agent": "agent_bridge.chat.agents.client", "page": "agent_br
 
 def lead_options(options: Any) -> Any:
     """A lead of abc's own window: `abc agent` reachable from its shell (the launchers first on its PATH) and named in
-    its standing instructions, and the other ways to start sub-agents off: the bridge's server and the agent's own."""
+    its standing instructions, and the other ways to start sub-agents off: the bridge's server and the agent's own.
+    When the launchers cannot be written the options stay as they were, so the agent keeps the ways it has."""
     from agent_bridge.chat import record_cli
     from agent_bridge.chat.agents.routes import LEAD_NOTE
     from agent_bridge.config import state_dir_from_env
 
-    env = record_cli.path_env(options.env, record_cli.launchers(state_dir_from_env()))
+    try:
+        folder = record_cli.launchers(state_dir_from_env())
+    except OSError:
+        return options
+    env = record_cli.path_env(options.env, folder)
     return dataclasses.replace(options, env=env, bridge_server=False, own_agents=False, agents_note=LEAD_NOTE)
 
 
@@ -713,14 +718,15 @@ def _window(args: argparse.Namespace) -> int:
     notices += [line for line in (unknown, record_notice(args, saved)) if line]
     for line in notices:
         print(line, file=sys.stderr)
+    starter = _Starter(args, saved, notices, agent_chosen(args, saved))
     if args.carry_on is not None:
         try:
-            carry_on(args, session_options(args, saved=saved), agent)
+            starter.carry_first(agent)
         except carry.Refused as exc:  # said here: a window opened on it could not carry the conversation on either
             print(f"abc: {exc}", file=sys.stderr)
             return 2
     fresh = refresher(saved)
-    session = Session(_Starter(args, saved, notices, agent_chosen(args, saved)), agent, saved,
+    session = Session(starter, agent, saved,
                       History(default_history_path()), state_dir_from_env(), refresher=fresh, message=args.message,
                       pick=args.resume is PICK)
     code = window.Window(session).run()
@@ -756,6 +762,17 @@ class _Starter:
         self.args, self.saved, self.notices, self.chosen = args, saved, tuple(notices), chosen
         self.cwd, self.names = os.getcwd(), tuple(ORCHESTRATORS)
         self._order: list[tuple[str, str]] | None = None
+        self._carried: tuple[str, Any] | None = None  # the first start's `--carry-on`, worked out before the window
+
+    def carry_first(self, agent: str) -> None:
+        """The conversation `--carry-on` asks for, worked out once, before the window opens, as the first start of
+        `agent` would; raises `carry.Refused`. That start takes it rather than working it out again."""
+        self._carried = (agent, carry_on(self.args, self._options(self.args, agent)[0], agent))
+
+    def _options(self, args: argparse.Namespace, agent: str) -> tuple[Any, dict[str, str]]:
+        """The start's options before `record_reach`, which writes the launchers, and the saved values used."""
+        used = saved_start(args, self.saved, agent, mode=True)
+        return dataclasses.replace(session_options(args, cwd=self.cwd, saved=self.saved), **used), used
 
     def open(self, agent: str, *, moved: bool = False, model: str | None = None, effort: str | None = None,
              mode: str | None = None, carry_session: str | None = None) -> Any:
@@ -765,14 +782,15 @@ class _Starter:
                                          "switched": True, "mode": mode, "skip_permissions": False, "resume": None,
                                          "continue_last": False, "message": None, "carry_on": carry_session})
             notices = ()
-        used = saved_start(args, self.saved, agent, mode=True)
-        options = record_reach(dataclasses.replace(session_options(args, cwd=self.cwd, saved=self.saved), **used),
-                               agent)
+        options, used = self._options(args, agent)
+        options = record_reach(options, agent)
         from agent_bridge.chat import carry
         from agent_bridge.chat.contract import OrchestratorError
 
+        first, self._carried = self._carried, None
         try:
-            carried = carry_on(args, options, agent)
+            carried = first[1] if first is not None and first[0] == agent and not moved else carry_on(args, options,
+                                                                                                       agent)
         except carry.Refused as exc:
             raise OrchestratorError(str(exc)) from exc
         return self._agent(agent, options, carried, used, notices, saved_agent_line(args, self.saved, agent))

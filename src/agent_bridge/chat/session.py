@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import dataclasses
+import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,6 +52,7 @@ from agent_bridge.stream_events import StreamEvent
 TITLES = {**carrying.ROUTE_NAMES, "nvidia": "Open models"}  # the agents' names, in the picker's order
 CLOSE_SECONDS, FINISH_SECONDS = 10.0, 1.0  # an agent's close; then its records' last rows
 TOLD_GATHER = 0.3  # jobs whose runs end within this of each other are told to the lead in one line
+REFRESH_WAIT = 5.0  # seconds `/model` or `/jobs` waits for the other agents' lists the first time it is opened
 
 STARTING = "The session is starting: send it once it is ready."
 PICK_FIRST = "Pick a session to reopen, or press Esc for a new one."
@@ -103,6 +105,10 @@ class Agent:
     # entries' numbers); None when nothing was set aside for it.
     given: set[int] | None = None
     asked: str | None = None
+    # The session and the wall time a message was handed to it, and the same for the latest such message the agent
+    # then made a model call for (its usage came): a fresh start cannot be due while that is newer than the cache's life.
+    handed: tuple[str, float] | None = None
+    called: tuple[str, float] | None = None
 
 
 class Starter(Protocol):
@@ -223,8 +229,13 @@ class Session:
 
     async def start(self) -> None:
         await self.jobs.open()
-        await asyncio.to_thread(kept.drop_old, self.state_dir / "results", kept.RESULT_DAYS, kept.RESULT_NAME)
-        agent = await self._open(self._first_agent)
+        # Old big results go while the first agent's start is made (`Starter.open`), and are gone before it runs.
+        dropping = asyncio.get_running_loop().run_in_executor(  # handed over now, not at the first wait below
+            None, kept.drop_old, self.state_dir / "results", kept.RESULT_DAYS, kept.RESULT_NAME)
+        try:
+            agent = await self._open(self._first_agent)
+        finally:
+            await dropping
         if agent is None:
             return
         reader = getattr(agent.orchestrator, "saved_sessions", None)
@@ -407,6 +418,8 @@ class Session:
             else:
                 self._spawn(self._quietly("answer", agent.orchestrator.answer(event.request_id, yes)))
         elif isinstance(event, UsageUpdated):
+            if event.tokens and any(count > 0 for count in event.tokens.values()):
+                agent.called = agent.handed  # a model call was made for the message handed last
             if event.answers == "read_limits":
                 self.limits.clear()  # a read's answer is the whole list (contract rule 15)
             self.limits.update((limit.name, limit) for limit in event.limits)
@@ -466,8 +479,7 @@ class Session:
             self.tell(Notice(line))
         if self.refresher is not None and not self._refreshing:
             self._refreshing = True
-            self._spawn(self.refresher.run(self._say, lambda: self.agent.name if self.agent else "",
-                                           lambda: self.settings.updates == "always"))
+            self._spawn(self.refresher.run(self._say, *self._refresh_on()))
         if self.pick:  # `abc -r` on a route that lists its sessions while it runs
             self.pick = False
             if ready.capabilities.sessions:
@@ -775,8 +787,11 @@ class Session:
                 raise OrchestratorError(NOT_SENT_YET)
             owner = agent.record.owner(text) if agent.record is not None and own else None  # before its turn
             guessed = self.guesser.owner(text) if self.guesser is not None and own else None
+            handed = time.time()  # before the send: the agent's first call for it begins after
             try:
                 await agent.orchestrator.send(sent, carried.attachments)
+                if agent.ready is not None and not sent.lstrip().startswith("/"):
+                    agent.handed = (agent.ready.session_id, handed)
             except BaseException:
                 if agent.record is not None:
                     agent.record.withdraw(owner)
@@ -841,8 +856,14 @@ class Session:
             self.tell(Notice(carried.line))
 
     def _fresh_due(self, agent: Agent, text: str) -> bool:
-        """Claude Code's session may be started again before this message (`handover.py`): nothing else is waiting."""
-        ready = agent.ready
+        """Claude Code's session may be started again before this message (`handover.py`): nothing else is waiting, and
+        what the window holds does not already rule it out. With the warm rule off, a session that made a model call
+        for a message handed to it less than the cache's life ago has gone on from a call that began after that, so
+        its cache is not cold: nothing is flushed or read for it. Anything not known here leaves it to the records."""
+        ready, called = agent.ready, agent.called
+        if (ready is not None and called is not None and called[0] == ready.session_id
+                and not agent.options.fresh_start_warm and time.time() - called[1] < handover.CACHE_LIFE_SECONDS):
+            return False
         return (ready is not None and agent.trace is not None and agent.record is not None
                 and agent.options.fresh_start and ready.orchestrator == handover.ROUTE
                 and not text.lstrip().startswith("/") and not (self.queue or self.steering or self.switching)
@@ -893,6 +914,8 @@ class Session:
     async def interrupt(self) -> None:
         if self.shell is not None:
             self.shell.cancel()
+        elif self._preparing and self.fresh is not None:  # the fresh start's `/clear` is on its way
+            self.fresh.stop.set()  # the wait for it ends, its turn is stopped and the message goes (`handing.py`)
         elif self._preparing:  # the agent has nothing to stop yet
             self._stopped = True
         elif self.agent is not None and self.agent.ready is not None and not self.agent.ended:
@@ -914,6 +937,7 @@ class Session:
         name, _, rest = text[1:].partition(" ")
         name, arg = name.strip().lower(), rest.strip()
         if name == "jobs" and self.refresher is not None:
+            await self._refreshed()
             self.tell(Notice(await asyncio.to_thread(job_commands.jobs, self.refresher, self.settings, arg.lower())))
             return True
         if name in ("update", "install") and self.refresher is not None:
@@ -1109,7 +1133,25 @@ class Session:
             return NO_MOVE_TURN
         return NO_MOVE_TASKS if self.tasks.running(but=self.jobs.jobs) else ""
 
+    def _refresh_on(self) -> tuple[Callable[[], str], Callable[[], bool]]:
+        """What the refresher asks each round: the agent the window is on, and whether updates go in unasked."""
+        return lambda: self.agent.name if self.agent else "", lambda: self.settings.updates == "always"
+
+    async def _refreshed(self, wait: float = REFRESH_WAIT) -> bool:
+        """The refresher's round of every agent and the scores, which its first round leaves for later, asked the
+        first time something needs it, and waited for up to `wait` seconds: True when it was."""
+        return self.refresher is not None and await self.refresher.rest(self._say, *self._refresh_on(), wait=wait)
+
     async def agents(self) -> tuple[AgentColumn, ...]:
+        """The picker's columns. Opened before the other agents were asked, it asks them, and waits for them only
+        when one has no list kept to show."""
+        columns = await self._columns()
+        empty = any(not column.models for column in columns if not column.here)
+        if await self._refreshed(REFRESH_WAIT if empty else 0.0):
+            columns = await self._columns()
+        return columns
+
+    async def _columns(self) -> tuple[AgentColumn, ...]:
         agent, why, columns = self.agent, self._no_move(), []
         for name in self._names():
             title = TITLES.get(name, name)

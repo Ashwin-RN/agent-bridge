@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat.contract import ModelChoice
+from agent_bridge.chat.settings import locked
 from agent_bridge.model_names import load, models_path
 
 # The modes that ask before an agent acts (or plan), by every agent's names, and the one an agent starts in when the
@@ -21,22 +22,49 @@ ASKING = frozenset({"default", "acceptEdits", "accept-edits", "auto", "plan", "a
 ASK_MODE = {"claude": "default", "agy": "default", "codex": "ask", "nvidia": "ask"}
 
 
+REPLACE_TRIES = 10  # times a file is put in place before it is let go
+REPLACE_PAUSE = 0.02  # seconds between them
+
+
 def write_json(path: Path, value: Any) -> None:
-    """Puts the file in place whole. One that cannot be written is let go."""
-    temp = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False) as out:
-            temp = out.name
-            json.dump(value, out, ensure_ascii=False)
-        os.replace(temp, path)
-    except OSError:
-        if temp is not None:
-            Path(temp).unlink(missing_ok=True)
+    """Puts the file in place whole. Windows refuses the replace while another window has the file open: it is tried
+    again a few times, and `value`, when it is a function, is made again at each try, so what another window wrote
+    meanwhile is kept. One that cannot be written is let go."""
+    for attempt in range(REPLACE_TRIES):
+        temp = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, suffix=".tmp",
+                                             delete=False) as out:
+                temp = out.name
+                json.dump(value() if callable(value) else value, out, ensure_ascii=False)
+            os.replace(temp, path)
+            return
+        except OSError as exc:
+            if temp is not None:
+                Path(temp).unlink(missing_ok=True)
+            if not isinstance(exc, PermissionError) or attempt == REPLACE_TRIES - 1:
+                return
+        time.sleep(REPLACE_PAUSE)
 
 
 def _entry(saved: dict[str, Any], agent: str) -> dict[str, Any]:
     return saved[agent] if isinstance(saved.get(agent), dict) else {}
+
+
+def _keep(state_dir: Path, agent: str, fields: dict[str, Any]) -> None:
+    """Puts `fields` in `agent`'s entry, the file read again just before each write, so another agent's entry, or
+    another window's, stays as it is there. A file that is there and cannot be read now is not written over."""
+    def merged() -> dict[str, Any]:
+        try:
+            saved = json.loads(models_path(state_dir).read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):  # none yet, or not JSON: as `load` reads it
+            saved = {}
+        saved = saved if isinstance(saved, dict) else {}
+        return {**saved, agent: {**_entry(saved, agent), **fields}}
+
+    with locked(models_path(state_dir)):  # read and written under one lock: two windows' entries both stay
+        write_json(models_path(state_dir), merged)
 
 
 def remember(state_dir: Path, agent: str, models: Sequence[ModelChoice], efforts: Sequence[str],
@@ -44,12 +72,10 @@ def remember(state_dir: Path, agent: str, models: Sequence[ModelChoice], efforts
     """Keeps what `agent` listed and the model and level its session is on, and the plan when one was read."""
     if not models:
         return
-    saved = load(state_dir)
-    entry = {**_entry(saved, agent), "models": [asdict(m) for m in models], "efforts": list(efforts), "model": model,
-             "effort": effort}
+    fields = {"models": [asdict(m) for m in models], "efforts": list(efforts), "model": model, "effort": effort}
     if plan:
-        entry.update(plan=plan, plan_at=time.time())
-    write_json(models_path(state_dir), {**saved, agent: entry})
+        fields.update(plan=plan, plan_at=time.time())
+    _keep(state_dir, agent, fields)
 
 
 def listed_at(state_dir: Path, agent: str) -> float:
@@ -63,16 +89,14 @@ def refreshed(state_dir: Path, agent: str, models: Sequence[ModelChoice], effort
     """Keeps a list read beside the sessions: the model and level last used stay. Gives the names that are new and
     those that went since the last such list; none at the first."""
     now = time.time() if now is None else now
-    saved = load(state_dir)
-    entry = dict(_entry(saved, agent))
     labels = list(dict.fromkeys(m.label for m in models))
-    before = entry.get("listed")
-    entry.update(models=[asdict(m) for m in models], listed=labels, listed_at=now)
+    before = _entry(load(state_dir), agent).get("listed")
+    fields: dict[str, Any] = {"models": [asdict(m) for m in models], "listed": labels, "listed_at": now}
     if efforts:
-        entry["efforts"] = list(efforts)
+        fields["efforts"] = list(efforts)
     if plan:
-        entry.update(plan=plan, plan_at=now)
-    write_json(models_path(state_dir), {**saved, agent: entry})
+        fields.update(plan=plan, plan_at=now)
+    _keep(state_dir, agent, fields)
     if not isinstance(before, list):
         return [], []
     return [label for label in labels if label not in before], [str(old) for old in before if old not in labels]

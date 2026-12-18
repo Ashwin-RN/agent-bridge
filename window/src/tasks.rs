@@ -17,6 +17,7 @@ pub struct Task {
     pub colour: &'static str,
     started: Instant,
     ended: Option<Instant>,
+    gone: bool, // its row was taken off once its time was up
     pub painter: Painter,
     /// What the user wrote to it that is not in its conversation yet.
     pub waiting: Vec<String>,
@@ -30,6 +31,11 @@ impl Task {
         self.told.name.as_deref().or(self.told.label.as_deref()).unwrap_or(&self.told.task_id)
     }
     /// The name, with the agent's own word for the task when that says something else.
+    /// It ended as long ago as its row stays.
+    #[cfg(test)]
+    pub fn age(&mut self) {
+        self.ended = self.ended.and_then(|at| at.checked_sub(KEPT));
+    }
     pub fn whose(&self) -> String {
         match &self.told.label {
             Some(label) if label != self.name() && self.told.activity => format!("{} ({label})", self.name()),
@@ -81,7 +87,8 @@ impl Tasks {
             let painter = Painter::new(cwd, false);
             // running until told otherwise: what is first heard of as ended ends here
             let told = TaskUpdated { state: "started".into(), ..Default::default() };
-            self.list.push(Task { told, colour, started: Instant::now(), ended: None, painter, waiting: Vec::new() });
+            let started = Instant::now();
+            self.list.push(Task { told, colour, started, ended: None, gone: false, painter, waiting: Vec::new() });
             self.list.len() - 1
         });
         let task = &mut self.list[n];
@@ -105,7 +112,7 @@ impl Tasks {
         // a sub-agent may be given more work after it ended: its row counts each run by itself
         match (ran, task.running()) {
             (true, false) => {
-                task.ended = Some(Instant::now());
+                (task.ended, task.gone) = (Some(Instant::now()), false);
                 task.painter.close("Ended");
                 if !task.told.messages {
                     task.waiting.clear();
@@ -145,10 +152,15 @@ impl Tasks {
         let recent = |t: &Task| t.ended.is_none_or(|at| at.elapsed() < KEPT);
         (0..self.list.len()).filter(|n| self.at.is_some() || recent(&self.list[*n])).collect()
     }
-    /// When an ended task's row is to go.
+    /// When an ended task's row is to go: a time already past until `sweep` has taken it off.
     pub fn due(&self) -> Option<Instant> {
-        let ends = self.list.iter().filter_map(|t| t.ended).map(|at| at + KEPT);
-        ends.filter(|at| *at > Instant::now()).min()
+        self.list.iter().filter(|t| !t.gone).filter_map(|t| t.ended).map(|at| at + KEPT).min()
+    }
+    /// The rows whose time is up are taken off at the next frame.
+    pub fn sweep(&mut self, now: Instant) {
+        for task in self.list.iter_mut().filter(|t| t.ended.is_some_and(|at| at + KEPT <= now)) {
+            task.gone = true;
+        }
     }
     pub fn step(&mut self, down: bool) {
         if let Some(at) = self.at {

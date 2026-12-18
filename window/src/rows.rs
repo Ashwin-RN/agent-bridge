@@ -240,8 +240,9 @@ impl Step {
     /// What is said under the head line, and how many lines more there are.
     fn result(&self, expanded: bool) -> (Vec<String>, usize) {
         let most = if expanded { MANY } else { FEW };
-        let so_far = printed(&self.output);
-        if matches!(self.state, State::Running | State::Stopped) && !so_far.trim().is_empty() {
+        // output still coming is raw; `finish` made what came at the end printable once
+        let so_far = matches!(self.state, State::Running | State::Stopped).then(|| printed(&self.output));
+        if let Some(so_far) = so_far.filter(|s| !s.trim().is_empty()) {
             let mut shown: Vec<String> =
                 so_far.lines().rev().filter(|l| !l.trim().is_empty()).take(most).map(String::from).collect();
             shown.reverse();

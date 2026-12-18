@@ -8,17 +8,15 @@ from pathlib import Path
 
 from agent_bridge.models import JobRecord
 from agent_bridge.quota import (
-    build_quota_advisory,
+    build_quota_view,
     has_passed_reset,
     parse_codex_rate_limits,
     parse_neon_usage_envelope,
 )
 from agent_bridge.storage import BridgeStore
-from agent_bridge.usage import (
-    compute_agy_usage_delta,
-    normalize_usage,
-    sum_agy_step_usages,
-)
+from agent_bridge.backends.agy import compute_agy_usage_delta, normalize_agy_usage, sum_agy_step_usages
+from agent_bridge.backends.claude import normalize_claude_usage
+from agent_bridge.backends.codex import normalize_codex_usage
 
 
 def _started(record: JobRecord) -> JobRecord:
@@ -27,8 +25,7 @@ def _started(record: JobRecord) -> JobRecord:
 
 
 def test_normalize_usage_preserves_provider_metrics() -> None:
-    neon, neon_meta = normalize_usage(
-        "neon",
+    neon, neon_meta = normalize_agy_usage(
         {
             "input_tokens": 3084,
             "output_tokens": 4,
@@ -48,8 +45,7 @@ def test_normalize_usage_preserves_provider_metrics() -> None:
     assert neon_meta["provider"] == "antigravity"
     assert neon_meta["cache_read_tokens"] == 8727
 
-    codex, codex_meta = normalize_usage(
-        "codex",
+    codex, codex_meta = normalize_codex_usage(
         {
             "input_tokens": 2000,
             "cached_input_tokens": 500,
@@ -73,8 +69,8 @@ def test_normalize_usage_preserves_provider_metrics() -> None:
 
 def test_normalize_usage_counts_boolean_token_counters() -> None:
     raw = {"input_tokens": True, "output_tokens": 4}
-    for backend in ("neon", "codex", "claude"):
-        norm, _ = normalize_usage(backend, raw)
+    for normalize in (normalize_agy_usage, normalize_codex_usage, normalize_claude_usage):
+        norm, _ = normalize(raw)
         assert norm == {
             "input_tokens": 1,
             "output_tokens": 4,
@@ -82,8 +78,7 @@ def test_normalize_usage_counts_boolean_token_counters() -> None:
             "reasoning_tokens": 0,
             "total_tokens": 5,
         }
-    mixed, _ = normalize_usage(
-        "neon",
+    mixed, _ = normalize_agy_usage(
         {"input_tokens": False, "output_tokens": 2.9, "cache_read_tokens": "7", "thinking_tokens": None},
     )
     assert mixed == {
@@ -431,30 +426,16 @@ def test_weekly_reset_awareness_and_three_pool_advisory() -> None:
         now_utc=now,
     )
 
-    advisory = build_quota_advisory(
-        {"codex": codex_q, "neon": neon_q},
-        now_utc=now,
-        codex_default_label="gpt-6.2-sol (effort=high)",
-    )
-    assert advisory["recommended_order"][0] == "codex"
-    assert len(advisory["expiring_weekly_alerts"]) == 1
-    assert "codex" in advisory["expiring_weekly_alerts"][0].lower()
+    view = build_quota_view({"codex": codex_q, "neon": neon_q}, now=now.timestamp())
+    assert view["order"][0] == "codex"
+    assert view["summary"].startswith("Use codex first")
 
-    pools_by_name = {p["pool"]: p for p in advisory["pools"]}
-    assert set(pools_by_name.keys()) == {"codex", "agy_gemini", "agy_claude_gpt"}
+    pools_by_name = {p["pool"]: p for p in view["pools"]}
     assert pools_by_name["codex"]["priority"] == "use_before_reset"
-    assert pools_by_name["codex"]["weekly"]["signal"] == "expiring_soon_use_it"
+    assert pools_by_name["codex"]["weekly"]["state"] == "expiring"
     assert pools_by_name["codex"]["weekly"]["resets_in"] == "14h"
-    assert pools_by_name["agy_claude_gpt"]["weekly"]["signal"] == "idle_full"
-    assert pools_by_name["agy_claude_gpt"]["priority"] == "high"
-    assert "Claude Opus 5.5" in pools_by_name["agy_claude_gpt"]["models"]
-
-    # Upcoming resets sorted soonest-first across all involved models!
-    assert len(advisory["upcoming_resets"]) == 4
-    assert advisory["upcoming_resets"][0]["pool"] == "agy_gemini"
-    assert advisory["upcoming_resets"][0]["window"] == "5h"
-    assert advisory["upcoming_resets"][2]["pool"] == "codex"
-    assert advisory["upcoming_resets"][2]["window"] == "weekly"
+    assert pools_by_name["agy_gemini"]["priority"] != "use_before_reset"
+    assert pools_by_name["agy_claude_gpt"]["weekly"]["state"] == "not_started"
 
 
 def test_sqlite_usage_tracks_agy_claude_gpt_pool_separately(tmp_path: Path) -> None:
@@ -733,13 +714,13 @@ def test_quota_advisory_handles_passed_reset_and_all_exhausted_honestly() -> Non
         now_utc=now,
     )
     assert has_passed_reset(codex_stale, now_utc=now) is True
-    adv_stale = build_quota_advisory({"codex": codex_stale}, now_utc=now)
-    assert adv_stale["expiring_weekly_alerts"] == []
-    assert adv_stale["recommended_order"] == []
-    assert adv_stale["pools"][0]["priority"] == "stale"
-    assert adv_stale["pools"][0]["weekly"]["signal"] == "stale_reset"
-    assert "Best available pool" not in adv_stale["summary"]
-    assert "stale" in adv_stale["summary"].lower() or "passed reset" in adv_stale["summary"].lower()
+    view_stale = build_quota_view({"codex": codex_stale}, now=now.timestamp())
+    assert view_stale["order"] == []
+    stale_pool = next(p for p in view_stale["pools"] if p["pool"] == "codex")
+    assert stale_pool["priority"] == "stale"
+    assert stale_pool["weekly"]["state"] == "stale"
+    assert "first" not in view_stale["summary"]
+    assert "stale" in view_stale["summary"].lower()
 
     # 2. All pools exhausted -> recommended_order is empty and summary must NOT claim a best pool!
     future_weekly_iso = (now + timedelta(days=2)).isoformat().replace("+00:00", "Z")
@@ -774,8 +755,9 @@ def test_quota_advisory_handles_passed_reset_and_all_exhausted_honestly() -> Non
         },
         now_utc=now,
     )
-    adv_ex = build_quota_advisory({"codex": codex_ex, "neon": neon_ex}, now_utc=now)
-    assert adv_ex["recommended_order"] == []
-    assert all(p["priority"] == "avoid" for p in adv_ex["pools"])
-    assert "Best available pool" not in adv_ex["summary"]
-    assert "exhausted" in adv_ex["summary"].lower()
+    view_ex = build_quota_view({"codex": codex_ex, "neon": neon_ex}, now=now.timestamp())
+    assert view_ex["order"] == []
+    read_pools = [p for p in view_ex["pools"] if p["pool"] in {"codex", "agy_gemini"}]
+    assert len(read_pools) == 2 and all(p["priority"] == "avoid" for p in read_pools)
+    assert "first" not in view_ex["summary"]
+    assert "exhausted" in view_ex["summary"].lower()

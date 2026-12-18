@@ -14,8 +14,13 @@ STOPS_DIRNAME = "stops"
 WATCH_SECONDS = 0.5  # how often a process that runs jobs looks
 
 
+def valid_job_id(job_id: str) -> bool:
+    """Whether `job_id` can be a job's id, and so name a file of its own."""
+    return bool(job_id) and all(c.isalnum() or c in "-_." for c in job_id) and not job_id.startswith(".")
+
+
 def _path(state_dir: Path, job_id: str) -> Path:
-    if not job_id or job_id.startswith(".") or not all(c.isalnum() or c in "-_." for c in job_id):
+    if not valid_job_id(job_id):
         raise ValueError(f"{job_id!r} is not a job id")
     return Path(state_dir) / STOPS_DIRNAME / job_id
 

@@ -18,12 +18,14 @@ from agent_bridge.backends.base import (
     BackendAdapter,
     BackendDefaults,
     Capabilities,
-    CommandSpec,
-    ParsedStream,
     QuotaPoolSpec,
+    cli_health,
+    stderr_reader,
+    stdout_reader,
     to_int,
     unhealthy_payload,
 )
+from agent_bridge.status_text import MODEL_FACTS
 
 if TYPE_CHECKING:
     from agent_bridge.config import EffortLevel, Settings
@@ -56,6 +58,8 @@ CLAUDE_READ_ONLY_PERMISSION_MODE = "dontAsk"
 CLAUDE_READ_ONLY_REMOVED_TOOLS: tuple[str, ...] = ("Write", "Edit", "NotebookEdit")
 # Credentials that make `claude` bill an API account instead of the plan it is signed in to.
 CLAUDE_API_CREDENTIAL_ENV: tuple[str, ...] = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+# How the user signed `claude` in to their plan: passed on, whatever the trim of credential names.
+CLAUDE_PLAN_CREDENTIAL_ENV: tuple[str, ...] = ("CLAUDE_CODE_OAUTH_TOKEN",)
 # `auto` accepts file edits and lets Claude Code's own classifier decide each shell command.
 CLAUDE_EDIT_PERMISSION_MODE = "auto"
 # The classifier allows a push that the prompt asked for, and a subagent has no sandbox to stop the
@@ -514,6 +518,8 @@ def build_claude_args(
     effective_effort: str | None,
 ) -> list[str]:
     """Build the `claude` argv. The prompt always goes in on stdin."""
+    from agent_bridge.chat.claude import LEFT_OUT_TOOLS
+
     args = [
         *base,
         "-p",
@@ -528,10 +534,12 @@ def build_claude_args(
         "--permission-mode",
         CLAUDE_READ_ONLY_PERMISSION_MODE if request.mode == "read_only" else CLAUDE_EDIT_PERMISSION_MODE,
     ]
+    # abc's small start: the tools of the parts it leaves out of Claude Code's start, taken out of the model's context.
+    left_out = [tool for tools in LEFT_OUT_TOOLS.values() for tool in tools]
     if request.mode == "read_only":
-        args.extend(["--disallowedTools", *CLAUDE_READ_ONLY_REMOVED_TOOLS])
+        args.extend(["--disallowedTools", *CLAUDE_READ_ONLY_REMOVED_TOOLS, *left_out])
     else:
-        args.extend(["--disallowedTools", *CLAUDE_EDIT_DENY_RULES])
+        args.extend(["--disallowedTools", *CLAUDE_EDIT_DENY_RULES, *left_out])
     if effective_model:
         args.extend(["--model", effective_model])
     if effective_effort:
@@ -553,37 +561,17 @@ class ClaudeRunner:
         return resolve_claude_command(self._settings.claude_bin)
 
     async def check_health(self) -> dict[str, Any]:
-        from agent_bridge.runners import _check_cli_health, probe_env
-
-        try:
-            cmd = self.resolve_command()
-        except Exception as exc:
-            return {
-                "command_found": False,
-                "healthy": False,
-                "available": False,
-                "command": None,
-                "version": None,
-                "error": str(exc),
-            }
-        healthy, version, err = await _check_cli_health(cmd, env=probe_env(self._settings))
-        available = healthy
-        parsed = parse_claude_version(version)
-        if healthy and parsed is not None and parsed < CLAUDE_MIN_VERSION:
-            available = False
-            err = (
+        health = await cli_health(self)
+        if not health["command_found"]:
+            return health
+        parsed = parse_claude_version(health["version"])
+        if health["healthy"] and parsed is not None and parsed < CLAUDE_MIN_VERSION:
+            health["available"] = False
+            health["error"] = (
                 f"Claude Code {'.'.join(map(str, parsed))} is too old for the bridge: it needs "
                 f"{'.'.join(map(str, CLAUDE_MIN_VERSION))} or newer (for --permission-prompts). Update it."
             )
-        return {
-            "command_found": True,
-            "healthy": healthy,
-            "available": available,
-            "command": cmd,
-            "version": version,
-            "auth": self._settings.claude_auth,
-            "error": err,
-        }
+        return {**health, "auth": self._settings.claude_auth}
 
     def effective_model_and_effort(
         self,
@@ -624,17 +612,22 @@ class ClaudeRunner:
         )
 
     def build_env(self, request: RunRequest) -> dict[str, str]:
-        from agent_bridge.backends.nvidia import strip_env_var
-        from agent_bridge.nesting import CLAUDE_SESSION_ENV, subagent_env
+        from agent_bridge.chat.claude import small_start_env
+        from agent_bridge.chat.settings import CLAUDE_PARTS
+        from agent_bridge.nesting import CLAUDE_SESSION_ENV
+        from agent_bridge.runners import job_env
 
-        drop: tuple[str, ...] = CLAUDE_SESSION_ENV
-        if self._settings.claude_auth != "inherit":
-            # With one of these set, `claude` bills that API account even when it is signed in to a plan.
-            # The job is filed under the plan's pool, so the variable is left out unless asked for.
-            drop = (*drop, *CLAUDE_API_CREDENTIAL_ENV)
-        env = subagent_env(job_id=request.job_id, owner_id=request.owner_id, drop=drop)
-        strip_env_var(env, self._settings.nvidia_key_env)
-        return env
+        # With an API credential set, `claude` bills that API account even when it is signed in to a plan.
+        # The job is filed under the plan's pool, so they are left out unless `claude_auth` is `inherit`.
+        inherit = self._settings.claude_auth == "inherit"
+        env = job_env(
+            self._settings,
+            request,
+            cli="claude",
+            drop=CLAUDE_SESSION_ENV if inherit else (*CLAUDE_SESSION_ENV, *CLAUDE_API_CREDENTIAL_ENV),
+            keep=(*CLAUDE_PLAN_CREDENTIAL_ENV, *CLAUDE_API_CREDENTIAL_ENV) if inherit else CLAUDE_PLAN_CREDENTIAL_ENV,
+        )
+        return small_start_env(env, frozenset(CLAUDE_PARTS))  # abc's small start, as in its own sessions
 
     async def _run_once(
         self,
@@ -829,40 +822,6 @@ class ClaudeRunner:
                 if activity:
                     on_activity(activity)
 
-        async def _read_stdout() -> None:
-            assert proc.stdout is not None
-            buf = bytearray()
-            try:
-                while True:
-                    chunk = await proc.stdout.read(65536)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    while True:
-                        nl_idx = buf.find(b"\n")
-                        if nl_idx == -1:
-                            break
-                        raw_line = bytes(buf[: nl_idx + 1])
-                        del buf[: nl_idx + 1]
-                        _handle_stdout_line(raw_line.decode("utf-8", errors="replace"))
-            except asyncio.CancelledError:
-                if buf:
-                    tail = bytes(buf)
-                    buf.clear()
-                    _handle_stdout_line(tail.decode("utf-8", errors="replace"))
-                raise
-            if buf:
-                _handle_stdout_line(bytes(buf).decode("utf-8", errors="replace"))
-
-        async def _read_stderr() -> None:
-            assert proc.stderr is not None
-            while True:
-                chunk = await proc.stderr.read(8192)
-                if not chunk:
-                    break
-                stderr_chunks.append(chunk)
-                slog.err_chunk(chunk)
-
         cancelled = False
         timed_out_locally = False
         process_stopped = True
@@ -876,8 +835,8 @@ class ClaudeRunner:
                 process_stopped = await run_managed_process_io(
                     proc,
                     managed,
-                    read_stdout=_read_stdout,
-                    read_stderr=_read_stderr,
+                    read_stdout=stdout_reader(proc, _handle_stdout_line),
+                    read_stderr=stderr_reader(proc, stderr_chunks, slog),
                     write_stdin=_write_stdin,
                     timeout=wait_budget,
                 )
@@ -1127,8 +1086,6 @@ class ClaudeAdapter(BackendAdapter):
     cli_name = "claude"
     aliases = ("claude-code", "claude_code", "anthropic")
     dashboard_order = 30
-    advisory_order = 20
-    missing_terminal_event_name = "result"
     capabilities = Capabilities(
         resume=True,
         worktree=True,
@@ -1137,7 +1094,7 @@ class ClaudeAdapter(BackendAdapter):
         fast_tier=False,
         extra_dirs=True,
         extra_dirs_on_resume=True,
-        reports_observed_model=True,
+        reports_observed_model=MODEL_FACTS["claude"].reports_observed,
         model_encodes_effort=False,
         cumulative_session_usage=False,
         tracks_native_subagents=True,
@@ -1153,19 +1110,10 @@ class ClaudeAdapter(BackendAdapter):
             quota_view_no_reading="no reading: no Claude job has reported one",
             shared_note=CLAUDE_SHARED_NOTE,
             shared_note_suffix="shared with your own Claude sessions",
-            shared_advisory_note=(
-                "It is the same allowance the user's own Claude sessions use: "
-                "spend it only when the task calls for Claude."
-            ),
             default_source="last_claude_job",
-            advisory_models_fallback=(f"{DEFAULT_CLAUDE_MODEL} ({DEFAULT_CLAUDE_EFFORT})",),
             quota_display_order=40,
         ),
     )
-
-    @property
-    def default_model_label(self) -> str:
-        return "Claude's default model"
 
     def defaults(self, settings: Settings) -> BackendDefaults:
         return BackendDefaults(
@@ -1185,48 +1133,8 @@ class ClaudeAdapter(BackendAdapter):
     def resolve_command(self, settings: Settings) -> list[str]:
         return resolve_claude_command(settings.claude_bin)
 
-    def build_command(
-        self,
-        request: RunRequest,
-        *,
-        cmd: list[str],
-        model: str | None = None,
-        effort: str | None = None,
-        **kwargs: Any,
-    ) -> CommandSpec:
-        _ = kwargs
-        argv = build_claude_args(
-            request, base=cmd, effective_model=model, effective_effort=effort,
-        )
-        return CommandSpec(argv=argv, stdin_text=request.prompt)
-
-    def parse_stream(
-        self,
-        lines: list[str],
-        *,
-        request: RunRequest | None = None,
-    ) -> ParsedStream:
-        _ = request
-        parsed = parse_claude_stream_events(lines)
-        return ParsedStream(
-            session_id=parsed["session_id"],
-            model=parsed["model"],
-            response=parsed["response"],
-            usage=parsed["usage"],
-            terminal_event_seen=bool(parsed["result_seen"]),
-            is_error=bool(parsed["is_error"]),
-            errors=tuple(parsed["errors"]),
-            extra=parsed,
-        )
-
     def describe_event(self, event: dict[str, Any]) -> str | None:
         return _describe_claude_event(event)
-
-    def normalize_usage(
-        self,
-        raw_usage: dict[str, Any] | None,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        return normalize_claude_usage(raw_usage)
 
     async def probe_backend(
         self,

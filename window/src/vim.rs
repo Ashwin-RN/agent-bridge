@@ -146,6 +146,11 @@ impl Vim {
         self.keys.clear();
     }
 
+    /// The window put other text in: an insertion under way began in text that is gone, and is not kept for `.`.
+    pub fn replaced(&mut self) {
+        self.insert = None;
+    }
+
     /// Whether a letter goes into the text.
     pub fn types(&self) -> bool {
         self.mode == Mode::Insert

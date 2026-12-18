@@ -60,7 +60,7 @@ answer when a message forbids running anything; `off` never does. With the work
 record off there is none whatever this says. Given for one start with `--fresh-start`; edited by hand, as the others.
 
 `guess` is the next message guessed after each reply and shown dim in the empty prompt, on Claude Code (its own
-`--prompt-suggestions`, a small extra request of the same plan): `on`, the default, or `off`. `/config` saves it.
+`--prompt-suggestions`, a small extra request of the same plan): `off`, the default, or `on`. `/config` saves it.
 `guess_nvidia` is the same on Codex, agy and NVIDIA, made by abc with a call to a free model of NVIDIA's that sends it
 the owner's last message and the end of the reply (`guess.py`): `off`, the default, or `on`. `/config` saves it.
 
@@ -127,7 +127,7 @@ RECORD = ("on", "off")
 # The fresh start on Claude Code (`handover.py`): the first is abc's default.
 FRESH_START = ("on", "off", "warm")
 RECORD_SHARE = ("on", "off")
-GUESS = ("on", "off")
+GUESS = ("off", "on")
 # The moving strip of the scene's colours on the prompt's edge while abc works: the first is abc's default.
 STRIP = ("on", "off")
 UPDATES = ("ask", "always", "off")
@@ -455,8 +455,8 @@ def _patch(raw: dict[str, Any], key: tuple[str, ...], value: str | bool | None) 
 
 @contextlib.contextmanager
 def _locked(path: Path) -> Iterator[None]:
-    """Holds the settings file's lock for the length of one save: the file `config.json.lock`, made only if it is
-    not there and removed after the save. A lock left by a window that died (older than `LOCK_STALE`) is removed.
+    """Holds a state file's lock for the length of one save (the settings file's, and `models_seen`'s and the prompt
+    history's): the file `<name>.lock`, made only if it is not there and removed after the save. A lock left by a window that died (older than `LOCK_STALE`) is removed.
     A lock that cannot be made, or is not had within `LOCK_WAIT`, does not stop the save: it goes on without it."""
     lock = path.with_name(path.name + LOCK_SUFFIX)
     held = False
@@ -490,6 +490,9 @@ def _locked(path: Path) -> Iterator[None]:
         if held:
             with contextlib.suppress(OSError):
                 lock.unlink()
+
+
+locked = _locked  # the same lock for the other state files several windows write (`models_seen`, `history`)
 
 
 def _write_atomic(path: Path, raw: Mapping[str, Any]) -> None:

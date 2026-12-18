@@ -1032,3 +1032,16 @@ def test_install_suggests_the_host_instructions_and_writes_them_nowhere(run: Run
 def test_install_with_no_instructions_leaves_the_suggestion_out(run: Run) -> None:
     assert run.install("--host", "claude-code", "--yes", "--no-status-line", "--no-instructions") == 0
     assert "Suggested: add these lines" not in run.text
+
+
+def test_a_cli_in_a_version_managers_shims_folder_is_found_and_only_vs_codes_stand_in_is_not(home: Path) -> None:
+    managed = {"claude": "C:/Users/me/scoop/shims/claude.exe", "codex": "/home/me/.local/share/mise/shims/codex",
+               "agy": "/home/me/.pyenv/shims/agy", "copilot": "C:/Code/bin/copilot-shim/copilot"}
+    found = [h.name for h in detect_installed({}, managed.get, roots=Roots.for_home(home), exists=lambda _: False)]
+    assert "claude-code" in found and "codex" in found and "copilot-cli" not in found
+
+    def runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(argv), 0, "9999.0.0\n", "")
+
+    rows = {check.name: check for check in install_cmd.check_backends({}, managed.get, runner)}
+    assert all(rows[f"backend {name}"].status == "ok" for name in ("claude", "codex", "agy")), rows

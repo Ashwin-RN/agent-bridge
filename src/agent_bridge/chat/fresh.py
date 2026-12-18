@@ -1,7 +1,9 @@
 """abc keeps itself current: the models each plan lists, the plan words beside them, and newer versions of the CLIs.
 
-A window's `Refresher` runs beside the session, never in its start: `FIRST_AFTER` seconds after the window is ready and
-then every `EVERY` seconds it asks each agent on this PC what it offers now. No message is sent, so no plan is used:
+A window's `Refresher` runs beside the session, never in its start: `FIRST_AFTER` seconds after the window is ready it
+asks the agent the window is on for its list and looks up the CLIs' versions; the other agents' lists and the public
+scores wait until `/model` or `/jobs` first needs them (`rest`), else `REST_AFTER` seconds; then every `EVERY` seconds
+it asks each agent on this PC what it offers now. No message is sent, so no plan is used:
 Claude Code and Codex are asked over their own protocols (`one_shot.py`), agy with `agy models`, NVIDIA's endpoint with
 its list request. What they say goes into the picker's file (`models_seen.refreshed`), which the bridge reads for the
 names it gives the lead agent (`model_names.py`). One notice names what is new and what went; a first list, a list that
@@ -30,6 +32,7 @@ from agent_bridge.chat.contract import ModelChoice, RateLimit
 from agent_bridge.config import classify_quota_pool
 
 FIRST_AFTER = 3.0
+REST_AFTER = 120.0  # after the first round, the other agents and the scores when nothing has asked for them yet
 EVERY = 4 * 3600.0
 SHARED_FOR = 30 * 60.0
 VERSIONS_FOR = 24 * 3600.0
@@ -184,28 +187,58 @@ class Refresher:
                  read: Callable[[str, Any], Awaitable[Listed | None]] = read,
                  installed: Callable[[str, Any], Awaitable[str | None]] = installed,
                  latest: Callable[[str], str | None] = latest, first_after: float = FIRST_AFTER,
-                 every: float = EVERY, clock: Callable[[], float] = time.time,
+                 rest_after: float = REST_AFTER, every: float = EVERY, clock: Callable[[], float] = time.time,
                  scores_from: Callable[[str], list[dict[str, Any]]] | None = None) -> None:
         self.state_dir, self.settings, self.agents = Path(state_dir), settings, tuple(agents)
         self.check_versions = check_versions
         self._read, self._installed, self._latest = read, installed, latest
-        self.first_after, self.every, self.clock = first_after, every, clock
+        self.first_after, self.rest_after, self.every, self.clock = first_after, rest_after, every, clock
         self.outdated: tuple[Outdated, ...] = ()
         self._said: set[Outdated] = set()
         self._scores = scores_from  # None: the public scores held are not read again
+        self._rest: asyncio.Task[None] | None = None  # every agent asked once, the versions and the scores too
 
     async def run(self, say: Callable[[str], Awaitable[None]], own: Callable[[], str],
                   always: Callable[[], bool] = lambda: False) -> None:
-        await asyncio.sleep(self.first_after)
-        while True:
-            for line in await self.once(own(), always()):
-                await say(line)
-            await asyncio.sleep(self.every)
+        try:
+            await asyncio.sleep(self.first_after)
+            if self._rest is None:  # the agent the window is on first; the rest when needed, or a while later
+                for line in await self.once(own(), always(), only=own()):
+                    await say(line)
+                await asyncio.sleep(self.rest_after)
+            await self.rest(say, own, always, wait=None)
+            while True:
+                await asyncio.sleep(self.every)
+                for line in await self.once(own(), always()):
+                    await say(line)
+        finally:  # the window is closing: a round of the rest still out goes with it
+            if self._rest is not None:
+                self._rest.cancel()
 
-    async def once(self, own: str = "", always: bool = False) -> list[str]:
-        lists, versions, _ = await asyncio.gather(self._lists(own), self._versions(always), self._new_scores(),
+    async def rest(self, say: Callable[[str], Awaitable[None]], own: Callable[[], str],
+                   always: Callable[[], bool] = lambda: False, *, wait: float | None = 0.0) -> bool:
+        """The round the first one left for later, for every agent with the scores, asked once, the first time
+        something needs it; its lines are said as a round's are. Waits for it at most `wait` seconds, or, None, until
+        it is done; it goes on after. True when it was waited for."""
+        if self._rest is None:
+            async def asked() -> None:
+                for line in await self.once(own(), always()):
+                    await say(line)
+
+            self._rest = asyncio.ensure_future(asked())
+        if wait == 0 or self._rest.done():
+            return False
+        await asyncio.wait([self._rest], timeout=wait)
+        return True
+
+    async def once(self, own: str = "", always: bool = False, only: str | None = None) -> list[str]:
+        """One round for every agent, or, `only`, the list of that one alone, with no scores and no word of jobs that
+        go elsewhere, which wait for a round of all; the CLIs' versions are looked up either way."""
+        agents = (only,) if only else self.agents
+        lists, versions, _ = await asyncio.gather(self._lists(own, agents), self._versions(always),
+                                                  self._new_scores() if not only else asyncio.sleep(0),
                                                   return_exceptions=True)
-        return [*(lists if isinstance(lists, list) else ()), *self._moved(),
+        return [*(lists if isinstance(lists, list) else ()), *(() if only else self._moved()),
                 *(versions if isinstance(versions, list) else ())]
 
     async def _new_scores(self) -> None:
@@ -232,9 +265,9 @@ class Refresher:
                 by_change.setdefault((name, str(before[kind])), []).append(kind)
         return [MOVED.format(kinds=", ".join(kinds), new=new, old=old) for (new, old), kinds in by_change.items()]
 
-    async def _lists(self, own: str) -> list[str]:
+    async def _lists(self, own: str, agents: Sequence[str]) -> list[str]:
         now = self.clock()
-        due = [a for a in self.agents if not 0 <= now - models_seen.listed_at(self.state_dir, a) < SHARED_FOR]
+        due = [a for a in agents if not 0 <= now - models_seen.listed_at(self.state_dir, a) < SHARED_FOR]
         found = await asyncio.gather(*(self._read(agent, self.settings) for agent in due))
         lines = []
         for agent, listed in zip(due, found):
@@ -257,19 +290,22 @@ class Refresher:
         path, now = self.state_dir / "chat" / "versions.json", self.clock()
         try:
             kept: Mapping[str, Any] = json.loads(path.read_text(encoding="utf-8"))
-            tags = dict(kept["latest"]) if 0 <= now - float(kept["at"]) < VERSIONS_FOR else None
+            at = float(kept["at"])
+            tags = dict(kept["latest"]) if 0 <= now - at < VERSIONS_FOR else None
         except (OSError, ValueError, KeyError, TypeError):
             tags = None
-        have = dict(zip(agents, await asyncio.gather(*(self._installed(a, self.settings) for a in agents))))
         if tags is None:
-            tags = {}
-            for agent in agents:
-                try:
-                    tags[agent] = await asyncio.to_thread(self._latest, agent)
-                except Exception:  # noqa: BLE001 - no network: asked again at the next round
-                    tags[agent] = None
+            tags, at = {}, now
+        missing = [agent for agent in agents if tags.get(agent) is None]  # not found within the day: all at once
+        have_and_latest = await asyncio.gather(*(self._installed(a, self.settings) for a in agents),
+                                               *(asyncio.to_thread(self._latest, a) for a in missing),
+                                               return_exceptions=True)
+        have = {a: None if isinstance(v, BaseException) else v for a, v in zip(agents, have_and_latest)}
+        if missing:
+            for agent, tag in zip(missing, have_and_latest[len(agents):]):
+                tags[agent] = None if isinstance(tag, BaseException) else tag  # no network: asked at the next round
             if any(tags.values()):
-                models_seen.write_json(path, {"at": now, "latest": tags})
+                models_seen.write_json(path, {"at": at, "latest": tags})
         self.outdated = tuple(Outdated(a, have[a], tags[a]) for a in agents  # type: ignore[arg-type]
                               if have.get(a) and version(str(tags.get(a))) and newer(tags[a], have[a]))
         unsaid = [one for one in self.outdated if one not in self._said]

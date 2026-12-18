@@ -269,6 +269,31 @@ def check(data: bytes, name: str) -> None:
         raise ImageError(TOO_LARGE.format(size=len(data), limit=MAX_IMAGE_BYTES))
 
 
+def attachment_bytes(attachment: ImageAttachment) -> bytes:
+    """A route's attachment as bytes: those held, else the file at its path, read now. An image with no bytes, or
+    larger than `MAX_IMAGE_BYTES` (a file by its size, before it is read, and again after), and a file that cannot be
+    read raise `ImageError` with one line naming it. Blocking when it reads a file."""
+    if attachment.data is None and not attachment.path:
+        raise ImageError("An image attachment needs a path or data.")
+    name = attachment.path or "given"
+    if attachment.data is not None:
+        data = attachment.data
+    else:
+        try:
+            size = Path(attachment.path).stat().st_size  # type: ignore[arg-type]
+            if size > MAX_IMAGE_BYTES:
+                raise ImageError(IMAGE_TOO_LARGE.format(name=name, size=size, limit=MAX_IMAGE_BYTES))
+            with open(attachment.path, "rb") as handle:  # type: ignore[arg-type]
+                data = handle.read(MAX_IMAGE_BYTES + 1)
+        except (OSError, ValueError) as exc:  # ValueError: a path no file can have (a NUL in it)
+            raise ImageError(UNREADABLE.format(path=name, error=getattr(exc, "strerror", None) or exc)) from exc
+    if not data:
+        raise ImageError(IMAGE_NO_BYTES.format(name=name))
+    if len(data) > MAX_IMAGE_BYTES:  # held so, or the file grew between the two looks
+        raise ImageError(IMAGE_TOO_LARGE.format(name=name, size=len(data), limit=MAX_IMAGE_BYTES))
+    return data
+
+
 def read_file(path: str) -> ImageAttachment | None:
     """The image file at `path`, its bytes read now, or None when no file is there. Raises `ImageError` for a file
     that cannot be read, is empty, is larger than `MAX_IMAGE_BYTES` (by its size, before it is read), or whose bytes

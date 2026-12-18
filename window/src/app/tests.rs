@@ -869,6 +869,51 @@ fn the_faster_tier_is_told_in_the_agents_own_words() {
 }
 
 #[test]
+fn an_ended_tasks_row_goes_on_time_with_nothing_else_to_wake_the_window() {
+    let mut w = Window::new();
+    let task = |state: &str| json!({"task_id": "a", "state": state, "kind": "agent", "name": "Ada", "activity": true});
+    w.say("TaskUpdated", task("started"));
+    w.say("TaskUpdated", task("finished"));
+    assert!(w.shows("✓ done"));
+    w.app.tasks.list[0].age();
+    // as the frame loop does when it wakes: what is due by now moves on, and is drawn
+    let now = Instant::now();
+    assert!(w.app.next_frame().is_some_and(|due| due <= now), "the window wakes for it");
+    w.app.advance(now);
+    assert!(!w.shows("✓ done"));
+    assert!(w.app.next_frame().is_none_or(|due| due > Instant::now()), "and then sleeps");
+}
+
+#[test]
+fn an_approval_that_offers_no_answer_takes_any_key_and_esc_puts_it_away() {
+    let mut w = Window::new();
+    let ask = |w: &mut Window, more: Value| {
+        let mut request = json!({"request_id": "r", "kind": "command", "title": "Run it?", "options": []});
+        request.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        w.say("ApprovalRequested", request);
+        w.look();
+    };
+    w.say("Working", json!({"on": true}));
+    ask(&mut w, json!({}));
+    for code in [KeyCode::Down, KeyCode::Up, KeyCode::Enter, KeyCode::Char('1'), KeyCode::Tab] {
+        w.press(code);
+    }
+    assert!(w.calls().is_empty() && w.shows("Run it?"));
+    w.press(KeyCode::Esc);
+    assert_eq!(w.only_call().1, "interrupt", "the turn that asks is stopped");
+    assert!(!w.shows("Run it?"));
+    ask(&mut w, json!({"task_id": "a"}));
+    w.press(KeyCode::Esc);
+    assert!(w.calls().is_empty() && !w.shows("Run it?"), "a sub-agent's: only put away");
+    let questions = json!([{"id": "q1", "text": "Which one?", "options": [{"label": "a"}]}]);
+    ask(&mut w, json!({"kind": "question", "questions": questions}));
+    w.press(KeyCode::Enter);
+    assert!(w.calls().is_empty() && w.shows("Which one?"));
+    w.press(KeyCode::Esc);
+    assert!(!w.shows("Which one?"));
+}
+
+#[test]
 fn the_pick_a_start_waits_for_is_shown_whatever_is_open() {
     let mut w = Window::new();
     w.app.facts.started = false;

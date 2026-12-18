@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 from agent_bridge.backends.base import (
-    AdapterRunner,
     BackendAdapter,
     BackendDefaults,
     Capabilities,
-    CommandSpec,
-    ParsedStream,
     QuotaPoolSpec,
 )
 from agent_bridge.backends.registry import (
@@ -22,13 +19,10 @@ from agent_bridge.backends.registry import (
 )
 
 __all__ = [
-    "AdapterRunner",
     "BackendAdapter",
     "BackendDefaults",
     "BackendRegistry",
     "Capabilities",
-    "CommandSpec",
-    "ParsedStream",
     "QuotaPoolSpec",
     "build_default_registry",
     "get_adapter",

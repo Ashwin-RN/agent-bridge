@@ -1,7 +1,8 @@
 """Per-job stream log: every line a subagent's CLI writes, kept on disk while the job runs.
 
-Each job writes `<state_dir>/streams/<job_id>.jsonl`: UTF-8, one JSON object per line, flushed after
-every record so another process can tail it. The records are, in order:
+Each job writes `<state_dir>/streams/<job_id>.jsonl`: UTF-8, one JSON object per line, flushed within
+`FLUSH_SECONDS` of each record (at once off an event loop) and at the end, so another process can tail it. The
+records are, in order:
 
 - `{"k":"header","v":1,"job_id",...,"prompt"}` once, first;
 - `{"k":"out","t":...,"line":...}` for each stdout line and `{"k":"err","t":...,"line":...}` for each
@@ -33,6 +34,7 @@ FORMAT_VERSION = 1
 MAX_BYTES = 50 * 1024 * 1024
 STREAMS_DIRNAME = "streams"
 SUFFIX = ".jsonl"
+FLUSH_SECONDS = 0.1  # the longest a written record waits in the buffer
 
 
 def streams_dir(state_dir: Path) -> Path:
@@ -45,7 +47,7 @@ def stream_path(state_dir: Path, job_id: str) -> Path:
 
 def _open_file(path: Path) -> BinaryIO:
     path.parent.mkdir(parents=True, exist_ok=True)
-    return open(path, "wb", buffering=0)  # noqa: SIM115 - held open for the life of the job
+    return open(path, "wb")  # noqa: SIM115 - held open for the life of the job
 
 
 class StreamLog:
@@ -62,6 +64,7 @@ class StreamLog:
         self._disabled = False
         self._truncated = False
         self._ended = False
+        self._flush_due = False
         self._err_buf = bytearray()
 
     @property
@@ -105,13 +108,13 @@ class StreamLog:
         if not self.active:
             return
         try:
-            self._err_buf.extend(chunk)
-            while True:
-                nl_idx = self._err_buf.find(b"\n")
-                if nl_idx == -1:
-                    break
-                raw = bytes(self._err_buf[:nl_idx])
-                del self._err_buf[: nl_idx + 1]
+            if b"\n" not in chunk:
+                self._err_buf.extend(chunk)
+                return
+            *lines, rest = chunk.split(b"\n")
+            lines[0] = bytes(self._err_buf) + lines[0]
+            self._err_buf = bytearray(rest)
+            for raw in lines:
                 self._line("err", raw.decode("utf-8", errors="replace"))
         except Exception as exc:
             with self._lock:
@@ -172,17 +175,28 @@ class StreamLog:
     def _write_bytes(self, data: bytes) -> None:
         if self._fh is None:
             raise OSError("stream log is not open")
-        written = self._fh.write(data)
-        if written is not None and written != len(data):
-            # An unbuffered file may write short; finish the record so a reader never sees half a line.
-            view = memoryview(data)[written:]
-            while view:
-                more = self._fh.write(view)
-                if not more:
-                    raise OSError("short write to stream log")
-                view = view[more:]
-        self._fh.flush()
+        self._fh.write(data)
         self._bytes += len(data)
+        if self._flush_due:
+            return
+        import asyncio
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # no loop to flush later on: now
+            self._fh.flush()
+            return
+        self._flush_due = True
+        loop.call_later(FLUSH_SECONDS, self._flush)
+
+    def _flush(self) -> None:
+        with self._lock:
+            self._flush_due = False
+            if self._fh is not None:
+                try:
+                    self._fh.flush()
+                except Exception as exc:
+                    self._disable(exc)
 
     def _disable(self, exc: BaseException) -> None:
         if not self._disabled:

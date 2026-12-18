@@ -298,11 +298,37 @@ function Install-Abc([hashtable]$Result, [string]$Ref, [string]$Source, [bool]$N
             }
         }
 
-        # 7. Check. Its rows say what is missing; the install itself worked.
+        # 7. abc's work record (abc recall) and its usage counts (/usage) are off until abc migrate --apply makes their
+        # files. abc migrate lists what is pending and changes nothing: the question is asked only when something is.
+        $records = 'on'
+        $listed = @(Invoke-AbcNative { & $abc migrate } | ForEach-Object { "$_" })
+        $migrateCode = $LASTEXITCODE
+        if ($migrateCode -ne 0) {
+            $records = 'unknown'
+        } elseif ($listed -match '^Pending for ') {
+            $records = 'off'
+            if ([Console]::IsInputRedirected) {
+                Write-Host "==> No terminal to ask whether to turn on abc's work record and usage counts, so they stay off."
+            } else {
+                $answer = $null
+                try { $answer = Read-Host "Turn on abc's work record (abc recall) and usage counts (/usage) now? It makes their files in abc's state folder. [y/N]" } catch { $answer = $null }
+                if ($answer -and $answer.Trim() -match '^(y|yes)$') {
+                    Invoke-AbcNative { & $abc migrate --apply }
+                    if ($LASTEXITCODE -eq 0) { $records = 'on' }
+                }
+            }
+        }
+
+        # 8. Check. Its rows say what is missing; the install itself worked.
         Write-Host '==> abc doctor (checks your setup; writes nothing itself)'
         Invoke-AbcNative { & $abc doctor }
         $doctorCode = $LASTEXITCODE
         Write-Host "${start}: abc (Claude Code) or abc --orchestrator codex|nvidia|agy."
+        if ($records -eq 'off') {
+            Write-Host "abc's work record (abc recall) and usage counts (/usage) are off: abc migrate --apply turns them on."
+        } elseif ($records -eq 'unknown') {
+            Write-Host "abc migrate ended with exit ${migrateCode}, so it is not known whether abc's work record (abc recall) and usage counts (/usage) are on: abc migrate tells, and abc migrate --apply turns them on."
+        }
         Write-Host "To update, close abc and every agent window, then run this script again. To uninstall, remove the bridge from each agent CLI (claude mcp remove agent-bridge, codex mcp remove agent-bridge, agy mcp remove agent-bridge), then: uv tool uninstall agent-bridge"
         if ($doctorCode -ne 0) { Write-Host "abc doctor reported a failure above: abc may not start until you do what its To fix lines say." }
         $Result.Code = 0

@@ -567,3 +567,72 @@ def test_no_connect_never_asks_even_at_a_terminal(box: Box) -> None:
     calls = _run_in_console(box, [_opt(box, "source"), _p(box.source, box.kind), _opt(box, "no-connect")], "y\r")
     assert not any(c.startswith("agent-bridge") for c in calls), calls
     assert calls[-1] == "abc doctor"
+
+
+# abc's work record and usage counts: off on a fresh install until `abc migrate --apply`. A stand-in abc whose
+# `abc migrate` lists a pending change, as the real one does on a state folder that has none of abc's files yet.
+
+MIGRATE_QUESTION = "Turn on abc's work record (abc recall) and usage counts (/usage) now?"
+OFF_LINE = "abc's work record (abc recall) and usage counts (/usage) are off: abc migrate --apply turns them on."
+PENDING_CMD = textwrap.dedent("""\
+    @echo off
+    >>"%STANDIN_LOG%" echo abc %*
+    if "%~1"=="migrate" if "%~2"=="" (
+      echo Pending for C:\\state\\record.db:
+      exit /b 0
+    )
+    exit /b %STANDIN_ABC_EXIT%
+    """)
+PENDING_SH = textwrap.dedent("""\
+    #!/bin/sh
+    printf 'abc %s\\n' "$*" >> "$STANDIN_LOG"
+    if [ "$1" = migrate ] && [ $# -eq 1 ]; then echo 'Pending for /state/record.db:'; exit 0; fi
+    exit "$STANDIN_ABC_EXIT"
+    """)
+
+
+def _pending(b: Box) -> Box:
+    if b.kind == "ps":
+        _write(b.toolbin / "abc.cmd", PENDING_CMD, "ps")
+    else:
+        _write(b.toolbin / "abc", PENDING_SH, "sh")
+    return b
+
+
+def test_without_a_terminal_the_work_record_stays_off_and_the_last_lines_say_how_to_turn_it_on(box: Box) -> None:
+    done = _pending(box).run(_opt(box, "source"), _p(box.source, box.kind), _opt(box, "no-connect"))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "abc migrate --apply" not in box.calls() and MIGRATE_QUESTION not in done.stdout
+    assert done.stdout.index("abc --orchestrator codex|nvidia|agy") < done.stdout.index(OFF_LINE)
+    assert box.calls()[-1] == "abc doctor"
+
+
+@pytest.mark.skipif(not WINDOWS, reason="typing into a terminal is done with the Windows console API only")
+def test_a_yes_at_the_terminal_turns_the_work_record_on(box: Box) -> None:
+    box.env["STANDIN_ABC_EXIT"] = "0"
+    calls = _run_in_console(_pending(box), [_opt(box, "source"), _p(box.source, box.kind)], "n\ry\r")
+    assert not any(c.startswith("agent-bridge") for c in calls), calls  # the first answer was the connect question's
+    assert calls[-2:] == ["abc migrate --apply", "abc doctor"], calls
+
+
+def test_piped_a_no_on_the_terminal_leaves_the_work_record_off_and_says_so(tty_box: Box) -> None:
+    tty = tty_box.tmp / "tty"
+    tty.write_bytes(b"n\n")
+    done = _pending(tty_box).run_piped("--no-connect", extra={"ABC_INSTALL_SOURCE": _p(tty_box.source, "sh"),
+                                                               "ABC_INSTALL_TTY": tty.as_posix()})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert MIGRATE_QUESTION in done.stdout and OFF_LINE in done.stdout
+    assert "abc migrate --apply" not in tty_box.calls()
+
+
+UNAME_LINUX = "#!/bin/sh\necho Linux\n"
+
+
+def test_on_linux_the_last_line_says_the_window_is_windows_only_and_what_works(box: Box) -> None:
+    if box.kind != "sh":
+        pytest.skip("install.sh's")
+    _write(box.standins / "uname", UNAME_LINUX, "sh")
+    done = box.run("--source", _p(box.source, "sh"), "--no-connect", extra={"STANDIN_BIN": box.toolbin.as_posix()})
+    assert done.returncode == 0, done.stdout + done.stderr
+    last = next(line for line in done.stdout.splitlines() if line.startswith("Done."))
+    assert "abc -p" in last and "Windows only" in last and "bridge" in last

@@ -60,7 +60,7 @@ SECRET_FILES = (
 # `config.toml` (it can hold a server's bearer token or variables), Gemini's account list.
 SECRET_IN_FOLDERS = (("gh", "hosts.yml"), ("github cli", "hosts.yml"), ("gcloud", "*.db"), ("gcloud", "*.json"),
                      (".codex", "config.toml"), (".gemini", "google_accounts.json"))
-# `.git` is here because its `config` can hold a token in a remote's address; git itself is reached by `execute`.
+# `.git` is here because its `config` can hold a token in a remote's address; git itself is run by the agent's own shell.
 SECRET_FOLDERS = frozenset({".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".gcloud", ".password-store",
                             ".git", "legacy_credentials"})
 # Folders a walk does not go into: tools' caches and installed packages. Named on their own, they can still be read.
@@ -99,7 +99,7 @@ def is_secret(parts: tuple[str, ...] | list[str]) -> bool:
     return last in SECRET_FOLDERS or any(fnmatch.fnmatchcase(last, pattern) for pattern in SECRET_FILES)
 
 
-def _secret_place(above: tuple[str, ...], below: tuple[str, ...]) -> bool:
+def secret_place(above: tuple[str, ...], below: tuple[str, ...]) -> bool:
     """Whether a file `below` the root is a credential store by the folders the root itself lies in (a root inside
     a secrets folder, or a file directly in the root when the root is a `SECRET_IN_FOLDERS` folder): so starting in
     `~/.codex` or `~/.config/gh` shows neither file."""
@@ -432,8 +432,8 @@ class Gate:
             raise Refused(STATE_REFUSED)
         if self.is_denied(real):
             raise Refused(DENIED)
-        if is_secret(real.parts[len(self.root.parts):]) or _secret_place(real.parts[:len(self.root.parts)],
-                                                                         real.parts[len(self.root.parts):]):
+        if is_secret(real.parts[len(self.root.parts):]) or secret_place(real.parts[:len(self.root.parts)],
+                                                                        real.parts[len(self.root.parts):]):
             raise Refused(SECRET_REFUSED)
         return real
 
@@ -470,7 +470,7 @@ class Gate:
             for entry in entries:
                 path = current / entry.name
                 try:
-                    if is_secret(path.parts[len(self.root.parts):]) or _secret_place(
+                    if is_secret(path.parts[len(self.root.parts):]) or secret_place(
                             self.root.parts, path.parts[len(self.root.parts):]):
                         skipped["secret"] += 1
                         continue

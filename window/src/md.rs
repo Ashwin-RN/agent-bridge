@@ -1,5 +1,5 @@
 //! Markdown to styled lines. An answer grows a few letters at a time: only its last block is worked out again, the
-//! blocks before it are kept as they were drawn.
+//! blocks before it are kept as they were drawn. Code that gets its colours later is worked out again by itself.
 
 use crate::code::Coloured;
 use crate::style::{Ln, Palette, clean, wrap};
@@ -21,10 +21,14 @@ fn options() -> Options {
 pub struct Md {
     pub src: String,
     width: usize,
-    kept: Vec<Ln>,        // the lines of the blocks that are whole
-    kept_to: usize,       // where they end in `src`
+    kept: Vec<Ln>,  // the lines of the blocks that are whole
+    kept_to: usize, // where they end in `src`
+    /// Blocks in `kept` whose code has colours to come: where they are in `src`, and their lines in `kept`.
+    waiting: Vec<(Range<usize>, Range<usize>)>,
     tail: Vec<Ln>,        // the last block's
+    tail_waits: bool,     // its code has colours to come
     shown: Option<usize>, // how much of `src` the lines above show
+    coloured: bool,       // colours came for the blocks waiting in `kept`
     codes: Codes,
 }
 
@@ -48,11 +52,19 @@ impl Md {
     pub fn redo(&mut self) {
         (self.shown, self.kept_to) = (None, 0);
         self.kept.clear();
-        self.codes.waits = false;
+        self.waiting.clear();
+        (self.tail_waits, self.coloured) = (false, false);
+    }
+    /// Some code got colours: the blocks that wait for them are laid out again at the next `layout`, and no others.
+    pub fn recolour(&mut self) {
+        self.coloured = !self.waiting.is_empty();
+        if self.tail_waits {
+            self.shown = None;
+        }
     }
     /// Whether some of its code has colours to come.
     pub fn waits(&self) -> bool {
-        self.codes.waits
+        self.tail_waits || !self.waiting.is_empty()
     }
 
     /// Brings the lines up to date with the text at `width`; returns how many there are.
@@ -61,16 +73,24 @@ impl Md {
             self.redo();
             self.width = width;
         }
+        if std::mem::take(&mut self.coloured) {
+            self.colour_kept(palette);
+        }
         if self.shown == Some(self.src.len()) {
             return self.len();
         }
         let from = self.kept_to;
-        // where the last block at the top level starts: what is before it does not change any more
+        // where each block at the top level starts: all but the last do not change any more
         let mut depth = 0;
-        let mut last = from;
-        for (event, range) in Parser::new_ext(&self.src[from..], options()).into_offset_iter() {
+        let mut starts = vec![from];
+        let mut events = Parser::new_ext(&self.src[from..], options()).into_offset_iter();
+        // a link may be defined in another block than its own: with such a definition the blocks are kept together
+        let alone = events.reference_definitions().iter().next().is_none();
+        for (event, range) in &mut events {
             if depth == 0 && !matches!(event, Event::End(_)) {
-                last = from + range.start;
+                // an indented block's range starts after its indent: go back to the start of the line
+                let at = from + range.start;
+                starts.push(self.src[..at].rfind('\n').map_or(0, |n| n + 1).max(from));
             }
             match event {
                 Event::Start(_) => depth += 1,
@@ -78,22 +98,59 @@ impl Md {
                 _ => {}
             }
         }
-        // an indented block's range starts after its indent: go back to the start of the line
-        last = self.src[..last].rfind('\n').map_or(0, |n| n + 1).max(from);
+        starts.dedup();
+        let last = starts[starts.len() - 1];
         // a line still being written may yet turn out to belong to the block before it, as a table's next row does
         if last > from && self.src[last..].contains('\n') {
-            let lines = render(&self.src, from..last, width, palette, &mut self.codes);
-            if !lines.is_empty() {
-                if !self.kept.is_empty() {
-                    self.kept.push(Ln::default());
-                }
-                self.kept.extend(lines);
+            // each block by itself, so that colours that come later lay out only the one they are for
+            if alone {
+                starts.windows(2).for_each(|block| self.keep(block[0]..block[1], palette));
+            } else {
+                self.keep(from..last, palette);
             }
             self.kept_to = last;
         }
-        self.tail = render(&self.src, self.kept_to..self.src.len(), width, palette, &mut self.codes);
+        (self.tail, self.tail_waits) = self.lay(self.kept_to..self.src.len(), palette);
         self.shown = Some(self.src.len());
         self.len()
+    }
+
+    /// A whole block goes after those kept, a blank line between.
+    fn keep(&mut self, block: Range<usize>, palette: &Palette) {
+        let (lines, waits) = self.lay(block.clone(), palette);
+        if lines.is_empty() {
+            return;
+        }
+        if !self.kept.is_empty() {
+            self.kept.push(Ln::default());
+        }
+        let at = self.kept.len();
+        self.kept.extend(lines);
+        if waits {
+            self.waiting.push((block, at..self.kept.len()));
+        }
+    }
+
+    /// The lines of `range`, and whether some of its code has colours to come.
+    fn lay(&mut self, range: Range<usize>, palette: &Palette) -> (Vec<Ln>, bool) {
+        self.codes.waits = false;
+        let lines = render(&self.src, range, self.width, palette, &mut self.codes);
+        (lines, self.codes.waits)
+    }
+
+    /// The blocks in `kept` that waited for colours are laid out again, each in its own place.
+    fn colour_kept(&mut self, palette: &Palette) {
+        let mut moved = 0; // lines a block before gained or lost; colours alone change none
+        for (src, lines) in std::mem::take(&mut self.waiting) {
+            let at = lines.start.saturating_add_signed(moved);
+            let (new, waits) = self.lay(src.clone(), palette);
+            moved += new.len() as isize - lines.len() as isize;
+            let now = at..at + new.len();
+            self.kept.splice(at..at + lines.len(), new);
+            if waits {
+                self.waiting.push((src, now));
+            }
+        }
     }
 
     fn gap(&self) -> usize {
@@ -496,6 +553,7 @@ fn wrap_code(runs: &[(Style, String)], width: usize, first: &Ln, rest: &Ln) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Color;
 
     fn lines(md: &Md) -> Vec<String> {
         (0..md.len()).map(|i| md.line(i).unwrap().text().trim_end().to_string()).collect()
@@ -533,6 +591,53 @@ mod tests {
                 assert!(line.width() <= width, "{width}: {line:?}");
             }
         }
+    }
+
+    #[test]
+    fn code_that_gets_its_colours_is_laid_out_again_by_itself_as_the_whole_would_be() {
+        crate::code::held::hold();
+        let names = ["TEXT", "CODE", "SCROLLBAR", "DIM", "SUCCESS", "SHELL", "WARNING", "ACCEPT_EDITS", "LIST_MARK"];
+        let palette = Palette(names.iter().zip(1..).map(|(n, i)| (n.to_string(), Color::Indexed(i))).collect());
+        let src = "Some words.\n\n```python\ndef f(x):\n    return x\n```\n\n- a list\n\n  ```rust\n  fn g() {}\n  \
+                   ```\n\nMore words.\n\n```python\nn = 12\n";
+        // the colours come; true when the words before the code stayed as they were drawn
+        let colour = |md: &mut Md| {
+            assert!(md.waits() && !md.waiting.is_empty() && md.tail_waits, "code waits, kept and in the last block");
+            let first = std::mem::replace(&mut md.kept[0], Ln::of(Style::new(), "not laid out again"));
+            crate::code::held::colour();
+            md.recolour();
+            md.layout(30, &palette);
+            let stayed = md.line(0).unwrap().text() == "not laid out again";
+            md.kept[0] = first;
+            stayed
+        };
+        let mut md = Md::default();
+        for piece in src.chars().collect::<Vec<_>>().chunks(4) {
+            md.push(&piece.iter().collect::<String>());
+            md.layout(30, &palette);
+        }
+        assert!(colour(&mut md), "an answer that came in pieces");
+        let mut whole = Md::new(src);
+        whole.layout(30, &palette);
+        assert!(colour(&mut whole), "an answer that came whole");
+        let mut anew = Md::new(src); // all of it laid out again with its colours
+        anew.layout(30, &palette);
+        crate::code::held::colour();
+        anew.redo();
+        anew.layout(30, &palette);
+        let drawn = |md: &Md| (0..md.len()).map(|n| md.line(n).unwrap().clone()).collect::<Vec<_>>();
+        assert_eq!(drawn(&md), drawn(&anew));
+        assert_eq!(drawn(&whole), drawn(&anew));
+        assert!(!md.waits() && !whole.waits());
+        let coloured =
+            |text: &str, colour| drawn(&md).iter().any(|l| l.runs.contains(&(palette.fg(colour), text.into())));
+        assert!(coloured("f", "SUCCESS") && coloured("g", "SUCCESS") && coloured("12", "ACCEPT_EDITS"));
+    }
+
+    #[test]
+    fn a_link_defined_in_another_block_of_a_whole_answer_leads_there() {
+        let src = "[r]: http://x.y\n\nSee [a][r].\n\nMore.\n\nEnd.\n";
+        assert_eq!(texts(src, 60), ["See a (http://x.y).", "", "More.", "", "End."]);
     }
 
     #[test]

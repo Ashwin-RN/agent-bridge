@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import claude_meter  # noqa: E402
 
-NOTES = Path(os.environ.get("ABC_NOTES", Path.home() / "abc-notes"))
+NOTES = Path(os.environ.get("ABC_NOTES", Path(__file__).resolve().parents[2] / "notes"))
 OUT = NOTES / "efficiency" / "step1" / "calibration.jsonl"
 MODEL = os.environ.get("BENCH_CLAUDE_MODEL", "claude-opus-5-5")
 WORDS = int(os.environ.get("CAL_WORDS", "90000"))  # words of made-up text in a long prompt (about 1.5 tokens each)

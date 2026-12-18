@@ -202,6 +202,7 @@ Rules every orchestrator keeps:
 
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -284,7 +285,7 @@ class SessionOptions:
     skip_permissions: bool = False
     chrome: bool = False
     extra_args: tuple[str, ...] = ()
-    env: Mapping[str, str] | None = None  # added to the child's environment
+    env: Mapping[str, str | None] | None = None  # added to the child's environment; None takes the name out of it
     # Claude Code only: the parts of its start abc leaves out (`settings.CLAUDE_SWITCHES`; see the small start in
     # `claude.py`). Empty, as here, starts it as it starts by itself; `cli.py` fills it for abc's own starts.
     left_out: frozenset[str] = frozenset()
@@ -723,6 +724,18 @@ ChatEvent = (
     | McpChangeReady
     | McpChanged
 )
+
+
+def add_env(env: dict[str, str], extra: Mapping[str, str | None] | None) -> dict[str, str]:
+    """`env` with a session's extra environment (`SessionOptions.env`) put over it: a value of None takes the name
+    out, however it is cased on Windows."""
+    for key, value in (extra or {}).items():
+        if value is not None:
+            env[key] = value
+            continue
+        for name in [n for n in env if n == key or (os.name == "nt" and n.upper() == key.upper())]:
+            del env[name]
+    return env
 
 
 # --- Errors ---------------------------------------------------------------------------------------

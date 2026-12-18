@@ -138,19 +138,19 @@ impl Transcript {
 
     /// The theme changed: every row is laid out again.
     pub fn redo(&mut self) {
-        self.again(|_| true);
+        self.again(|_| true, Md::redo);
     }
-    /// Some code got its colours: the rows that wait for them are laid out again.
+    /// Some code got its colours: the rows that wait for them are laid out again, an answer only where its code is.
     pub fn coloured(&mut self) {
-        self.again(|row| row.waits);
+        self.again(|row| row.waits, Md::recolour);
     }
-    fn again(&mut self, which: impl Fn(&Row) -> bool) {
+    fn again(&mut self, which: impl Fn(&Row) -> bool, answer: fn(&mut Md)) {
         for (n, row) in self.rows.iter_mut().enumerate().filter(|(_, row)| which(row)) {
             row.width = 0;
             self.good = self.good.min(n);
             for part in &mut row.parts {
                 if let Part::Answer(md) = part {
-                    md.redo();
+                    answer(md);
                 }
             }
         }

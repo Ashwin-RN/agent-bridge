@@ -1,7 +1,8 @@
-"""End-to-end proof that a test-only fourth backend works through the adapter registry with zero core changes."""
+"""End-to-end proof that a test-only fourth backend, with its own runner, works through the adapter registry with zero core changes."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -14,14 +15,13 @@ from agent_bridge.backends import (
     BackendAdapter,
     BackendDefaults,
     Capabilities,
-    CommandSpec,
-    ParsedStream,
     QuotaPoolSpec,
     register_adapter,
     unregister_adapter,
 )
+from agent_bridge.backends.base import cli_health
 from agent_bridge.config import Settings
-from agent_bridge.models import RunRequest
+from agent_bridge.models import RunRequest, RunResult
 from agent_bridge.nesting import NOT_NESTED
 from agent_bridge.server import create_server
 
@@ -34,10 +34,6 @@ if "--version" in args:
     sys.exit(0)
 
 prompt = sys.stdin.read().strip()
-if "CUT_SHORT" in prompt:
-    print(json.dumps({"partial": "halfway"}))
-    sys.exit(0)
-
 print(json.dumps({
     "done": True,
     "session_id": "echo-sess-1",
@@ -63,7 +59,6 @@ class EchoAdapter(BackendAdapter):
         extra_dirs=True,
         extra_dirs_on_resume=True,
     )
-    missing_terminal_event_name = "done"
 
     def __init__(self, script_path: Path) -> None:
         self._script_path = script_path
@@ -75,48 +70,44 @@ class EchoAdapter(BackendAdapter):
         _ = settings
         return [sys.executable, str(self._script_path)]
 
-    def build_command(
-        self,
-        request: RunRequest,
-        *,
-        cmd: list[str],
-        model: str | None = None,
-        effort: str | None = None,
-        **kwargs: Any,
-    ) -> CommandSpec:
-        _ = (effort, kwargs)
-        argv = [*cmd]
-        if model:
-            argv.extend(["--model", model])
-        if request.session_id:
-            argv.extend(["--resume", request.session_id])
-        return CommandSpec(argv=argv, stdin_text=request.prompt)
+    def create_runner(self, settings: Settings) -> EchoRunner:
+        return EchoRunner(self, settings)
 
-    def parse_stream(
-        self,
-        lines: list[str],
-        *,
-        request: RunRequest | None = None,
-    ) -> ParsedStream:
-        _ = request
-        for raw in reversed(lines):
-            stripped = raw.strip()
-            if not stripped.startswith("{"):
-                continue
-            try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(obj, dict) and obj.get("done") is True:
-                return ParsedStream(
-                    session_id=obj.get("session_id"),
-                    model=obj.get("model"),
-                    response=str(obj.get("reply") or ""),
-                    usage=obj.get("usage") if isinstance(obj.get("usage"), dict) else None,
-                    terminal_event_seen=True,
-                )
-        return ParsedStream(response="".join(lines).strip(), terminal_event_seen=False)
 
+class EchoRunner:
+    """The fourth backend's own runner: starts the stand-in script and reads its one JSON line."""
+
+    def __init__(self, adapter: EchoAdapter, settings: Settings) -> None:
+        self._adapter = adapter
+        self._settings = settings
+
+    def resolve_command(self) -> list[str]:
+        return self._adapter.resolve_command(self._settings)
+
+    async def check_health(self) -> dict[str, Any]:
+        return await cli_health(self)
+
+    async def run(self, request: RunRequest, **_: Any) -> RunResult:
+        argv = self.resolve_command()
+        if request.model:
+            argv.extend(["--model", request.model])
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, cwd=request.cwd,
+        )
+        out, _err = await proc.communicate(request.prompt.encode("utf-8"))
+        obj = json.loads(out.decode("utf-8").strip().splitlines()[-1])
+        usage = obj["usage"]
+        return RunResult(
+            status="completed",
+            response=obj["reply"],
+            session_id=obj["session_id"],
+            model=obj["model"],
+            usage=usage,
+            provider_metrics={"provider": self._adapter.name, **usage},
+            usage_status="exact",
+            exit_code=proc.returncode,
+            provider_invoked=True,
+        )
 
 def _settings(tmp_path: Path) -> Settings:
     return Settings(
@@ -196,13 +187,7 @@ async def test_fourth_backend_runs_end_to_end_via_registry(tmp_path: Path) -> No
             assert dashboard["totals"]["tokens"]["total_tokens"] == 18
             assert dashboard["by_backend"]["echo"]["tokens"]["total_tokens"] == 18
 
-            # 4. Stream without terminal event fails cleanly even on exit code 0.
-            cut = _data(await mcp.call_tool("run", {"backend": "echo", "prompt": "CUT_SHORT", "wait_seconds": 30}))
-            assert cut["status"] == "failed"
-            assert cut["failure_reason"] == "cli_error"
-            assert "without its final event" in cut["error"]
-
-            # 5. Capability flags enforced generically without core branches.
+            # 4. Capability flags enforced generically without core branches.
             fast_res = _data(await mcp.call_tool("run", {"backend": "echo", "prompt": "fast?", "fast": True, "wait_seconds": 30}))
             assert fast_res["status"] == "completed"
             assert "echo has no fast tier." in fast_res["warning"]

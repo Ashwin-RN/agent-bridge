@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-NOTES = Path(os.environ.get("ABC_NOTES", Path.home() / "abc-notes"))
+NOTES = Path(os.environ.get("ABC_NOTES", Path(__file__).resolve().parents[2] / "notes"))
 BASE = NOTES / "baseline"
 sys.path.insert(0, str(BASE))
 import tasks as T  # noqa: E402

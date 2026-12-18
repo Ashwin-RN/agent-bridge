@@ -17,7 +17,8 @@ from agent_bridge.jobs import JobManager
 from agent_bridge.models import JobRecord, RunResult
 from agent_bridge.nesting import NOT_NESTED
 from agent_bridge.process_control import is_pid_alive
-from agent_bridge.runners import CodexRunner, NeonRunner
+from agent_bridge.backends.agy import NeonRunner
+from agent_bridge.backends.codex import CodexRunner
 from agent_bridge.server import create_server
 
 

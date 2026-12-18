@@ -26,6 +26,8 @@ pub struct Editor {
     top: usize,            // the first line in view
     width: usize,          // the width it was last laid out at
     group: Option<bool>,   // the changes are one undo step until it ends; true once that step is kept
+    /// The lines `layout` found, for the `draw` of the same frame.
+    laid: Option<Vec<Seg>>,
 }
 
 pub struct Seg {
@@ -227,15 +229,19 @@ impl Editor {
     /// Lays the text out at `width`, its last cell left for the cursor after a full line; returns how many lines of it are shown.
     pub fn layout(&mut self, width: usize, most: usize) -> usize {
         self.width = width.saturating_sub(1);
-        self.segs(self.width).len().clamp(1, most)
+        let segs = self.segs(self.width);
+        let lines = segs.len().clamp(1, most);
+        self.laid = Some(segs);
+        lines
     }
 
-    /// Draws the text with a block for the cursor; returns where the cursor is.
+    /// Draws the text with a block for the cursor, as the `layout` just before laid it out; returns where the
+    /// cursor is.
     pub fn draw(&mut self, buf: &mut Buffer, area: Rect, palette: &Palette) -> (u16, u16) {
+        let segs = self.laid.take().unwrap_or_else(|| self.segs(self.width));
         if area.is_empty() {
             return (area.x, area.y);
         }
-        let segs = self.segs(self.width);
         let here = self.seg_of(&segs, self.at);
         let h = area.height.max(1) as usize;
         self.top = self.top.min(here).max((here + 1).saturating_sub(h)).min(segs.len().saturating_sub(h));

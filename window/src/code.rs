@@ -40,6 +40,8 @@ const COLOURS: [(&str, &str); 19] = [
 ];
 
 static JOBS: OnceLock<Sender<Job>> = OnceLock::new();
+/// The grammars, read by the thread when the first code comes: most answers have none.
+static GRAMMARS: OnceLock<SyntaxSet> = OnceLock::new();
 
 struct Job {
     lang: String,
@@ -64,25 +66,37 @@ pub fn start(tell: impl Fn() + Send + 'static) {
         return;
     }
     thread::spawn(move || {
-        let grammars = two_face::syntax::extra_newlines();
-        let scope = |name| Scope::new(name).expect("a scope's name");
-        let colours = COLOURS.map(|(name, colour)| (scope(name), colour));
-        let mut told = Instant::now();
-        let mut next = todo.recv().ok();
+        let Ok(first) = todo.recv() else { return };
+        let grammars = GRAMMARS.get_or_init(two_face::syntax::extra_newlines);
+        let colours = colours();
+        let (mut told, mut news) = (Instant::now(), false);
+        let mut next = Some(first);
         while let Some(job) = next {
-            job.run(&grammars, &colours);
+            news |= job.run(grammars, &colours);
             next = todo.try_recv().ok();
-            if next.is_none() || told.elapsed() > TELL {
+            if news && (next.is_none() || told.elapsed() > TELL) {
                 tell();
-                told = Instant::now();
+                (told, news) = (Instant::now(), false);
             }
             next = next.or_else(|| todo.recv().ok());
         }
     });
 }
 
+fn colours() -> [(Scope, &'static str); COLOURS.len()] {
+    COLOURS.map(|(name, colour)| (Scope::new(name).expect("a scope's name"), colour))
+}
+
+/// Hands a job to the thread; false when there is none.
+fn send(job: Job) -> bool {
+    #[cfg(test)]
+    let Some(job) = held::keep(job) else { return true };
+    JOBS.get().is_some_and(|jobs| jobs.send(job).is_ok())
+}
+
 impl Job {
-    fn run(self, grammars: &SyntaxSet, colours: &[(Scope, &'static str)]) {
+    /// Colours the lines; false when the language has no grammar, so that nothing got colours.
+    fn run(self, grammars: &SyntaxSet, colours: &[(Scope, &'static str)]) -> bool {
         // the lock is held only to take and to give: the window never waits for the work itself
         let share = || self.block.lock().expect("the other thread did not panic");
         let before = share().state.take();
@@ -93,6 +107,7 @@ impl Job {
             None => Vec::new(),
         };
         let tail = state.clone().zip(self.tail).map(|(mut state, l)| coloured(&mut state, &l, grammars, colours));
+        let found = state.is_some();
         let mut block = share();
         let whole = block.whole;
         block.lines.truncate(whole);
@@ -101,6 +116,7 @@ impl Job {
         block.lines.extend(tail);
         block.state = state;
         block.jobs += 1;
+        found
     }
 }
 
@@ -153,11 +169,13 @@ pub struct Coloured {
     block: Arc<Mutex<Block>>,
     asked: (usize, usize), // how many whole lines the thread was given, and the length of the one after them
     jobs: usize,
+    grammar: Option<bool>, // whether its language has one; None until the grammars are read
 }
 
 impl Coloured {
     pub fn new(lang: &str) -> Coloured {
-        Coloured { lang: lang.to_string(), block: Arc::default(), asked: (0, 0), jobs: 0 }
+        let grammar = lang.is_empty().then_some(false);
+        Coloured { lang: lang.to_string(), block: Arc::default(), asked: (0, 0), jobs: 0, grammar }
     }
     pub fn is_for(&self, lang: &str) -> bool {
         self.lang == lang
@@ -168,13 +186,14 @@ impl Coloured {
         let shown: Vec<String> = text.lines().map(clean).collect();
         let whole = shown.len() - usize::from(!text.is_empty() && !text.ends_with('\n'));
         let now = (whole, shown.get(whole).map_or(0, String::len));
-        if self.asked != now
-            && !self.lang.is_empty()
-            && let Some(jobs) = JOBS.get()
-        {
+        // a language with no grammar gets no job, once the grammars are there to say so
+        if self.grammar.is_none() {
+            self.grammar = GRAMMARS.get().map(|grammars| find(grammars, &self.lang).is_some());
+        }
+        if self.asked != now && self.grammar != Some(false) {
             let lines = shown[self.asked.0.min(whole)..whole].to_vec();
             let (lang, tail, block) = (self.lang.clone(), shown.get(whole).cloned(), self.block.clone());
-            if jobs.send(Job { lang, lines, tail, block }).is_ok() {
+            if send(Job { lang, lines, tail, block }) {
                 (self.asked, self.jobs) = (now, self.jobs + 1);
             }
         }
@@ -196,9 +215,55 @@ impl Coloured {
     }
 }
 
+/// The thread and its `tell` are the whole test run's: a test that holds its jobs colours them on its own thread when
+/// it likes, so that what it sees does not hang on the thread or on the other tests.
+#[cfg(test)]
+pub mod held {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HELD: RefCell<Option<Vec<Job>>> = const { RefCell::new(None) };
+    }
+
+    /// From now on this thread's jobs are held.
+    pub fn hold() {
+        HELD.with_borrow_mut(|held| *held = Some(Vec::new()));
+    }
+    /// Keeps the job when this thread holds them, else gives it back.
+    pub(super) fn keep(job: Job) -> Option<Job> {
+        HELD.with_borrow_mut(|held| match held {
+            Some(held) => {
+                held.push(job);
+                None
+            }
+            None => Some(job),
+        })
+    }
+    pub fn count() -> usize {
+        HELD.with_borrow(|held| held.as_ref().map_or(0, Vec::len))
+    }
+    /// Does the jobs held so far, as the thread would.
+    pub fn colour() {
+        let grammars = GRAMMARS.get_or_init(two_face::syntax::extra_newlines);
+        let colours = colours();
+        let jobs = HELD.with_borrow_mut(|held| held.as_mut().map(std::mem::take).unwrap_or_default());
+        jobs.into_iter().for_each(|job| _ = job.run(grammars, &colours));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_language_with_no_grammar_gets_no_job_once_the_grammars_are_read() {
+        held::hold();
+        Coloured::new("python").lines("x = 1\n");
+        held::colour(); // the first code's job reads them
+        let (lines, waits) = Coloured::new("no-such-language").lines("a\nb");
+        assert_eq!((lines.len(), waits, held::count()), (2, false, 0));
+    }
 
     #[test]
     fn code_is_there_at_once_and_its_colours_follow_also_for_a_line_being_written() {

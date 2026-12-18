@@ -18,7 +18,8 @@ from agent_bridge.backends.agy import agy_quota_reset
 from agent_bridge.config import Settings
 from agent_bridge.jobs import JobManager
 from agent_bridge.process_control import is_pid_alive
-from agent_bridge.runners import CodexRunner, NeonRunner
+from agent_bridge.backends.agy import NeonRunner
+from agent_bridge.backends.codex import CodexRunner
 
 
 def _settings(tmp_path: Path, **overrides: object) -> Settings:

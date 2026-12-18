@@ -9,3 +9,6 @@ build/
 .env
 
 /window/target/
+
+# the notes of the build: local only, never pushed
+/notes/
