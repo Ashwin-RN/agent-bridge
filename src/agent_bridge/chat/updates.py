@@ -1,18 +1,21 @@
 """Installing a newer Claude Code or Codex, in the terminal, once abc's window has closed.
 
-Each CLI's own `update` command does it. Codex cannot be replaced on Windows while it runs, so with another `codex` at
-work nothing is tried; Claude Code puts a new version beside the running one. Afterwards abc asks the CLI for its
-version and its models, as it will at the next start: one that does not answer is said, with the command that puts the
-version before back. abc does not run that command by itself."""
+Each CLI's own `update` command does it, Codex's through the launcher of its package (`_updater`). Codex cannot be
+replaced on Windows while it runs, so with another `codex` at work nothing is tried; Claude Code puts a new version
+beside the running one. Afterwards abc asks the CLI for its version and its models, as it will at the next start: one
+that does not answer is said, with the command that puts the version before back. abc does not run that command by
+itself."""
 
 from __future__ import annotations
 
 import asyncio
 import csv
 import io
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat import fresh
@@ -40,6 +43,17 @@ def running(name: str) -> bool:
         return True
 
 
+def _updater(command: list[str]) -> list[str]:
+    """The command whose `update` works. abc runs the program inside Codex's npm package, but only the package's
+    launcher tells that program what installed it (npm, pnpm, bun): asked directly, it updates nothing."""
+    node = shutil.which("node")
+    for folder in Path(command[0]).parents:
+        launcher = folder / "codex" / "bin" / "codex.js"
+        if node and folder.name == "@openai" and launcher.is_file():
+            return [node, str(launcher)]
+    return command
+
+
 def install(wanted: Sequence[fresh.Outdated], settings: Any, *, say: Callable[[str], None] = print,
             running: Callable[[str], bool] = running) -> None:
     for one in wanted:
@@ -49,7 +63,8 @@ def install(wanted: Sequence[fresh.Outdated], settings: Any, *, say: Callable[[s
             continue
         say(STARTING.format(agent=agent, have=one.have, latest=one.latest))
         try:
-            code: Any = subprocess.run([*fresh.command(one.agent, settings), "update"], timeout=WAIT_SECONDS).returncode
+            code: Any = subprocess.run([*_updater(fresh.command(one.agent, settings)), "update"],
+                                       timeout=WAIT_SECONDS).returncode
         except (OSError, subprocess.SubprocessError) as exc:
             code = type(exc).__name__
         now, listed = asyncio.run(_after(one.agent, settings))

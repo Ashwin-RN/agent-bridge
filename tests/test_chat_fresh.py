@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -135,6 +136,38 @@ def test_an_update_is_checked_afterwards(tmp_path: Path, monkeypatch: pytest.Mon
     assert "another window" in said[-1] and not ran.exists()  # in use: left alone
     updates.install(wanted, None, say=said.append, running=lambda name: False)
     assert ran.read_text() == "update" and words in said[-1]
+
+
+def test_a_codex_from_npm_is_updated_by_its_package_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The program inside the package cannot update itself when asked directly: it does not know npm put it there."""
+    package = tmp_path / "node_modules" / "@openai" / "codex"
+    native = package / "node_modules" / "@openai" / "codex-win32-x64" / "vendor" / "x" / "bin" / "codex.exe"
+    launcher, ran, play = package / "bin" / "codex.js", tmp_path / "ran.json", tmp_path / "node.py"
+    for file in (native, launcher):
+        file.parent.mkdir(parents=True)
+        file.write_text("", encoding="utf-8")
+    play.write_text(f"import json, sys; json.dump(sys.argv[1:], open({str(ran)!r}, 'w'))", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    if sys.platform == "win32":
+        (bin_dir / "node.cmd").write_text(f'@"{sys.executable}" "{play}" %*\n', encoding="utf-8")
+    else:
+        (bin_dir / "node").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{play}" "$@"\n', encoding="utf-8")
+        (bin_dir / "node").chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+
+    async def installed(agent: str, settings: Any) -> str:
+        return "0.10.0" if ran.exists() else "0.9.0"
+
+    async def read(agent: str, settings: Any) -> Listed | None:
+        return models("GPT-6-Luna")
+
+    monkeypatch.setattr(fresh, "command", lambda agent, settings: [str(native)])
+    monkeypatch.setattr(fresh, "installed", installed)
+    monkeypatch.setattr(fresh, "read", read)
+    said: list[str] = []
+    updates.install([Outdated("codex", "0.9.0", "0.10.0")], None, say=said.append, running=lambda name: False)
+    assert json.loads(ran.read_text()) == [str(launcher), "update"] and "Codex is now 0.10.0" in said[-1]
 
 
 def test_the_lead_agent_is_told_the_newest_of_each_family_the_plans_list(tmp_path: Path) -> None:
