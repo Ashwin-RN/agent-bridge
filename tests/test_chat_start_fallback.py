@@ -92,7 +92,7 @@ def test_the_agents_are_ranked_as_a_job_would_be_and_those_with_nothing_to_pick_
 
 def test_the_order_reads_what_is_left_of_each_plan_from_the_bridges_last_readings(state: Path) -> None:
     assert cli.fallback_order(["claude"]) == [("agy", cli.FALLBACK_RANKED), ("codex", cli.FALLBACK_LISTED),
-                                              ("nvidia", cli.FALLBACK_LISTED)]
+                                              ("nvidia", cli.FALLBACK_LISTED), ("openrouter", cli.FALLBACK_LISTED)]
 
 
 # --- the window: nobody chose ----------------------------------------------------------------------------------
@@ -119,11 +119,11 @@ def test_a_message_given_for_the_default_agent_comes_back_unsent_on_the_next_one
 
 def test_the_fallback_goes_on_down_the_list_and_the_window_is_told_when_none_starts(
         agents: dict[str, Scripted]) -> None:
-    FAILING.update({"claude", "agy", "codex", "nvidia"})
+    FAILING.update({"claude", "agy", "codex", "nvidia", "openrouter"})
     assert cli.main([]) == 0
-    assert list(agents) == ["claude", "agy", "codex", "nvidia"]
+    assert list(agents) == ["claude", "agy", "codex", "nvidia", "openrouter"]
     [one] = Headless.made
-    assert one.error == "nvidia is not signed in"
+    assert one.error == "openrouter is not signed in"
     for name in ("claude", "agy", "codex"):
         assert f"{name} did not start: {name} is not signed in" in one.lines[-1]
 
@@ -143,9 +143,9 @@ def test_an_agent_that_bills_by_use_is_never_started_unasked(agents: dict[str, S
     home = state.parent / "codex-home"
     home.mkdir()
     (home / "auth.json").write_text(json.dumps({"auth_mode": "apikey"}), encoding="utf-8")
-    FAILING.update({"claude", "agy", "codex", "nvidia"})
+    FAILING.update({"claude", "agy", "codex", "nvidia", "openrouter"})
     assert cli.main([]) == 0
-    assert list(agents) == ["claude", "agy", "nvidia"]
+    assert list(agents) == ["claude", "agy", "nvidia", "openrouter"]
 
 
 # --- the window: the user chose ---------------------------------------------------------------------------------
@@ -258,4 +258,4 @@ def test_print_mode_goes_back_to_the_user_when_the_agent_was_chosen(
     assert cli.main(["-p", "--orchestrator", "claude", "hi"]) == 1
     assert "codex" not in printing
     assert capsys.readouterr().err.splitlines()[-1] == (
-        "abc also has agy, codex and nvidia: --orchestrator NAME starts one of them.")
+        "abc also has agy, codex, nvidia and openrouter: --orchestrator NAME starts one of them.")

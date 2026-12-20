@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import agent_bridge
+from agent_bridge.backends import model_health
 from agent_bridge.chat import carry as carrying
 from agent_bridge.chat import clipboard, handing, handover, images, job_commands, launches, mcp_edit, models_seen
 from agent_bridge.chat import kept, owner_shell
@@ -49,7 +50,8 @@ from agent_bridge.chat.guess import Asked, Guesser
 from agent_bridge.chat.history import History
 from agent_bridge.stream_events import StreamEvent
 
-TITLES = {**carrying.ROUTE_NAMES, "nvidia": "Open models"}  # the agents' names, in the picker's order
+TITLES = {**carrying.ROUTE_NAMES, "nvidia": "Open models",  # the agents' names, in the picker's order
+          "openrouter": "OpenRouter (free)"}
 CLOSE_SECONDS, FINISH_SECONDS = 10.0, 1.0  # an agent's close; then its records' last rows
 TOLD_GATHER = 0.3  # jobs whose runs end within this of each other are told to the lead in one line
 REFRESH_WAIT = 5.0  # seconds `/model` or `/jobs` waits for the other agents' lists the first time it is opened
@@ -1158,7 +1160,9 @@ class Session:
             ready = agent.ready if agent is not None and agent.name == name and not agent.ended else None
             if ready is not None:
                 caps = ready.capabilities
-                columns.append(AgentColumn(name, title, caps.models, caps.efforts, ready.model, ready.effort,
+                models = caps.models if name not in model_health.PROVIDERS else await asyncio.to_thread(
+                    models_seen.by_health, self.state_dir, name, caps.models)  # the record may have moved since
+                columns.append(AgentColumn(name, title, models, caps.efforts, ready.model, ready.effort,
                                            plan_words(tuple(self.limits.values())), here=True,
                                            refused="" if caps.switch_model and caps.models else
                                            NO_SWITCH_MODELS if caps.models else NO_MODELS))

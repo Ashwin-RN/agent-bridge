@@ -33,6 +33,7 @@ class ModelFacts(NamedTuple):
 MODEL_FACTS: dict[str, ModelFacts] = {
     "codex": ModelFacts("codex-default", "Codex's default model", False),
     "nvidia": ModelFacts("nvidia-default", "NVIDIA's default model", False),
+    "openrouter": ModelFacts("openrouter-default", "OpenRouter's default model", False),
     "claude": ModelFacts(None, "Claude's default model", True),
     "neon": ModelFacts(None, "agy's default model", True),
 }

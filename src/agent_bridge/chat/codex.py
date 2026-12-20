@@ -1121,15 +1121,21 @@ class _Gate:
 
 
 def child_env(base: Mapping[str, str] | None = None,
-              extra: Mapping[str, str | None] | None = None) -> dict[str, str]:
+              extra: Mapping[str, str | None] | None = None, *, own_key: str | None = None) -> dict[str, str]:
     """The child's environment: `base` (this process's own by default) without the two bridge-job markers,
-    then `extra` (`contract.add_env`). Nothing else is dropped or added."""
+    then `extra` (`contract.add_env`), and last without the keys no session is handed (`keyed.session_withheld`:
+    OpenRouter's, but `own_key`, the key of a route reached with one). Nothing else is dropped or added."""
+    from agent_bridge.backends.keyed import session_withheld, strip_env_var
+
     env = dict(os.environ if base is None else base)
     drop = {ENV_PARENT_JOB, ENV_PARENT_OWNER}
     for key in list(env):
         if key.upper() in drop:
             env.pop(key)
-    return add_env(env, extra)
+    env = add_env(env, extra)
+    for name in session_withheld(own_key):
+        strip_env_var(env, name)
+    return env
 
 
 def item_events(method: str, item: dict[str, Any]) -> list[StreamEvent]:
@@ -1441,7 +1447,9 @@ class CodexOrchestrator:
             self._end("failed_to_start", None, mode_problem(mode))
             return
         self._mode = mode
-        problem = self._before_launch(options)
+        problem = await self._before_launch(options)
+        if self._ended:
+            return  # closed while that was under way: nothing is started
         if problem is not None:
             self._end("failed_to_start", None, problem)
             return
@@ -1479,9 +1487,10 @@ class CodexOrchestrator:
             "capabilities": {"experimentalApi": True},
         }, self._on_initialized)
 
-    def _before_launch(self, options: SessionOptions) -> str | None:
+    async def _before_launch(self, options: SessionOptions) -> str | None:
         """What a route built on this one does once the mode is checked and before Codex is looked for or started
-        (`nvidia.py` reads its settings and makes its home): the line the start ends with, or None to go on."""
+        (`nvidia.py` reads its settings, checks its key and makes its home): the line the start ends with, or None to
+        go on. What blocks runs off the event loop."""
         return None
 
     def _launch(self, base: list[str], options: SessionOptions) -> tuple[list[str], dict[str, str]]:

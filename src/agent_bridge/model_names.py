@@ -12,11 +12,13 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-BACKENDS = {"agy": "neon", "codex": "codex", "nvidia": "nvidia"}  # Claude Code starts its own models itself
+BACKENDS = {"agy": "neon", "codex": "codex", "nvidia": "nvidia", "openrouter": "openrouter"}  # Claude Code starts its
+# own models itself
 BRANDS = frozenset({"gpt", "gemini", "claude", "nvidia"})  # left out of a name: the backend says whose it is
 LISTED_MOST = 6  # names of one agent; NVIDIA lists dozens, its configured model first
 NAMES_MOST = 220  # characters of the whole list, whatever the agents list
-# For an agent whose list abc has not seen yet: the families known when this was written.
+# For an agent whose list abc has not seen yet: the families known when this was written. An agent not here (OpenRouter,
+# whose free models come and go) is named only once its list is kept or its record knows models that work.
 KNOWN = {"agy": ("Neon", "Hydrogen", "Carbon"), "codex": ("Astra", "Sol", "Luna"), "nvidia": ("Nemotron",)}
 
 _VERSION = re.compile(r"\d+(?:\.\d+)*")
@@ -87,18 +89,27 @@ def listed_id(state_dir: Path, agent: str, asked: str) -> str:
 
 def names(state_dir: Path, most: int = NAMES_MOST) -> str:
     """The models to start jobs on, by backend, cut at whole names to `most` characters; `KNOWN` for an
-    agent with no list kept."""
+    agent with no list kept, and nothing for one not in `KNOWN`. Of a provider whose models are checked, those its
+    record says work, when it says so."""
+    from agent_bridge.backends import model_health
+
     saved, parts = load(state_dir), []
     for agent, backend in BACKENDS.items():
+        works = model_health.working(state_dir, agent) if agent in model_health.PROVIDERS else []
+        if works:
+            parts.append((backend, list(dict.fromkeys(model_health.spoken(m) for m in works))[:LISTED_MOST]))
+            continue
         entry = saved.get(agent)
         raw = entry.get("models") if isinstance(entry, dict) else None
         labels = [m["label"] for m in raw or () if isinstance(m, dict) and isinstance(m.get("label"), str)]
         if agent == "agy":  # its Claude models are the `agy-claude` and `agy-opus` backends
             labels = [label for label in labels if not label.lower().startswith("claude")]
-        if agent == "nvidia":
-            labels = labels[:1]
+        if agent in model_health.PROVIDERS:  # its configured model first, and of a guarded one a free one
+            labels = [m["label"] for m in raw or () if isinstance(m, dict) and isinstance(m.get("label"), str)
+                      and isinstance(m.get("id"), str) and model_health.eligible(agent, m["id"])][:1]
         short = list(dict.fromkeys(short_name(label) for label in current(labels)))[:LISTED_MOST]
-        parts.append((backend, short or list(KNOWN[agent])))
+        if short or agent in KNOWN:
+            parts.append((backend, short or list(KNOWN[agent])))
 
     def text() -> str:
         return _text(parts)

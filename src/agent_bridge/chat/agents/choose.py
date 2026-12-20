@@ -3,6 +3,13 @@ picker's (`pick.py`: the cheapest good enough for the kind and size, weighed by 
 plans' last readings kept in the bridge's database, read only). Nothing that bills by use is ever chosen unasked:
 `paid.refusal` stands in front of every choice, a named model included, as it does for the bridge's jobs.
 
+A provider whose models are checked (`model_health`) has its names found by its one matcher ("super", "qwen"), and a
+model of it named that its record says, not long ago, is down or not on the API is refused with the line that says
+why and which models work (`model_health.refusal`); the picker takes only its models known to work. Of OpenRouter
+("glm", "intellect", `openrouter:glm`) the names find only free ids, and an id that is not one (a paid model) is refused
+with the line that says so; its key and the model's price are checked as the job's session starts
+(`chat/nvidia.py`'s `OpenRouterOrchestrator`, the bridge's locks 2 and 3), before anything is sent.
+
 Read the files here off the event loop (`asyncio.to_thread`): the plans' lists and the quota readings are files.
 """
 
@@ -14,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agent_bridge import paid, pick
+from agent_bridge.backends import keyed, model_health
 from agent_bridge.config import Settings
 
 ROUTE_OF = {backend: route for route, backend in pick.AGENTS.items()}  # the bridge's backend names to abc's routes
@@ -32,7 +40,7 @@ class ChooseError(Exception):
 
 @dataclass(frozen=True)
 class Chosen:
-    route: str  # abc's route: claude, codex, agy, nvidia
+    route: str  # abc's route: claude, codex, agy, nvidia, openrouter
     model: str | None  # what the route is given
     label: str  # the model's name for people
     effort: str | None
@@ -53,10 +61,12 @@ def _named(model: str, state_dir: Path, settings: Settings, routes: Collection[s
         route, sep, raw = model.partition(":")
         if not sep or route not in pick.AGENTS or not raw.strip():
             raise ChooseError(NOT_LISTED.format(model=model, routes=", ".join(sorted(routes))))
-        model_id, label, level = raw.strip(), raw.strip(), None
+        model_id = model_health.match(state_dir, route, raw.strip()) if route in model_health.PROVIDERS else raw.strip()
+        label, level = model_id, None
     if route not in routes:
         raise ChooseError(NOT_HERE.format(model=label, route=route))
-    refused = _paid(route, settings)
+    refused = _paid(route, settings) or (keyed.named_refusal(state_dir, keyed.PROVIDERS[route], model_id)
+                                         if route in keyed.PROVIDERS else None)
     if refused:
         raise ChooseError(f"abc agent: {refused}")
     return Chosen(route, model_id, label, level, NAMED, named=True)

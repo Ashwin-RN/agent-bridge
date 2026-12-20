@@ -1,6 +1,6 @@
 # Quota and usage
 
-## The 5 pools
+## The 6 pools
 
 | Pool | What counts against it | Where the numbers come from |
 |---|---|---|
@@ -9,6 +9,7 @@
 | `agy_claude_gpt` | Claude and GPT-OSS models on `agy` | The same reading |
 | `claude` | Every job on the `claude` backend | Your Claude plan, as reported by earlier jobs |
 | `nvidia` | Every job on the `nvidia` backend, including alternate endpoints | No quota read-out. The dashboard label is "NVIDIA free tier" |
+| `openrouter` | Every job on the `openrouter` backend | Today's free requests, used and left, read from the key (`GET /key`). The dashboard label is "OpenRouter free tier" |
 
 The subscription pools can report 5 hour and weekly windows. The Claude and GPT pool on `agy` is separate from your Claude plan and from Codex.
 
@@ -21,8 +22,8 @@ Top-level fields of `quota`:
 | Field | Meaning |
 |---|---|
 | `read_at` | Oldest ISO timestamp among the readings used, or `null` if none succeeded |
-| `pools` | All 5 pools in display order: `codex`, `agy_gemini`, `agy_claude_gpt`, `claude`, `nvidia` |
-| `order` | Usable routable pools, best first. Excludes `claude`, `nvidia` and pools with priority `avoid`, `stale` or `unknown` |
+| `pools` | All 6 pools in display order: `codex`, `agy_gemini`, `agy_claude_gpt`, `claude`, `nvidia`, `openrouter` |
+| `order` | Usable routable pools, best first. Excludes `claude`, `nvidia`, `openrouter` and pools with priority `avoid`, `stale` or `unknown` |
 | `unread` | List of `{"pool", "reason"}` for pools with no usable reading (and any unrecognised Antigravity group) |
 | `summary` | One-sentence routing summary; names any pool whose read failed |
 
@@ -66,6 +67,8 @@ The `claude` pool is read from Claude Code itself: the bridge starts it, asks fo
 - `claude` is never listed in `order` and never marked `use_before_reset`: that allowance is shared with your own Claude Code and claude.ai sessions, so a job uses it when it names `backend="claude"`, or when the bridge picks the model and the other plans are dearer even with this one counted half as dear again.
 
 The `nvidia` pool always has `null` windows and `priority: "unknown"`. It appears in `unread` with the reason `rate-limited free tier (no quota read-out)`. That reason does not count as a failed reading in `summary`. Job counts and reported tokens still appear in usage totals.
+
+The `openrouter` pool also has `null` windows and `priority: "unknown"`: a count of requests a day has no window to weigh. Its `note`, and its reason in `unread`, give today's free requests used and left (the day starts at 00:00 UTC). With no key set it says so; a key that cannot be read, or whose credit limit is not 0, is a failed reading.
 
 A quota reading is a snapshot. A few large jobs can use up a 5 hour window that looked nearly full a moment ago.
 

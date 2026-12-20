@@ -104,7 +104,7 @@ OTHER_TABLE_DOCTOR = (f"Tracing: {OTHER_TABLE}. `abc migrate` says which; abc re
 COLUMNS = ("id", "ts", "session_id", "parent_session_id", "project", "route", "model", "effort", "kind", "name",
            "counts_json")
 
-ROUTES = ("claude", "codex", "agy", "nvidia")
+ROUTES = ("claude", "codex", "agy", "nvidia", "openrouter")
 EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 NAMES: dict[str, tuple[str, ...]] = {
     "session": ("start", "end"),
@@ -134,7 +134,7 @@ KEYS = frozenset({
 # (`notes.rst`, `plan.txt`) has a `.` before a letter, so it is never one, and nothing a path has (`\`, `:`, `..`, a
 # second `/`) is in the shape. Anything else is no model (None): the row is kept with the model it had, or none.
 _MODEL_PART = r"[A-Za-z0-9](?:[A-Za-z0-9_-]|(?<=[0-9])\.(?=[0-9]))*"
-_MODEL = re.compile(rf"{_MODEL_PART}(?:/{_MODEL_PART})?(?:\[[A-Za-z0-9]+\])?")
+_MODEL = re.compile(rf"{_MODEL_PART}(?:/{_MODEL_PART})?(?:\[[A-Za-z0-9]+\]|:free)?")  # `:free`: OpenRouter's
 MODEL_MOST = 64
 # A session's id as every route gives one (Claude Code, Codex, agy and NVIDIA's: a UUID). A name given to
 # `--resume`, or anything else, is not one.
@@ -972,7 +972,7 @@ class SessionTrace:
             self.model = safe_model(ready.model, self.route)
         self.effort = safe_effort(ready.effort)
         self._started = self._monotonic()
-        self._own_tokens = self.route in ("claude", "codex", "nvidia")
+        self._own_tokens = self.route in ("claude", "codex", "nvidia", "openrouter")
         self._reopened = self.resumed or bool(getattr(ready, "history_follows", False))
         self.resumed = False  # a later session of the window is reopened only as its own SessionReady says
         kept = self._claude_ahead.get(self.session_id or "", [])

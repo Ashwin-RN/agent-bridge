@@ -10,9 +10,10 @@
 | `agy-opus` | `agy` | `claude-opus-high` | `agy_claude_gpt` |
 | `agy-gpt` | `agy` | `gpt-oss` | `agy_claude_gpt` |
 | `claude` (also `claude-code`, `anthropic`) | `claude` | `sonnet` at `high` effort | `claude` |
-| `nvidia` (also `nemotron`, `nim`) | `codex` with an API key | `nvidia/nemotron-3-ultra-550b-a55b` at `high` effort | `nvidia` |
+| `nvidia` (also `nemotron`, `nim`) | `codex` with an API key | `nvidia/nemotron-3.5-super-vl-120b-a12b` at `high` effort | `nvidia` |
+| `openrouter` | `codex` with OpenRouter's free key | `z-ai/glm-5.3:free`, no effort sent | `openrouter` |
 
-The 3 `agy-` names are shortcuts for `neon` with a model already chosen. A `model` you pass takes precedence. Results use the canonical name: `neon`, `codex`, `claude` or `nvidia`.
+The 3 `agy-` names are shortcuts for `neon` with a model already chosen. A `model` you pass takes precedence. Results use the canonical name: `neon`, `codex`, `claude`, `nvidia` or `openrouter`.
 
 `agy-claude` and `claude` are different things. `agy-claude` is Claude served by Antigravity, on Antigravity's quota. `claude` is the Claude Code CLI itself, on your Claude plan.
 
@@ -63,14 +64,17 @@ For `agy` the effort is part of the model name (`neon-medium`, `claude-opus-high
 - **Default.** `sonnet` at `high`, whatever your own Claude Code default is. Change it with `AGENT_BRIDGE_CLAUDE_MODEL` and `AGENT_BRIDGE_CLAUDE_EFFORT`.
 - **Your plan.** A Claude job draws on the same 5 hour and weekly limits as your own Claude Code and claude.ai use. Anthropic's help page says so: signed in with a plan, "the Claude Agent SDK and `claude -p` still draw from your subscription limits".
 - **Sign-in.** The bridge starts the unmodified `claude` binary, signed in the way you signed it in. It never reads, copies or forwards the login token, and it never passes `--bare`. Each person who installs the bridge signs in to Claude Code themselves, under their own agreement with Anthropic. Anthropic's rules for Claude Code say they do not "prevent an end user from signing in to the unmodified Claude Code binary with their own Claude subscription", and they forbid tools that "collect, store, or intermediate" those credentials for others. No page names a local tool that starts the binary for you, so read [their page](https://code.claude.com/docs/en/legal-and-compliance) before building anything on this for other people.
-- **API keys.** With `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` in the host's environment, Claude Code would bill that API account instead of your plan, without saying so. The bridge leaves both out of a Claude job's environment. Set `AGENT_BRIDGE_CLAUDE_AUTH=inherit` to pass them on. A run billed to a key says so in `model_notice`. The variable selected by `AGENT_BRIDGE_NVIDIA_KEY_ENV` is still reserved for `nvidia` jobs.
+- **API keys.** With `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` in the host's environment, Claude Code would bill that API account instead of your plan, without saying so. The bridge leaves both out of a Claude job's environment. Set `AGENT_BRIDGE_CLAUDE_AUTH=inherit` to pass them on. A run billed to a key says so in `model_notice`. The variable selected by `AGENT_BRIDGE_NVIDIA_KEY_ENV` is still reserved for `nvidia` jobs, and `OPENROUTER_API_KEY_FREE` for `openrouter` jobs.
 - **What it loads.** Your `CLAUDE.md` files and settings, so repository rules apply. No MCP servers at all (`--strict-mcp-config`): a Claude subagent cannot reach your connectors, or the bridge.
 - **No model fallback.** If the CLI rejects the model, the job fails with the CLI's message. Only a network or server error on a new `read_only` job is retried, once.
 
-## API-key backend
+## API-key backends
 
-The `nvidia` backend uses the same CLI as `codex` with a separate CLI home and a Responses API endpoint. It defaults to the NVIDIA hosted endpoint. For keys, alternate endpoints and setup per host, see [Hosted model APIs](../README.md#hosted-model-apis).
+The `nvidia` and `openrouter` backends use the same CLI as `codex`, each with a separate CLI home and a Responses API endpoint. `nvidia` defaults to the NVIDIA hosted endpoint; `openrouter` always uses OpenRouter's and runs its free models only. For keys, the locks on OpenRouter, alternate endpoints and setup per host, see [Hosted model APIs](../README.md#hosted-model-apis).
 
-- Pass an endpoint model ID as `model`, or set `AGENT_BRIDGE_NVIDIA_MODEL` to change the default. `default`, `auto`, `latest`, `inherit` and `cli` all select the backend's default model. There is no live model list or fallback if the endpoint rejects an ID.
+- Pass a model ID as `model`, or a short name (`super`, `qwen`, `lightning`, `nemotron super`): the bridge finds the matching model among those its record and the provider's list know, a working one first. A full ID with a `/` is sent as it is. `default`, `auto`, `latest`, `inherit` and `cli` all select the backend's default model. Set `AGENT_BRIDGE_NVIDIA_MODEL` or `AGENT_BRIDGE_OPENROUTER_MODEL` to change the default.
+- The bridge keeps a record of which models answer ([Which models work](../README.md#which-models-work)). A model the record says is down, or not on the API jobs use, is refused before the job starts, with `model_unavailable` and the names of the models known to work. The record trusts a refusal for 6 hours, then tries the model again.
+- A job that names no model runs once more on a model known to work when the provider refuses the default, and `model_notice` says so. A model you named is never swapped.
+- On `openrouter` only ids that end in `:free`, priced at 0 in OpenRouter's price list (read at most 5 minutes before), run. A paid model is refused before anything is sent.
 - Pass `effort` to override the default. The bridge shows the requested model in job replies and status lines.
-- Resume a job on this backend with its `job_id` or a session ID known to belong to it. The `nvidia` quota pool tracks jobs and tokens without a remaining quota reading.
+- Resume a job on these backends with its `job_id` or a session ID known to belong to that backend. The `nvidia` quota pool tracks jobs and tokens without a remaining quota reading. The `openrouter` pool shows today's free requests, used and left, read from the key.

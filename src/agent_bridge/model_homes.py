@@ -10,7 +10,8 @@ import re
 
 HOMES = {"neon": ("neon", "hydrogen", "carbon", "argon", "gemini"), "codex": ("astra", "sol", "luna", "terra"),
          "claude": ("opus", "sonnet", "haiku", "fable"), "nvidia": ("nemotron",)}
-CHECKED = ("codex", "claude", "nvidia")  # agy runs models of other makers too: it is never told no here
+# agy and openrouter run models of other makers too (OpenRouter serves Nemotron as well): they are never told no here
+CHECKED = ("codex", "claude", "nvidia")
 
 
 def misplaced(backend: str, model: str | None) -> str | None:

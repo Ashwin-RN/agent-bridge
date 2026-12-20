@@ -28,24 +28,24 @@ A host that declares the MCP tasks extension (`io.modelcontextprotocol/tasks`) r
 
 | Argument | Default | What it does |
 |---|---|---|
-| `backend` | `None` | `codex`, `neon`, `agy-claude`, `agy-opus`, `agy-gpt`, `claude` or `nvidia`. Required for new jobs and when resuming by session ID. With a prior job ID, the bridge can infer it. See [Backend names](backends-and-models.md#backend-names) |
+| `backend` | `None` | `codex`, `neon`, `agy-claude`, `agy-opus`, `agy-gpt`, `claude`, `nvidia` or `openrouter`. Required for new jobs and when resuming by session ID. With a prior job ID, the bridge can infer it. See [Backend names](backends-and-models.md#backend-names) |
 | `prompt` | `""` | The task. Required unless `review` is set; with `review`, optional and appended to `review.focus` |
 | `cwd` | `None` | Working folder (defaults to `AGENT_BRIDGE_DEFAULT_CWD` or where the bridge started). Pass on new jobs; leave out on `resume_from` unless `relocate_cwd=True` |
 | `mode` | `"read_only"` | `"read_only"` or `"edit"` |
-| `model` | `None` | Model ID or backend shortcut. Examples: `hydrogen-medium` on `neon`, `sonnet` on `claude`, or a model ID served by the configured endpoint on `nvidia`. Defaults to the backend's model |
+| `model` | `None` | Model ID or backend shortcut. Examples: `hydrogen-medium` on `neon`, `sonnet` on `claude`, or on `nvidia` and `openrouter` a model ID or a short name such as `super` or `qwen` (see [API-key backends](backends-and-models.md#api-key-backends)); on `openrouter` only a free one. Defaults to the backend's model |
 | `effort` | `None` | `"low"`, `"medium"`, `"high"` or `"xhigh"`. Defaults to the backend's |
 | `timeout_seconds` | `None` | The job's own deadline in seconds, clamped to 10 through 3600 (defaults to `AGENT_BRIDGE_DEFAULT_TIMEOUT`, 300) |
 | `wait_seconds` | `0` | Wait up to this many seconds before answering (max 300, also capped by the host's limit). Ignored on MCP task calls |
 | `response_file` | `False` | Save a finished non-empty reply to `<state_dir>/replies/<job_id>.md` and return a preview instead of `response`. The file is deleted after 30 days. Applies to the final task result and is forwarded into `next` on a receipt |
-| `fast` | `False` | The `codex` backend can request the faster service tier at about twice the quota. Pass it on each turn that needs it. Other backends, including `nvidia`, run as usual and return a `warning` |
+| `fast` | `False` | The `codex` backend can request the faster service tier at about twice the quota. Pass it on each turn that needs it. Other backends, including `nvidia` and `openrouter`, run as usual and return a `warning` |
 | `kind` | none | The kind of job: `look-up`, `read`, `edit`, `writing`, `build`, `review` or `hard`. With no `model`, the bridge picks the cheapest one good enough, with what is left of each plan weighed in, or the one you gave that kind with `/jobs`; the reply's `picked` says why. A `backend` given with it narrows the pick to that backend |
 | `size` | `normal` | `small`, `normal` or `large`, for the same pick |
-| `resume_from` | `None` | A prior `job_id` or `session_id` to continue. Inherits `cwd`, worktree, `model`, `effort` and `parent_run` when the bridge has that context. On `nvidia`, the session must belong to that backend |
-| `worktree` | `False` | For `codex`, `claude` and `nvidia` in `edit` mode: give the job its own Git worktree |
-| `extra_dirs` | `None` | Additional folders the subagent may use. Refused on resumes for `codex` and `nvidia` |
+| `resume_from` | `None` | A prior `job_id` or `session_id` to continue. Inherits `cwd`, worktree, `model`, `effort` and `parent_run` when the bridge has that context. On `nvidia` and `openrouter`, the session must belong to that backend |
+| `worktree` | `False` | For `codex`, `claude`, `nvidia` and `openrouter` in `edit` mode: give the job its own Git worktree |
+| `extra_dirs` | `None` | Additional folders the subagent may use. Refused on resumes for `codex`, `nvidia` and `openrouter` |
 | `label` | `None` | Short name shown in `line` and status tables |
 | `parent_run` | `None` | Group label for filtering in `jobs` and `usage` |
-| `review` | `None` | Read-only code review object: `scope` (`"uncommitted"`, `"base"` or `"commit"`, default `"uncommitted"`), `base` (branch for `"base"`, default `"main"`), `commit` (SHA, required for `"commit"`), `focus` (optional focus text). Must keep `mode="read_only"`, `worktree=False` and `resume_from=None`. `codex` and `nvidia` run `codex exec review` when both `focus` and `prompt` are empty. A focus or prompt uses the prompt-based review, as `neon` and `claude` always do |
+| `review` | `None` | Read-only code review object: `scope` (`"uncommitted"`, `"base"` or `"commit"`, default `"uncommitted"`), `base` (branch for `"base"`, default `"main"`), `commit` (SHA, required for `"commit"`), `focus` (optional focus text). Must keep `mode="read_only"`, `worktree=False` and `resume_from=None`. `codex`, `nvidia` and `openrouter` run `codex exec review` when both `focus` and `prompt` are empty. A focus or prompt uses the prompt-based review, as `neon` and `claude` always do |
 | `relocate_cwd` | `False` | Move a resumed session to `cwd` on purpose |
 | `confirm_prior_job_id` | `None` | The prior turn's `job_id`, once you have confirmed it stopped, to resume an uncertain session |
 | `allow_cross_pool_fallback` | `False` | Allow an `agy` job to fall back to its other quota pool |
@@ -70,8 +70,8 @@ Refused as a tool error before any job is created when:
 
 - The bridge is running inside one of its own jobs (`nested_bridge`).
 - Required inputs are missing or invalid (empty `prompt` without `review`, missing `backend` on a new job, unknown `backend`/`mode`/`effort`, non-existent `cwd` or `extra_dirs`, unknown `job_id` in `resume_from`, or a prior job with no `session_id` yet).
-- Options conflict (`worktree=True` on `neon` or without `mode="edit"`, `extra_dirs` on a `codex` or `nvidia` resume, `review` combined with `mode="edit"`, `worktree=True`, `resume_from`, or `scope="commit"` without `commit`, or a resumed session's recorded worktree is missing without `relocate_cwd=True` or `worktree=True`).
-- A prior job belongs to a different backend. For `nvidia`, a raw session ID must also be known to belong to `nvidia`.
+- Options conflict (`worktree=True` on `neon` or without `mode="edit"`, `extra_dirs` on a `codex`, `nvidia` or `openrouter` resume, `review` combined with `mode="edit"`, `worktree=True`, `resume_from`, or `scope="commit"` without `commit`, or a resumed session's recorded worktree is missing without `relocate_cwd=True` or `worktree=True`).
+- A prior job belongs to a different backend. For `nvidia` and `openrouter`, a raw session ID must also be known to belong to that backend.
 
 ## jobs
 
@@ -167,7 +167,7 @@ Reports what the bridge ran in a period. It can also show the remaining quota fo
 | `backend` | `None` | Filter `view="summary"` by backend |
 | `cwd` | `None` | Filter `view="summary"` by working folder |
 | `parent_run` | `None` | Filter `view="summary"` by `parent_run` |
-| `quota` | `False` | Add `quota` with all 5 pools and the routing `order` for eligible pools (about 10 s when read live; call before a fan-out) |
+| `quota` | `False` | Add `quota` with all 6 pools and the routing `order` for eligible pools (about 10 s when read live; call before a fan-out) |
 | `view` | `"summary"` | `"summary"` returns compact period totals and `by_quota_pool`; `"dashboard"` returns `text` ready to show unchanged (reads without writing to the database or quota cache) |
 | `verbose` | `False` | On `"summary"`, adds per-pool `tokens`, `usage_coverage`, `attempts` (when different from `runs`) and `partial_total_tokens`. On `"dashboard"`, adds the dashboard's structured figures (without duplicating `quota`) |
 
@@ -210,13 +210,13 @@ Example excerpt for `usage(period="today", quota=True)`, with 2 of the 5 pool en
 }
 ```
 
-With `view="dashboard"`, the reply is `{"text": "..."}` (plus the dashboard figures when `verbose=True`, and `quota` when `quota=True`). The dashboard opens with the 5 pools and any reported 5h and weekly windows. It then shows runs, outcomes, time and tokens by backend, pool and model from the bridge's own records. Totals include only finished runs with an `exact` or `delta` count; everything else is listed apart under `not_in_totals`:
+With `view="dashboard"`, the reply is `{"text": "..."}` (plus the dashboard figures when `verbose=True`, and `quota` when `quota=True`). The dashboard opens with the 6 pools and any reported 5h and weekly windows. It then shows runs, outcomes, time and tokens by backend, pool and model from the bridge's own records. Totals include only finished runs with an `exact` or `delta` count; everything else is listed apart under `not_in_totals`:
 
 | Entry in `not_in_totals` | What it is |
 |---|---|
 | `running_or_queued` | Jobs still active in open windows, with any tokens already recorded for earlier attempts |
 | `partial_counts` | A count for a turn that did not finish cleanly; may be short |
-| `cli_started_no_count` | The CLI started but left no count (cancelled, timed out, failed, or a built-in review on `codex` or `nvidia`) |
+| `cli_started_no_count` | The CLI started but left no count (cancelled, timed out, failed, or a built-in review on `codex`, `nvidia` or `openrouter`) |
 | `cannot_tell` | Runs the records cannot speak for: `window_closed`, `job_row_pruned`, or `end_not_confirmed` |
 | `claude_subagents` | Claude runs whose reported count covers only the main agent while native subagents ran |
 | `claude_subagents_not_on_record` | Claude runs that did not record whether native subagents ran |
@@ -233,11 +233,11 @@ Refused as a tool error when:
 
 ## backends
 
-Checks each CLI's health and version, reports backend defaults, `agy`'s live models and shortcuts, the detected `host` and its `wait_cap` in seconds, and whether the bridge is nested. Fetching live models can update the local cache.
+Checks each CLI's health and version, reports backend defaults, `agy`'s live models and shortcuts, which `nvidia` and `openrouter` models work, the detected `host` and its `wait_cap` in seconds, and whether the bridge is nested. Fetching live models can update the local cache.
 
 | Argument | Default | What it does |
 |---|---|---|
-| `refresh_models` | `False` | Read `agy models` again instead of using the 15-minute cache |
+| `refresh_models` | `False` | Read `agy models` again instead of using the 15-minute cache, and check which `nvidia` and `openrouter` models answer: one tiny free request to each listed chat model, up to 45 seconds. On `openrouter` it reads the key first and asks only free models priced at 0 |
 
 ```json
 {
@@ -252,12 +252,25 @@ Checks each CLI's health and version, reports backend defaults, `agy`'s live mod
     "neon": {"backend": "neon", "cli": "agy", "default_intent": "neon-high", "command_found": true, "healthy": true, "available": true, "version": "1.5.18"},
     "codex": {"backend": "codex", "cli": "codex", "default_model": "gpt-6.3-astra", "default_effort": "high", "command_found": true, "healthy": true, "available": true, "version": "codex-cli 0.172.0"},
     "claude": {"backend": "claude", "cli": "claude", "quota_pool": "claude", "default_model": "sonnet", "default_effort": "high", "command_found": true, "healthy": true, "available": true, "version": "2.1.332 (Claude Code)"},
-    "nvidia": {"backend": "nvidia", "cli": "codex", "quota_pool": "nvidia", "default_model": "nvidia/nemotron-3-ultra-550b-a55b", "default_effort": "high", "key_env": "NVIDIA_API_KEY", "key_present": true, "command_found": true, "healthy": true, "available": true, "version": "codex-cli 0.172.0"}
+    "nvidia": {"backend": "nvidia", "cli": "codex", "quota_pool": "nvidia", "default_model": "nvidia/nemotron-3.5-super-vl-120b-a12b", "default_effort": "high", "key_env": "NVIDIA_API_KEY", "key_present": true, "command_found": true, "healthy": true, "available": true, "version": "codex-cli 0.179.0", "models_checked_at": "2026-12-20T10:15Z", "models_work": ["nvidia/nemotron-3.5-super-vl-120b-a12b"], "models_not_working": {"nvidia/nemotron-3-ultra-550b-a55b": "refused as DEGRADED, 2026-12-20T10:15Z"}, "models_not_known": {}}
   }
 }
 ```
 
-A missing or broken CLI sets `command_found`, `healthy` or `available` to `false` with an `error` on that entry. For `nvidia`, `available` also requires `key_present: true`. The tool checks the CLI and key presence locally. To check endpoint access, run a job.
+A missing or broken CLI sets `command_found`, `healthy` or `available` to `false` with an `error` on that entry. For `nvidia` and `openrouter`, `available` also requires `key_present: true`. Without `refresh_models` the tool checks the CLI and key presence locally and reports what the record of models already holds; the model fields are left out when nothing is known yet.
+
+The model fields of `nvidia` and `openrouter`:
+
+| Field | Meaning |
+|---|---|
+| `models_checked_at` | When the last check ran, in UTC, or `null` if only jobs have taught the record |
+| `models_work` | Models known to work, the bigger and newer first |
+| `models_not_working` | Each model the provider refused, with why (`refused as DEGRADED`: down at the provider; `404 on /responses`: not on the API jobs use) and when |
+| `models_not_known` | Models the check could not settle (rate-limited, no answer), with why |
+| `default_model_refused` | Set when the default model cannot run, with the line that says why |
+| `free_requests_today` | `openrouter` with `refresh_models`: today's free requests, `used`, `limit` and `remaining` |
+| `key_refused` | `openrouter` with `refresh_models`: the key could not be read, or its credit limit is not 0 |
+| `models_check_error` | The check could not run, for example because the model list could not be read |
 
 # Reading a job reply
 
@@ -308,8 +321,8 @@ Pass `response_file=True` on `run` or `jobs` to keep a long reply out of the con
 | `timeout` | The job's deadline passed, queue and session wait included | Raise `timeout_seconds` |
 | `provider_timeout_still_running` | `agy` reported its server-side turn may still be running | Read `error` (sometimes quota), wait until it stops, then resume with `confirm_prior_job_id` |
 | `quota_exceeded` | The pool is out of quota or rate limited | Call `usage(quota=True)` and use another pool |
-| `auth_error` | CLI sign-in failed, or the key is missing or rejected | Check sign-in for a subscription backend. For `nvidia`, check `key_present` and the key in the host environment. See [Troubleshooting](troubleshooting.md#common-problems) |
-| `model_unavailable` | The model was rejected, or the pool has no model to offer | Call `backends(refresh_models=True)` or pick another model |
+| `auth_error` | CLI sign-in failed, or the key is missing or rejected | Check sign-in for a subscription backend. For `nvidia` and `openrouter`, check `key_present` and the key in the host environment. On `openrouter` it also means the key's credit limit did not read 0. See [Troubleshooting](troubleshooting.md#common-problems) |
+| `model_unavailable` | The model was rejected, or the pool has no model to offer. On `nvidia` and `openrouter` the line says whether the model is down at the provider or not on the API jobs use, and names the models known to work; on `openrouter` also a model that is not free | Pick a model the line names, or call `backends(refresh_models=True)` |
 | `transient_service` | A network or server error | Retry a read-only task; inspect `git status`/`git diff` first on an edit task |
 | `interactive_fallback` | `agy` fell back to interactive approval prompts | Use `codex` or `claude` with `mode="edit"` and `worktree=True` |
 | `permission_error` | The sandbox denied an action, or `agy`/`claude` was denied an action and ended with no reply | Use `mode="edit"` or `extra_dirs` if writes were intended, or tell the agent to use file tools |
@@ -323,7 +336,7 @@ Pass `response_file=True` on `run` or `jobs` to keep a long reply out of the con
 
 A stream that exits 0 without its final event fails with `failure_reason: "cli_error"`, keeps any partial `response`, and is never auto-retried. The exact `error` text is:
 
-- `codex` and `nvidia` (outside built-in plain-text review): `the CLI's output ended without its final event (turn.completed), so the run may have been cut short; any partial reply is kept`
+- `codex`, `nvidia` and `openrouter` (outside built-in plain-text review): `the CLI's output ended without its final event (turn.completed), so the run may have been cut short; any partial reply is kept`
 - `agy`: `the CLI's output ended without its final event (a result event with a status), so the run may have been cut short; any partial reply is kept`
 - Claude: `claude ended without a result event; its output was cut short`
 
@@ -335,6 +348,6 @@ A stream that exits 0 without its final event fails with `failure_reason: "cli_e
 
 ## What the bridge retries by itself
 
-- A rejected model is retried once with another model in the same pool on `neon`, or with the CLI's default on `codex`. The `claude` and `nvidia` backends return the rejection.
+- A rejected model is retried once with another model in the same pool on `neon`, or with the CLI's default on `codex`. On `nvidia` and `openrouter`, a job that named no model runs once more on a model known to work when the provider refuses the default, and `model_notice` says so; a model you named is not swapped. The `claude` backend returns the rejection.
 - A `transient_service` error: once, only for a new `read_only` job that made no progress.
 - Nothing else: no auto-retry on timeouts, quota, auth, cut-short streams, resumed sessions, or any `edit` job.

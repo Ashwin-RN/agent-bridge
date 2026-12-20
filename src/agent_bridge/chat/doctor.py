@@ -4,7 +4,9 @@ sign-in, keeps its own helper files under its home, as any `codex` command does)
 It spends no quota: each CLI is asked
 for its version, and Claude Code and Codex whether they are signed in (`claude auth status --json`, of which only
 `loggedIn` is read, and `codex login status`, of which only the exit code is read). No output of a command is ever
-shown: it can hold an email or an organisation. The NVIDIA key is named by its variable, set or not set, never shown.
+shown: it can hold an email or an organisation. The NVIDIA key and OpenRouter's free one are named by their variables,
+set or not set, never shown. Which of their models work is read from the record abc and the bridge keep of it
+(`model_health`); no model is asked, and nothing is asked of either provider.
 
 Rows, in order: abc itself (version, the code it runs from, Python, the window's program, every `abc` on PATH), the terminal,
 each route (the CLI the route would start, found by the route's own lookup, its version against the floor and the
@@ -34,6 +36,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -52,6 +55,8 @@ MIN_COLUMNS, MIN_ROWS = 80, 20
 INSTALL_DOCS = "https://github.com/Ashwin-RN/agent-bridge/blob/main/docs/install.md#install-abc-with-one-line"
 INSTALL_FIX = f"run abc's one-line install again ({INSTALL_DOCS})"
 BIN_VARS = {"claude": "AGENT_BRIDGE_CLAUDE_BIN", "codex": "AGENT_BRIDGE_CODEX_BIN", "agy": "AGENT_BRIDGE_AGY_BIN"}
+CHECK_HOW = ("abc checks them once a day while a window is open; the bridge's backends tool with refresh_models=True "
+             "checks them at once")
 
 
 def _version_text(version: tuple[int, ...] | None) -> str:
@@ -68,11 +73,13 @@ def _run(runner: Runner, argv: Sequence[str]) -> subprocess.CompletedProcess[str
 
 def _default_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
     """Each CLI is asked in the environment the routes give their child (`claude.host_env`): run from inside a
-    Claude Code session or a bridge job, the markers of those are not passed on."""
+    Claude Code session or a bridge job, the markers of those are not passed on. No provider's key goes with it
+    (`keyed.without_keys`)."""
+    from agent_bridge.backends.keyed import without_keys
     from agent_bridge.chat.claude import host_env
 
     return subprocess.run(list(argv), capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=20, check=False, stdin=subprocess.DEVNULL, env=host_env())
+                          timeout=20, check=False, stdin=subprocess.DEVNULL, env=without_keys(host_env()))
 
 
 def safe_url(url: str) -> str:
@@ -324,32 +331,81 @@ def check_agy(env: Mapping[str, str], runner: Runner, resolve: Resolver) -> tupl
     return rows, argv is not None
 
 
-def check_nvidia(env: Mapping[str, str], settings_from_env: Callable[[], Any], codex_found: bool) -> list[Check]:
-    """NVIDIA runs Codex with a provider of its own: its settings, and its key named by its variable only."""
-    from agent_bridge.backends.nvidia import has_nvidia_key, resolve_nvidia_model
+def check_nvidia(env: Mapping[str, str], settings_from_env: Callable[[], Any], codex_found: bool,
+                 provider: Any = None) -> list[Check]:
+    """A provider reached with a key runs Codex with a provider of its own (NVIDIA's, else `provider`: OpenRouter's):
+    its settings, its key named by its variable only, its address, and what the record of which of its models answer
+    says (`models_row`). The endpoint row warns when that record says the model in the settings is refused, and names
+    the models known to work, and on OpenRouter when that model's id is not a free one. Nothing is asked of the
+    provider: its key's limit and today's free requests are read when a session or a job starts, and by `/usage`."""
+    from agent_bridge.backends import keyed, model_health
 
+    provider = provider or keyed.NVIDIA
+    label, name = provider.label, provider.name
     try:
         settings = settings_from_env()
-        key_env = settings.nvidia_key_env
-        key_set = has_nvidia_key(settings, environ=env)
+        key_env = provider.key_env_in(settings)
+        key_set = keyed.lookup_key(provider, settings, environ=env) is not None
     except ValueError:
+        if provider is not keyed.NVIDIA:
+            return []  # said once, by NVIDIA's rows: it is the same settings
         # Its message can hold the value of the variable it names, which may be a key pasted in the wrong place.
         return [Check("bridge settings", "warn", "an AGENT_BRIDGE_ variable holds a value the bridge does not take",
                       "run `agent-bridge doctor`, or check the AGENT_BRIDGE_NVIDIA_* variables")]
     rows: list[Check] = []
     if key_set:
-        rows.append(Check("NVIDIA: key", "ok", f"{key_env} is set"))
+        rows.append(Check(f"{label}: key", "ok", f"{key_env} is set"))
     else:
-        rows.append(Check("NVIDIA: key", "warn", f"{key_env} is not set",
-                          f"set {key_env} to your NVIDIA API key, if you use this route"))
-    rows.append(Check("NVIDIA: endpoint", "ok", f"{safe_origin(settings.nvidia_base_url)}, model "
-                                                f"{resolve_nvidia_model(settings, None)}"))
-    home = Path(settings.nvidia_codex_home).expanduser()
-    rows.append(Check("NVIDIA: Codex home", "ok", f"{home}" + ("" if home.is_dir() else " (made on first use)")))
+        kind = " whose credit limit is 0" if provider.guarded else ""
+        rows.append(Check(f"{label}: key", "warn", f"{key_env} is not set",
+                          f"set {key_env} to your {label} API key{kind}, if you use this route"))
+    model = provider.model(settings, None)
+    endpoint = f"{safe_origin(provider.base_url_in(settings))}, model {model}"
+    fact = model_health.states(settings.state_dir, name).get(model)
+    setting = f"AGENT_BRIDGE_{name.upper()}_MODEL"
+    if provider.guarded and not keyed.free_id(model):
+        rows.append(Check(f"{label}: endpoint", "warn", f"{endpoint}, which is not a free model: nothing starts on it",
+                          f"set {setting} to a free model's id (it ends in :free), or leave it unset"))
+    elif fact is not None and fact["state"] in (model_health.DOWN, model_health.NOT_ON_API):
+        works = model_health.working(settings.state_dir, name, without=(model,))
+        refused = model_health.refused_words(name, fact["state"])
+        rows.append(Check(f"{label}: endpoint", "warn", f"{endpoint}, which {refused} as of {_when(fact['at'])}",
+                          f"set {setting} to a model known to work: {', '.join(works)}" if works else
+                          f"no other model is known to work yet: {CHECK_HOW}"))
+    else:
+        rows.append(Check(f"{label}: endpoint", "ok", endpoint))
+    rows.append(models_row(settings.state_dir, name))
+    home = provider.codex_home_in(settings)
+    rows.append(Check(f"{label}: Codex home", "ok", f"{home}" + ("" if home.is_dir() else " (made on first use)")))
     if not codex_found:
-        rows.append(Check("NVIDIA: Codex", "warn", "Codex is not found, and NVIDIA runs through it",
+        rows.append(Check(f"{label}: Codex", "warn", f"Codex is not found, and {label} runs through it",
                           "install codex, if you use this route"))
     return rows
+
+
+def models_row(state_dir: Path, provider: str) -> Check:
+    """`<provider>: models`, read from the record of which of its models answer (`model_health`) and nothing else:
+    which work, which do not and why, how many are not known, and when they were last checked. A warning, with how to
+    check, when the record holds nothing or names no model that works."""
+    from agent_bridge.backends import model_health
+
+    name = f"{model_health.LABELS.get(provider, provider)}: models"
+    found, at = model_health.states(state_dir, provider), model_health.checked_at(state_dir, provider)
+    if not found and at is None:
+        return Check(name, "warn", "not checked yet: which models answer is not known", CHECK_HOW)
+    works = model_health.working(state_dir, provider)
+    refused = [f"{model} ({fact['why']}, {_when(fact['at'])})" for model, fact in found.items()
+               if fact["state"] in (model_health.DOWN, model_health.NOT_ON_API)]
+    unknown = sum(fact["state"] == model_health.UNKNOWN for fact in found.values())
+    parts = [f"work: {', '.join(works) if works else 'none known'}", *([f"do not work: {'; '.join(refused)}"]
+                                                                        if refused else []),
+             *([f"{unknown} not known"] if unknown else []),
+             f"last checked {_when(at)}" if at is not None else "not checked yet, only what jobs found"]
+    return Check(name, "ok" if works else "warn", "; ".join(parts), "" if works else CHECK_HOW)
+
+
+def _when(at: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(at))
 
 
 # --- the bridge each route's agent starts -----------------------------------------------------------------------
@@ -358,7 +414,7 @@ def check_nvidia(env: Mapping[str, str], settings_from_env: Callable[[], Any], c
 def check_bridges(env: Mapping[str, str], roots: Any, path_lookup: Callable[[str], str | None],
                   routes_found: Mapping[str, bool]) -> list[Check]:
     """The registration each agent reads to start the bridge for abc's sub-agents (the checks of
-    `agent-bridge doctor`), and whether it runs the code abc runs. NVIDIA is handed abc's own bridge."""
+    `agent-bridge doctor`), and whether it runs the code abc runs. NVIDIA and OpenRouter are handed abc's own bridge."""
     from agent_bridge import hosts as hosts_mod
     from agent_bridge import install_cmd
 
@@ -374,7 +430,10 @@ def check_bridges(env: Mapping[str, str], roots: Any, path_lookup: Callable[[str
             rows += _host_bridge_rows(host, roots, path_lookup, skills, own)
         except Exception as exc:  # noqa: BLE001 - doctor reports what it cannot check, and never raises
             rows.append(_could_not_run(f"{host.label}: bridge checks", exc))
-    rows.append(Check("NVIDIA: bridge", "ok", "abc hands its own bridge (the same code) to Codex"))
+    from agent_bridge.backends.keyed import PROVIDERS
+
+    rows += [Check(f"{provider.label}: bridge", "ok", "abc hands its own bridge (the same code) to Codex")
+             for provider in PROVIDERS.values()]
     return rows
 
 
@@ -862,6 +921,13 @@ def run(
 
         checks.extend(check_nvidia(ctx["env"], settings_from_env or Settings.from_env, found["codex"]))
 
+    def openrouter() -> None:
+        from agent_bridge.backends.keyed import OPENROUTER
+        from agent_bridge.config import Settings
+
+        checks.extend(check_nvidia(ctx["env"], settings_from_env or Settings.from_env, found["codex"],
+                                   provider=OPENROUTER))
+
     def state_dir() -> Path:  # worked out once, as abc works it out, for every row that reads the state folder
         if "state_dir" not in ctx:
             raw_state = (ctx["env"].get("AGENT_BRIDGE_STATE_DIR") or "").strip()
@@ -903,6 +969,7 @@ def run(
     step("agy check", route("agy", check_agy))
     step("agents check", routes)
     step("NVIDIA check", nvidia)
+    step("OpenRouter check", openrouter)
     step("bridges check", lambda: checks.extend(check_bridges(ctx["env"], roots(), path_lookup, found)))
     step("state folder check", state)
     step("settings check", settings_file)

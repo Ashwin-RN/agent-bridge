@@ -14,6 +14,7 @@ from agent_bridge.model_homes import HOMES
 
 RUN = re.compile(r"(?:mcp__agent-bridge__|agent-bridge\.)run")
 COMPANIES = {"codex": "Codex", "claude": "Claude", "nvidia": "NVIDIA", "nemotron": "NVIDIA", "nim": "NVIDIA",
+             "openrouter": "OpenRouter",
              "neon": "Antigravity", "agy": "Antigravity", "antigravity": "Antigravity"}
 _NOT_A_NAME = {"gpt", "gemini", "claude", "nvidia", "minimal", "low", "medium", "high", "xhigh", "max", "default", "auto",
                "latest", "agy"}

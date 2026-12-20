@@ -20,6 +20,7 @@ from typing import Any, Literal, get_args
 from agent_bridge import file_changes, model_names, paid, stop_requests, stream_log
 from agent_bridge import pick as picking
 from agent_bridge.backends.base import BackendAdapter
+from agent_bridge.backends import keyed
 from agent_bridge.backends.registry import BackendRegistry, get_default_registry
 from agent_bridge.config import (
     BackendName,
@@ -650,7 +651,11 @@ class JobManager:
 
         # Inherit prior model intent & parent_run on resume unless caller explicitly overrode them.
         requested_model = inferred_model
-        if hinted_model is not None:
+        provider = keyed.PROVIDERS.get(resolved_backend)
+        if hinted_model is not None and provider is not None:  # a provider reached with a key: its names, its record
+            requested_model = keyed.named_model(provider, self.settings.state_dir, hinted_model,
+                                                also=(provider.model(self.settings, None),))
+        elif hinted_model is not None:
             agent = next((a for a, b in picking.AGENTS.items() if b == resolved_backend), resolved_backend)
             requested_model = model_names.listed_id(self.settings.state_dir, agent, hinted_model)
         resolved_parent_run = (

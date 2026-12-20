@@ -69,7 +69,7 @@ async def test_stdio_mcp_handshake_tools_and_default_timeout(
             assert "  Claude plan             " + "\u2588" * 8 + "\u2591" * 2 + "  75%" in dash_payload["text"]
             claude_pool = next(p for p in dash_payload["quota"]["pools"] if p["pool"] == "claude")
             assert (claude_pool["pool"], claude_pool["five_hour"]["left_percent"]) == ("claude", 75)
-            assert dash_payload["quota"]["pools"][-1]["pool"] == "nvidia"
+            assert dash_payload["quota"]["pools"][-1]["pool"] == "openrouter"
 
             usage_res = await session.call_tool("usage", {"period": "session"})
             assert not usage_res.is_error
@@ -117,4 +117,4 @@ async def test_stdio_mcp_handshake_tools_and_default_timeout(
                 {"backend": "neon", "prompt": "x", "mode": "edit", "worktree": True},
             )
             assert wt.is_error
-            assert "only supported for the 'codex', 'claude', and 'nvidia' backends" in wt.content[0].text
+            assert "only supported for the 'codex', 'claude', 'nvidia', and 'openrouter' backends" in wt.content[0].text

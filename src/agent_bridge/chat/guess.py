@@ -1,15 +1,15 @@
-"""abc's own guess of the owner's next message on Codex, agy and NVIDIA: what Claude Code's `--prompt-suggestions` is
-on Claude Code, made with one small call to a free model of NVIDIA's after each reply.
+"""abc's own guess of the owner's next message on Codex, agy, NVIDIA and OpenRouter: what Claude Code's
+`--prompt-suggestions` is on Claude Code, made with one small call to a free model of NVIDIA's after each reply.
 
 Off unless the `guess_nvidia` setting is `on` (`SessionOptions.guess_nvidia`), and never in print mode: what it sends
 leaves the PC. What goes. After a turn that ended as it should (`completed`, and taken), only the owner's last message
 (`MESSAGE_MOST`) and the end of the last reply (`REPLY_MOST`), both scrubbed as the work record scrubs them
 (`record.scrub`). Nothing goes after a turn the work record would cut to the owner's message (a secrets file or a
 connector, `record.SessionRecord`): the rule is the record's own, kept here on a record that writes nothing, so it holds
-with the record off and on NVIDIA, which the record does not keep. A sub-agent's work that taints the turn later takes
-back a guess on its way or shown.
+with the record off and on NVIDIA and OpenRouter, which the record does not keep. A sub-agent's work that taints the
+turn later takes back a guess on its way or shown.
 
-How. `POST <base URL>/chat/completions` on a thread of its own, as `nvidia.fetch_models` asks for the model list: the
+How. `POST <base URL>/chat/completions` on a thread of its own, as `fetch_models` asks for the model list: the
 key read for the call as the bridge reads it (`lookup_nvidia_key`) and put only in the request, no redirect followed,
 the answer bounded. Nothing is logged or stored, the key, the text or the guess. The answer comes back on the event
 loop; it is dropped when it took longer than `WAIT_SECONDS`, when a turn has started or the owner has sent a message
@@ -31,7 +31,7 @@ from typing import Any
 
 from agent_bridge.chat import record
 
-ROUTES = frozenset({"codex", "agy", "nvidia"})  # Claude Code guesses with its own
+ROUTES = frozenset({"codex", "agy", "nvidia", "openrouter"})  # Claude Code guesses with its own
 # The model asked, and what goes with it: thinking off, else its answer is all thinking and no message. Measured on
 # 2026-12-15: about half a second.
 MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
@@ -63,7 +63,7 @@ def one_line(text: Any) -> str:
 def ask(base_url: str, key: str, message: str, reply: str, *, timeout: float = WAIT_SECONDS) -> str:
     """The guess (`one_line`) from `MODEL`. Raises `RateLimited` on a 429 and anything else on any other failure;
     nothing it raises holds the key or the text."""
-    from agent_bridge.chat.nvidia import _NoRedirect
+    from agent_bridge.backends.model_health import NoRedirect
 
     if not base_url.lower().startswith(("https://", "http://")):
         raise ValueError("the base URL is not http or https")
@@ -76,7 +76,7 @@ def ask(base_url: str, key: str, message: str, reply: str, *, timeout: float = W
                                                              "Content-Type": "application/json",
                                                              "Accept": "application/json"})
     try:
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as response:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout) as response:
             answer = response.read(ANSWER_MAX_BYTES + 1)
     except urllib.error.HTTPError as exc:
         if exc.code == 429:

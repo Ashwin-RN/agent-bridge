@@ -60,27 +60,11 @@ def probe_env(
     *,
     base: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Environment for version, health, model, quota, and git probes: never carries the NVIDIA key."""
-    from agent_bridge.backends.nvidia import (
-        DEFAULT_NVIDIA_KEY_ENV,
-        strip_env_var,
-        validate_nvidia_key_env,
-    )
+    """Environment for version, health, model, quota, and git probes: never carries a provider's key
+    (`keyed.key_names`)."""
+    from agent_bridge.backends.keyed import strip_env_var, without_keys
 
-    env = dict(os.environ if base is None else base)
-    names: list[str] = []
-    if settings is not None:
-        names.append(settings.nvidia_key_env)
-    raw_env = os.environ.get("AGENT_BRIDGE_NVIDIA_KEY_ENV")
-    if raw_env:
-        try:
-            names.append(validate_nvidia_key_env(raw_env))
-        except ValueError:
-            pass
-    if not names:
-        names.append(DEFAULT_NVIDIA_KEY_ENV)
-    for name in names:
-        strip_env_var(env, name)
+    env = without_keys(os.environ if base is None else base, settings)
     if settings is not None and settings.claude_auth != "inherit":  # as Claude jobs: the plan answers, never an API key
         from agent_bridge.backends.claude import CLAUDE_API_CREDENTIAL_ENV
 
@@ -97,7 +81,7 @@ def job_env(
     request: RunRequest,
     *,
     cli: str,
-    allow_nvidia_key: bool = False,
+    own_key: str | None = None,
     base: Mapping[str, str] | None = None,
     drop: Iterable[str] = (),
     keep: Iterable[str] = (),
@@ -106,32 +90,28 @@ def job_env(
 
     The filter logs exclusions and explicit exceptions by name. It does not inspect values such as
     URLs. A backend's own policy adds names to `drop` always, and to `keep` past the filter.
+
+    No provider's key (`keyed.key_names`) is handed on, whatever the settings say, but `own_key`, the one a job of
+    that provider is given; `OPENROUTER_API_KEY` never is.
     """
-    from agent_bridge.backends.nvidia import env_name_matches, strip_env_var
+    from agent_bridge.backends.keyed import env_name_matches, key_names, strip_env_var
 
     source = os.environ if base is None else base
-    nvidia_key_env = settings.nvidia_key_env
+    withheld = [name for name in key_names(settings) if own_key is None or not env_name_matches(name, own_key)]
+
+    def is_withheld(name: str) -> bool:
+        return any(env_name_matches(name, other) for other in withheld)
+
     own_keep = {name.upper() for name in keep}
     candidates = (
         [name for name in credential_env_names(source) if name.upper() not in own_keep]
         if settings.child_env != "inherit"
         else []
     )
-    if allow_nvidia_key:
-        candidates = [name for name in candidates if not env_name_matches(name, nvidia_key_env)]
-        kept = [name for name in candidates if name in settings.child_env_keep]
-        dropped = [name for name in candidates if name not in settings.child_env_keep]
-    else:
-        kept = [
-            name
-            for name in candidates
-            if name in settings.child_env_keep and not env_name_matches(name, nvidia_key_env)
-        ]
-        dropped = [
-            name
-            for name in candidates
-            if name not in settings.child_env_keep or env_name_matches(name, nvidia_key_env)
-        ]
+    if own_key is not None:
+        candidates = [name for name in candidates if not env_name_matches(name, own_key)]
+    kept = [name for name in candidates if name in settings.child_env_keep and not is_withheld(name)]
+    dropped = [name for name in candidates if name not in settings.child_env_keep or is_withheld(name)]
     if kept:
         logger.info(
             "Kept in %s job %s's environment via AGENT_BRIDGE_CHILD_ENV_KEEP: %s.",
@@ -146,8 +126,8 @@ def job_env(
             ", ".join(dropped),
         )
     env = subagent_env(job_id=request.job_id, owner_id=request.owner_id, base=source, drop=[*dropped, *drop])
-    if not allow_nvidia_key:
-        strip_env_var(env, nvidia_key_env)
+    for name in withheld:
+        strip_env_var(env, name)
     return env
 
 

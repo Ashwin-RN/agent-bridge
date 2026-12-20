@@ -313,6 +313,8 @@ def build_quota_section(readings: dict[str, Any], *, now_ts: float) -> dict[str,
                 reason = NO_PLAN_WINDOW  # such as a limit on one model only
             elif reading.get("error"):
                 reason = _short_reason(reading["error"])
+            elif isinstance(reading.get("count_note"), str) and reading["count_note"]:  # a count with no window to weigh
+                reason = _short_reason(reading["count_note"])
             elif spec.no_reading_reason:
                 reason = spec.no_reading_reason
             elif reading.get("status") == "ok":

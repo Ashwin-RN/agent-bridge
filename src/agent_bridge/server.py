@@ -51,8 +51,8 @@ RUN_MODELS_MOST = 105
 
 SERVER_INSTRUCTIONS = """
 agent-bridge runs the other AI coding CLIs on this machine as subagent jobs, whichever CLI you \
-are: `codex`, `neon` (agy; also `agy-claude`, `agy-opus`, `agy-gpt`), `claude`, `nvidia`. `run` \
-starts one job and returns at once; `jobs` collects replies, or lists jobs; `cancel` stops a job; \
+are: `codex`, `neon` (agy; also `agy-claude`, `agy-opus`, `agy-gpt`), `claude`, `nvidia`, `openrouter`. \
+`run` starts one job and returns at once; `jobs` collects replies, or lists jobs; `cancel` stops a job; \
 `usage` shows what ran, and with quota=True what quota is left: call that before a fan-out; \
 `backends` checks the CLIs. Default mode is read_only. `completed` only means a job ended: read \
 its `response`.
@@ -94,7 +94,8 @@ USAGE_DESCRIPTION = (
 )
 BACKENDS_DESCRIPTION = (
     "Each CLI's health and version, backend defaults, agy's model shortcuts, the host and its wait cap "
-    "in seconds, and whether the bridge is nested. `refresh_models` reads agy's model list again."
+    "in seconds, and whether the bridge is nested. `refresh_models` reads agy's model list again and tries "
+    "NVIDIA's and OpenRouter's models."
 )
 
 
@@ -469,7 +470,7 @@ def create_server(
         ctx: Context,
         backend: Annotated[
             str | None,
-            Field(description="codex, neon (agy), agy-claude, agy-opus, agy-gpt, claude or nvidia. "
+            Field(description="codex, neon (agy), agy-claude, agy-opus, agy-gpt, claude, nvidia or openrouter. "
                   "Not needed with kind or resume_from."),
         ] = None,
         prompt: str = "",
@@ -485,7 +486,7 @@ def create_server(
         wait_seconds: Annotated[int, Field(description="Max 300.")] = 0,
         response_file: ResponseFile = False,
         resume_from: Annotated[str | None, Field(description="A prior job_id or session_id.")] = None,
-        worktree: Annotated[bool, Field(description="codex/claude/nvidia edit jobs: own Git worktree.")] = False,
+        worktree: Annotated[bool, Field(description="Edit jobs (not agy): own Git worktree.")] = False,
         extra_dirs: list[str] | None = None,
         label: str | None = None,
         parent_run: Annotated[str | None, Field(description="Groups jobs for jobs and usage.")] = None,

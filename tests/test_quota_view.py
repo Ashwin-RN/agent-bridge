@@ -100,10 +100,11 @@ def test_full_reading_shape_order_read_at_and_compact_size() -> None:
     view = build_quota_view(_full_readings(include_claude=True), now=NOW)
 
     assert set(view.keys()) == {"read_at", "pools", "order", "unread", "summary"}
-    assert [p["pool"] for p in view["pools"]] == ["codex", "agy_gemini", "agy_claude_gpt", "claude", "nvidia"]
+    assert [p["pool"] for p in view["pools"]] == ["codex", "agy_gemini", "agy_claude_gpt", "claude", "nvidia", "openrouter"]
     # Oldest reading used is Claude's (-12m).
     assert view["read_at"] == _iso_offset(minutes=-12)
-    assert view["unread"] == [{"pool": "nvidia", "reason": "rate-limited free tier (no quota read-out)"}]
+    assert view["unread"] == [{"pool": "nvidia", "reason": "rate-limited free tier (no quota read-out)"},
+                              {"pool": "openrouter", "reason": "read from OpenRouter's key with usage(quota=True)"}]
     assert view["order"] == ["codex", "agy_gemini", "agy_claude_gpt"]
     assert "claude" not in view["order"]
     assert "nvidia" not in view["order"]
@@ -191,6 +192,7 @@ def test_unread_claude_not_flagged_as_failure_while_failed_pools_named_in_summar
     assert view_ok["unread"] == [
         {"pool": "claude", "reason": "no reading: no Claude job has reported one"},
         {"pool": "nvidia", "reason": "rate-limited free tier (no quota read-out)"},
+        {"pool": "openrouter", "reason": "read from OpenRouter's key with usage(quota=True)"},
     ]
     assert "could not read" not in view_ok["summary"].lower()
     assert "claude" not in view_ok["summary"].lower()
@@ -206,7 +208,7 @@ def test_unread_claude_not_flagged_as_failure_while_failed_pools_named_in_summar
     assert view_failed["order"] == []
     assert view_failed["read_at"] is None
     unread_by_pool = {u["pool"]: u["reason"] for u in view_failed["unread"]}
-    assert set(unread_by_pool.keys()) == {"codex", "agy_gemini", "agy_claude_gpt", "claude", "nvidia"}
+    assert set(unread_by_pool.keys()) == {"codex", "agy_gemini", "agy_claude_gpt", "claude", "nvidia", "openrouter"}
     assert "12s" in unread_by_pool["codex"]
     assert "agy /usage exited 1" in unread_by_pool["agy_gemini"]
     for failed_pool in ("codex", "agy_gemini", "agy_claude_gpt"):

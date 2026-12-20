@@ -6,10 +6,10 @@
 |---|---|
 | Host | The CLI you are talking to, which calls the bridge: Claude Code, Codex, Antigravity or another MCP client |
 | Subagent | One run of `codex`, `agy` or `claude` that the bridge starts for you |
-| Backend | Which adapter runs the job: `codex`, `neon`, `claude` or `nvidia`. The last uses the `codex` CLI with an API key and a separate home folder |
+| Backend | Which adapter runs the job: `codex`, `neon`, `claude`, `nvidia` or `openrouter`. The last two use the `codex` CLI with an API key and a separate home folder each (`backends/keyed.py`) |
 | Model | The model the CLI is asked to use. Shortcuts such as `neon-high` or `claude-opus` pick the newest version for you |
 | Effort | How hard the model thinks: `low`, `medium`, `high`, `xhigh`. Higher is slower and uses more quota |
-| Quota pool | A group the bridge tracks usage against. There are 4 subscription pools and 1 API pool (`nvidia`) with no quota read-out |
+| Quota pool | A group the bridge tracks usage against. There are 4 subscription pools and 2 API pools: `nvidia`, with no quota read-out, and `openrouter`, which reads today's free requests from its key |
 | Job | One task handed to the bridge. It has a `job_id` such as `codex-1a2b3c4d` |
 | Session | The conversation a job belongs to, kept by the CLI. A resume adds a turn to it |
 | Mode | `read_only` (the default) or `edit` |
@@ -451,13 +451,17 @@ AGENT_BRIDGE_DEFAULT_TIMEOUT = "900"
 | `AGENT_BRIDGE_CLAUDE_MODEL` | `sonnet` | The model for `backend="claude"` when none is named. `auto`, `latest`, `default`, `inherit` or `cli` leaves the choice to Claude Code |
 | `AGENT_BRIDGE_CLAUDE_EFFORT` | `high` | The Claude effort: `low`, `medium`, `high`, `xhigh`. `inherit`, `cli`, `default` or `auto` leaves it to Claude Code. An unknown value stops the bridge from starting |
 | `AGENT_BRIDGE_CLAUDE_AUTH` | `plan` | `plan` leaves `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` out of a Claude job, so it runs on the plan `claude` is signed in to. `inherit` passes them on. An unknown value stops the bridge from starting |
-| `AGENT_BRIDGE_NVIDIA_MODEL` | `nvidia/nemotron-3-ultra-550b-a55b` | Default model ID served by the configured Responses API endpoint |
+| `AGENT_BRIDGE_NVIDIA_MODEL` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Default model ID served by the configured Responses API endpoint |
 | `AGENT_BRIDGE_NVIDIA_EFFORT` | `high` | Default effort: `low`, `medium`, `high` or `xhigh`. `inherit`, `cli`, `default`, `auto` or `latest` leaves it to the backend's separate Codex config |
 | `AGENT_BRIDGE_NVIDIA_KEY_ENV` | `NVIDIA_API_KEY` | Name of the key variable. An invalid name stops the bridge from starting |
 | `AGENT_BRIDGE_NVIDIA_BASE_URL` | `https://integrate.api.nvidia.com/v1` | Base URL of the Responses API endpoint |
 | `AGENT_BRIDGE_NVIDIA_CODEX_HOME` | `~/.codex-nvidia` | Separate `CODEX_HOME` for `nvidia` jobs |
-| `AGENT_BRIDGE_CHILD_ENV` | `trim` | `trim` drops credential-named variables from `codex`, `neon`, `nvidia` and `claude` jobs. `inherit` skips that name filter. Both modes reserve the configured hosted API key for `nvidia` jobs. An unknown value stops the bridge from starting. See [Child environment](safety.md#child-environment) |
-| `AGENT_BRIDGE_CHILD_ENV_KEEP` | unset | Comma-separated exact names to keep under `trim` (matched case-insensitively on Windows). The `nvidia` key variable stays reserved for its own backend |
+| `OPENROUTER_API_KEY_FREE` | unset | OpenRouter's free key, whose credit limit must be 0. The name is fixed. `OPENROUTER_API_KEY` is never read |
+| `AGENT_BRIDGE_OPENROUTER_MODEL` | `z-ai/glm-5.3:free` | Default model of `openrouter` jobs; a free id only |
+| `AGENT_BRIDGE_OPENROUTER_EFFORT` | unset | Default effort of `openrouter` jobs; unset, none is sent |
+| `AGENT_BRIDGE_OPENROUTER_CODEX_HOME` | `~/.codex-openrouter` | Separate `CODEX_HOME` for `openrouter` jobs |
+| `AGENT_BRIDGE_CHILD_ENV` | `trim` | `trim` drops credential-named variables from `codex`, `neon`, `nvidia` and `claude` jobs. `inherit` skips that name filter. Both modes reserve each hosted API key for its own backend's jobs. An unknown value stops the bridge from starting. See [Child environment](safety.md#child-environment) |
+| `AGENT_BRIDGE_CHILD_ENV_KEEP` | unset | Comma-separated exact names to keep under `trim` (matched case-insensitively on Windows). The `nvidia` and `openrouter` key variables stay reserved for their own backends |
 | `AGENT_BRIDGE_DEFAULT_TIMEOUT` | `300` | The job deadline in seconds when a call gives none. Kept within 10 to 3600 |
 | `AGENT_BRIDGE_MAX_CONCURRENT` | `8` | Jobs running at once in one window. At least 1 |
 | `AGENT_BRIDGE_MAX_STORED_JOBS` | `500` | Jobs kept in the database. At least 20 |

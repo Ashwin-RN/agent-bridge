@@ -27,18 +27,27 @@ For abc, the Agent Base Console, run `abc doctor` first: it checks abc itself, t
 | A `claude` job fails with `auth_error` | Claude Code is not signed in for that user. Run `claude auth login`, or `claude` and `/login` |
 | A `claude` job in `read_only` ends with "denied" in its reply | It tried to write or to run a changing command. That is the mode working. Use `mode="edit"` if you meant it to change things |
 | `command_found: false` for a backend | That CLI is not on `PATH`. Install it, or set `AGENT_BRIDGE_AGY_BIN`, `AGENT_BRIDGE_CODEX_BIN` or `AGENT_BRIDGE_CLAUDE_BIN` |
-| `auth_error` on `codex` or `neon` | Sign in to the CLI in a terminal. If using key-based CLI sign-in, add its variable name to `AGENT_BRIDGE_CHILD_ENV_KEEP`. The hosted API key is reserved for `nvidia` |
+| `auth_error` on `codex` or `neon` | Sign in to the CLI in a terminal. If using key-based CLI sign-in, add its variable name to `AGENT_BRIDGE_CHILD_ENV_KEEP`. The hosted API keys are reserved for `nvidia` and `openrouter` |
 | `nvidia` shows `key_present: false` or returns `auth_error` | Check that the configured variable has a valid key for the selected endpoint and that the host passes it to the bridge. Restart the host, then call `backends` again. See [Set up the key](../README.md#set-up-the-key) |
 | The bridge fails to start with `Invalid AGENT_BRIDGE_NVIDIA_KEY_ENV` | Set it to a variable name such as `NVIDIA_API_KEY`, then restart the host. Put the key itself in the named variable |
 | `nvidia` returns `quota_exceeded` | The endpoint may be rate limiting requests or rejecting them for lack of credits. Check the provider's limits or credit balance, or switch backends. The bridge has no quota reading for `nvidia` |
-| `cli_error`: output ended without its final event | The CLI exited 0 but stopped before its final event (`turn.completed` for `codex` and `nvidia`, a result event with status for `agy`, or `result` for Claude). Any partial `response` is kept. Read `response` and `stderr_tail`, check `backends`, and inspect `git status`/`git diff` on edit tasks before retrying |
+| `model_unavailable` with "is down at NVIDIA (DEGRADED)" | NVIDIA lists the model but has switched it off. Pick a model the line names as known to work, or leave `model` out. The bridge tries the model again after 6 hours |
+| `model_unavailable` with "is not on the API jobs use" | The model answers only on the provider's chat API, and jobs need its Responses API (Kimi and MiniMax on NVIDIA were like this). Pick another model |
+| "No model is known to work yet" | The record of which models answer is empty. Call `backends(refresh_models=True)`, or open an abc window, which checks once a day |
+| A job ran on another model than the default, and `model_notice` says the default was refused | The default is down at the provider, so the job ran once on a model known to work. Set `AGENT_BRIDGE_NVIDIA_MODEL` (or `AGENT_BRIDGE_OPENROUTER_MODEL`) to one that works, as `abc doctor` lists them |
+| `openrouter` shows `key_present: false` | `OPENROUTER_API_KEY_FREE` is not set where the host starts the bridge. `OPENROUTER_API_KEY` is not read. Set the free key and restart the host |
+| `openrouter` returns `auth_error`: the key "has no credit limit" or "has a credit limit of ..., not 0" | Lock 2 refused the key. Set its credit limit to 0 at OpenRouter, or make a new key with limit 0, then restart the host |
+| `openrouter` returns `auth_error` or `transient_service`: "the key check (GET /key) failed" | The key was rejected, or OpenRouter did not answer. No job starts until the key reads limit 0. Retry; if it goes on, check the key |
+| `openrouter` returns `model_unavailable`: "is not a free OpenRouter model" or "does not say 0 for every price" | Lock 3 refused a paid model, before anything was sent. Name a model whose id ends in `:free`, or leave `model` out |
+| `openrouter` returns `quota_exceeded` | The free tier allows 20 requests a minute and a daily count, and one job makes several requests. Wait, or check what is left with `usage(quota=True)` |
+| `cli_error`: output ended without its final event | The CLI exited 0 but stopped before its final event (`turn.completed` for `codex`, `nvidia` and `openrouter`, a result event with status for `agy`, or `result` for Claude). Any partial `response` is kept. Read `response` and `stderr_tail`, check `backends`, and inspect `git status`/`git diff` on edit tasks before retrying |
 | An `agy` job comes back with one line such as "I'll start by reading the files", or with no reply | `agy` denied an action it could not ask about, most often a shell command, and ended the turn. With no reply the job fails with `permission_error`; with a line of text it still reads `completed`. Resume it and tell it to use its file tools |
 | The reply points to a report file instead of holding the answer | `agy` wrote its answer to a file in its own data folder. Open that file, or ask for the answer in the reply itself |
 | `timed_out` on a job that was doing fine | The 300 second default. Pass a larger `timeout_seconds` |
 | `timed_out` after a few seconds, with `provider_timeout_still_running` and an `error` about quota | The pool is out of quota; `agy` sometimes reports it this way. The `error` text gives the reset time. Use another pool until then |
 | `prior_turn_uncertain` on a resume | The last turn on that session may not have stopped. See [Resuming a session](#resuming-a-session) |
 | A resume ran on a different model than before | A shortcut backend such as `agy-opus` was passed on the resume. Pass plain `neon` or leave `backend` out |
-| `usage(quota=True)` is slow, or a pool shows `priority: "unknown"` | The live CLI probes take time. Check `unread` for the reason. The `nvidia` pool always shows `unknown` because it has no read-out |
+| `usage(quota=True)` is slow, or a pool shows `priority: "unknown"` | The live CLI probes take time. Check `unread` for the reason. The `nvidia` pool always shows `unknown` because it has no read-out; `openrouter` shows `unknown` with today's free requests in its note |
 | "must be cancelled from that window" | The job belongs to another open host window. Cancel it there |
 | `owner_exited` | The host window that ran the job closed. For an edit job, check what it left, then run it again |
 | `interactive_fallback` | `agy` wanted an approval. Use `codex` or `claude` with `mode="edit"` and `worktree=True` |
@@ -62,10 +71,10 @@ For abc, the Agent Base Console, run `abc doctor` first: it checks abc itself, t
 Pass `resume_from` with a `job_id` or a `session_id`. The new turn continues that conversation.
 
 - Carried over: the backend, the folder or worktree, the model, the effort and `parent_run`.
-- With a `job_id`, leave `backend` out to use that job's backend. With a raw `session_id`, pass its backend: `neon`, `codex`, `claude` or `nvidia`. A shortcut such as `agy-opus` brings its own model default and replaces the session's model.
+- With a `job_id`, leave `backend` out to use that job's backend. With a raw `session_id`, pass its backend: `neon`, `codex`, `claude`, `nvidia` or `openrouter`. A shortcut such as `agy-opus` brings its own model default and replaces the session's model.
 - Leave `cwd` out. A resumed session stays in its recorded folder or worktree; a different `cwd` is ignored unless you also pass `relocate_cwd=True`.
 - You may change the model. If that moves the session to another quota pool, `model_notice` says so.
-- Resume on the original backend. A raw session ID must belong to an existing `nvidia` job to resume there. Omit `extra_dirs` on `codex` and `nvidia` resumes.
+- Resume on the original backend. A raw session ID must belong to an existing `nvidia` or `openrouter` job to resume there. Omit `extra_dirs` on `codex`, `nvidia` and `openrouter` resumes.
 - Two turns on one session never run at once. The second waits, in any window, and the wait counts against its timeout.
 
 If the earlier turn ended with `provider_state` `possibly_running` or `unknown`, the bridge will not resume by itself: the old turn may still be writing. The job fails with `prior_turn_uncertain`. Check that the old turn is over (for an edit job, look at `git status` and `git diff`), then resume with `confirm_prior_job_id="<that job_id>"`.

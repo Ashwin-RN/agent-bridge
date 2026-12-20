@@ -45,6 +45,14 @@ def _own_state_folder(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.
 
 
 @pytest.fixture(autouse=True)
+def _no_openrouter_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reaches OpenRouter with the owner's keys: `usage(quota=True)` reads the free key's count from
+    openrouter.ai whenever the key is set. A test that needs a key sets a made-up one and its own address."""
+    for name in ("OPENROUTER_API_KEY_FREE", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _own_claude_config(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
     """Give every test its own Claude Code config folder (`CLAUDE_CONFIG_DIR`), not yet made, so nothing a test does
     reads the real `~/.claude`: abc reads Claude Code's saved sessions there. A test that needs another folder sets

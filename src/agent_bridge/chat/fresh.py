@@ -4,11 +4,19 @@ A window's `Refresher` runs beside the session, never in its start: `FIRST_AFTER
 asks the agent the window is on for its list and looks up the CLIs' versions; the other agents' lists and the public
 scores wait until `/model` or `/jobs` first needs them (`rest`), else `REST_AFTER` seconds; then every `EVERY` seconds
 it asks each agent on this PC what it offers now. No message is sent, so no plan is used:
-Claude Code and Codex are asked over their own protocols (`one_shot.py`), agy with `agy models`, NVIDIA's endpoint with
-its list request. What they say goes into the picker's file (`models_seen.refreshed`), which the bridge reads for the
-names it gives the lead agent (`model_names.py`). One notice names what is new and what went; a first list, a list that
-could not be read and an empty one say nothing and change nothing. Windows share the file, and one that finds it
-younger than `SHARED_FOR` asks nothing.
+Claude Code and Codex are asked over their own protocols (`one_shot.py`), agy with `agy models`, NVIDIA's and
+OpenRouter's endpoints with their list request (`GET /models`, free; of OpenRouter only the free ids it prices at 0 are
+kept, and its key's count of today's free requests, `GET /key`, also free, is the column's plan words). What they
+say goes into the picker's file (`models_seen.refreshed`), which the bridge reads for the names it gives the lead agent
+(`model_names.py`). One notice names what is new and what went; a first list, a list that could not be read and an
+empty one say nothing and change nothing. Windows share the file, and one that finds it younger than `SHARED_FOR` asks
+nothing.
+
+Beside the reading of NVIDIA's or OpenRouter's list, once its record of which models answer is `CHECK_EVERY` old or
+there is none, `check` asks each listed model for a very short answer (`model_health.check`; of OpenRouter, only once
+its key's credit limit reads 0, and only the free models priced at 0) on a thread of its own, and nothing waits
+for it. This uses a few free requests of the provider, never a plan's; it never runs in a window's start nor before a
+job. The picker reads that record each time it is opened (`models_seen.by_health`).
 
 Newer versions: once a day npm's registry is asked for the `latest` tag of Claude Code and of Codex, with nothing about
 the PC or its owner in the request. agy updates itself. Nothing is installed here: `/update` asks for it, and
@@ -17,8 +25,11 @@ the PC or its owner in the request. agy updates itself. Nothing is installed her
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
 import json
 import re
+import threading
 import time
 import urllib.request
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -27,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge import pick, scores
+from agent_bridge.backends import model_health
 from agent_bridge.chat import models_seen
 from agent_bridge.chat.contract import ModelChoice, RateLimit
 from agent_bridge.config import classify_quota_pool
@@ -36,8 +48,11 @@ REST_AFTER = 120.0  # after the first round, the other agents and the scores whe
 EVERY = 4 * 3600.0
 SHARED_FOR = 30 * 60.0
 VERSIONS_FOR = 24 * 3600.0
+CHECK_EVERY = 24 * 3600.0  # a provider's models are checked at most this often, beside the reading of its list
+CHECK_FOR = 120.0  # seconds a check goes on asking; the models not asked by then are asked at the next
+CHECKS: dict[str, threading.Thread] = {}  # the last check started in this process, by provider
 NAMED_MOST = 3  # models named in a notice; the rest are counted
-PLANS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity", "nvidia": "NVIDIA"}
+PLANS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity", "nvidia": "NVIDIA", "openrouter": "OpenRouter"}
 TOOLS = {"claude": "Claude Code", "codex": "Codex"}
 PACKAGES = {"claude": "@anthropic-ai/claude-code", "codex": "@openai/codex"}
 TAGS_URL = "https://registry.npmjs.org/-/package/{package}/dist-tags"
@@ -121,21 +136,59 @@ async def _agy(settings: Any) -> Listed | None:
     return Listed(models) if models else None
 
 
-async def _nvidia(settings: Any) -> Listed | None:
-    from agent_bridge.backends.nvidia import lookup_nvidia_key, resolve_nvidia_effort, resolve_nvidia_model
-    from agent_bridge.chat.nvidia import chat_model_ids, endpoint_models, fetch_models
+async def _keyed(name: str, settings: Any) -> Listed | None:
+    """A provider reached with a key (`keyed.PROVIDERS`): the models its list offers that it may run
+    (`model_health.offered`: of OpenRouter, free ids priced at 0), its configured one first while it is one of them, in
+    the record's order (`by_health`), and the check of which answer started beside it. Of a guarded provider, today's
+    free requests as the plan words, read from its key (none when that read fails). A provider set to an address that
+    bills by use, unless the owner allowed it (`paid.refusal`), is asked nothing: its key goes nowhere."""
+    from agent_bridge import paid
+    from agent_bridge.backends import keyed
+    from agent_bridge.chat.nvidia import OPENROUTER_DESCRIPTION, MODEL_DESCRIPTION, free_limits, offered_models
 
-    key = lookup_nvidia_key(settings)
+    if paid.refusal(name, settings) is not None:
+        return None
+    provider = keyed.PROVIDERS[name]
+    key = keyed.lookup_key(provider, settings)
     if not key:
         return None
-    ids = chat_model_ids(await asyncio.to_thread(fetch_models, settings.nvidia_base_url, key))
+    base_url = provider.base_url_in(settings)
+    ids = model_health.offered(name, await asyncio.to_thread(model_health.fetch_models, base_url, key))
     if not ids:
         return None
-    return Listed(endpoint_models(resolve_nvidia_model(settings, None), ids, resolve_nvidia_effort(settings, None)))
+    check(name, base_url, key, settings.state_dir)
+    plan = ""
+    if provider.guarded:
+        with contextlib.suppress(Exception):  # no count read: the column says nothing of it
+            plan = plan_words(free_limits(keyed.free_requests(await asyncio.to_thread(keyed.read_key, base_url, key))))
+    models = offered_models(provider, provider.model(settings, None), ids, provider.effort(settings, None),
+                            OPENROUTER_DESCRIPTION if provider.guarded else MODEL_DESCRIPTION)
+    return Listed(models_seen.by_health(settings.state_dir, name, models), plan=plan)
+
+
+def check(provider: str, base_url: str, key: str, state_dir: Path) -> threading.Thread | None:
+    """Starts the check of which of a provider's models answer (`model_health.check`) on a thread of its own, when its
+    record's last check is `CHECK_EVERY` old or there is none, and none runs in this process (`CHECKS`). Nothing waits
+    for it: it keeps what it finds in the record, which the picker reads each time it is opened (`by_health`). The
+    thread does not hold up abc's exit, and the check stops asking after `CHECK_FOR` seconds. Gives the thread, or
+    None when none was started."""
+    at, running = model_health.checked_at(state_dir, provider), CHECKS.get(provider)
+    if (running is not None and running.is_alive()) or (at is not None and 0 <= time.time() - at < CHECK_EVERY):
+        return None
+    until = time.monotonic() + CHECK_FOR
+
+    def run() -> None:
+        with contextlib.suppress(Exception):  # an address that counts as paid, a list that cannot be read: next time
+            model_health.check(provider, base_url, key, state_dir, until=until)
+
+    CHECKS[provider] = thread = threading.Thread(target=run, name=f"abc-{provider}-check", daemon=True)
+    thread.start()
+    return thread
 
 
 _READERS: dict[str, Callable[[Any], Awaitable[Listed | None]]] = {
-    "claude": _claude, "codex": _codex, "agy": _agy, "nvidia": _nvidia}
+    "claude": _claude, "codex": _codex, "agy": _agy, "nvidia": functools.partial(_keyed, "nvidia"),
+    "openrouter": functools.partial(_keyed, "openrouter")}
 
 
 def version(text: str | None) -> str | None:

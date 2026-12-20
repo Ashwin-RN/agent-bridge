@@ -21,7 +21,7 @@ Give `run` a `kind` (look-up, read, edit, writing, build, review, hard) and a `s
 | `codex` | `codex` |
 | `agy_claude_gpt` | `agy-claude`, `agy-opus`, `agy-gpt` |
 | `claude` | `claude`. Never in `order`: it is the user's own plan, shared with their own sessions |
-| `nvidia` | `nvidia` (`nemotron`, `nim`). Never in `order`: rate-limited free tier, no quota read-out |
+| `nvidia`, `openrouter` | `nvidia` (`nemotron`, `nim`) and `openrouter`, free tiers, rate-limited. Never in `order`: NVIDIA has no quota read-out; for OpenRouter `unread` gives today's free requests left |
 
 - A `pools` entry with `priority` `use_before_reset` loses its unused weekly quota soon. Give it every job it can do, even where another backend fits a little better.
 - `fast=True` on a `codex` job is quicker at about twice the quota. Pass it only when the `codex` entry is `use_before_reset`.
@@ -37,7 +37,7 @@ Give `run` a `kind` (look-up, read, edit, writing, build, review, hard) and a `s
 | Unattended edit | `codex`, or `claude` (see Edits) |
 | More Claude or GPT capacity | `agy-claude`, `agy-opus`, `agy-gpt`: only when `agy_claude_gpt` is `use_before_reset`, or the user's Claude plan is low. They drain that pool fast |
 | The user's own Claude plan | `claude`, with `sonnet`, `opus`, `haiku` or `fable` |
-| Read-only scoping, second opinions, bulk reading (non-private code) | `nvidia` (`nemotron`, `nim`): default Nemotron 3 Ultra. Never private material or secrets (they go to NVIDIA); rate-limited free tier, so not for long builds |
+| Read-only scoping, second opinions, bulk reading (non-private code) | `nvidia` (`nemotron`, `nim`), or `openrouter` for another maker's free model. Leave `model` out for the default, or give a short name (`super`, `qwen`); `backends` lists the models that work. Never private material or secrets (they go to the provider); rate-limited free tiers, so not for long builds |
 
 ## Shape
 

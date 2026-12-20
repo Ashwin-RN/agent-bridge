@@ -365,8 +365,11 @@ def host_env(base: Mapping[str, str] | None = None,
     Drops what marks a running Claude Code session (`CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT` and the
     `CLAUDE_CODE_*` variables a session sets for its children) and what marks a bridge job
     (`AGENT_BRIDGE_PARENT_JOB`, `AGENT_BRIDGE_PARENT_OWNER`). Everything else is kept, the two
-    background-task variables are set, and `extra` is put over it last (`contract.add_env`).
+    background-task variables are set, and `extra` is put over it last (`contract.add_env`); then the keys no session
+    is handed (`keyed.session_withheld`: OpenRouter's) are taken out, whichever gave them.
     """
+    from agent_bridge.backends.keyed import session_withheld, strip_env_var
+
     env = dict(os.environ if base is None else base)
     drop = {"CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", ENV_PARENT_JOB, ENV_PARENT_OWNER, *CLAUDE_SESSION_ENV}
     for key in list(env):
@@ -374,7 +377,10 @@ def host_env(base: Mapping[str, str] | None = None,
         if upper in drop or (upper.startswith("CLAUDE_CODE_") and upper not in _KEEP_CLAUDE_CODE_ENV):
             env.pop(key)
     env.update(CHILD_ENV)
-    return add_env(env, extra)
+    env = add_env(env, extra)
+    for name in session_withheld():
+        strip_env_var(env, name)
+    return env
 
 
 def small_start_env(env: dict[str, str], left_out: frozenset[str]) -> dict[str, str]:

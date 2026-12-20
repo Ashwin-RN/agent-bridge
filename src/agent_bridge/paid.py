@@ -7,7 +7,11 @@ each call instead, its jobs are refused before anything starts. The owner allows
 Told from what is on this PC, and only when it says so: Codex signed in with an API key (`auth.json`) or
 handed one from the environment, or the NVIDIA
 backend pointed at another host. Claude Code jobs are already kept off API keys (`claude_auth`, "plan" unless the owner
-set it)."""
+set it).
+
+OpenRouter's host bills by use, and is not free by itself (`free_host`). Its backend counts as not billed only because
+it runs free models alone, behind locks that each stop a paid call (`backends/keyed.py`: the key's credit limit must
+read 0, the model's prices must read 0). The paid route is not built: `"paid": ["openrouter"]` changes nothing."""
 
 from __future__ import annotations
 
@@ -32,7 +36,8 @@ def _read(path: Path) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
-def _free_host(url: str) -> bool:
+def free_host(url: str) -> bool:
+    """True for an address that does not bill by use: NVIDIA's free endpoint, this PC or a private network."""
     host = (urlsplit(url).hostname or "").lower()
     try:
         return host in FREE_HOSTS or ipaddress.ip_address(host).is_private
@@ -52,8 +57,11 @@ def billed(backend: str, settings: Any) -> str | None:
         for name in CODEX_KEYS:  # a job gets neither unless the owner's settings let it through
             if os.environ.get(name) and (settings.child_env == "inherit" or name in settings.child_env_keep):
                 return f"Codex would be given {name}"
-    if backend == "nvidia" and not _free_host(settings.nvidia_base_url):
-        return f"The nvidia backend is set to {urlsplit(settings.nvidia_base_url).hostname}"
+    from agent_bridge.backends.keyed import PROVIDERS
+
+    provider = PROVIDERS.get(backend)
+    if provider is not None and not provider.guarded and not free_host(base_url := provider.base_url_in(settings)):
+        return f"The {backend} backend is set to {urlsplit(base_url).hostname}"
     return None
 
 

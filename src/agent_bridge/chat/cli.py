@@ -22,6 +22,7 @@ ORCHESTRATORS = {
     "claude": "agent_bridge.chat.claude:ClaudeOrchestrator",
     "codex": "agent_bridge.chat.codex:CodexOrchestrator",
     "nvidia": "agent_bridge.chat.nvidia:NvidiaOrchestrator",
+    "openrouter": "agent_bridge.chat.nvidia:OpenRouterOrchestrator",
 }
 
 
@@ -153,7 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-p", "--print", dest="print_mode", action="store_true",
                         help="no screen: send the message (or what is piped in), wait for the run to end, print "
                              "the agent's answer and exit. On claude and agy it lets the agent act without asking "
-                             "unless --mode is given; codex and nvidia start in their own default (workspace: "
+                             "unless --mode is given; codex, nvidia and openrouter start in their own default (workspace: "
                              "nothing asked, work held to the project folder). Whatever is still asked is refused")
     parser.add_argument("--output-format", choices=("text", "json"), default=None,
                         help="with -p: the answer as text (the default), or one JSON object")
@@ -180,11 +181,11 @@ def load_orchestrator(name: str) -> tuple[Any | None, str | None]:
 
 
 def _orchestrator_options(name: str) -> dict[str, Any]:
-    """What an orchestrator is built with beyond its defaults. Codex, and NVIDIA's route over Codex, read the
-    bridge's stream logs (only read) to show the jobs they start, and agy reads the bridge's database (only read) to
-    know the sessions of the bridge's own agy jobs, and Claude Code's those of its Claude jobs (for `-r` with no
-    id), so each is told where the bridge keeps them."""
-    if name in {"codex", "nvidia", "agy", "claude"}:
+    """What an orchestrator is built with beyond its defaults. Codex, and the routes over Codex of the providers
+    reached with a key (NVIDIA, OpenRouter), read the bridge's stream logs (only read) to show the jobs they start,
+    and agy reads the bridge's database (only read) to know the sessions of the bridge's own agy jobs, and Claude
+    Code's those of its Claude jobs (for `-r` with no id), so each is told where the bridge keeps them."""
+    if name in {"codex", "nvidia", "openrouter", "agy", "claude"}:
         from agent_bridge.config import state_dir_from_env
 
         options: dict[str, Any] = {"bridge_state_dir": state_dir_from_env()}
@@ -192,14 +193,14 @@ def _orchestrator_options(name: str) -> dict[str, Any]:
             handed = codex_bridge_env(os.environ)
             if handed:
                 options["bridge_env"] = handed
-        if name == "nvidia":
+        if name in {"nvidia", "openrouter"}:
             options["list_models"] = True  # the picker offers what the key's endpoint lists, not only the model set
         return options
     return {}
 
 
 HANDED_WITH_STATE = ("AGENT_BRIDGE_AGY_BIN", "AGENT_BRIDGE_CODEX_BIN", "AGENT_BRIDGE_CLAUDE_BIN",
-                     "AGENT_BRIDGE_NVIDIA_CODEX_HOME")
+                     "AGENT_BRIDGE_NVIDIA_CODEX_HOME", "AGENT_BRIDGE_OPENROUTER_CODEX_HOME")
 
 
 def codex_bridge_env(environ: Mapping[str, str]) -> dict[str, str]:
@@ -862,8 +863,8 @@ def _carry_into(made: Any, carried: Any) -> None:
 PRINT_USAGE = 'usage: abc -p "MESSAGE", or pipe the message in: abc -p < message.txt'
 STDIN_WAIT = "abc: waiting for the message on stdin (give it as an argument, or close the input)"
 STDIN_WAIT_SECONDS = 2.0  # a read of stdin still going after this long gets the line above
-# The routes on which -p lets the agent act without asking when no --mode is given (owner's decision). Codex and
-# NVIDIA keep their own default, workspace: they ask nothing and their work is held to the project folder.
+# The routes on which -p lets the agent act without asking when no --mode is given (owner's decision). Codex, NVIDIA
+# and OpenRouter keep their own default, workspace: they ask nothing and their work is held to the project folder.
 SKIP_BY_DEFAULT = frozenset({"claude", "agy"})
 
 
@@ -941,7 +942,7 @@ def _print_run(args: argparse.Namespace, ctrl_c: Any) -> int:
         if problem_line:
             printmode.write_line(sys.stderr, problem_line)
     # On Claude Code and agy print mode lets the agent act without asking, unless a permission mode is given (owner's
-    # decision); Codex and NVIDIA start in their own default. It keys on the flag only: print mode never takes a saved
+    # decision); Codex, NVIDIA and OpenRouter start in their own default. It keys on the flag only: print mode never takes a saved
     # mode, and takes the saved model and effort where no flag gives them.
     skip = args.skip_permissions or (args.mode is None and agent in SKIP_BY_DEFAULT)
     chosen = agent_chosen(args, saved)

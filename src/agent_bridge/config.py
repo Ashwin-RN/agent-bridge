@@ -27,6 +27,7 @@ from agent_bridge.backends.nvidia import (
     default_nvidia_codex_home,
     validate_nvidia_key_env,
 )
+from agent_bridge.backends.keyed import OPENROUTER
 from agent_bridge.backends.registry import get_default_registry
 
 BackendName = str
@@ -154,6 +155,10 @@ class Settings:
     nvidia_key_env: str = DEFAULT_NVIDIA_KEY_ENV
     nvidia_base_url: str = DEFAULT_NVIDIA_BASE_URL
     nvidia_codex_home: Path = field(default_factory=default_nvidia_codex_home)
+    # OpenRouter's free models (`backends/keyed.py`): its address and key variable are fixed, not settings.
+    default_openrouter_model: str = OPENROUTER.default_model
+    default_openrouter_effort: EffortLevel | None = OPENROUTER.default_effort
+    openrouter_codex_home: Path = field(default_factory=lambda: Path.home() / OPENROUTER.codex_home)
     # What a Codex job hands the bridge server Codex starts (`backends.codex.bridge_env_flags`): set by `from_env`
     # only when the bridge was given a state folder (`AGENT_BRIDGE_STATE_DIR`), else empty and nothing is handed.
     codex_bridge_env: tuple[tuple[str, str], ...] = ()
@@ -233,6 +238,25 @@ class Settings:
             else default_nvidia_codex_home()
         )
 
+        raw_openrouter_model = os.environ.get("AGENT_BRIDGE_OPENROUTER_MODEL", "").strip()
+        default_openrouter_model = (
+            raw_openrouter_model
+            if raw_openrouter_model and raw_openrouter_model.lower() not in _INHERIT_TOKENS
+            else OPENROUTER.default_model
+        )
+        raw_openrouter_effort = os.environ.get("AGENT_BRIDGE_OPENROUTER_EFFORT", "").strip()
+        default_openrouter_effort = (
+            normalize_effort(raw_openrouter_effort)
+            if raw_openrouter_effort and raw_openrouter_effort.lower() not in _INHERIT_TOKENS
+            else OPENROUTER.default_effort
+        )
+        raw_openrouter_codex_home = os.environ.get("AGENT_BRIDGE_OPENROUTER_CODEX_HOME", "").strip()
+        openrouter_codex_home = (
+            Path(raw_openrouter_codex_home).expanduser()
+            if raw_openrouter_codex_home
+            else Path.home() / OPENROUTER.codex_home
+        )
+
         raw_claude_auth = os.environ.get("AGENT_BRIDGE_CLAUDE_AUTH", "").strip().lower() or "plan"
         if raw_claude_auth not in {"plan", "inherit"}:
             raise ValueError(
@@ -292,6 +316,9 @@ class Settings:
             nvidia_key_env=nvidia_key_env,
             nvidia_base_url=nvidia_base_url,
             nvidia_codex_home=nvidia_codex_home,
+            default_openrouter_model=default_openrouter_model,
+            default_openrouter_effort=default_openrouter_effort,
+            openrouter_codex_home=openrouter_codex_home,
             codex_bridge_env=handed_to_codex_bridge(os.environ, state_dir),
         )
 

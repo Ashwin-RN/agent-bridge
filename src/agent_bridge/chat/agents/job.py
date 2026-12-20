@@ -15,7 +15,7 @@ from agent_bridge.chat.contract import ApprovalRequested, OrchestratorError, Ses
 from agent_bridge.stream_events import StreamEvent
 
 DETAIL_MOST = 100
-ROUTE_NAMES = {"claude": "Claude Code", "codex": "Codex", "agy": "agy", "nvidia": "NVIDIA"}
+ROUTE_NAMES = {"claude": "Claude Code", "codex": "Codex", "agy": "agy", "nvidia": "NVIDIA", "openrouter": "OpenRouter"}
 QUEUED, STARTING, RUNNING, WAITING, ENDED = "queued", "starting", "running", "waiting for an answer", "ended"
 
 

@@ -1,11 +1,14 @@
 """`/jobs` and `/update` in abc's window: where each kind of sub-agent job goes and which model the owner gave a kind
-(`pick.py`), and the newer CLIs the refresher found (`fresh.py`), installed once the window has closed. Each gives the
-one line the window shows."""
+(`pick.py`, whose `find` knows a checked provider's names: "super", "qwen"), and the newer CLIs the refresher found
+(`fresh.py`), installed once the window has closed. Each gives the one line the window shows. A model whose provider's
+record says, not long ago, it is down or not on the API, and an OpenRouter id that is not a free one, is not given to
+a kind (`keyed.named_refusal`)."""
 
 from __future__ import annotations
 
 from typing import Any
 
+from agent_bridge.backends import keyed
 from agent_bridge.chat.fresh import TOOLS
 from agent_bridge.chat.settings import UPDATES
 
@@ -22,6 +25,7 @@ JOBS_FOOT = "/jobs edit terra gives a kind another model, /jobs edit auto gives 
 JOBS_WORDS = "/jobs KIND MODEL, or /jobs KIND auto. The kinds: {kinds}."
 JOBS_AUTO, JOBS_FIXED = "Saved: abc picks the model for {kind} jobs again.", "Saved: {kind} jobs go to {model}."
 JOBS_UNKNOWN = "None of your plans lists a model {model} at that level. Nothing is changed."
+JOBS_KEPT = "Nothing is changed."
 JOBS_NONE = "abc has no model to pick from yet: it reads your plans a few seconds after a window opens."
 
 
@@ -57,6 +61,11 @@ def jobs(refresher: Any, settings: Any, words: str) -> str:
             if found is None:
                 return JOBS_UNKNOWN.format(model=model.strip())
             backend, model_id, label, level = found
+            agent = next((a for a, b in pick.AGENTS.items() if b == backend), backend)
+            refused = keyed.named_refusal(state_dir, keyed.PROVIDERS[agent], model_id) if (
+                agent in keyed.PROVIDERS) else None
+            if refused:
+                return f"{refused} {JOBS_KEPT}"
             value = " ".join(part for part in (backend, model_id, level) if part)
             said = JOBS_FIXED.format(kind=kind, model=pick.spoken(label, level))
         problem = settings.save(("jobs", kind), value)

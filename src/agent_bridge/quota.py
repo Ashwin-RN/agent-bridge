@@ -395,7 +395,9 @@ def build_quota_view(quota: dict[str, Any], *, now: float | None = None) -> dict
 
         if vw_5h is None and vw_wk is None:
             if spec.quota_view_no_reading and not reading_dict.get("error") and reading_dict.get("status") != "ok":
-                reason = spec.quota_view_no_reading
+                # A count with no window to weigh (OpenRouter's free requests today) is said as it is.
+                note = reading_dict.get("count_note")
+                reason = note if isinstance(note, str) and note else spec.quota_view_no_reading
                 failed = False
             elif reading_dict.get("error"):
                 reason = _short_reason(reading_dict["error"])

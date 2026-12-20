@@ -25,7 +25,8 @@ from agent_bridge import model_names, scores
 KINDS = {"look-up": -0.10, "read": -0.05, "edit": 0.05, "writing": 0.09, "build": 0.12, "review": 0.16, "hard": 0.20}
 CODE_KINDS = frozenset({"edit", "build", "review"})  # judged by the score for code, where there is one
 SIZES = {"small": -0.04, "normal": 0.0, "large": 0.05}
-AGENTS = {"codex": "codex", "agy": "neon", "claude": "claude", "nvidia": "nvidia"}  # the lists' names, and backends
+AGENTS = {"codex": "codex", "agy": "neon", "claude": "claude", "nvidia": "nvidia",  # the lists' names, and backends
+          "openrouter": "openrouter"}
 WEEK_HOURS = 168.0
 CHEAPER_MOST, DEARER_MOST = 0.5, 4.0  # how far a plan's pace can move a cost
 # A plan drained fast by few jobs, and the owner's own one, which their sessions live on: dearer than they look.
@@ -77,7 +78,10 @@ def scored(label: str, table: Iterable[scores.Row]) -> list[scores.Row]:
 
 
 def candidates(state_dir: Path) -> list[Candidate]:
-    """Every scored model and level the plans list, the newest of each family only."""
+    """Every scored model and level the plans list, the newest of each family only. Of a provider whose models are
+    checked (`model_health.PROVIDERS`), only those its record says work."""
+    from agent_bridge.backends import model_health
+
     saved, found = model_names.load(state_dir), []
     table = scores.table(state_dir)[1]
     for agent, backend in AGENTS.items():
@@ -85,6 +89,9 @@ def candidates(state_dir: Path) -> list[Candidate]:
         raw = entry.get("models") if isinstance(entry, dict) else None
         listed = [(m["id"], m["label"], m.get("efforts") or ()) for m in raw or () if isinstance(m, dict)
                   and isinstance(m.get("id"), str) and isinstance(m.get("label"), str)]
+        if agent in model_health.PROVIDERS:
+            works = set(model_health.working(state_dir, agent))
+            listed = [one for one in listed if one[0] in works]
         if not listed:  # the CLI resolves a family's bare name to its newest model
             listed = [(name.lower(), name, ()) for name in KNOWN_IDS.get(agent, ())]
         newest = set(model_names.current(label for _, label, _ in listed))
@@ -192,7 +199,10 @@ def spoken(label: str, effort: str | None) -> str:
 
 def find(state_dir: Path, words: str) -> tuple[str, str, str, str | None] | None:
     """(backend, id, label, level) of a model the owner types for a kind of job ("terra", "Astra 6.3 high"): the newest
-    of the family when no version is given. None when no plan lists it."""
+    of the family when no version is given; of a provider whose models are checked, as its one matcher finds it
+    (`model_health.match`: a working one first), else as for the others. None when no plan lists it."""
+    from agent_bridge.backends import model_health
+
     parts = words.lower().split()
     level = parts.pop() if len(parts) > 1 and parts[-1] in scores.LEVELS else None
     want, saved = " ".join(parts), model_names.load(state_dir)
@@ -201,8 +211,14 @@ def find(state_dir: Path, words: str) -> tuple[str, str, str, str | None] | None
         raw = entry.get("models") if isinstance(entry, dict) else None
         listed = [m for m in raw or () if isinstance(m, dict) and isinstance(m.get("id"), str)
                   and isinstance(m.get("label"), str)]
-        hits = [m for m in listed if want in (m["id"].lower(), m["label"].lower(), model_names.short_name(m["label"]).lower(),
-                                              _key(m["label"])[0])]
+        hits: list[dict[str, Any]] = []
+        if agent in model_health.PROVIDERS:  # "super", "qwen", "nemotron": the provider's one matcher of names
+            found = model_health.match(state_dir, agent, want)
+            hits = [m for m in listed if m["id"] == found] or (
+                [{"id": found, "label": found}] if found in model_health.states(state_dir, agent) else [])
+        if not hits:
+            hits = [m for m in listed if want in (m["id"].lower(), m["label"].lower(),
+                                                  model_names.short_name(m["label"]).lower(), _key(m["label"])[0])]
         if hits:
             best = max(hits, key=lambda m: _key(m["label"])[1])
             levels = best.get("efforts") or ()

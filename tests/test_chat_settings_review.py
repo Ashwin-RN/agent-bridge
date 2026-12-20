@@ -285,7 +285,7 @@ def test_the_modes_the_agents_have_today_are_still_saved(tmp_path: Path) -> None
 
 
 def test_every_agent_abc_has_lists_only_unattended_modes_the_never_saved_list_holds() -> None:
-    assert sorted(cli.ORCHESTRATORS) == ["agy", "claude", "codex", "nvidia"]  # a new agent: read its modes first
+    assert sorted(cli.ORCHESTRATORS) == ["agy", "claude", "codex", "nvidia", "openrouter"]  # a new agent: read its modes first
     for name in cli.ORCHESTRATORS:
         orchestrator, problem = cli.load_orchestrator(name)
         assert problem is None, name

@@ -5,8 +5,8 @@ A read job asks for nothing and cannot write. The manager also refuses, itself, 
 
 - Claude Code: `dontAsk` (whatever would ask is refused) with Write, Edit and NotebookEdit removed outright, as the
   bridge's read_only jobs run (`backends/claude.py`): a user's own allow rule for Edit cannot let one through.
-- Codex and NVIDIA: `read-only` (approval policy `never`, sandbox `read-only`, collaboration `default`), a mode the
-  Codex route keeps for jobs and leaves out of the owner's mode menu (`chat/codex.py`).
+- Codex, NVIDIA and OpenRouter: `read-only` (approval policy `never`, sandbox `read-only`, collaboration `default`), a
+  mode the Codex route keeps for jobs and leaves out of the owner's mode menu (`chat/codex.py`).
 - agy: its `default` mode, which asks before edits and commands (every ask refused by the manager), with the bridge's
   read-only words before the brief (`AGY_READ_ONLY_GUARD`), as the bridge's read_only agy jobs are kept.
 
@@ -14,10 +14,10 @@ An edit job runs in a mode that makes file edits without asking and asks before 
 owner through the host (`AgentManager(on_approval=...)`), and is refused when the host gives no way to answer:
 
 - Claude Code: `acceptEdits`, with the bridge's deny rules for `git push` (`CLAUDE_EDIT_DENY_RULES`).
-- Codex and NVIDIA: `ask` (`workspace-write` sandbox, Codex asks before what the sandbox would block).
+- Codex, NVIDIA and OpenRouter: `ask` (`workspace-write` sandbox, Codex asks before what the sandbox would block).
 - agy: `accept-edits`, told to start no sub-agents of its own (`AGY_ALONE`), as its read jobs are.
 
-No job gets the bridge's MCP server: Claude Code's by `--strict-mcp-config`; Codex's and NVIDIA's by
+No job gets the bridge's MCP server: Claude Code's by `--strict-mcp-config`; those over Codex by
 `SessionOptions.bridge_server` off, as Codex hands that server only the variables its config names, so the nesting
 marker set here would not reach it. agy's own MCP settings still name the bridge for a job: there the nesting marker
 in the environment is what refuses it (NOT CHECKED on the real agy).
@@ -39,7 +39,8 @@ from agent_bridge.chat.contract import SessionOptions
 from agent_bridge.config import Settings
 
 READ, EDIT = "read", "edit"
-BY_FILES = ("nvidia",)  # the routes whose shell is kept off the loopback: a lead there asks by files (`wire.DROP_ENV`)
+BY_FILES = ("nvidia", "openrouter")  # the routes whose shell is kept off the loopback (Windows' container sandbox,
+# `keyed.config_flags`): a lead there asks by files (`wire.DROP_ENV`)
 WINDOW_ENV = (wire.ADDR_ENV, wire.TOKEN_ENV, wire.DROP_ENV)  # how a lead reaches its window: blank in a job's
 # A lead's standing line (`SessionOptions.agents_note`): sent with every session, so as short as it can be.
 PAGE_NOTE = ('Web pages, PDFs and long documents: `abc page URL-or-FILE "question"` gives the passages that answer; '
@@ -85,7 +86,7 @@ def _codex() -> dict[str, RouteMode]:
     return {READ: RouteMode("read-only"), EDIT: RouteMode("ask")}
 
 
-TABLE = {"claude": _claude, "agy": _agy, "codex": _codex, "nvidia": _codex}
+TABLE = {"claude": _claude, "agy": _agy, "codex": _codex, "nvidia": _codex, "openrouter": _codex}
 
 
 def route_mode(route: str, mode: str) -> RouteMode | None:
@@ -108,21 +109,26 @@ def job_env(base: Mapping[str, str] | None, job_id: str, *, route: str, settings
       (`nesting.ENV_PARENT_JOB`), under which a bridge server the job's agent starts with its own environment refuses
       to start jobs;
     - what the bridge leaves out of its own jobs' environments (`runners.job_env`): names that look like
-      credentials unless `child_env` is `inherit` or `child_env_keep` names them (the NVIDIA route keeps its key,
-      the Claude Code route its plan's sign-in token), and
+      credentials unless `child_env` is `inherit` or `child_env_keep` names them (the route of a provider reached
+      with a key keeps its own key, the Claude Code route its plan's sign-in token), and
       Claude Code's API credentials unless `claude_auth` is `inherit`. `paid.py` decides on the same settings, so a
-      key that would make a job bill by use is not handed to it."""
-    from agent_bridge.backends.nvidia import env_name_matches
+      key that would make a job bill by use is not handed to it;
+    - every provider's key (`keyed.key_names`: NVIDIA's, OpenRouter's free one and `OPENROUTER_API_KEY`) whatever
+      `child_env` and `child_env_keep` say, but the route's own provider's, as the bridge keeps them from its jobs."""
+    from agent_bridge.backends.keyed import PROVIDERS, env_name_matches, key_names
     from agent_bridge.nesting import ENV_PARENT_JOB, credential_env_names
 
     source = os.environ if environ is None else environ
     env = {key: value for key, value in (base or {}).items() if key not in WINDOW_ENV}
-    blank: list[str] = []
+    own = PROVIDERS[route].key_env_in(settings) if route in PROVIDERS else None
+    present = {**source, **env}
+    blank = [name for name in present for other in key_names(settings)
+             if env_name_matches(name, other) and not (own is not None and env_name_matches(name, own))]
     if settings.child_env != "inherit":
         from agent_bridge.backends.claude import CLAUDE_PLAN_CREDENTIAL_ENV
 
-        blank += [name for name in credential_env_names({**source, **env}) if name not in settings.child_env_keep
-                  and not (route == "nvidia" and env_name_matches(name, settings.nvidia_key_env))
+        blank += [name for name in credential_env_names(present) if name not in settings.child_env_keep
+                  and not (own is not None and env_name_matches(name, own))
                   and not (route == "claude" and name.upper() in CLAUDE_PLAN_CREDENTIAL_ENV)]
     if settings.claude_auth != "inherit":
         from agent_bridge.backends.claude import CLAUDE_API_CREDENTIAL_ENV

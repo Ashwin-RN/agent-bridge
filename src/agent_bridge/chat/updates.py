@@ -2,7 +2,7 @@
 
 Each CLI's own `update` command does it, Codex's through the launcher of its package (`_updater`). Codex cannot be
 replaced on Windows while it runs, so with another `codex` at work nothing is tried; Claude Code puts a new version
-beside the running one. Afterwards abc asks the CLI for its version and its models, as it will at the next start: one
+beside the running one. The update is given no provider's key (`keyed.without_keys`). Afterwards abc asks the CLI for its version and its models, as it will at the next start: one
 that does not answer is said, with the command that puts the version before back. abc does not run that command by
 itself."""
 
@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import os
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from agent_bridge.backends.keyed import without_keys
 from agent_bridge.chat import fresh
 
 WAIT_SECONDS = 600
@@ -64,7 +66,7 @@ def install(wanted: Sequence[fresh.Outdated], settings: Any, *, say: Callable[[s
         say(STARTING.format(agent=agent, have=one.have, latest=one.latest))
         try:
             code: Any = subprocess.run([*_updater(fresh.command(one.agent, settings)), "update"],
-                                       timeout=WAIT_SECONDS).returncode
+                                       timeout=WAIT_SECONDS, env=without_keys(os.environ, settings)).returncode
         except (OSError, subprocess.SubprocessError) as exc:
             code = type(exc).__name__
         now, listed = asyncio.run(_after(one.agent, settings))

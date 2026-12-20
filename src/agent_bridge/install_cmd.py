@@ -1342,7 +1342,10 @@ def parse_version(text: str) -> tuple[int, ...] | None:
 
 
 def _version_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(argv), capture_output=True, text=True, timeout=20, check=False)
+    """`--version` of a CLI, in a probe's environment: no provider's key (`runners.probe_env`)."""
+    from agent_bridge.runners import probe_env
+
+    return subprocess.run(list(argv), capture_output=True, text=True, timeout=20, check=False, env=probe_env())
 
 
 def check_backends(env: Mapping[str, str], path_lookup: PathLookup, runner: Runner) -> list[Check]:
