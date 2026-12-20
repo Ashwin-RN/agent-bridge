@@ -10,21 +10,7 @@ import pytest
 
 from agent_bridge.chat import mcp_edit
 from agent_bridge.chat.contract import Busy, CallFailed, McpChange, McpChanged, McpChangeReady, OrchestratorError
-from agent_bridge.chat.mcp_edit import MASK, Changes, McpParseError, check, mask_text, masked, mcp_kind, parse
-
-# --- which lines are MCP changes ------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("text", ["/mcp add x y", "/MCP Add x y", "  /mcp   remove x", "/ mcp add", "/mcp\tremove",
-                                  "/mcp add", "/Mcp REMOVE --scope user x\nmore", "/mcp list", "/mcp addx y"])
-def test_it_is_an_mcp_edit_in_any_case_and_spacing(text: str) -> None:
-    assert mcp_kind(text) is not None
-
-
-@pytest.mark.parametrize("text", ["/mcp", "/mcpadd x", "hello /mcp add x y", "mcp add x", "/mcpremove x", "/model"])
-def test_other_lines_are_not_mcp_changes(text: str) -> None:
-    assert mcp_kind(text) is None
-
+from agent_bridge.chat.mcp_edit import MASK, Changes, McpParseError, check, mask_text, masked, parse
 
 # --- parsing -------------------------------------------------------------------------------------------------------
 

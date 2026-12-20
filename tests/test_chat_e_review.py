@@ -1,10 +1,8 @@
 """What the last review of the phase found, each with the input that showed it.
 
 Images: a mark with more digits than abc ever gives is plain text (one of thousands of digits, once in the prompt
-history, stopped every later start); a number the window gives an image stands in no text it can recall; a pasted
-`file://` URL that does not parse stays text.
-
-The `/mcp` guard: characters that show nothing hide no `/mcp` line however many stand in it and wherever.
+history, stopped every later start); a number the window gives an image stands in no text it can recall. (What a pasted path
+names is in `test_chat_images.py`.)
 
 Settings: a mode saved for agy that abc does not know to ask before it acts never starts a window.
 
@@ -13,15 +11,13 @@ The clipboard is a stand-in everywhere, and no test starts a real CLI.
 
 from __future__ import annotations
 
-import itertools
 import json
-import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from agent_bridge.chat import cli, clipboard, images, mcp_edit
+from agent_bridge.chat import cli, clipboard, images
 from agent_bridge.chat.settings import load_settings
 
 
@@ -38,6 +34,7 @@ def _no_real_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # --- image marks ------------------------------------------------------------------------------------------------------
 
+SECRET = "sk-test-0123456789abcdef"
 HUGE = "[Image #" + "9" * 4301 + "]"  # more digits than Python turns into a number without being asked to
 
 
@@ -48,74 +45,6 @@ def test_a_mark_with_more_digits_than_abc_gives_is_plain_text() -> None:
     assert images.numbers_in(ten) == [] and images.without_marks(f"x {ten} y") == f"x {ten} y"
     nine = "[Image #123456789]"
     assert images.numbers_in(nine) == [123456789] and images.without_marks(f"x {nine} y") == "x y"
-
-
-def test_a_file_url_that_does_not_parse_names_no_path() -> None:
-    assert images.pasted_path("file://[broken/a.png") is None
-    assert images.pasted_path("file:///C:/shots/a.png") is not None
-
-
-# --- the /mcp guard: characters that show nothing, more than one of them ---------------------------------------------
-
-UNSEEN = ["\u200b", "\u2060", "\u00ad", "\x7f", "\ufeff", "\x00"]  # format and control characters, drawn as nothing
-SECRET = "sk-test-0123456789abcdef"
-
-
-def _placed(base: str, gaps: tuple[int, ...]) -> str:
-    """`base` with one unseen character put in before each of the places `gaps` (a place may be named twice)."""
-    out = []
-    for at in range(len(base) + 1):
-        out.extend(UNSEEN[(at + n) % len(UNSEEN)] for n in range(gaps.count(at)))
-        out.append(base[at:at + 1])
-    return "".join(out)
-
-
-def _gaps(places: range, most: int) -> list[tuple[int, ...]]:
-    return [gaps for count in range(1, most + 1) for gaps in itertools.combinations_with_replacement(places, count)]
-
-
-def test_no_placing_of_up_to_three_unseen_characters_hides_an_mcp_line() -> None:
-    """The guard read a line twice, with every such character as nothing and with every one as a space: `/m?cp?add`
-    reads as `/mcp add` only with the first as nothing and the second as a space, and went to the agent."""
-    tail = f"add --env T={SECRET} probe npx"
-    spaced, joined = f"/mcp {tail}", f"/mcp{tail}"  # with its space, and with an unseen character in its place
-    missed = [repr(text) for gaps in _gaps(range(6), 3) for text in [_placed(spaced, gaps)]
-              if mcp_edit.mcp_kind(text) is None]
-    # Without the space the line is /mcp add only when one of them stands right after the word.
-    missed += [repr(text) for gaps in _gaps(range(5), 3) if 4 in gaps for text in [_placed(joined, gaps)]
-               if mcp_edit.mcp_kind(text) is None]
-    assert missed == []
-    for text in (_placed(spaced, (2, 4)), _placed(joined, (2, 4)), _placed(joined, (1, 3, 4))):
-        assert mcp_edit.mcp_kind(f"see this\n{text}") == mcp_edit.MIXED
-
-
-def test_unseen_characters_hide_no_mcp_line_that_runs_over_a_line_break() -> None:
-    z, w = "\u200b", "\u2060"
-    for text in (f"/m{z}cp{w}\nadd --env T={SECRET} p npx", f"/{z}\n{w}m{z}cp{w}add --env T={SECRET} p npx",
-                 f"{w}/{z}{w}\n\n{z}\n m{z}c{w}p{z}\n{w}add p npx", f"/{z}m{w}c{z}p\n{w}\n{z}add p npx"):
-        assert mcp_edit.mcp_kind(text) is not None, repr(text)
-
-
-def test_another_command_and_a_bare_mcp_stay_free_with_unseen_characters_in_them() -> None:
-    """`/mcpadd` and `/mcpx` are other words however they are written, and `/mcp` alone lists the servers."""
-    free = ["/mcpadd x", "/mcpx y", "/mcp", "/mc p add x", "/m cp add x", "a/mcp add x"]
-    free += [_placed("/mcpadd --env T=1 p npx", gaps) for gaps in _gaps(range(4), 3)]  # none right after the word
-    free += [_placed("/mcpx y", gaps) for gaps in _gaps(range(4), 2)]
-    free += [_placed("/mcp", gaps) for gaps in _gaps(range(5), 3)]  # nothing that shows comes after it
-    free += [f"/mc{z}px y" for z in UNSEEN] + [f"/mcp-{z}x y" for z in UNSEEN] + [f"/mcp_x{z} y" for z in UNSEEN]
-    found = [repr(text) for text in free if mcp_edit.mcp_kind(text) is not None]
-    assert found == []
-
-
-def test_the_guard_on_a_long_paste_full_of_unseen_characters_takes_time_in_step_with_its_length() -> None:
-    line = "\u200b/\u200bm\u2060c\u200bpx " + "\u200b\u2060" * 40 + " é"
-    paste = "\n".join([line] * 6000)
-    one = "\u200b" * 400_000 + "/" + "\u2060" * 400_000 + "m\u200bcp" + "\u200b" * 400_000 + "add p npx"
-    began = time.perf_counter()
-    assert mcp_edit.mcp_kind(paste) is None
-    assert mcp_edit.mcp_kind(f"{paste}\n/m\u200bcp\u2060add p npx") == mcp_edit.MIXED
-    assert mcp_edit.mcp_kind(one) == mcp_edit.OTHER  # held, and never run: its words are not `/mcp add` as typed
-    assert time.perf_counter() - began < 5.0
 
 
 # --- a mode saved for agy ---------------------------------------------------------------------------------------------
@@ -312,26 +241,6 @@ async def test_the_faster_tier_of_another_model_left_on_under_a_model_with_no_ti
 
 # --- a second pass over the fixes above -------------------------------------------------------------------------------
 
-SEPARATORS = [chr(code) for code in (0x1C, 0x1D, 0x1E, 0x1F)]  # control characters Python calls whitespace
-
-
-@pytest.mark.parametrize("ch", SEPARATORS)
-def test_an_information_separator_inside_the_command_hides_no_mcp_line(ch: str) -> None:
-    """A terminal draws these four as nothing, and Python reads them as whitespace (three of them as line breaks):
-    `/m?cp add` with one in the word was another word to the guard, and went to the agent."""
-    tail = f"add --env T={SECRET} p npx"
-    for text in (f"/m{ch}cp {tail}", f"/mc{ch}p {tail}", f"/{ch}m{ch}c{ch}p{ch}{tail}", f"/m{ch}cp\n{tail}",
-                 f"see this\n/m{ch}c\u200bp {tail}"):
-        assert mcp_edit.mcp_kind(text) is not None, repr(text)
-    for text in (f"/mcpx{ch} y", f"/mc{ch}px y", f"/mcp{ch}", f"a{ch}b / c", f"/m{ch}cpadd x"):
-        assert mcp_edit.mcp_kind(text) is None, repr(text)
-
-
-@pytest.mark.parametrize("url", ["file:///1:/a.png", "file:///1|/a.png"])
-def test_a_file_url_windows_cannot_turn_into_a_path_names_no_path(url: str) -> None:
-    assert images.pasted_path(url) is None
-
-
 async def test_the_other_tier_is_named_after_the_last_of_two_fast_calls_when_that_one_fails(tmp_path: Path) -> None:
     """Composed: on and off written for gpt-6.2-sol, then a switch to gpt-6.1-terra made to list `turbo`, answered
     first; on is confirmed (the thread is on `priority`, not the tier the model in force offers) and off refused.
@@ -377,18 +286,6 @@ async def test_another_tier_of_codexs_under_a_model_with_no_tier_is_named_once(t
 
 
 # --- what the last readers of the phase found -------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("text", [
-    "\\/server/share/x.png", "/\\server\\share\\x.png", '"\\/server/share/x.png"', "\\/.\\C:\\shots\\x.png",
-    "/\\?\\C:\\shots\\x.png", "file://localhost/\\/server/share/x.png", "file:///\\/server/share/x.png",
-])
-def test_a_pasted_path_on_another_machine_written_with_both_slashes_names_no_path(text: str) -> None:
-    """Windows reads `\\/server/share` and `/\\server\\share` as `\\\\server\\share`: only the two spellings with one
-    kind of slash were refused, and the others were opened, so Windows signed in to the server named."""
-    assert images.pasted_path(text) is None
-    assert images.pasted_path("\\shots\\x.png") == "\\shots\\x.png"  # one slash: this machine's own drive
-    assert images.pasted_path("/home/me/x.png") == "/home/me/x.png"
 
 
 async def test_another_tier_codex_reports_before_the_session_is_ready_is_still_named_once_it_is(

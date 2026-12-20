@@ -184,20 +184,18 @@ async def _stop_twice(s: Session) -> None:
     await s.until(lambda e: isinstance(e, TurnEnded))
 
 
-async def test_the_first_stop_of_a_sub_agent_stopped_twice_is_told_to_the_turn_it_was_asked_in(tmp_path: Path) -> None:
+async def test_a_sub_agent_stopped_twice_tells_the_first_stop_to_its_turn_and_holds_a_switch_until_each_cleanup(
+        tmp_path: Path) -> None:
+    """The first stop is told to the turn it was asked in, not the later one; the second stop's list is not
+    answered, so a switch stays refused while its commands may run. `test_chat_codex_children_waits.py` has the
+    switch let go once both cleanups are answered."""
+    from agent_bridge.chat.codex import CLEANUP_PENDING  # here: the line is new
+
     s = Session(tmp_path, _stopped_twice())
     await _stop_twice(s)
     assert _of(s.events, Notice) == [Notice(NOT_TOLD_TURN_OVER.format(title="Maxwell (first)"))]
     assert not s.params("turn/steer")  # the later turn is not told of the first stop
     assert s.params("thread/backgroundTerminals/terminate") == [{"threadId": FIRST, "processId": "59633"}]
-    await s.close()
-
-
-async def test_a_sub_agent_stopped_twice_holds_a_switch_until_each_stops_commands_are_ended(tmp_path: Path) -> None:
-    from agent_bridge.chat.codex import CLEANUP_PENDING  # here: the line is new
-
-    s = Session(tmp_path, _stopped_twice())
-    await _stop_twice(s)
     await _switches_refused(s, CLEANUP_PENDING)  # the second stop's list is not answered
     await s.close()
 

@@ -136,18 +136,22 @@ def test_by_default_claude_starts_without_the_connectors_and_the_three_tool_grou
     assert child.left_out() == set(settings.CLAUDE_PARTS)
 
 
-@HOW
-@pytest.mark.parametrize("part", settings.CLAUDE_PARTS)
-def test_each_part_saved_on_in_the_settings_file_is_put_back(child: Claude, how: str, part: str) -> None:
-    _save({part: True})
-    assert _abc(how) == 0
-    assert child.left_out() == set(settings.CLAUDE_PARTS) - {part}
+SOURCE = pytest.mark.parametrize("source", ["settings file", "command line"])
+
+
+def _asked(source: str, how: str, word: str) -> int:
+    """`abc` asked to put `word` back, in its settings file or with `--claude-with`."""
+    if source == "settings file":
+        _save({word: True})
+        return _abc(how)
+    return _abc(how, "--claude-with", word)
 
 
 @HOW
+@SOURCE
 @pytest.mark.parametrize("part", settings.CLAUDE_PARTS)
-def test_each_part_given_on_the_command_line_is_put_back(child: Claude, how: str, part: str) -> None:
-    assert _abc(how, "--claude-with", part) == 0
+def test_each_part_asked_for_is_put_back(child: Claude, how: str, source: str, part: str) -> None:
+    assert _asked(source, how, part) == 0
     assert child.left_out() == set(settings.CLAUDE_PARTS) - {part}
 
 
@@ -159,16 +163,9 @@ def test_a_comma_list_on_the_command_line_puts_back_each_part_it_names(child: Cl
 
 
 @HOW
-def test_all_from_the_settings_file_leaves_out_nothing_but_what_the_window_gives_itself(child: Claude, how: str) -> None:
-    _save({settings.CLAUDE_ALL: True})
-    assert _abc(how) == 0
-    assert [words for words in child.disallowed() if words] == [w for w in (WINDOWS_OWN[how],) if w]
-    assert child.connectors_env() == {}
-
-
-@HOW
-def test_all_on_the_command_line_leaves_out_nothing_but_what_the_window_gives_itself(child: Claude, how: str) -> None:
-    assert _abc(how, "--claude-with", settings.CLAUDE_ALL) == 0
+@SOURCE
+def test_all_leaves_out_nothing_but_what_the_window_gives_itself(child: Claude, how: str, source: str) -> None:
+    assert _asked(source, how, settings.CLAUDE_ALL) == 0
     assert [words for words in child.disallowed() if words] == [w for w in (WINDOWS_OWN[how],) if w]
     assert child.connectors_env() == {}
 

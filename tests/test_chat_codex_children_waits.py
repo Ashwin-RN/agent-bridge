@@ -146,6 +146,7 @@ async def test_a_sub_agent_stopped_twice_lets_a_switch_go_once_both_cleanups_are
                                                                {"threadId": FIRST, "processId": "59634"}]
     assert [e.text for e in s.events if isinstance(e, Notice)] == [  # each stop told once, after its own cleanup
         NOT_TOLD_TURN_OVER.format(title="Maxwell (first)"), NOT_TOLD_NO_TURN.format(title="Maxwell (first)")]
+    assert not _sent(s, "turn/steer")  # neither stop is told to a turn it was not asked in
     await s.orch.new_session()  # nothing is held back any more
     await until(lambda: len(_sent(s, "thread/start")) == 2)
     assert s.records("mismatch") == []

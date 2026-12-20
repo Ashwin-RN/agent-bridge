@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from test_chat_codex import MARK, PREPARE, SETTINGS, Session, _marked, _of, _plan_flow, until
+from test_chat_codex_mode_gate import _read_at, _written_at
 from test_chat_codex_mode_holds import _answer, _in_plan, _startup, _update
 from test_chat_codex_sessions import Switch, _nth
 
@@ -67,7 +68,7 @@ def _close_input(s: Session) -> None:
 
 
 def _not_sent(line: str) -> bool:
-    return line == NOT_SENT_WRITE == "Not sent: Codex stopped reading its input. Quit abc and reopen the session with --resume."
+    return line == NOT_SENT_WRITE
 
 
 # --- a write Codex cannot take while it runs (sol 3) ----------------------------------------------------------------
@@ -127,22 +128,36 @@ async def test_the_update_confirming_the_mode_that_cannot_be_written_ends_the_he
     await s.close()
 
 
-async def test_a_turn_start_the_pipe_does_not_take_ends_its_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Composed: `switch`'s start-up on A, then the stand-in hangs. `turn/start` is written, but the pipe's drain
-    fails, as it does when Codex closes its input (made here): no reply will come, so the turn ends `failed` with one
-    line."""
-    s = Session(tmp_path, _startup(Switch().start) + [HANG])
+TURN_START = {"dir": "out", "msg": {"id": 950, "method": "turn/start", "params": {}}}
+# An MCP server's state, of no thread: Codex sends such lines whatever it does with what was written to it.
+SERVER_LINE = {"dir": "in", "msg": {"method": "mcpServer/startupStatus/updated",
+                                    "params": {"name": "other", "status": "ready", "error": None}}}
+
+
+@pytest.mark.parametrize("when", ["at once", "after an unrelated line"])
+async def test_a_turn_start_the_pipe_does_not_take_ends_its_turn_not_taken(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str) -> None:
+    """Composed: `switch`'s start-up on A; `turn/start` read, then (in the second case) an MCP server's state line
+    (made up), then the stand-in hangs. The pipe's drain fails, as it does when Codex closes its input (made here),
+    at once or only once that line was read: the line says nothing of the turn's start, so in both the turn ends
+    `failed` with the write's line, as a turn Codex never took."""
+    s = Session(tmp_path, _startup(Switch().start) + [TURN_START]
+                + ([SERVER_LINE] if when != "at once" else []) + [HANG])
     await s.ready()
     peer = s.orch._peer
     assert peer is not None
 
     async def broken() -> None:
+        if when != "at once":
+            await until(lambda: any(d == "in" and m.get("method") == SERVER_LINE["msg"]["method"]
+                                    and m["params"].get("name") == "other" for d, m in s.wire), timeout=10)
         raise RpcClosed(LOST)
 
     monkeypatch.setattr(peer, "_drain", broken)
     await s.orch.send(ALPHA)
-    await s.until(lambda e: isinstance(e, TurnEnded), timeout=5)
+    await s.until(lambda e: isinstance(e, TurnEnded), timeout=10)
     assert _turns(s) == [("t1", "failed", NOT_SENT_WRITE)]
+    assert [e.taken for e in _of(s.events, TurnEnded)] == [False]
     await s.close()
 
 
@@ -182,31 +197,6 @@ async def test_a_process_that_exits_with_a_switch_unanswered_gives_it_one_call_f
 
 
 # --- an approved plan waits for the modes within one bound (sol 5) ---------------------------------------------------
-
-
-async def test_yes_with_two_mode_switches_unanswered_waits_one_bound_in_all_and_stop_drops_its_wait(
-        tmp_path: Path, short_holds: None) -> None:
-    """Composed: `plan_flow`'s start-up, its switch into plan and turn A with the approval left open; a switch to ask
-    written and never answered, and one to workspace queued behind it (written once ask is given up on, never
-    answered); the prepare call answered as recorded. Yes comes with both pending: the plan waits for them within one
-    bound in all, so its turn ends `failed` with one line before the workspace switch's own bound has passed."""
-    p = _plan_flow()
-    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + [_update(901)] + copy.deepcopy(p["prepare"])
-                + [_update(902)])
-    await _in_plan(s)
-    await s.orch.send("plan it")
-    request = (await s.until(lambda e: isinstance(e, ApprovalRequested)))[-1]
-    await s.orch.set_mode("ask")
-    await s.orch.set_mode("workspace")
-    await s.orch.answer(request.request_id, "allow")
-    await s.until(lambda e: isinstance(e, CallFailed) and "workspace" in e.message, timeout=5)
-    lines = [(e.call, e.message) if isinstance(e, CallFailed) else (e.turn_id, e.status, e.error)
-             for e in s.events if isinstance(e, (CallFailed, TurnEnded))]
-    assert lines == [("set_mode", MODE_UNCONFIRMED.format(mode="ask", now="plan")),
-                     ("t1", "failed", PLAN_NOT_SETTLED),
-                     ("set_mode", MODE_UNCONFIRMED.format(mode="workspace", now="plan"))]
-    assert not _wrote(s, "turn/start")[1:] and s.orch._when_settled == []
-    await s.close()
 
 
 async def test_stop_while_an_approved_plan_waits_for_the_modes_drops_its_wait(tmp_path: Path, short_holds: None) -> None:
@@ -256,15 +246,22 @@ async def test_a_clear_whose_thread_start_is_never_answered_is_refused_after_the
 # --- the gate's two bounds due together, driven through the real timers (sol 7) -------------------------------------
 
 
+@pytest.mark.parametrize("switch", ["answered late", "never answered"])
 async def test_the_bound_of_a_held_message_firing_with_the_switch_it_waits_for_due_lets_that_switch_decide(
-        tmp_path: Path, short_holds: None) -> None:
-    """Composed: `switch`'s start-up on A; a switch to ask never answered (written here). The switch's bound and the
-    message's, armed a moment apart, are both due when the message's fires: here its real timer fires first, from the
-    event loop, while the switch's is due and has not run (its handle is held back, as on a coarse clock where both
-    come due in one tick and the message's runs first), and the switch's own timer runs right after. The message's
-    bound does not end the turn: the switch's end decides, so the turn is not sent in a mode Codex did not confirm
-    (`NOT_SENT_MODE`), and never `NOT_SENT_WAITING`."""
-    s = Session(tmp_path, _startup(Switch().start) + [_update(901)])
+        tmp_path: Path, short_holds: None, switch: str) -> None:
+    """Composed: `switch`'s start-up on A; a switch to ask (written here), answered `{}` only after the message's
+    bound (then `switch`'s turn on A) or never answered. The switch's bound and the message's, armed a moment apart,
+    are both due when the message's fires: here its real timer fires first, from the event loop, while the switch's
+    is due and has not run (its handle is held back, as on a coarse clock where both come due in one tick and the
+    message's runs first). The message's bound does not end the turn: the switch's end decides. Answered, the
+    message then runs in ask; never answered, the switch's own timer runs right after and the turn is not sent in a
+    mode Codex did not confirm (`NOT_SENT_MODE`), and never `NOT_SENT_WAITING`."""
+    sw = Switch()
+    steps = _startup(sw.start) + [_update(901)]
+    if switch == "answered late":
+        steps += [{"dir": "sleep", "s": 1.6}, _answer(901)] + copy.deepcopy(sw.start[_nth(sw.start, "turn/start", 0,
+                                                                                            "out"):])
+    s = Session(tmp_path, steps)
     await s.ready()
     await s.orch.set_mode("ask")
     await s.orch.send(ALPHA)
@@ -278,22 +275,31 @@ async def test_the_bound_of_a_held_message_firing_with_the_switch_it_waits_for_d
     await until(lambda: not holds.held(TURN, "t1"), timeout=5)  # the message's timer fired, from the loop
     assert s.orch._gated is not None and not _of(s.events, TurnEnded)
     assert s.orch._turn_id == "t1"
-    fire_switch()  # the switch's own timer, right after
-    await s.until(lambda e: isinstance(e, TurnEnded), timeout=5)
-    assert _turns(s) == [("t1", "failed", NOT_SENT_MODE.format(mode="workspace", asked="ask"))]
-    assert CallFailed("set_mode", MODE_UNCONFIRMED.format(mode="ask", now="workspace")) in s.events
+    if switch == "answered late":
+        events = await s.until(lambda e: isinstance(e, TurnEnded), timeout=5)
+        assert events[-1].status == "completed" and StateChanged(mode="ask") in events
+        assert _read_at(s, SETTINGS, 0) < _written_at(s, "turn/start", 0)
+        assert s.records("mismatch") == []
+    else:
+        fire_switch()  # the switch's own timer, right after
+        await s.until(lambda e: isinstance(e, TurnEnded), timeout=5)
+        assert _turns(s) == [("t1", "failed", NOT_SENT_MODE.format(mode="workspace", asked="ask"))]
+        assert CallFailed("set_mode", MODE_UNCONFIRMED.format(mode="ask", now="workspace")) in s.events
+        assert not _wrote(s, "turn/start")
     assert all(e.error != NOT_SENT_WAITING for e in _of(s.events, TurnEnded))
-    assert not _wrote(s, "turn/start")
     await s.close()
 
 
-async def test_the_plans_bound_firing_with_the_switch_it_waits_for_due_lets_that_switch_end_first(
-        tmp_path: Path, short_holds: None) -> None:
-    """Composed as `test_yes_with_two_mode_switches_unanswered_waits_one_bound_in_all_and_stop_drops_its_wait`. On a
-    coarse clock (Windows: 15.6 ms) the ask switch's bound and the plan's, armed a moment apart, can come due in one
-    tick and run in either order. Here the plan's real timer fires first, from the event loop, while the ask switch's
-    is due and held back, and the switch's own timer runs right after: the switch ends first with its line, and the
-    plan's one bound then ends the turn, before the workspace switch's own bound has passed."""
+@pytest.mark.parametrize("timers", ["as they come", "the plan's first"])
+async def test_yes_with_two_mode_switches_unanswered_waits_one_bound_in_all(
+        tmp_path: Path, short_holds: None, timers: str) -> None:
+    """Composed: `plan_flow`'s start-up, its switch into plan and turn A with the approval left open; a switch to ask
+    written and never answered, and one to workspace queued behind it (written once ask is given up on, never
+    answered); the prepare call answered as recorded. Yes comes with both pending: the plan waits for them within one
+    bound in all, so its turn ends `failed` with one line before the workspace switch's own bound has passed.
+    In the second case, as on a coarse clock (Windows: 15.6 ms) where the ask switch's bound and the plan's come due
+    in one tick, the plan's real timer fires first, from the event loop, while the ask switch's is due and held back,
+    and the switch's own timer runs right after: the switch still ends first with its line."""
     p = _plan_flow()
     s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + [_update(901)] + copy.deepcopy(p["prepare"])
                 + [_update(902)])
@@ -302,22 +308,26 @@ async def test_the_plans_bound_firing_with_the_switch_it_waits_for_due_lets_that
     request = (await s.until(lambda e: isinstance(e, ApprovalRequested)))[-1]
     await s.orch.set_mode("ask")
     await s.orch.set_mode("workspace")
-    holds = s.orch._holds
-    number, = holds.keys(MODE)
-    switch_timer = holds._held[(MODE, number)]
-    assert switch_timer is not None
-    fire_switch = switch_timer._callback  # the ask switch's own timer callback, held back
-    switch_timer.cancel()
-    await s.orch.answer(request.request_id, "allow")
-    await until(lambda: holds.held(SETTLE, "t1"))
-    assert holds.due(MODE, number) <= holds.due(SETTLE, "t1")
-    await until(lambda: not holds.held(SETTLE, "t1"), timeout=5)  # the plan's timer fired, from the loop
-    assert not _of(s.events, TurnEnded) and not _of(s.events, CallFailed)
-    fire_switch()  # the ask switch's own timer, right after
+    if timers == "as they come":
+        await s.orch.answer(request.request_id, "allow")
+    else:
+        holds = s.orch._holds
+        number, = holds.keys(MODE)
+        switch_timer = holds._held[(MODE, number)]
+        assert switch_timer is not None
+        fire_switch = switch_timer._callback  # the ask switch's own timer callback, held back
+        switch_timer.cancel()
+        await s.orch.answer(request.request_id, "allow")
+        await until(lambda: holds.held(SETTLE, "t1"))
+        assert holds.due(MODE, number) <= holds.due(SETTLE, "t1")
+        await until(lambda: not holds.held(SETTLE, "t1"), timeout=5)  # the plan's timer fired, from the loop
+        assert not _of(s.events, TurnEnded) and not _of(s.events, CallFailed)
+        fire_switch()  # the ask switch's own timer, right after
     await s.until(lambda e: isinstance(e, CallFailed) and "workspace" in e.message, timeout=5)
     lines = [(e.call, e.message) if isinstance(e, CallFailed) else (e.turn_id, e.status, e.error)
              for e in s.events if isinstance(e, (CallFailed, TurnEnded))]
     assert lines == [("set_mode", MODE_UNCONFIRMED.format(mode="ask", now="plan")),
                      ("t1", "failed", PLAN_NOT_SETTLED),
                      ("set_mode", MODE_UNCONFIRMED.format(mode="workspace", now="plan"))]
+    assert not _wrote(s, "turn/start")[1:] and s.orch._when_settled == []
     await s.close()

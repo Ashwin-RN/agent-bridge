@@ -133,6 +133,36 @@ async def test_a_backend_that_bills_by_use_is_refused_until_the_owner_allows_it(
     await manager.shutdown()
 
 
+async def test_nvidia_is_picked_only_once_the_record_says_its_model_works(tmp_path: Path,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """NVIDIA runs on the Codex CLI, which is here; Codex's own plan bills by use (an API key in its home), so it is
+    never picked, and agy and Claude Code are not on this PC: NVIDIA is the one that could take the job. Its model is
+    listed under a name the score table knows."""
+    from agent_bridge.backends import model_health
+
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    (home / "auth.json").write_text(json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "k"}), encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-made-up-for-the-pick-tests")
+    monkeypatch.delenv("AGENT_BRIDGE_NVIDIA_KEY_ENV", raising=False)
+    settings = dataclasses.replace(_settings(tmp_path), codex_bin=sys.executable)
+    model = "nvidia/nemotron-3-ultra-550b-a55b"
+    path = model_names.models_path(settings.state_dir)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"nvidia": {"models": [{"id": model, "label": "Nemotron 3 Ultra"}]}}), encoding="utf-8")
+    manager = JobManager(settings)
+    for known in (None, "down"):
+        if known:
+            model_health.note(settings.state_dir, "nvidia", model, known, "refused as DEGRADED")
+        with pytest.raises(ValueError, match="No model could be picked"):
+            ask(manager, tmp_path, kind="look-up")
+    model_health.note(settings.state_dir, "nvidia", model, "works", "a job completed")
+    picked = ask(manager, tmp_path, kind="look-up")
+    assert (picked.backend, picked.model) == ("nvidia", model)
+    await manager.shutdown()
+
+
 class Runner:
     """Plays the CLI: ends as told, or runs until it is stopped."""
 

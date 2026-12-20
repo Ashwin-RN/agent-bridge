@@ -20,8 +20,8 @@ from typing import Any
 
 import pytest
 from test_chat_agy import START, AgySession
-from test_chat_agy_review import _plan_refused
-from test_chat_print import LIMIT, act, go, ready, started, turn, until
+from test_chat_agy_review import _start_mode_not_taken
+from test_chat_print import LIMIT, act, go, ready, turn
 from test_chat_print_cli import SRC, _Stdin, scripted
 
 from agent_bridge.chat import cli
@@ -33,35 +33,7 @@ from agent_bridge.chat.scripted import ScriptedOrchestrator
 ROOT = Path(__file__).resolve().parents[1]
 
 
-# --- 2. a setting of the start refused ------------------------------------------------------------------------------
-
-
-class _RefusedAtStart(ScriptedOrchestrator):
-    """A route that refuses the start's mode right after its SessionReady, before the message goes."""
-
-    async def start(self, options: SessionOptions) -> None:
-        await super().start(options)
-        self._queue.put_nowait(CallFailed("set_mode", "agy refused the mode: plan mode is off today"))
-
-
-async def test_a_mode_refused_before_the_message_goes_sends_nothing_and_exits_1() -> None:
-    orch = _RefusedAtStart(ready(), [turn("t1", act("message", text="never"))])
-    result, out, err = await go(orch)
-    assert result.code == 1 and out == ""
-    assert "agy refused the mode: plan mode is off today" in err
-    assert not orch.called("send")
-
-
-async def test_a_mode_refused_after_the_message_went_stops_the_held_turn_and_exits_1() -> None:
-    orch = ScriptedOrchestrator(ready(), [turn("t1", act("message", text="never"))], delay=30)  # the turn is held
-    run = asyncio.create_task(go(orch))
-    await until(started(orch))
-    await asyncio.sleep(0.05)
-    orch.push(CallFailed("set_mode", "agy refused the mode: plan mode is off today"))
-    result, out, err = await run
-    assert result.code == 1 and out == ""
-    assert "agy refused the mode: plan mode is off today" in err
-    assert orch.called("interrupt")
+# --- 2. a refusal of another call ----------------------------------------------------------------------------------
 
 
 async def test_another_calls_refusal_does_not_fail_the_run_and_shows_only_with_verbose() -> None:
@@ -84,7 +56,7 @@ async def test_a_commands_refusal_is_always_a_line_and_fails_no_message() -> Non
 
 
 async def test_agy_refusing_the_start_mode_ends_the_run_with_exit_1_and_no_hang(tmp_path: Path) -> None:
-    steps = _plan_refused()
+    steps = _start_mode_not_taken("refused")
     refusal = next(i for i, step in enumerate(steps) if "error" in step["msg"])
     s = AgySession(tmp_path, steps[: refusal + 1])  # agy refuses plan; the user's later switch is not played
     out, err = io.StringIO(), io.StringIO()
@@ -186,26 +158,6 @@ async def test_a_session_that_ends_after_a_send_that_failed_has_its_error_shown_
     result, out, err = await go(orch)
     assert result.code == 1 and out == ""
     assert err.count("boom") == 1
-
-
-# --- 6. the routes that keep their sandbox --------------------------------------------------------------------------
-
-
-def test_print_mode_skips_permissions_by_default_only_on_claude_and_agy(monkeypatch: pytest.MonkeyPatch) -> None:
-    made: dict[str, list[ScriptedOrchestrator]] = {}
-
-    def load(name: str) -> tuple[Any, None]:
-        made.setdefault(name, []).append(scripted())
-        return made[name][-1], None
-
-    monkeypatch.setattr(cli, "load_orchestrator", load)
-    monkeypatch.setattr(sys, "stdin", _Stdin(tty=True))
-    names = ("claude", "agy", "codex", "nvidia")
-    for name in names:
-        assert cli.main(["-p", "hi", "--orchestrator", name]) == 0
-        assert cli.main(["-p", "hi", "--orchestrator", name, "--dangerously-skip-permissions"]) == 0
-    skips = {name: [orch.called("start")[0].args[0].skip_permissions for orch in made[name]] for name in names}
-    assert skips == {"claude": [True, True], "agy": [True, True], "codex": [False, True], "nvidia": [False, True]}
 
 
 # --- 7. a stdin left open -------------------------------------------------------------------------------------------

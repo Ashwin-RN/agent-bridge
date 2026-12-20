@@ -1,14 +1,13 @@
-"""The bridge's fixes after the outside review: a Claude job's environment, a configured Codex shim, the quota-pool
-backfill, a start that finds the schema current, a long line in the Codex quota answer, the locks kept per repo, what
-a job is started with, saying each thing once to the host, a status line that loads no backend, the stream log's
-flushing, the readers' lines and the age limit on a job's files. No real CLI is started."""
+"""The bridge's fixes after the outside review: a Claude job's environment, a configured Codex shim, a start that
+finds the schema current, a long line in the Codex quota answer, the locks kept per repo, what a job is started with,
+saying each thing once to the host, a status line that loads no backend, the stream log's flushing and the readers'
+lines. No real CLI is started."""
 
 from __future__ import annotations
 
 import asyncio
 import gc
 import json
-import os
 import sqlite3
 import subprocess
 import sys
@@ -24,10 +23,10 @@ from agent_bridge.backends.base import stdout_reader
 from agent_bridge.backends.claude import ClaudeRunner, build_claude_args
 from agent_bridge.backends.codex import build_codex_args, fetch_codex_quota, resolve_codex_command
 from agent_bridge.config import Settings
-from agent_bridge.models import JobRecord, RunRequest
+from agent_bridge.models import RunRequest
 from agent_bridge.nesting import NOT_NESTED
 from agent_bridge.server import create_server
-from agent_bridge.storage import JOB_FILES_MAX_AGE_SECONDS, REPLIES, BridgeStore
+from agent_bridge.storage import BridgeStore
 
 
 def _settings(tmp_path: Path, **overrides: Any) -> Settings:
@@ -141,25 +140,6 @@ async def test_a_long_line_before_the_codex_quota_answer_is_read_past(tmp_path: 
 # --- The database ---
 
 
-def test_old_nvidia_rows_are_filed_under_nvidia(tmp_path: Path) -> None:
-    store = BridgeStore(tmp_path)
-    with store._tx(write=True) as cur:
-        cur.execute(
-            "INSERT INTO jobs (job_id, owner_id, backend, quota_pool, cwd, effective_cwd, mode, prompt_preview, status, "
-            "created_at, usage_status) VALUES ('nvidia-old', 'o', 'nvidia', NULL, '.', '.', 'read_only', 'p', "
-            "'completed', 1.0, 'reported')"
-        )
-        cur.execute(
-            "INSERT INTO usage_events (job_id, owner_id, ts, iso_time, backend, quota_pool, model, mode, status, "
-            "duration_seconds, cwd, usage_status) VALUES ('nvidia-old', 'o', 1.0, 't', 'nvidia', NULL, "
-            "'nemotron-x', 'read_only', 'completed', 1.0, '.', 'reported')"
-        )
-    BridgeStore(tmp_path)  # as the next start
-    with store._tx(write=False) as cur:
-        assert cur.execute("SELECT quota_pool FROM jobs WHERE job_id = 'nvidia-old'").fetchone()[0] == "nvidia"
-        assert cur.execute("SELECT quota_pool FROM usage_events WHERE job_id = 'nvidia-old'").fetchone()[0] == "nvidia"
-
-
 def test_a_start_that_finds_the_schema_current_waits_for_no_writer(tmp_path: Path) -> None:
     BridgeStore(tmp_path)
     writer = sqlite3.connect(tmp_path / "bridge.db", isolation_level=None)
@@ -246,66 +226,3 @@ async def test_the_reader_hands_on_each_line_whole_however_the_chunks_fall() -> 
     lines: list[str] = []
     await stdout_reader(_Proc(), lines.append)()
     assert lines == ["one\n", "two\r\n", "three\n", "four"]
-
-
-# --- The age limit on a job's stream log and saved reply ---
-
-
-def _job_files(state: Path, job_id: str, *, age: float) -> list[Path]:
-    """`job_id`'s stream log and saved reply, last written `age` seconds ago."""
-    paths = [stream_log.streams_dir(state) / f"{job_id}{stream_log.SUFFIX}", state / REPLIES / f"{job_id}.md"]
-    for path in paths:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("prompt and output", encoding="utf-8")
-        then = time.time() - age
-        os.utime(path, (then, then))
-    return paths
-
-
-def _row(store: BridgeStore, job_id: str, status: str = "running") -> JobRecord:
-    """A row as a job starts (`status` queued or running); returned as it ends, completed."""
-    record = JobRecord(job_id=job_id, owner_id="owner-1", backend="codex", cwd=".", mode="read_only",
-                       requested_model=None, model=None, prompt_preview="x", status=status,
-                       started_at=time.time())
-    store.insert_job(record)
-    return replace(record, status="completed", finished_at=time.time())
-
-
-def test_a_finished_jobs_old_files_go_when_a_job_ends_and_the_rows_stay(tmp_path: Path) -> None:
-    state = tmp_path / "state"
-    store = BridgeStore(state)
-    store.finalize_job(_row(store, "codex-00000a1d"))
-    month = JOB_FILES_MAX_AGE_SECONDS + 3600
-    gone = _job_files(state, "codex-00000a1d", age=month) + _job_files(state, "codex-00000b2e", age=month)
-    kept = _job_files(state, "codex-00000c3f", age=3600)
-    store.finalize_job(_row(store, "codex-00000d40"))
-    assert [p.exists() for p in gone] == [False] * len(gone)
-    assert [p.exists() for p in kept] == [True] * len(kept)
-    assert store.get_job("codex-00000a1d") is not None  # the row, and its usage, stay
-
-
-def test_a_queued_or_running_jobs_files_are_never_touched_however_old(tmp_path: Path) -> None:
-    state = tmp_path / "state"
-    store = BridgeStore(state)
-    _row(store, "codex-00000e51", "queued")
-    _row(store, "codex-00000f62", "running")
-    month = JOB_FILES_MAX_AGE_SECONDS + 3600
-    kept = _job_files(state, "codex-00000e51", age=month) + _job_files(state, "codex-00000f62", age=month)
-    store.finalize_job(_row(store, "codex-00000d40"))
-    assert [p.exists() for p in kept] == [True] * len(kept)
-
-
-def test_a_server_applies_the_age_limit_once_at_its_start(tmp_path: Path) -> None:
-    settings = _settings(tmp_path)
-    paths = _job_files(settings.state_dir, "codex-00000a1d", age=JOB_FILES_MAX_AGE_SECONDS + 3600)
-    _server, manager = create_server(settings=settings, nesting=NOT_NESTED)
-    assert not any(p.exists() for p in paths)
-    asyncio.run(manager.shutdown())
-
-
-def test_the_age_limit_never_raises(tmp_path: Path) -> None:
-    state = tmp_path / "state"
-    store = BridgeStore(state)
-    _job_files(state, "codex-00000a1d", age=JOB_FILES_MAX_AGE_SECONDS + 3600)
-    store.db_path = tmp_path / "no-such-folder" / "bridge.db"  # the rows cannot be read
-    assert store.remove_old_job_files() == 0

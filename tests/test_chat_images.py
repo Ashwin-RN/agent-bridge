@@ -107,36 +107,66 @@ def test_images_larger_together_than_a_message_carries_refuse_it() -> None:
     assert resolved.line == images.TOO_LARGE_TOGETHER.format(size=2 * big, limit=MAX_MESSAGE_IMAGE_BYTES)
 
 
-@pytest.mark.parametrize(("text", "path"), [
-    ("C:\\pictures\\red.png", "C:\\pictures\\red.png"),
-    ('  "C:\\my pictures\\red.JPG"  ', "C:\\my pictures\\red.JPG"),
-    ("'/home/me/shot.webp'", "/home/me/shot.webp"),
-    ("/tmp/a.gif\n", "/tmp/a.gif"),
-    ("x.jpeg", "x.jpeg"),
+ANY_PATH = "any path"  # a path, whatever its spelling: what matters is that it is not None
+SHARES_IN_THE_NAMESPACE = [
+    "\\??\\UNC\\server\\share\\x.png", "/??/UNC/server/share/x.png", "\\??/UNC/server/share/x.png",
+    "/??\\UNC\\server\\share\\x.png", "\\??\\UNC/server/share/x.png", "\\.\\??\\UNC\\server\\share\\x.png",
+    "/./??/UNC/server/share/x.png", "file:///%3F%3F/UNC/server/share/x.png",
+    "file://localhost/%3F%3F/UNC/server/share/x.png", "file:///%3f%3f/UNC/server/share/x.png",
+    "file:///%5C%3F%3F%5CUNC%5Cserver%5Cshare%5Cx.png", '"\\??\\UNC\\server\\share\\x.png"',
+    "'/??/UNC/server/share/x.png'", "   \\??\\UNC\\server\\share\\x.png  ", '  " \\??\\UNC\\server\\share\\x.png "',
+    "\\??\\GLOBALROOT\\Device\\Mup\\server\\share\\x.png", "\\??\\C:\\shots\\x.png",
+]
+
+
+# What a paste names: the path of one image file, or None, when it stays text. `windows`: the rule read as Windows'
+# (True), as macOS' and Linux' (False), or as this machine's (None). No row opens or looks for a path: the guard is a
+# pure function.
+@pytest.mark.parametrize(("text", "named", "windows"), [
+    # one image file, as typed or quoted
+    ("C:\\pictures\\red.png", "C:\\pictures\\red.png", None),
+    ('  "C:\\my pictures\\red.JPG"  ', "C:\\my pictures\\red.JPG", None),
+    ("'/home/me/shot.webp'", "/home/me/shot.webp", None), ("/tmp/a.gif\n", "/tmp/a.gif", None),
+    ("x.jpeg", "x.jpeg", None), ("file:///C:/shots/a.png", ANY_PATH, None),
+    # any other paste
+    *[(text, None, None) for text in (
+        "", "   ", "C:\\notes\\todo.txt", "C:\\a.png\nC:\\b.png", "red.png and more words.txt",
+        "https://example.com/a.png", "file://server/share/a.png", "C:\\pictures\\png", "file://[broken/a.png",
+        "file:///1:/a.png", "file:///1|/a.png")],
+    # a path on another machine or a device, with either slash
+    *[(text, None, None) for text in (
+        "\\\\server\\share\\a.png", "//server/share/a.png", "\\\\.\\pipe\\a.png", "\\\\?\\C:\\pictures\\a.png",
+        "file:////server/share/a.png", "file://localhost//server/share/a.png", '"\\\\server\\share\\a.png"',
+        "\\/server/share/x.png", "/\\server\\share\\x.png", '"\\/server/share/x.png"', "\\/.\\C:\\shots\\x.png",
+        "/\\?\\C:\\shots\\x.png", "file://localhost/\\/server/share/x.png", "file:///\\/server/share/x.png")],
+    ("\\shots\\x.png", "\\shots\\x.png", None), ("/home/me/x.png", "/home/me/x.png", None),  # one slash: this machine
+    # Windows' object namespace, under any of its names, or a first name holding a question mark
+    *[(text, None, True) for text in SHARES_IN_THE_NAMESPACE],
+    *[(text, None, True) for text in (
+        "\\DosDevices\\UNC\\server\\share\\x.png", "/dosdevices/UNC/server/share/x.png",
+        "\\Device\\Mup\\server\\share\\x.png", "/DEVICE/Mup/server/share/x.png", "\\.\\Device\\Mup\\server\\x.png",
+        "file:///Device/Mup/server/share/x.png", "\\GLOBAL??\\UNC\\server\\share\\x.png",
+        "/GLOBAL??/UNC/server/share/x.png", "\\?\\UNC\\server\\share\\x.png", "/?/UNC/server/share/x.png",
+        "\\a?b\\x.png")],
+    # this machine's own paths whose names only look like the namespace's
+    *[(text, text, True) for text in (
+        "\\shots\\x.png", "/home/me/x.png", "\\.\\shots\\x.png", "C:\\Device\\x.png", "D:/pictures/??/x.png",
+        "\\Devices\\x.png", "/home/me/Device/x.png", "pictures\\x.png", "Device\\x.png")],
+    # on macOS and Linux these name folders on this machine; two slashes first stay text there as before
+    *[(text, text, False) for text in ("/Device/photos/cat.png", "/DosDevices/x.png", "/what?/x.png", "/??/x.png")],
+    ("//server/share/x.png", None, False),
 ])
-def test_a_pasted_path_of_one_image_file_is_read_as_its_path(text: str, path: str) -> None:
-    assert images.pasted_path(text) == path
+def test_what_a_paste_names(text: str, named: str | None, windows: bool | None,
+                            monkeypatch: pytest.MonkeyPatch) -> None:
+    if windows is not None:
+        monkeypatch.setattr(images, "_WINDOWS", windows)
+    found = images.pasted_path(text)
+    assert (found is not None) if named == ANY_PATH else (found == named)
 
 
 def test_a_pasted_file_url_is_read_as_its_path() -> None:
     found = images.pasted_path("file:///C:/my%20pictures/red.png")
     assert found is not None and Path(found).name == "red.png" and "my pictures" in found
-
-
-@pytest.mark.parametrize("text", [
-    "", "   ", "C:\\notes\\todo.txt", "C:\\a.png\nC:\\b.png", "red.png and more words.txt", "https://example.com/a.png",
-    "file://server/share/a.png", "C:\\pictures\\png",
-])
-def test_any_other_paste_is_not_a_path(text: str) -> None:
-    assert images.pasted_path(text) is None
-
-
-def test_an_image_file_over_the_limit_is_refused_by_its_size(tmp_path: Path) -> None:
-    big = tmp_path / "big.png"
-    big.write_bytes(b"x" * (MAX_IMAGE_BYTES + 1))
-    with pytest.raises(images.ImageError) as raised:
-        images.read_file(str(big))
-    assert str(raised.value) == images.TOO_LARGE.format(size=MAX_IMAGE_BYTES + 1, limit=MAX_IMAGE_BYTES)
 
 
 def test_an_image_file_over_the_limit_is_refused_by_its_size_before_it_is_read(tmp_path: Path) -> None:
@@ -154,22 +184,7 @@ def test_an_empty_image_file_is_refused(tmp_path: Path) -> None:
         images.read_file(str(empty))
 
 
-@pytest.mark.parametrize("name, data, kind", [
-    ("shot.jpg", b"\x89PNG\r\n\x1a\n rest", "image/png"),  # a PNG saved under another name is sent as a PNG
-    ("shot.png", b"\xff\xd8\xff\xe0 rest", "image/jpeg"),
-    ("shot.png", b"GIF89a rest", "image/gif"),
-    ("shot.png", b"RIFF\x10\x00\x00\x00WEBPVP8 ", "image/webp"),
-])
-def test_an_image_file_is_sent_as_what_its_bytes_say_it_is(tmp_path: Path, name: str, data: bytes, kind: str) -> None:
-    file = tmp_path / name
-    file.write_bytes(data)
-    assert images.read_file(str(file)) == ImageAttachment(data=data, media_type=kind)
-
-
-def test_an_image_file_is_held_as_its_bytes_with_its_media_type(tmp_path: Path) -> None:
-    photo = tmp_path / "photo.JPG"
-    photo.write_bytes(b"\xff\xd8\xffjpeg bytes")
-    assert images.read_file(str(photo)) == ImageAttachment(data=b"\xff\xd8\xffjpeg bytes", media_type="image/jpeg")
+def test_a_path_with_no_file_reads_as_nothing(tmp_path: Path) -> None:
     assert images.read_file(str(tmp_path / "missing.png")) is None
 
 

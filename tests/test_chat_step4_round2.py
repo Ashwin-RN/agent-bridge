@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 from test_chat_fresh_start import ASK, S1, S2, _ready, _turn, cold, project, seed_record, state  # noqa: F401
-from test_chat_step4_review import _kinds_after, settle_record_now
+from test_chat_step4_review import settle_record_now
 
 from agent_bridge.chat import cli, record, record_cli
 from agent_bridge.chat.contract import SessionOptions
@@ -186,34 +186,7 @@ async def test_a_wrong_job_whose_log_ended_first_loses_the_record_when_the_wire_
     assert filed.get(SCOUT_ONE_JOB) == session and "claude-0000bbbb" not in filed
 
 
-# --- R5, R6, R7, R9. what keeps a turn out of the record ----------------------------------------------------------------
-
-
-@pytest.mark.parametrize("command", ['bash -c "cd sub && cat .env"', "sh -c 'cd sub; cat .env'",
-                                     'powershell -Command "Set-Location sub; Get-Content .env"'])
-def test_a_folder_change_inside_a_quoted_command_keeps_a_secrets_files_turn_out(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch, command: str) -> None:
-    from test_chat_record import act
-
-    (project / "sub").mkdir()
-    (project / "sub" / ".env").write_text("COLOR=blue\n", encoding="utf-8")
-    steps = [act("command", text=command, tool="Bash", item_id="s1"),
-             act("command_result", text=command, tool="Bash", output="COLOR=blue", exit_code=0, item_id="s1")]
-    assert _kinds_after(state, monkeypatch, project, *steps) == ["owner"]
-
-
-@pytest.mark.parametrize("command", ["cat ../config.toml", "cd .. && cd sub && cat ../config.toml"])
-def test_a_secrets_store_file_reached_through_dot_dot_keeps_the_turn_out(
-        state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str) -> None:
-    from test_chat_record import act
-
-    store = tmp_path / "home" / ".codex"
-    (store / "sub").mkdir(parents=True)
-    (store / "config.toml").write_text("[mcp_servers.x]\n", encoding="utf-8")
-    monkeypatch.chdir(store / "sub")
-    steps = [act("command", text=command, tool="Bash", item_id="s1"),
-             act("command_result", text=command, tool="Bash", output="[mcp_servers.x]", exit_code=0, item_id="s1")]
-    assert _kinds_after(state, monkeypatch, store / "sub", *steps) == ["owner"]
+# --- R7. what keeps a turn out of the record (R5, R6 and R9: test_chat_step4_review.py) ---------------------------
 
 
 def test_a_sub_agents_search_result_that_comes_after_its_parent_turn_ended_keeps_that_turn_out(
@@ -244,16 +217,6 @@ def test_a_sub_agents_search_result_that_comes_after_its_parent_turn_ended_keeps
     assert not [text for text in texts if "blue" in text or "finder is looking" in text], texts
 
 
-@pytest.mark.parametrize("text", ['{"Authorization":" Basic ' + "ZXhhbXBsZTpzZWNyZXQ" + '"}',
-                                  "Authorization: Negotiate " + "ZXhhbXBsZTpzZWNyZXQ",
-                                  "authorization = ' Bearer " + "ZXhhbXBsZTpzZWNyZXQ" + "'"])
-def test_an_authorization_value_spaced_in_its_quotes_or_of_any_scheme_never_reaches_the_file(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> None:
-    assert "reply" in _kinds_after(state, monkeypatch, project, reply="The header was " + text)
-    data = b"".join(path.read_bytes() for path in state.iterdir() if path.name.startswith(record.DB_NAME))
-    assert b"ZXhhbXBsZTpzZWNyZXQ" not in data and record.REMOVED.encode() in data
-
-
 # --- R8. a folder named like a scrubbed one -----------------------------------------------------------------------------
 
 
@@ -268,18 +231,3 @@ def test_a_folder_whose_name_holds_the_scrub_mark_is_never_taken_for_a_scrubbed_
     monkeypatch.setattr(cli, "load_orchestrator", lambda name: started.append(name) or (None, "started"))
     assert cli.main(["-p", ASK, "--carry-on", conv]) == 2
     assert not started
-
-
-# --- R10. abc recall --id with a very long number -------------------------------------------------------------------------
-
-
-def test_recall_by_an_id_of_thousands_of_digits_answers_with_a_short_line(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    seed_record(state, project)
-    for name in (*record_cli.SESSION_ENV, record_cli.JOB_ENV, record_cli.SHARE_ENV):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", S1)
-    capsys.readouterr()
-    assert cli.main(["recall", "--id", "9" * 5000]) == 1
-    out = capsys.readouterr().out
-    assert out.startswith("abc recall: no entry") and len(out) < 200

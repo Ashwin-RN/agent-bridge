@@ -2,7 +2,7 @@
 reading of the lists (`fresh.py`), the picker's order and words, a session that opens on a refused model, what turns
 teach the record, names in `abc agent` and `/jobs`, abc's own choices, and `abc doctor`.
 
-NVIDIA is a local HTTP server on 127.0.0.1 playing `GET /v1/models` and `POST /v1/responses`; Codex is
+NVIDIA is the local stand-in of `keyed_standin.py` playing `GET /v1/models` and `POST /v1/responses`; Codex is
 `tests/rpc_standin.py` playing a recording, as in `test_chat_nvidia.py`. No test reaches NVIDIA or starts a real CLI,
 and the key is the made-up one.
 """
@@ -13,14 +13,13 @@ import asyncio
 import copy
 import dataclasses
 import json
-import threading
 import time
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
+from keyed_standin import Standin
 from test_chat_codex import _of
 from test_chat_nvidia import KEY, MODEL, NvSession, _at, _base_env, _ended, _settings, _steps
 from test_chat_nvidia_models import BODY, CHAT
@@ -43,56 +42,17 @@ DEGRADED = ('unexpected status 400 Bad Request: {"status":400,"title":"Bad Reque
             '\'a1b2\': DEGRADED function cannot be invoked"}')
 
 
-class Nvidia:
-    """The local endpoint: the list, and each model's answer to the check (`answers`: works, down or 404)."""
-
-    def __init__(self, answers: dict[str, str]) -> None:
-        self.answers = answers
-        self.asked: list[tuple[str, str, str | None]] = []  # (method, path or model, Authorization)
-        served = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802 - http.server's name
-                served.asked.append(("GET", self.path, self.headers.get("Authorization")))
-                self._send(200, BODY)
-
-            def do_POST(self) -> None:  # noqa: N802
-                model = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["model"]
-                served.asked.append(("POST", model, self.headers.get("Authorization")))
-                answer = served.answers.get(model, "works")
-                if answer == "down":
-                    self._send(400, {"status": 400, "detail": "DEGRADED function cannot be invoked"})
-                elif answer == "404":
-                    self._send(404, {"error": "Not Found"})
-                else:
-                    self._send(200, {"id": "r", "output": [{"type": "message", "content": [
-                        {"type": "output_text", "text": "ok"}]}]})
-
-            def _send(self, code: int, body: Any) -> None:
-                raw = json.dumps(body).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def log_message(self, *args: Any) -> None:
-                pass
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def posts(self) -> list[str]:
-        return [what for method, what, _ in self.asked if method == "POST"]
+DOWN_ANSWER = (400, {"status": 400, "detail": "DEGRADED function cannot be invoked"})
 
 
 @pytest.fixture
-def nvidia() -> Iterator[Nvidia]:
-    served = Nvidia({KIMI: "down", QWEN: "404"})
+def nvidia() -> Iterator[Standin]:
+    """The local endpoint: the list, and each model's answer to the check (down, 404, or it works)."""
+    served = Standin()
+    served.listed = BODY["data"]
+    served.answers = {KIMI: DOWN_ANSWER, QWEN: (404, {"error": "Not Found"})}
     yield served
-    served.server.shutdown()
-    served.server.server_close()
+    served.close()
 
 
 @pytest.fixture(autouse=True)
@@ -118,7 +78,7 @@ async def _until(test: Any, seconds: float = 10.0) -> None:
 
 
 async def test_reading_nvidias_list_starts_the_check_off_the_loop_and_its_record_says_which_answer(
-        tmp_path: Path, nvidia: Nvidia, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, nvidia: Standin, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(KEY_ENV, KEY)
     settings = _settings(tmp_path, nvidia_base_url=nvidia.base_url, nvidia_key_env=KEY_ENV)
     listed = await fresh.read("nvidia", settings)
@@ -128,7 +88,7 @@ async def test_reading_nvidias_list_starts_the_check_off_the_loop_and_its_record
     assert found == {MODEL: "works", KIMI: "down", LIGHTNING: "works", QWEN: "not_on_api", GLM: "works"}
     assert model_health.checked_at(settings.state_dir, "nvidia") is not None
     assert sorted(nvidia.posts()) == sorted([MODEL, *CHAT])  # the chat models only: none of the list's others
-    assert {auth for _, _, auth in nvidia.asked} == {f"Bearer {KEY}"}
+    assert {auth for _, _, auth, _ in nvidia.asked} == {f"Bearer {KEY}"}
 
 
 async def test_nvidia_set_to_an_address_that_bills_by_use_starts_no_session_and_reads_no_list(
@@ -151,7 +111,7 @@ async def test_nvidia_set_to_an_address_that_bills_by_use_starts_no_session_and_
 
 
 async def test_a_list_read_again_within_a_day_asks_no_model_and_one_read_a_day_later_does(
-        tmp_path: Path, nvidia: Nvidia, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, nvidia: Standin, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(KEY_ENV, KEY)
     settings = _settings(tmp_path, nvidia_base_url=nvidia.base_url, nvidia_key_env=KEY_ENV)
     await fresh.read("nvidia", settings)
@@ -173,7 +133,7 @@ async def test_a_list_read_again_within_a_day_asks_no_model_and_one_read_a_day_l
 
 
 async def test_the_routes_own_list_puts_working_models_first_and_marks_each_refused_one_with_why(
-        tmp_path: Path, nvidia: Nvidia) -> None:
+        tmp_path: Path, nvidia: Standin) -> None:
     state = tmp_path / "state"
     note(state, LIGHTNING, "works", KIMI, "down")
     model_health.note(state, "nvidia", QWEN, model_health.NOT_ON_API, "404 on /responses")
@@ -409,9 +369,9 @@ def test_doctor_with_nothing_known_of_nvidias_models_says_they_are_not_checked_y
 
 
 def test_doctor_says_which_nvidia_models_work_and_warns_beside_a_default_nvidia_refused(
-        tmp_path: Path, nvidia: Nvidia) -> None:
+        tmp_path: Path, nvidia: Standin) -> None:
     state = tmp_path / "state"
-    nvidia.answers[MODEL] = "down"
+    nvidia.answers[MODEL] = DOWN_ANSWER
     model_health.check("nvidia", nvidia.base_url, KEY, state)  # what a check finds, kept as it keeps it
     rows = _doctor_rows(tmp_path)
     endpoint, models = rows["NVIDIA: endpoint"], rows["NVIDIA: models"]

@@ -151,11 +151,10 @@ async def test_resume_with_a_written_mode_and_a_later_one_in_line_ends_each_in_o
 
 async def test_a_refused_switch_leaves_a_written_mode_and_the_one_behind_it_to_the_windows_session(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """As the carry test of a refused switch plays it: `set_mode("plan")` written to A right before `/clear`, here
-    with `set_mode("default")` in line behind it; A's reply (`{}`) comes while B is set up, after abc writes B's
-    model (step 21), and abc cannot read B's model reply (step 22: its reading is made to fail for B only), so the
-    switch is refused and B is closed. Then plan's reply decides it in A, and default is written to A (answered
-    `{}`)."""
+    """`set_mode("plan")` written to A right before `/clear`, with `set_mode("default")` in line behind it; A's reply
+    (`{}`) comes while B is set up, after abc writes B's model (step 21), and abc cannot read B's model reply (step
+    22: its reading is made to fail for B only), so the switch is refused and B is closed. Then plan's reply decides
+    it in A, and default is written to A (answered `{}`)."""
     steps = _steps("new_session")
     new = _second_new(steps)
     assert steps[21]["msg"]["params"] == {"sessionId": S2, "configId": "model", "value": "gemini-4-hydrogen"}

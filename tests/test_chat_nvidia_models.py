@@ -1,20 +1,18 @@
 """abc's NVIDIA route: the models the endpoint offers the key, asked once the session is ready.
 
-The endpoint is a local HTTP server on 127.0.0.1 playing NVIDIA's answer to `GET /v1/models` (OpenAI's shape, ids
-as NVIDIA listed them in December 2026, a few kept); Codex is `tests/rpc_standin.py` playing `turns`, as in
+The endpoint is the local stand-in of `keyed_standin.py` giving NVIDIA's answer to `GET /v1/models` (OpenAI's shape,
+ids as NVIDIA listed them in December 2026, a few kept); Codex is `tests/rpc_standin.py` playing `turns`, as in
 `test_chat_nvidia.py`. No test reaches NVIDIA or starts the real CLI, and the key is the made-up one.
 """
 
 from __future__ import annotations
 
-import json
-import threading
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
+from keyed_standin import Standin
 from test_chat_codex import _of
 from test_chat_nvidia import KEY, MODEL, NvSession, _at, _settings, _steps
 
@@ -41,46 +39,12 @@ def _entry(model_id: str) -> dict[str, Any]:
 BODY = {"object": "list", "data": [_entry(m) for m in sorted([*CHAT, *NOT_CHAT, MODEL])]}
 
 
-class Endpoint:
-    """The local endpoint: what it was asked (path and Authorization), and the answer it gives."""
-
-    def __init__(self) -> None:
-        self.asked: list[tuple[str, str | None]] = []
-        self.answered = threading.Event()
-        self.redirect: str | None = None
-        endpoint = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802 - http.server's name
-                endpoint.asked.append((self.path, self.headers.get("Authorization")))
-                if endpoint.redirect is not None and self.path == "/v1/models":
-                    self.send_response(302)
-                    self.send_header("Location", endpoint.redirect)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                else:
-                    body = json.dumps(BODY).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                endpoint.answered.set()
-
-            def log_message(self, *args: Any) -> None:
-                pass
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-
 @pytest.fixture
-def endpoint() -> Iterator[Endpoint]:
-    served = Endpoint()
+def endpoint() -> Iterator[Standin]:
+    served = Standin()
+    served.listed = BODY["data"]
     yield served
-    served.server.shutdown()
-    served.server.server_close()
+    served.close()
 
 
 def _then_switch(model: str) -> list[dict[str, Any]]:
@@ -93,7 +57,7 @@ def _then_switch(model: str) -> list[dict[str, Any]]:
 
 
 async def test_the_endpoints_chat_models_follow_the_configured_one_and_a_listed_one_can_be_switched_to(
-        tmp_path: Path, endpoint: Endpoint) -> None:
+        tmp_path: Path, endpoint: Standin) -> None:
     s = NvSession(tmp_path, _then_switch(CHAT[0]), list_models=True,
                   settings=_settings(tmp_path, nvidia_base_url=endpoint.base_url))
     first = await s.ready()
@@ -111,7 +75,7 @@ async def test_the_endpoints_chat_models_follow_the_configured_one_and_a_listed_
         assert model.label == model.id and "untested" in model.description
         assert (model.efforts, model.default_effort) == (models[0].efforts, models[0].default_effort)
     assert "untested" not in models[0].description
-    assert endpoint.asked == [("/v1/models", f"Bearer {KEY}")]
+    assert endpoint.asked == [("GET", "/v1/models", f"Bearer {KEY}", None)]
     await s.orch.set_model(CHAT[0])
     got = await s.until(lambda e: isinstance(e, StateChanged))
     assert got[-1] == StateChanged(model=CHAT[0])
@@ -122,7 +86,7 @@ async def test_the_endpoints_chat_models_follow_the_configured_one_and_a_listed_
 
 
 async def test_an_endpoint_that_does_not_answer_with_a_list_leaves_the_list_as_it_was_and_says_nothing(
-        tmp_path: Path, endpoint: Endpoint) -> None:
+        tmp_path: Path, endpoint: Standin) -> None:
     """A redirect: urllib would carry the key on to it, so it is not followed, and the call has failed."""
     endpoint.redirect = "/elsewhere/models"
     s = NvSession(tmp_path, "turns", list_models=True,
@@ -132,7 +96,7 @@ async def test_an_endpoint_that_does_not_answer_with_a_list_leaves_the_list_as_i
     events = await s.turn("Reply with the single word: hello. Use no tools.")
     assert _of(events, TurnEnded)[-1].status == "completed"
     await s.close()
-    assert endpoint.asked == [("/v1/models", f"Bearer {KEY}")]  # the redirect's place never asked
+    assert endpoint.asked == [("GET", "/v1/models", f"Bearer {KEY}", None)]  # the redirect's place never asked
     assert {e.capabilities.models for e in _of(s.events, SessionReady)} == {first.capabilities.models}
     assert [m.id for m in first.capabilities.models] == [MODEL]
     assert KEY not in s.everything()

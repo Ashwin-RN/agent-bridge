@@ -389,30 +389,18 @@ def _on_flex() -> list[dict[str, Any]]:
     return steps
 
 
-async def test_a_thread_on_another_tier_than_the_one_offered_is_not_fast_and_is_named_once(tmp_path: Path) -> None:
-    """Any tier but the default counted as the faster one: a thread on `flex` read "Fast · 2x speed"."""
-    s = Session(tmp_path, _on_flex() + [_notified("flex"), _notified("flex"), MARK])
+@pytest.mark.parametrize("started_on, notified", [("flex", 2), ("flex", 0), (None, 1)],
+                         ids=["started-on-it-and-notified-twice", "started-on-it-alone", "notified-alone"])
+async def test_a_thread_on_another_tier_than_the_one_offered_is_not_fast_and_is_named_once(
+        tmp_path: Path, started_on: str | None, notified: int) -> None:
+    """Any tier but the default counted as the faster one: a thread on `flex` read "Fast · 2x speed". Whether the
+    thread starts on it, is told of it after, or both, it is named once, after ready, and is not fast."""
+    s = Session(tmp_path, (_on_flex() if started_on else _start()) + [_notified("flex")] * notified + [MARK])
     ready = await s.ready()
     assert ready.capabilities.fast == FAST and ready.fast is False
     got = await s.until(_marked)
-    assert _of(got, Notice) == [Notice(FAST_OTHER_TIER.format(tier="flex", label="Fast"))]  # once, after ready
-    assert not _fast(got)
-    await s.close()
-
-
-async def test_a_thread_started_on_another_tier_is_named_with_no_notification_of_it(tmp_path: Path) -> None:
-    s = Session(tmp_path, _on_flex() + [MARK])
-    assert (await s.ready()).fast is False
-    got = await s.until(_marked)
     assert _of(got, Notice) == [Notice(FAST_OTHER_TIER.format(tier="flex", label="Fast"))]
-    await s.close()
-
-
-async def test_a_notification_of_another_tier_alone_is_named_and_is_not_fast(tmp_path: Path) -> None:
-    s = Session(tmp_path, _start() + [_notified("flex"), MARK])
-    await s.ready()
-    got = await s.until(_marked)
-    assert _of(got, Notice) == [Notice(FAST_OTHER_TIER.format(tier="flex", label="Fast"))] and not _fast(got)
+    assert not _fast(got)
     await s.close()
 
 

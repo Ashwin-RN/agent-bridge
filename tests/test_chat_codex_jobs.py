@@ -37,7 +37,6 @@ from test_chat_codex import (
 from agent_bridge.chat import bridge_tasks
 from agent_bridge.chat import cli
 from agent_bridge.chat.bridge_tasks import TASK_LABEL, activity_of, expected_header, find_headers, header_matches
-from agent_bridge.chat.codex import CodexOrchestrator
 from agent_bridge.chat.contract import (
     Activity,
     CallFailed,
@@ -182,13 +181,6 @@ async def test_a_waited_run_is_one_task_named_after_its_label_from_start_to_fini
     assert [e.tool for e in _activity(events, "tool_result")] == ["agent-bridge.run"]
     await s.close()
     assert s.params(TOOL_CALL) == [] and s.records("mismatch") == []
-
-
-async def test_codex_says_it_reports_background_tasks_and_can_stop_them(tmp_path: Path) -> None:
-    s = Session(tmp_path, "stream")
-    ready = await s.ready()
-    assert ready.capabilities.background_tasks and ready.capabilities.stop_task
-    await s.close()
 
 
 async def test_a_run_that_returns_at_once_sends_its_job_id_with_progress(tmp_path: Path) -> None:
@@ -502,6 +494,7 @@ async def test_stop_during_a_waited_run_with_no_state_folder_ends_its_task_stopp
     assert [(e.state, e.detail, e.job_id) for e in _ends(rest)] == [("stopped", "Stopped with its turn", None)]
     assert _ends(rest)[0].task_id == wait_id
     assert not _ends(s.events, idle.task_id)  # a job whose run had returned is not touched by Stop
+    assert [m for d, m in s.wire if d == "out" and m.get("method") == TOOL_CALL] == []  # nor cancelled
     assert s.records("mismatch") == []
     await s.close()
 
@@ -577,9 +570,12 @@ async def test_a_stopped_turns_run_whose_log_is_never_found_ends_stopped(
 # --- the job's stream log -------------------------------------------------------------------------
 
 
-async def test_a_waited_run_is_matched_to_its_log_while_the_call_is_open(tmp_path: Path) -> None:
+async def test_a_waited_run_is_matched_to_its_log_while_the_call_is_open(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The state folder reaches the adapter as abc gives it, from `AGENT_BRIDGE_STATE_DIR`."""
     state = tmp_path / "state"
-    s = Session(tmp_path, _in_turn(gate=True), bridge_state_dir=state)
+    monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
+    s = Session(tmp_path, _in_turn(gate=True), bridge_state_dir=cli._orchestrator_options("codex")["bridge_state_dir"])
     await s.ready()
     await s.orch.send("go")
     started = (await s.until(_is_task(state="started")))[-1]
@@ -834,15 +830,6 @@ def test_the_activity_line_is_the_bridges_own() -> None:
     assert len(activity_of("codex", "codex", long_text) or "") <= ACTIVITY_MAX_CHARS
     for nothing in ("not json", "[]", json.dumps({"type": "unknown"}), None):
         assert activity_of("claude", "claude", nothing) is None
-
-
-def test_abc_tells_codex_where_the_bridge_keeps_its_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path))
-    made, problem = cli.load_orchestrator("codex")
-    assert problem is None and isinstance(made, CodexOrchestrator)
-    assert made._bridge_state_dir == tmp_path
-    assert not any(tmp_path.iterdir())  # nothing is read or made there before a session runs
-    assert CodexOrchestrator()._bridge_state_dir is None  # built by hand, it reads nothing on disk
 
 
 async def test_a_log_started_before_the_call_is_not_its_log_even_while_it_is_still_written(tmp_path: Path) -> None:
@@ -1319,20 +1306,6 @@ async def test_a_refused_cancel_at_stop_is_one_call_failed_naming_the_task(tmp_p
     failed = got[-1]
     assert failed.call == "interrupt" and "scout-idle" in failed.message and "tool call failed" in failed.message
     assert not _ends(s.events, task.task_id)
-    await s.close()
-
-
-async def test_stop_leaves_the_job_of_an_earlier_turn_running(tmp_path: Path) -> None:
-    job2 = _job2()
-    s = Session(tmp_path, job2["start"] + job2["turn_a"] + job2["turn_b"], close_cancel_seconds=0.3)
-    await s.ready()
-    idle = _tasks(await s.turn("start one"))[-1]
-    await s.orch.send("start one and wait")
-    await s.until(_is_task(state="started", name="scout-wait"))
-    await s.orch.interrupt()
-    await s.until(lambda e: isinstance(e, TurnEnded))
-    assert [m for d, m in s.wire if d == "out" and m.get("method") == TOOL_CALL] == []
-    assert not _ends(s.events, idle.task_id)
     await s.close()
 
 

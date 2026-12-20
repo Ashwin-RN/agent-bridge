@@ -42,6 +42,7 @@ from agent_bridge.chat.codex import (
     CONTINUE_NONE,
     CONTINUE_PAGE,
     CONTINUE_TOO_FAR,
+    CONTINUE_UNANSWERED,
     HISTORY_FAILED,
     MOVED,
     same_folder,
@@ -585,6 +586,24 @@ async def test_continue_reads_a_bounded_number_of_pages(tmp_path: Path, monkeypa
 
 
 # --- after reopening, as a new session ------------------------------------------------------------
+
+
+async def test_continue_whose_list_never_comes_is_a_new_session_with_one_line_and_a_late_list_is_dropped(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Composed: `continue` up to its `thread/list` (its reply held back); `stream`'s `thread/start` and reply; then
+    the list's reply, which names an abc session, late, after the wait for it (bounded at 1 s here) has passed."""
+    monkeypatch.setattr(codex_adapter, "HOLD_SECONDS", 1.0, raising=False)
+    steps = _steps("continue")
+    listed = _reply(steps, "thread/list")
+    before = steps[: steps.index(listed)]
+    s = Session(tmp_path, before + _call(_steps("stream"), "thread/start") + [copy.deepcopy(listed)])
+    await s.start(continue_last=True)
+    got = await s.until(lambda e: isinstance(e, Notice), timeout=5)
+    assert [type(e) for e in got] == [SessionReady, Notice] and got[-1] == Notice(CONTINUE_UNANSWERED)
+    assert got[0].fresh_instead
+    await until(lambda: any(d == "in" and m.get("id") == listed["msg"]["id"] for d, m in s.wire), timeout=5)
+    assert "thread/resume" not in _methods(s) and _methods(s).count("thread/start") == 1
+    await s.close()
 
 
 async def test_a_reopened_session_switches_and_stops_as_a_new_one_does(tmp_path: Path) -> None:

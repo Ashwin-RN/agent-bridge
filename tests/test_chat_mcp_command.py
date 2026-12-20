@@ -12,7 +12,8 @@ from test_chat_print import go, turn
 from test_chat_print import ready as print_ready
 
 from agent_bridge.chat.contract import Capabilities, Choice, McpChange, McpChanged, McpChangeReady, SessionOptions
-from agent_bridge.chat.printmode import MCP_EDIT_REFUSED
+from agent_bridge.chat.mcp_edit import MCP_IN_MESSAGE
+from agent_bridge.chat.printmode import MCP_EDIT_REFUSED, MCP_OTHER_REFUSED
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 
 SECRET = "s3cret-value"
@@ -40,13 +41,22 @@ async def test_a_second_apply_of_one_id_is_refused_by_the_route() -> None:
 # --- print mode -----------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("message", [ADD, "  /MCP remove probe"])
-async def test_print_mode_refuses_and_sends_nothing(message: str) -> None:
+BROKEN = f"/mcp\nadd --env TOKEN={SECRET} probe npx -y pkg"  # a line break between the command and its word
+
+
+@pytest.mark.parametrize(("message", "line"), [
+    (ADD, MCP_EDIT_REFUSED), ("  /MCP remove probe", MCP_EDIT_REFUSED),
+    (BROKEN, MCP_IN_MESSAGE), (f"  /mcp\n add --env TOKEN={SECRET} probe npx", MCP_IN_MESSAGE),
+    (f"see\n/mcp\nadd --env TOKEN={SECRET} p npx", MCP_IN_MESSAGE),
+    (f"please look\n{ADD}", MCP_IN_MESSAGE), (f"fix it\n\n  {ADD}\n", MCP_IN_MESSAGE),
+    (f"\ufeff/mcp ad --env T={SECRET} x", MCP_OTHER_REFUSED),
+])
+async def test_print_mode_refuses_a_message_with_an_mcp_line_and_sends_nothing(message: str, line: str) -> None:
     orch = ScriptedOrchestrator(print_ready(Capabilities(mcp_edit=True)), [turn("t1")])
     result, out, err = await go(orch, message)
     assert result.code == 1 and out == ""
-    assert MCP_EDIT_REFUSED in err and SECRET not in err
-    assert not orch.called("send") and not orch.called("prepare_mcp_change")
+    assert line in err and SECRET not in err
+    assert not orch.called("send") and not orch.called("prepare_mcp_change") and SECRET not in repr(orch.calls)
 
 
 async def test_print_mode_takes_the_new_events_quietly() -> None:

@@ -2,7 +2,8 @@
 
 Built on the fixture of test_install_scripts.py: the same temp folder, environment and stand-ins, with a fuller `uv`
 stand-in written over its own (one argument per line in a second log, a version, a `tool list` answer, stderr, a
-failing update-shell), Git's own folder on PATH and the source folder a Git repository. Nothing real is installed.
+failing update-shell) and the source folder a Git repository. A test of one installer is marked `ONLY_PS` or
+`ONLY_SH`. Nothing real is installed.
 """
 
 from __future__ import annotations
@@ -18,27 +19,13 @@ from pathlib import Path
 import pytest
 
 import test_install_scripts as base
-from test_install_scripts import QUESTION, ROOT, WINDOWS, Box, _install_line, _opt, _p, _write, box  # noqa: F401
+from test_install_scripts import (GIT_DIR, ONLY_PS, ONLY_SH, QUESTION, ROOT, WINDOWS, Box, _install_line, _opt, _p,
+                                  _write, box)  # noqa: F401
 
 OURS = "agent-bridge v0.2.0\n- abc\n- agent-bridge\n"
 DOCTOR_LINE = "==> abc doctor (checks your setup; writes nothing itself)"
 CONSTRAINTS = "textual==8.2.8\n"
 
-
-def _find_git_dir() -> Path | None:
-    """The folder of a real git, and on Windows Git's `cmd` folder, which holds git alone (no curl)."""
-    found = shutil.which("git")
-    if not found:
-        return None
-    path = Path(found).resolve()
-    if WINDOWS:
-        for parent in path.parents:
-            if (parent / "cmd" / "git.exe").is_file():
-                return parent / "cmd"
-    return path.parent
-
-
-GIT_DIR = _find_git_dir()
 
 UV_CMD = textwrap.dedent("""\
     @echo off
@@ -132,12 +119,9 @@ def _make_repo(folder: Path, constraints: str | None = CONSTRAINTS) -> None:
 def rbox(box: Box) -> Box:
     """box with the fuller uv stand-in, Git on PATH and the source folder a Git repository. Its `uv tool list`
     names the abc and agent-bridge already in the tool folder as agent-bridge's, as after an earlier install."""
-    if GIT_DIR is None:
-        pytest.skip("these tests need git")
     name = "uv.cmd" if box.kind == "ps" else "uv"
     _write(box.standins / name, UV_CMD if box.kind == "ps" else UV_SH, box.kind)
     _write(box.spare / name, UV_CMD if box.kind == "ps" else UV_SH, box.kind)
-    box.path.append(GIT_DIR)
     (box.source / "constraints.txt").unlink()
     _make_repo(box.source)
     box.env.update(_listed(box, OURS))
@@ -199,18 +183,8 @@ def _exe(name: str) -> str:
     return name + (".exe" if WINDOWS else "")
 
 
-def _ps_only(b: Box) -> None:
-    if b.kind != "ps":
-        pytest.skip("install.ps1's")
-
-
 def _script(b: Box) -> str:
     return "install.ps1" if b.kind == "ps" else "install.sh"
-
-
-def _sh_only(b: Box) -> None:
-    if b.kind != "sh":
-        pytest.skip("install.sh's")
 
 
 # 1. PATH: an entry that differs only in case, in trailing or doubled slashes, or (sh) in spelling is the folder.
@@ -233,8 +207,8 @@ def test_a_path_entry_differing_only_in_case_is_on_path(rbox: Box) -> None:
 def _run_sh_with_path_entry(b: Box, entry: str) -> subprocess.CompletedProcess[str]:
     """install.sh with `entry` added to PATH inside the shell: a Git Bash sh started by Python has PATH rewritten
     to /c/... form, doubled and trailing slashes gone, at its start."""
-    assert base.SH
-    command = [base.SH, "-c", 'PATH="$PATH:$STANDIN_PATH_ENTRY"; . "$0"', (ROOT / "install.sh").as_posix(),
+    assert b.shell
+    command = [b.shell, "-c", 'PATH="$PATH:$STANDIN_PATH_ENTRY"; . "$0"', (ROOT / "install.sh").as_posix(),
                *_source_args(b)]
     return _run(b, command, {"STANDIN_PATH_ENTRY": entry})
 
@@ -251,10 +225,10 @@ def test_a_path_entry_with_a_trailing_and_a_doubled_slash_is_on_path(rbox: Box) 
     assert "uv tool update-shell" not in rbox.calls()
 
 
+@ONLY_SH
 @pytest.mark.skipif(not WINDOWS, reason="drive letters are Windows'")
 @pytest.mark.parametrize("spelling", ["C:/", "C:\\"])
 def test_sh_a_path_entry_spelled_with_a_drive_letter_is_on_path(rbox: Box, spelling: str) -> None:
-    _sh_only(rbox)
     rbox.path.remove(rbox.toolbin)
     entry = str(rbox.toolbin).replace("\\", "/") if spelling == "C:/" else str(rbox.toolbin)
     assert entry[1] == ":"
@@ -274,6 +248,7 @@ def test_off_path_it_says_it_adds_the_folder_then_runs_update_shell(rbox: Box) -
     assert lines[0].endswith(f"{rbox.toolbin.name} to your user PATH (uv tool update-shell)"), lines
     assert "uv tool update-shell" in rbox.calls()
     assert "Done. In a new terminal, start it with" in done.stdout
+    assert rbox.calls()[-1] == "abc doctor"
 
 
 def test_a_failed_update_shell_says_to_add_the_folder_by_hand(rbox: Box) -> None:
@@ -343,8 +318,8 @@ def test_force_replaces_another_tools_files(rbox: Box) -> None:
 
 # 2. Windows PowerShell 5.1: a native command's stderr while the session's output is redirected.
 
+@ONLY_PS
 def test_ps_uv_writing_to_stderr_under_a_redirect_in_the_session_does_not_stop_the_install(rbox: Box) -> None:
-    _ps_only(rbox)
     log = rbox.tmp / "out.log"
     done = _ps(rbox, f"& INSTALL -Source {_q(str(rbox.source))} -NoConnect *> {_q(str(log))}; exit $LASTEXITCODE",
                {"STANDIN_UV_STDERR": "1"})
@@ -356,9 +331,14 @@ def test_ps_uv_writing_to_stderr_under_a_redirect_in_the_session_does_not_stop_t
 
 # 4. Under iex: $LASTEXITCODE is the install's code, not the last native command's; `; exit $LASTEXITCODE` exits it.
 
+@ONLY_PS
 def test_ps_under_iex_lastexitcode_is_the_installs_and_exit_passes_it_on(rbox: Box) -> None:
-    _ps_only(rbox)
     source = {"ABC_INSTALL_SOURCE": str(rbox.source)}
+    # uv tool install failing: its code, the shell still running the next statement, and nothing after the install.
+    uv_failed = _iex(rbox, "'after=' + $LASTEXITCODE", {**source, "STANDIN_UV_EXIT": "7"})
+    assert uv_failed.stdout.rstrip().endswith("after=7"), uv_failed.stdout + uv_failed.stderr
+    assert "uv tool install failed (exit 7)" in uv_failed.stderr
+    assert not any(c.startswith("abc") for c in rbox.calls())
     ok = _iex(rbox, "'after=' + $LASTEXITCODE", source)  # doctor, the last native command, exits 1
     assert ok.stdout.rstrip().endswith("after=0"), ok.stdout + ok.stderr
     assert _iex(rbox, "exit $LASTEXITCODE", source).returncode == 0
@@ -373,8 +353,8 @@ def test_ps_under_iex_lastexitcode_is_the_installs_and_exit_passes_it_on(rbox: B
 
 # 15. Under iex the caller's $Ref and $Source stay as they were and no function is left behind.
 
+@ONLY_PS
 def test_ps_under_iex_the_callers_variables_stay_and_no_function_is_left(rbox: Box) -> None:
-    _ps_only(rbox)
     names = "Stop-AbcInstall, Invoke-AbcNative, Find-AbcUv, ConvertTo-AbcPathKey, Install-Abc"
     _git(rbox.source, "tag", "v4")
     done = _ps(rbox, "$Ref = 'callers-ref'; $Source = 'callers-source'; "
@@ -388,8 +368,8 @@ def test_ps_under_iex_the_callers_variables_stay_and_no_function_is_left(rbox: B
     assert _install_line(rbox).endswith("@v4")
 
 
+@ONLY_PS
 def test_ps_under_iex_the_callers_own_arguments_are_not_taken_as_options(rbox: Box) -> None:
-    _ps_only(rbox)
     done = _ps(rbox, "& { iex (Get-Content -Raw -LiteralPath INSTALL); 'after=' + $LASTEXITCODE } 'callers-arg'",
                {"ABC_INSTALL_SOURCE": str(rbox.source)})
     assert done.stdout.rstrip().endswith("after=0"), done.stdout + done.stderr
@@ -400,8 +380,8 @@ def test_ps_under_iex_the_callers_own_arguments_are_not_taken_as_options(rbox: B
 
 @pytest.mark.parametrize("source", [None, "https://github.com/Ashwin-RN/agent-bridge.git",
                                     "https://github.com/Ashwin-RN/agent-bridge/"])
+@ONLY_PS
 def test_ps_from_github_it_downloads_the_refs_tested_versions_to_a_temp_file(rbox: Box, source: str | None) -> None:
-    _ps_only(rbox)
     served = rbox.tmp / "served-constraints.txt"
     served.write_text("textual==8.2.8\nmcp==2.3.0\n", encoding="utf-8")
     option = f" -Source {_q(source)}" if source else ""
@@ -419,21 +399,27 @@ def test_ps_from_github_it_downloads_the_refs_tested_versions_to_a_temp_file(rbo
 
 # 9. GitHub URLs made plain in install.sh (case of the host, trailing slash, .git); a path that is no folder.
 
-@pytest.mark.parametrize("source", ["https://github.com/Ashwin-RN/agent-bridge/",
+@pytest.mark.parametrize("source", [None, "https://github.com/Ashwin-RN/agent-bridge/",
                                     "https://github.com/Ashwin-RN/agent-bridge.git",
                                     "HTTPS://GitHub.com/Ashwin-RN/agent-bridge"])
-def test_sh_a_github_url_is_made_plain_for_the_download_and_the_spec(rbox: Box, source: str) -> None:
-    _sh_only(rbox)
+@ONLY_SH
+def test_sh_from_github_it_downloads_the_refs_tested_versions_to_a_temp_file_with_the_url_made_plain(
+        rbox: Box, source: str | None) -> None:
     _write(rbox.standins / "curl", base.CURL_SH, "sh")
     served = rbox.tmp / "served-constraints.txt"
-    served.write_text(CONSTRAINTS, encoding="utf-8")
-    done = rbox.run("--source", source, "--ref", "v2.0", "--no-connect",
+    served.write_text("textual==8.2.8\nmcp==2.3.0\n", encoding="utf-8")
+    done = rbox.run(*(["--source", source] if source else []), "--ref", "v2.0", "--no-connect",
                     extra={"STANDIN_CURL_SERVE": served.as_posix()})
     assert done.returncode == 0, done.stdout + done.stderr
     curls = [c for c in rbox.calls() if c.startswith("curl")]
     assert len(curls) == 1 and curls[0].endswith(
         " https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/v2.0/constraints.txt"), curls
-    assert _install_args(rbox)[-1] == "agent-bridge[chat] @ git+https://github.com/Ashwin-RN/agent-bridge@v2.0"
+    args = _install_args(rbox)
+    assert args[-1] == "agent-bridge[chat] @ git+https://github.com/Ashwin-RN/agent-bridge@v2.0"
+    assert rbox.seen.read_text(encoding="utf-8") == served.read_text(encoding="utf-8")
+    # A temp file in TMPDIR, gone once the script ends.
+    assert _in_temp(rbox, args[args.index("-c") + 1]), args
+    assert list((rbox.tmp / "temp").iterdir()) == []
 
 
 @pytest.mark.parametrize("source", ["./no-such-folder", "~/no-such-folder", "/no-such-folder", "C:/no-such-folder",
@@ -475,8 +461,8 @@ def test_a_tool_folder_answer_that_is_not_one_folder_stops(rbox: Box, output: st
     assert len(lines) == 1 and "uv tool dir --bin gave" in lines[0], lines
 
 
+@ONLY_SH
 def test_sh_no_runnable_abc_after_the_install_stops(rbox: Box) -> None:
-    _sh_only(rbox)
     (rbox.toolbin / "abc").unlink()
     done = rbox.run(*_source_args(rbox))
     assert done.returncode == 1, done.stdout + done.stderr
@@ -488,8 +474,8 @@ def test_sh_no_runnable_abc_after_the_install_stops(rbox: Box) -> None:
 
 # 11. install.sh: a hang-up removes the temp files (uv's installer, the downloaded constraints).
 
+@ONLY_SH
 def test_sh_a_hangup_while_uvs_installer_runs_removes_its_temp_file(rbox: Box) -> None:
-    _sh_only(rbox)
     (rbox.standins / "uv").unlink()
     _write(rbox.standins / "curl", base.CURL_SH, "sh")
     fake = rbox.tmp / "fake-installer.sh"
@@ -504,8 +490,8 @@ def test_sh_a_hangup_while_uvs_installer_runs_removes_its_temp_file(rbox: Box) -
     assert list((rbox.tmp / "temp").iterdir()) == []
 
 
+@ONLY_SH
 def test_sh_a_hangup_during_the_install_removes_the_downloaded_constraints(rbox: Box) -> None:
-    _sh_only(rbox)
     _write(rbox.standins / "curl", base.CURL_SH, "sh")
     served = rbox.tmp / "served-constraints.txt"
     served.write_text(CONSTRAINTS, encoding="utf-8")
@@ -515,16 +501,11 @@ def test_sh_a_hangup_during_the_install_removes_the_downloaded_constraints(rbox:
     assert list((rbox.tmp / "temp").iterdir()) == []
 
 
-# 12. A test hook that is set says so in one line.
+# 12. A test hook that is set says so in one line; the uv installer's is in
+# test_the_uv_installer_hook_notice_names_its_command.
 
-def test_a_set_uv_installer_hook_says_so(rbox: Box) -> None:
-    done = rbox.run(*_source_args(rbox))
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert len([ln for ln in done.stdout.splitlines() if "ABC_INSTALL_UV_INSTALLER is set" in ln]) == 1
-
-
+@ONLY_SH
 def test_sh_a_set_tty_hook_says_so(rbox: Box) -> None:
-    _sh_only(rbox)
     tty = rbox.tmp / "tty"
     tty.write_bytes(b"n\n")
     done = rbox.run_piped(extra={"ABC_INSTALL_SOURCE": _p(rbox.source, "sh"), "ABC_INSTALL_TTY": tty.as_posix()})
@@ -534,22 +515,14 @@ def test_sh_a_set_tty_hook_says_so(rbox: Box) -> None:
 
 # 13. install.sh: asked on the terminal while stdout goes elsewhere, the question goes to the terminal too.
 
+@ONLY_SH
 def test_sh_the_question_is_written_to_the_terminal_it_is_read_from(rbox: Box) -> None:
-    _sh_only(rbox)
     tty = rbox.tmp / "tty"
     tty.write_bytes(b"n\n")
     done = rbox.run_piped(extra={"ABC_INSTALL_SOURCE": _p(rbox.source, "sh"), "ABC_INSTALL_TTY": tty.as_posix()})
     assert done.returncode == 0, done.stdout + done.stderr
     assert QUESTION in tty.read_text(encoding="utf-8")
     assert "Not connected" in done.stdout
-
-
-# 14. The doctor step's line.
-
-def test_the_doctor_step_says_it_changes_nothing(rbox: Box) -> None:
-    done = rbox.run(*_source_args(rbox))
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert DOCTOR_LINE in done.stdout.splitlines()
 
 
 # 3. Git on PATH, checked first; a folder's constraints.txt read from REF with git show into a temp file.
@@ -565,7 +538,7 @@ def _in_temp(b: Box, arg: str) -> bool:
 
 def test_without_git_on_path_it_stops_before_anything_else(rbox: Box) -> None:
     assert GIT_DIR
-    while GIT_DIR in rbox.path:  # once from rbox, once more if box itself puts Git on PATH
+    while GIT_DIR in rbox.path:
         rbox.path.remove(GIT_DIR)
     done = rbox.run(*_source_args(rbox))
     assert done.returncode == 1, done.stdout + done.stderr
@@ -648,9 +621,9 @@ def test_uvs_installer_leaves_path_alone_only_with_no_modify_path(rbox: Box, no_
 
 # S2. install.ps1: an unknown option, or one given without its value, stops with one line and exit 2.
 
+@ONLY_PS
 @pytest.mark.parametrize("args", [["-NoModifyPaths"], ["-Ref"], ["-Source"], ["-NoConnect", "extra", "words", "here"]])
 def test_ps_an_unknown_or_unbound_option_stops_with_one_line(rbox: Box, args: list[str]) -> None:
-    _ps_only(rbox)
     done = rbox.run(*args)
     assert done.returncode == 2, done.stdout + done.stderr
     assert rbox.calls() == []
@@ -659,9 +632,9 @@ def test_ps_an_unknown_or_unbound_option_stops_with_one_line(rbox: Box, args: li
     assert "the options are" in lines[0]
 
 
+@ONLY_PS
 @pytest.mark.parametrize("option", ["-NoModifyPaths", "-Ref"])
 def test_ps_as_a_script_block_a_bad_option_stops_and_leaves_the_shell_running(rbox: Box, option: str) -> None:
-    _ps_only(rbox)
     done = _ps(rbox, f"& ([scriptblock]::Create((Get-Content -Raw -LiteralPath INSTALL))) {option}; "
                      "'after=' + $LASTEXITCODE; 'still here'")
     out = done.stdout.splitlines()
@@ -686,8 +659,8 @@ AGENT_BRIDGE_SHOWS_CMD = textwrap.dedent("""\
     """)
 
 
+@ONLY_SH
 def test_sh_with_stdout_not_a_terminal_agent_bridge_install_shows_its_changes_on_the_terminal(rbox: Box) -> None:
-    _sh_only(rbox)
     _write(rbox.toolbin / "agent-bridge", AGENT_BRIDGE_SHOWS_SH, "sh")
     tty = rbox.tmp / "tty"
     tty.write_bytes(b"y\n")
@@ -698,8 +671,8 @@ def test_sh_with_stdout_not_a_terminal_agent_bridge_install_shows_its_changes_on
     assert "CHANGES SHOWN HERE" not in done.stdout
 
 
+@ONLY_SH
 def test_sh_with_stdout_not_a_terminal_and_no_terminal_to_write_to_the_step_is_skipped(rbox: Box) -> None:
-    _sh_only(rbox)
     tty = rbox.tmp / "tty"
     tty.write_bytes(b"y\n")
     tty.chmod(stat.S_IREAD)  # readable, not writable
@@ -732,9 +705,9 @@ def _console(b: Box, command: str | list[str], typed: str) -> int:
             child.wait()
 
 
+@ONLY_PS
 @pytest.mark.skipif(not WINDOWS, reason="typing into a terminal is done with the Windows console API only")
 def test_ps_with_stdout_redirected_the_connect_step_is_skipped(rbox: Box) -> None:
-    _ps_only(rbox)
     assert base.POWERSHELL
     out = rbox.tmp / "out.txt"
     # cmd redirects powershell's stdout to a file; its stdin stays the console.
@@ -748,9 +721,9 @@ def test_ps_with_stdout_redirected_the_connect_step_is_skipped(rbox: Box) -> Non
     assert rbox.calls()[-1] == "abc doctor"
 
 
+@ONLY_PS
 @pytest.mark.skipif(not WINDOWS, reason="typing into a terminal is done with the Windows console API only")
 def test_ps_with_the_sessions_output_redirected_agent_bridge_install_still_shows_on_the_console(rbox: Box) -> None:
-    _ps_only(rbox)
     assert base.POWERSHELL
     _write(rbox.toolbin / "agent-bridge.cmd", AGENT_BRIDGE_SHOWS_CMD, "ps")
     log = rbox.tmp / "session.log"
@@ -765,10 +738,10 @@ def test_ps_with_the_sessions_output_redirected_agent_bridge_install_still_shows
 
 # S4. Anything with :// is a URL, even with a folder of that name in the current folder.
 
+@ONLY_SH
 def test_sh_the_default_url_is_never_taken_for_a_folder_of_that_name(rbox: Box) -> None:
-    _sh_only(rbox)
-    assert base.SH
-    made = subprocess.run([base.SH, "-c", 'mkdir -p "https:/github.com/Ashwin-RN/agent-bridge"'], cwd=rbox.tmp,
+    assert rbox.shell
+    made = subprocess.run([rbox.shell, "-c", 'mkdir -p "https:/github.com/Ashwin-RN/agent-bridge"'], cwd=rbox.tmp,
                           capture_output=True, timeout=30)
     assert made.returncode == 0, made.stderr
     _write(rbox.standins / "curl", base.CURL_SH, "sh")
@@ -815,8 +788,8 @@ def test_empty_downloaded_tested_versions_are_refused(rbox: Box) -> None:
 
 # A2. install.sh: a variable main uses, set in the environment, does not change the source.
 
+@ONLY_SH
 def test_sh_a_folder_variable_in_the_environment_is_not_taken_for_the_source(rbox: Box) -> None:
-    _sh_only(rbox)
     _write(rbox.standins / "curl", base.CURL_SH, "sh")
     served = rbox.tmp / "served-constraints.txt"
     served.write_text(CONSTRAINTS, encoding="utf-8")
@@ -852,8 +825,8 @@ def test_a_ref_the_folder_does_not_have_says_so(rbox: Box) -> None:
 
 # Lows: install.ps1 off Windows; the hook notice; the caller's TLS setting under iex.
 
+@ONLY_PS
 def test_ps_on_powershell_elsewhere_than_windows_it_points_to_install_sh(rbox: Box) -> None:
-    _ps_only(rbox)
     done = _ps(rbox, "$IsWindows = $false; & INSTALL -NoConnect; exit $LASTEXITCODE",
                {"ABC_INSTALL_SOURCE": str(rbox.source)})
     assert done.returncode == 1, done.stdout + done.stderr
@@ -870,8 +843,8 @@ def test_the_uv_installer_hook_notice_names_its_command(rbox: Box) -> None:
     assert "official" not in lines[0]
 
 
+@ONLY_PS
 def test_ps_under_iex_the_callers_tls_setting_is_put_back(rbox: Box) -> None:
-    _ps_only(rbox)
     served = rbox.tmp / "served-constraints.txt"
     served.write_text(CONSTRAINTS, encoding="utf-8")
     done = _ps(rbox, f"{IWR_PS}; [Net.ServicePointManager]::SecurityProtocol = 'Tls11'; "
@@ -912,22 +885,21 @@ DOCTOR_FAILED = "abc doctor reported a failure above: abc may not start until yo
 
 
 @pytest.mark.parametrize("doctor_exit", ["0", "1"])
-def test_a_failing_doctor_is_said_last_and_a_passing_one_is_not(rbox: Box, doctor_exit: str) -> None:
+def test_the_doctor_always_runs_last_and_the_closing_lines_say_how_to_update_and_uninstall(rbox: Box,
+                                                                                         doctor_exit: str) -> None:
+    """The doctor's verdict is not the install's: a failing one is said last, after the closing lines."""
     done = rbox.run(*_source_args(rbox), extra={"STANDIN_ABC_EXIT": doctor_exit})
     assert done.returncode == 0, done.stdout + done.stderr
+    assert rbox.calls()[-1] == "abc doctor"
+    assert DOCTOR_LINE in done.stdout.splitlines()  # the doctor step says it changes nothing
+    assert "abc --orchestrator codex|nvidia|agy" in done.stdout
     lines = [line for line in done.stdout.splitlines() if line.strip()]
     if doctor_exit == "1":
         assert lines[-1] == DOCTOR_FAILED, lines[-3:]
+        line = lines[-2]
     else:
         assert DOCTOR_FAILED not in done.stdout
-        assert lines[-1].startswith("To update,"), lines[-3:]
-
-
-def test_the_last_lines_say_to_close_the_agents_before_an_update_and_to_unregister_before_uninstalling(
-        rbox: Box) -> None:
-    done = rbox.run(*_source_args(rbox), extra={"STANDIN_ABC_EXIT": "0"})
-    assert done.returncode == 0, done.stdout + done.stderr
-    line = done.stdout.splitlines()[-1]
+        line = done.stdout.splitlines()[-1]
     assert line.startswith("To update, close abc and every agent window, then run this script again."), line
     for name in ("claude", "codex", "agy"):
         assert f"{name} mcp remove agent-bridge" in line, line
@@ -944,3 +916,5 @@ def test_a_failed_uv_tool_install_says_to_close_the_agents_and_force(rbox: Box) 
     assert _stderr_lines(done) == [
         f"{_script(rbox)}: uv tool install failed (exit 2). If uv says access is denied, a running abc or bridge "
         f"holds the tool folder: close abc and every agent window, then run this again with {force}"], done.stderr
+    assert len(rbox.installs()) == 1
+    assert not any(c.startswith(("abc", "agent-bridge", "uv tool update-shell")) for c in rbox.calls())

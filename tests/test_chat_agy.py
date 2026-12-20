@@ -25,14 +25,16 @@ from test_chat_codex import STANDIN, WAIT, Session, _activity, _next_if_queued, 
 from agent_bridge import __version__
 from agent_bridge.chat import cli
 from agent_bridge.chat.agy import (
+    JOB_HOLDS,
     SKIPPING,
     AgyOrchestrator,
 )
 from agent_bridge.chat.contract import (Activity, ApprovalClosed, ApprovalOption, ApprovalRequested, Busy, CallFailed,
     Notice, Orchestrator, OrchestratorError, SessionEnded, SessionOptions, SessionReady, StateChanged, TurnEnded,
     TurnStarted, Unsupported, UsageUpdated)
-from agent_bridge.config import state_dir_from_env
+from agent_bridge.models import JobRecord
 from agent_bridge.process_control import is_pid_alive
+from agent_bridge.storage import BridgeStore
 
 FIXTURES = Path(__file__).parent / "fixtures" / "chat" / "agy"
 SESSION = "00000000-0000-4000-8000-000000000001"
@@ -843,8 +845,23 @@ async def test_the_later_parts_raise_unsupported(tmp_path: Path) -> None:
     assert s.params("session/prompt") == []
 
 
-async def test_abc_offers_the_agy_route_and_builds_it_with_the_bridges_state_folder(tmp_path: Path) -> None:
+async def test_abc_offers_the_agy_route_and_builds_it_with_the_bridges_state_folder(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """abc's own entry point, `cli.load_orchestrator("agy")`, with AGENT_BRIDGE_STATE_DIR naming a bridge whose job
+    is running in the session asked for: the route reads that bridge's jobs and does not reopen it."""
     assert cli.build_parser().parse_args(["--orchestrator", "agy"]).orchestrator == "agy"
+    state = tmp_path / "bridge"
+    store = BridgeStore(state)
+    store.register_owner("me", os.getpid())
+    store.insert_job(JobRecord(job_id="neon-1", owner_id="me", backend="neon", cwd=str(tmp_path), mode="read_only",
+                               requested_model=None, model=None, prompt_preview="p", session_id=SESSION,
+                               status="running"))
+    monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
+    monkeypatch.setenv("AGENT_BRIDGE_AGY_BIN", str(tmp_path / "missing-agy.exe"))
     orch, problem = cli.load_orchestrator("agy")
     assert problem is None and isinstance(orch, AgyOrchestrator) and orch.name == "agy"
-    assert cli._orchestrator_options("agy") == {"bridge_state_dir": state_dir_from_env()}
+    events = orch.events()
+    await orch.start(SessionOptions(cwd=str(tmp_path), resume=SESSION, model=None, effort=None))
+    first = await asyncio.wait_for(events.__anext__(), WAIT)
+    await asyncio.wait_for(orch.close(), WAIT)
+    assert first == SessionEnded("failed_to_start", None, JOB_HOLDS.format(id=SESSION))

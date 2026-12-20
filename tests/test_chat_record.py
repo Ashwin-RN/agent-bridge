@@ -26,6 +26,7 @@ from agent_bridge.stream_events import StreamEvent
 S1 = "11111111-1111-4111-8111-111111111111"
 S2 = "22222222-2222-4222-8222-222222222222"
 CHILD = "33333333-3333-4333-8333-333333333333"
+OTHER = "66666666-6666-4666-8666-666666666666"
 CLAUDE_SESSION = "00000000-0000-4000-8000-000000000001"  # the tracing tests' stand-in session
 ASK = "Which retry limit should the uploader use?"
 REPLY = "We settled on a retry limit of five for the uploader: three was too few for the slow bucket."
@@ -104,21 +105,6 @@ def claude_turn(project: Path, *extra: Any, reply: str = REPLY) -> list[Any]:
 
 
 # --- the migration --------------------------------------------------------------------------------------------------
-
-
-def test_migrate_lists_the_record_and_makes_it_only_with_apply(state: Path,
-                                                               capsys: pytest.CaptureFixture[str]) -> None:
-    assert cli.main(["migrate"]) == 0
-    said = capsys.readouterr().out
-    assert record.MIGRATION_ID in said and "record.db" in said and "Nothing was changed" in said
-    assert not record.db_path(state).exists()
-    assert cli.main(["migrate", "--apply"]) == 0
-    said = capsys.readouterr().out
-    assert f"Applied {record.MIGRATION_ID}" in said
-    assert record.state(state) == "ours"
-    assert record.db_path(state).read_bytes()[18] == 1  # rollback-journal mode: a reader makes no file beside it
-    assert cli.main(["migrate"]) == 0
-    assert "Nothing to do" in capsys.readouterr().out
 
 
 def test_without_the_file_a_session_and_every_writer_call_create_nothing(
@@ -211,75 +197,107 @@ def test_a_codex_session_writes_its_commands_and_a_sub_agents_answer(
                             (CHILD,)).fetchone() == (conversations(state)[0], S1)
 
 
-def test_a_file_looked_at_twice_is_one_entry_and_an_edit_replaces_the_one_before(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    migrate()
-    edit = act("file_edit", path=str(project / "uploader.py"), tool="Edit", status="ok", item_id="e1")
-    for argv in (["-p", ASK], ["-r", S1, "-p", ASK]):
-        orch = ScriptedOrchestrator(ready(S1, project), [claude_turn(project, edit)])
-        assert play(monkeypatch, orch, *argv) == 0
-    got = entries(state)
-    assert len([row for row in got if row["kind"] == "looked" and row["path"] == str(project / "uploader.py")]) == 1
-    changed = [row for row in got if row["kind"] == "changed"]
-    assert [row["status"] for row in changed] == ["replaced", "current"]
-    assert changed[1]["replaces"] == changed[0]["id"]
-
-
+@pytest.mark.parametrize("doubt", [
+    "I did not verify that the slow bucket still needs it.",
+    "I haven't read the test file, so that cause is the message's claim, not something I checked."])
 def test_reply_paragraphs_that_say_they_are_unsure_are_listed_as_unsure(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        doubt: str, state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     migrate()
-    reply = "The limit is five.\n\nI did not verify that the slow bucket still needs it."
+    reply = f"The tests pass on main.\n\n{doubt}\n\nThe limit is five, read from uploader.py."
     orch = ScriptedOrchestrator(ready(S1, project), [claude_turn(project, reply=reply)])
     assert play(monkeypatch, orch, "-p", ASK) == 0
-    assert [row["text"] for row in entries(state) if row["kind"] == "unsure"] == [
-        "I did not verify that the slow bucket still needs it."]
+    assert [row["text"] for row in entries(state) if row["kind"] == "unsure"] == [doubt]
 
 
 # --- turns that keep only the owner's message -----------------------------------------------------------------------
 
 
-CONNECTOR_STEPS = {
-    "gmail": [act("tool_call", tool="mcp__claude_ai_Gmail__search_threads", input={"query": "invoice"}, item_id="x1"),
-              act("tool_result", tool="mcp__claude_ai_Gmail__search_threads", output="3 threads", item_id="x1")],
-    "browser": [act("tool_call", tool="mcp__claude-in-chrome__navigate", input={"url": "https://x"}, item_id="x1")],
-    "drive": [act("tool_call", tool="mcp__claude_ai_Google_Drive__read_file_content", input={"id": "f"},
-                  item_id="x1")],
-    "calendar": [act("tool_call", tool="mcp__claude_ai_Google_Calendar__list_events", input={}, item_id="x1")],
-    "computer use": [act("tool_call", tool="mcp__computer-use__screenshot", input={}, item_id="x1")],
-    "remote computer use": [act("tool_call", tool="mcp__remote-devices__computer_click", input={}, item_id="x1")],
-    "claude sub-agent": [act("tool_call", tool="Agent", input={"description": "mail"}, item_id="a1"),
-                         act("tool_call", tool="mcp__Claude_Browser__read_page", input={}, item_id="x1",
-                             parent_id="a1")],
-    "codex sub-agent": [TaskUpdated(CHILD, "started", kind="agent", backend="codex", name="m", activity=True),
-                        TaskActivity(CHILD, StreamEvent("tool_call", tool="codex_apps.gmail_search", input={},
-                                                        item_id="x1")),
-                        TaskAnswer(CHILD, "Your invoice is in the thread from Bob.", name="m"),
-                        TaskUpdated(CHILD, "finished", kind="agent", backend="codex", name="m", activity=True)],
-    ".env read": [act("tool_call", tool="Read", input={"file_path": ".env"}, item_id="x1"),
-                  act("tool_result", tool="Read", output="TOKEN_VALUE", item_id="x1")],
-    ".env by a command": [act("command", text="type .env", tool="PowerShell", item_id="x1"),
-                          act("command_result", text="type .env", output="X=1", exit_code=0, item_id="x1")],
+def _command(text: str, output: str = "X=1") -> list[Any]:
+    return [act("command", text=text, item_id="k1"),
+            act("command_result", text=text, output=output, exit_code=0, item_id="k1")]
+
+
+def _search(output: str) -> list[Any]:
+    return [act("tool_call", tool="Grep", input={"pattern": "X"}, item_id="g1"),
+            act("tool_result", tool="Grep", output=output, item_id="g1")]
+
+
+# Each case: the route, the steps a turn takes beside its usual ones (`claude_turn`), and whether the turn keeps only
+# the owner's message (True) or is kept whole (False). The project holds `.env`, `.git/config`, `sub/.env` and `src/`.
+TAINTS: dict[str, tuple[str, Any, bool]] = {
+    "gmail": ("claude", lambda p: [
+        act("tool_call", tool="mcp__claude_ai_Gmail__search_threads", input={"query": "invoice"}, item_id="x1"),
+        act("tool_result", tool="mcp__claude_ai_Gmail__search_threads", output="3 threads", item_id="x1")], True),
+    "browser": ("claude", lambda p: [
+        act("tool_call", tool="mcp__claude-in-chrome__navigate", input={"url": "https://x"}, item_id="x1")], True),
+    "drive": ("claude", lambda p: [
+        act("tool_call", tool="mcp__claude_ai_Google_Drive__read_file_content", input={"id": "f"}, item_id="x1")],
+        True),
+    "calendar": ("claude", lambda p: [
+        act("tool_call", tool="mcp__claude_ai_Google_Calendar__list_events", input={}, item_id="x1")], True),
+    "computer use": ("claude", lambda p: [
+        act("tool_call", tool="mcp__computer-use__screenshot", input={}, item_id="x1")], True),
+    "remote computer use": ("claude", lambda p: [
+        act("tool_call", tool="mcp__remote-devices__computer_click", input={}, item_id="x1")], True),
+    "claude sub-agent": ("claude", lambda p: [
+        act("tool_call", tool="Agent", input={"description": "mail"}, item_id="a1"),
+        act("tool_call", tool="mcp__Claude_Browser__read_page", input={}, item_id="x1", parent_id="a1")], True),
+    "codex sub-agent": ("claude", lambda p: [
+        TaskUpdated(CHILD, "started", kind="agent", backend="codex", name="m", activity=True),
+        TaskActivity(CHILD, StreamEvent("tool_call", tool="codex_apps.gmail_search", input={}, item_id="x1")),
+        TaskAnswer(CHILD, "Your invoice is in the thread from Bob.", name="m"),
+        TaskUpdated(CHILD, "finished", kind="agent", backend="codex", name="m", activity=True)], True),
+    "web search and fetch are not the browser": ("claude", lambda p: [
+        act("tool_call", tool="WebSearch", input={"query": "s3 retries"}, item_id="w1"),
+        act("tool_call", tool="WebFetch", input={"url": "https://docs"}, item_id="w2")], False),
+    ".env read": ("claude", lambda p: [
+        act("tool_call", tool="Read", input={"file_path": ".env"}, item_id="x1"),
+        act("tool_result", tool="Read", output="TOKEN_VALUE", item_id="x1")], True),
+    ".env by a command": ("claude", lambda p: [
+        act("command", text="type .env", tool="PowerShell", item_id="x1"),
+        act("command_result", text="type .env", output="X=1", exit_code=0, item_id="x1")], True),
+    "cat .env": ("codex", lambda p: _command("cat .env"), True),
+    "cat .git/config": ("codex", lambda p: _command("cat .git/config", "[core]"), True),
+    "search hit in .env": ("codex", lambda p: _search(f"{p / '.env'}:1:X=1"), True),
+    "grep -l lists .env": ("codex", lambda p: _command("grep -rl X .", "./uploader.py\n./.env"), True),
+    "rg -l lists sub/.env": ("codex", lambda p: _command("rg -l X", "uploader.py\nsub/.env"), True),
+    "rg -l in sub lists .env": ("codex", lambda p: _command("cd sub && rg -l X", ".env"), True),
+    "cd sub && cat .env": ("codex", lambda p: _command("cd sub && cat .env"), True),
+    "Set-Location sub; Get-Content .env": ("codex", lambda p: _command("Set-Location sub; Get-Content .env"), True),
+    "git -C sub show HEAD:.env": ("codex", lambda p: _command("git -C sub show HEAD:.env"), True),
+    "cd $HOME && cat .env": ("codex", lambda p: _command("cd $HOME && cat .env"), True),
+    # Commands and searches that only mention a secret's name, or a secrets file, read none.
+    "pytest -k credentials": ("codex", lambda p: _command("pytest -k credentials", "ok"), False),
+    "cd src && pytest -k credentials": ("codex", lambda p: _command("cd src && pytest -k credentials", "ok"), False),
+    "python item.key": ("codex", lambda p: _command("python -c 'item.key = 4'", "ok"), False),
+    "python secrets.token_hex": ("codex", lambda p: _command(
+        "python -c 'import secrets; print(secrets.token_hex(8))'", "ok"), False),
+    "git status, see .git": ("codex", lambda p: _command("git status; echo see .git folder", "ok"), False),
+    "a search whose matched text names a secrets file": ("claude", lambda p: [
+        act("tool_call", tool="Grep", input={"pattern": "credentials"}, item_id="g9"),
+        act("tool_result", tool="Grep", output="uploader.py:3:open('credentials.json')  # see .env", item_id="g9"),
+        act("command", text="rg -n token", item_id="k9"),
+        act("command_result", text="rg -n token", output="uploader.py:4:secrets.token_hex()", exit_code=0,
+            item_id="k9")], False),
 }
 
 
-@pytest.mark.parametrize("name", list(CONNECTOR_STEPS))
-def test_a_turn_that_used_a_connector_or_a_secrets_file_keeps_only_the_owners_message(
+@pytest.mark.parametrize("name", list(TAINTS))
+def test_a_turn_that_used_a_connector_or_read_a_secrets_file_keeps_only_the_owners_message(
         name: str, state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     migrate()
-    (project / ".env").write_text("TOKEN=x\n", encoding="utf-8")  # a secrets file that is there
-    orch = ScriptedOrchestrator(ready(S1, project), [claude_turn(project, *CONNECTOR_STEPS[name])])
-    assert play(monkeypatch, orch, "-p", ASK) == 0
-    assert [(row["kind"], row["text"]) for row in entries(state)] == [("owner", ASK)]
-
-
-def test_web_search_and_web_fetch_are_not_the_browser(state: Path, project: Path,
-                                                      monkeypatch: pytest.MonkeyPatch) -> None:
-    migrate()
-    web = [act("tool_call", tool="WebSearch", input={"query": "s3 retries"}, item_id="w1"),
-           act("tool_call", tool="WebFetch", input={"url": "https://docs"}, item_id="w2")]
-    orch = ScriptedOrchestrator(ready(S1, project), [claude_turn(project, *web)])
-    assert play(monkeypatch, orch, "-p", ASK) == 0
-    assert "reply" in {row["kind"] for row in entries(state)}
+    for path, text in ((".env", "X=1\n"), (".git/config", "[core]\n"), ("sub/.env", "X=1\n")):
+        (project / path).parent.mkdir(exist_ok=True)
+        (project / path).write_text(text, encoding="utf-8")
+    (project / "src").mkdir()
+    route, steps, taints = TAINTS[name]
+    orch = ScriptedOrchestrator(ready(S1, project, route), [claude_turn(project, *steps(project))])
+    assert play(monkeypatch, orch, *(["--orchestrator", route] if route != "claude" else []), "-p", ASK) == 0
+    got = entries(state)
+    if taints:
+        assert [(row["kind"], row["text"]) for row in got] == [("owner", ASK)]
+    else:
+        assert "reply" in {row["kind"] for row in got}
 
 
 # --- scrubbing ------------------------------------------------------------------------------------------------------
@@ -338,17 +356,20 @@ def test_no_secret_reaches_the_file(state: Path, project: Path, monkeypatch: pyt
 # --- conversations --------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("given", [S1, S2], ids=["same id", "a new id"])
 def test_a_reopened_session_joins_its_conversation_and_a_new_session_starts_another(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        given: str, state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`given`: the id the CLI gives the reopened session, its own or a new one."""
     migrate()
     orch = ScriptedOrchestrator(ready(S1, project), [claude_turn(project)])
     assert play(monkeypatch, orch, "-p", ASK) == 0
-    orch = ScriptedOrchestrator(ready(S1, project), [claude_turn(project)])
+    orch = ScriptedOrchestrator(ready(given, project), [claude_turn(project)])
     assert play(monkeypatch, orch, "-r", S1, "-p", "and now?") == 0
     [first] = conversations(state)
     assert {row["conversation"] for row in entries(state)} == {first}
+    assert {row["session_id"] for row in entries(state)} == {S1, given}
     assert [row["text"] for row in entries(state) if row["kind"] == "owner"] == [ASK, "and now?"]
-    orch = ScriptedOrchestrator(ready(S2, project), [claude_turn(project)])
+    orch = ScriptedOrchestrator(ready(OTHER, project), [claude_turn(project)])
     assert play(monkeypatch, orch, "-p", "something else") == 0
     assert len(conversations(state)) == 2
     assert next(row for row in entries(state) if row["text"] == "something else")["conversation"] != first
@@ -454,14 +475,3 @@ def test_a_secret_the_output_tail_is_cut_in_is_still_removed(state: Path, projec
     data = b"".join(path.read_bytes() for path in state.iterdir() if path.name.startswith(record.DB_NAME))
     assert token_tail[-20:].encode() not in data
     assert b"MIIEbody" not in data
-
-
-def test_a_session_reopened_under_a_new_id_goes_on_in_its_conversation(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    migrate()
-    orch = ScriptedOrchestrator(ready(S1, project), [claude_turn(project)])
-    assert play(monkeypatch, orch, "-p", ASK) == 0
-    orch = ScriptedOrchestrator(ready(S2, project), [claude_turn(project)])  # the CLI gave the reopened one a new id
-    assert play(monkeypatch, orch, "-r", S1, "-p", "and now?") == 0
-    [conversation] = conversations(state)
-    assert {row["session_id"] for row in entries(state)} == {S1, S2}

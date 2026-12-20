@@ -1,5 +1,5 @@
-"""The fixes to `/mcp add` and `/mcp remove` after their reviews: the guard on any text holding an `/mcp` line, on
-every way a text goes out; options after the name; why a line does not parse; masking from the masked change and of
+"""The fixes to `/mcp add` and `/mcp remove` after their reviews (the guard on any text holding an `/mcp` line is in
+`test_chat_mcp_guard.py`, print mode's refusal in `test_chat_mcp_command.py`): options after the name; why a line does not parse; masking from the masked change and of
 the agent's text only, cut to `CAP`; agy reading its list again at Yes; no switch of session while a change is
 written and a close that waits for its command; Codex reading no status after the write; the wire log; Claude Code's
 name of another scope; and the question as a row with a box that never covers the screen. No real CLI starts: the
@@ -22,22 +22,16 @@ from test_chat_claude_mcp import _ready as _claude_ready
 from test_chat_codex_mcp import ADD as CODEX_ADD
 from test_chat_codex_mcp import Session, read, start, write
 from test_chat_codex_mcp import _outcome as _codex_outcome
-from test_chat_print import go, turn
-from test_chat_print import ready as print_ready
 
 from agent_bridge.chat import agy as agy_mod
 from agent_bridge.chat import claude as claude_mod
 from agent_bridge.chat import codex as codex_mod
 from agent_bridge.chat import mcp_edit
-from agent_bridge.chat.contract import Busy, CallFailed, Capabilities, McpChange, McpChanged, SessionEnded
-from agent_bridge.chat.history import History
-from agent_bridge.chat.printmode import MCP_OTHER_REFUSED
-from agent_bridge.chat.scripted import ScriptedOrchestrator
+from agent_bridge.chat.contract import Busy, CallFailed, McpChange, McpChanged, SessionEnded
 from agent_bridge.process_control import is_pid_alive
 
 SECRET = "s3cret-value"
 ADD = f"/mcp add --env TOKEN={SECRET} probe npx -y pkg"
-MIXED = f"please look\n{ADD}"
 
 
 @pytest.fixture(autouse=True)
@@ -45,95 +39,6 @@ def _state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     state = tmp_path / "state"
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
     return state
-
-
-# --- 1. the guard, on every way a text goes out ---------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("text, kind", [
-    (f"\u200e{ADD}", mcp_edit.EDIT),  # a left-to-right mark before the slash
-    (f"\u00ad\u2066 {ADD}", mcp_edit.EDIT),  # a soft hyphen and a direction isolate
-    (f"\x1f{ADD}", mcp_edit.EDIT),  # a control character
-    (f"/\u200bmcp add --env T={SECRET} probe npx", mcp_edit.OTHER),  # a zero-width space inside the word
-    (f"/mcp\u200badd --env T={SECRET} probe npx", mcp_edit.OTHER),  # and right after it
-    (f"/m\u2060cp add --env T={SECRET} probe npx", mcp_edit.OTHER),  # a word joiner between its letters
-    (f"/mcp\u00a0add --env T={SECRET} probe npx", mcp_edit.EDIT),  # a no-break space is a space
-    (f"/mcp: --env T={SECRET}", mcp_edit.OTHER),
-    (f"hello\n\u200f/mcp\u200b add --env T={SECRET} probe npx", mcp_edit.MIXED),
-    ("/mcp\u200b", None), ("/mcp \u200e\u00a0", None), ("/mcpx add y", None), ("/mcp-servers list", None),
-])
-def test_characters_that_show_nothing_hide_no_mcp_line(text: str, kind: str | None) -> None:
-    assert mcp_edit.mcp_kind(text) == kind
-
-
-@pytest.mark.parametrize("text, kind", [
-    (ADD, mcp_edit.EDIT), (f"﻿​  {ADD}", mcp_edit.EDIT), (f"/MCP ad --env T={SECRET} x", mcp_edit.OTHER),
-    ("/mcp add-json probe {}", mcp_edit.OTHER), (MIXED, mcp_edit.MIXED), (f"{ADD}\r\nthanks", mcp_edit.MIXED),
-    (f"hi /mcp list", mcp_edit.MIXED), ("/mcp", None), ("/mcp   ", None), ("see /mcp add x", None),
-])
-def test_a_text_holds_an_mcp_line_on_any_of_its_lines(text: str, kind: str | None) -> None:
-    assert mcp_edit.mcp_kind(text) == kind
-
-
-BROKEN = f"/mcp\nadd --env TOKEN={SECRET} probe npx -y pkg"  # a line break between the command and its word
-
-
-@pytest.mark.parametrize("text, kind", [
-    (BROKEN, mcp_edit.MIXED), ("/mcp\r\n  remove probe", mcp_edit.MIXED),
-    (f"/\nmcp add --env T={SECRET} p npx", mcp_edit.MIXED),
-    (f"hello\n  /mcp\n\nadd --env T={SECRET} p npx", mcp_edit.MIXED),
-    (f"/mcp\u2028add --env T={SECRET} p npx", mcp_edit.MIXED),
-    ("/mcp\n", None), ("\n\n/mcp\n  \n", None), ("hello\n/mcpx\nadd y", None),
-])
-def test_a_line_break_after_the_command_hides_no_mcp_line(text: str, kind: str | None) -> None:
-    assert mcp_edit.mcp_kind(text) == kind
-
-
-def test_every_text_the_first_guard_held_is_still_held() -> None:
-    """The guard this part first had matched `/mcp add` across any whitespace. Over every text of up to five pieces
-    from a small alphabet, whatever that one held, `mcp_kind` holds."""
-    import itertools
-    import re
-
-    first = re.compile(r"\s*/\s*mcp\s+(add|remove)(?=\s|$)", re.IGNORECASE)
-    pieces = ("/", "mcp", "MCP", "add", "remove", " ", "\n", "\r\n", "\t", "\u200b", "x")
-    missed = [text for size in range(1, 6) for parts in itertools.product(pieces, repeat=size)
-              if first.match(text := "".join(parts)) and mcp_edit.mcp_kind(text) is None]
-    assert missed == []
-
-
-@pytest.mark.parametrize("message", [
-    BROKEN, f"  /mcp\n add --env TOKEN={SECRET} probe npx", f"see\n/mcp\nadd --env TOKEN={SECRET} p npx",
-])
-async def test_print_mode_refuses_a_command_broken_over_two_lines(message: str) -> None:
-    orch = ScriptedOrchestrator(print_ready(Capabilities(mcp_edit=True)), [turn("t1")])
-    result, out, err = await go(orch, message)
-    assert result.code == 1 and out == "" and mcp_edit.MCP_IN_MESSAGE in err and SECRET not in err
-    assert not orch.called("send") and SECRET not in repr(orch.calls)
-
-
-def test_history_keeps_no_command_broken_over_two_lines(tmp_path: Path) -> None:
-    history = History(tmp_path / "history.jsonl")
-    history.add(BROKEN)
-    assert history.entries == [] and not (tmp_path / "history.jsonl").exists()
-
-
-def test_history_keeps_none_in_memory_or_on_disk(tmp_path: Path) -> None:
-    history = History(tmp_path / "history.jsonl")
-    for text in (ADD, MIXED, f"﻿/mcp list {SECRET}"):
-        history.add(text)
-    assert history.entries == [] and not (tmp_path / "history.jsonl").exists()
-
-
-@pytest.mark.parametrize("message, line", [
-    (MIXED, mcp_edit.MCP_IN_MESSAGE), (f"fix it\n\n  {ADD}\n", mcp_edit.MCP_IN_MESSAGE),
-    (f"﻿/mcp ad --env T={SECRET} x", MCP_OTHER_REFUSED),
-])
-async def test_print_mode_refuses_a_message_with_an_mcp_line(message: str, line: str) -> None:
-    orch = ScriptedOrchestrator(print_ready(Capabilities(mcp_edit=True)), [turn("t1")])
-    result, out, err = await go(orch, message)
-    assert result.code == 1 and out == "" and line in err and SECRET not in err
-    assert not orch.called("send") and SECRET not in repr(orch.calls)
 
 
 # --- 2. options after the name --------------------------------------------------------------------------------------

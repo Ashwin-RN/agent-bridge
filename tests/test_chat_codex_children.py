@@ -956,33 +956,22 @@ async def _child(s: Session) -> list[Any]:
     return await _turn_answering(s, "go", _choose("allow"))
 
 
-async def test_the_nickname_is_asked_for_as_soon_as_the_main_thread_names_the_sub_agent(tmp_path: Path) -> None:
+async def test_the_nickname_is_asked_for_as_soon_as_the_sub_agent_is_named_and_shown_before_its_work(
+        tmp_path: Path) -> None:
     s = Session(tmp_path, "child")
-    await _child(s)
+    events = await _child(s)
     assert s.params("thread/read") == [{"threadId": FIRST, "includeTurns": False}]
     assert _wire_after(s, ("out", "thread/read", FIRST), ("in", "item/started", THREAD))  # the item naming it
     assert _wire_after(s, ("in", "turn/started", FIRST), ("out", "thread/read", FIRST))  # before its own turn
-    assert s.records("mismatch") == []
-    await s.close()
-
-
-async def test_the_row_has_the_nickname_while_the_sub_agent_still_runs(tmp_path: Path) -> None:
-    s = Session(tmp_path, "child")
-    events = await _child(s)
     tasks = _tasks(events, FIRST)
     named = next(i for i, e in enumerate(events) if isinstance(e, TaskUpdated) and e.task_id == FIRST and e.name)
     assert events[named].name == "Kuhn" and events[named].state == "progress"
     first_work = next(i for i, e in enumerate(events) if isinstance(e, TaskActivity) and e.task_id == FIRST)
     assert named < first_work  # with the reply, before anything of its run
     assert tasks[0].name is None and tasks[-1].name == "Kuhn" and tasks[-1].state == "finished"
-    await s.close()
-
-
-async def test_the_first_runs_answer_carries_the_nickname(tmp_path: Path) -> None:
-    s = Session(tmp_path, "child")
-    events = await _child(s)
     answer, = _of(events, TaskAnswer)
     assert (answer.task_id, answer.text, answer.name) == (FIRST, "walnut", "Kuhn")
+    assert s.records("mismatch") == []
     await s.close()
 
 

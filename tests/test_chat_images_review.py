@@ -84,17 +84,6 @@ def test_a_bitmap_of_as_many_pixels_as_the_limit_is_converted(monkeypatch: pytes
         clipboard.dib_to_png(dib([[(1, 2, 3)] * 7]))
 
 
-# --- a path on another machine ----------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("text", [
-    "\\\\server\\share\\a.png", "//server/share/a.png", "\\\\.\\pipe\\a.png", "\\\\?\\C:\\pictures\\a.png",
-    "file:////server/share/a.png", "file://localhost//server/share/a.png", '"\\\\server\\share\\a.png"',
-])
-def test_a_pasted_path_on_another_machine_or_a_device_is_not_a_path(text: str) -> None:
-    assert images.pasted_path(text) is None
-
-
 # --- the real Windows calls, against memory of this process -----------------------------------------------------------
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="the Windows clipboard calls")

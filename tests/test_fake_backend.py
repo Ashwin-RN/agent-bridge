@@ -203,6 +203,7 @@ async def test_fourth_backend_without_declared_pool_in_quota_view(tmp_path: Path
     script = tmp_path / "fake_echo.py"
     script.write_text(FAKE_ECHO_CLI.strip() + "\n", encoding="utf-8")
     adapter = EchoAdapter(script)
+    before = list(dashboard_module.QUOTA_POOLS)
     register_adapter(adapter)
     try:
         mcp, manager = create_server(settings=_settings(tmp_path), nesting=NOT_NESTED)
@@ -210,7 +211,8 @@ async def test_fourth_backend_without_declared_pool_in_quota_view(tmp_path: Path
             out = _data(await mcp.call_tool("usage", {"period": "all", "quota": True}))
             quota = out["quota"]
             pools = quota["pools"]
-            assert [p["pool"] for p in pools] == ["codex", "agy_gemini", "agy_claude_gpt", "claude", "nvidia", "openrouter", "echo"]
+            # The new backend's pool joins the view after every pool already there, which keep their order.
+            assert [p["pool"] for p in pools] == [*before, "echo"]
             echo_pool = pools[-1]
             assert echo_pool["backend"] == "echo"
             assert echo_pool["priority"] == "unknown"

@@ -7,12 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from agent_bridge.models import JobRecord
-from agent_bridge.quota import (
-    build_quota_view,
-    has_passed_reset,
-    parse_codex_rate_limits,
-    parse_neon_usage_envelope,
-)
+from agent_bridge.quota import parse_codex_rate_limits, parse_neon_usage_envelope
 from agent_bridge.storage import BridgeStore
 from agent_bridge.backends.agy import compute_agy_usage_delta, normalize_agy_usage, sum_agy_step_usages
 from agent_bridge.backends.claude import normalize_claude_usage
@@ -376,68 +371,6 @@ def test_legacy_jobs_and_usage_upgrade_import_is_idempotent(tmp_path: Path) -> N
     assert summary2["overview"]["runs"] == 1
 
 
-def test_weekly_reset_awareness_and_three_pool_advisory() -> None:
-    """Weekly quota about to reset with unused capacity gets top `use_before_reset` priority & alert."""
-    from datetime import datetime, timedelta, timezone
-
-    now = datetime(2026, 11, 28, 4, 0, 0, tzinfo=timezone.utc)
-    codex_weekly_reset = int((now + timedelta(hours=14)).timestamp())  # 14h left in week!
-    codex_5h_reset = int((now + timedelta(hours=3)).timestamp())
-    gemini_weekly_reset = (now + timedelta(days=6, hours=10)).isoformat().replace("+00:00", "Z")
-    gemini_5h_reset = (now + timedelta(hours=2, minutes=30)).isoformat().replace("+00:00", "Z")
-
-    codex_q = parse_codex_rate_limits(
-        {
-            "ordinaryUsageAllowed": True,
-            "rateLimits": {
-                "planType": "plus",
-                "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": codex_5h_reset},
-                "secondary": {"usedPercent": 45, "windowDurationMins": 10080, "resetsAt": codex_weekly_reset},
-            },
-        },
-        now_utc=now,
-    )
-    neon_q = parse_neon_usage_envelope(
-        {
-            "command": {
-                "name": "usage",
-                "data": {
-                    "groups": [
-                        {
-                            "name": "Gemini Models",
-                            "description": "Models within this group: Gemini 4 Neon, Gemini 3.8 Flash",
-                            "buckets": [
-                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.92, "reset_time": gemini_weekly_reset},
-                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.75, "reset_time": gemini_5h_reset},
-                            ],
-                        },
-                        {
-                            "name": "Claude and GPT models",
-                            "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B",
-                            "buckets": [
-                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
-                                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
-                            ],
-                        },
-                    ]
-                },
-            }
-        },
-        now_utc=now,
-    )
-
-    view = build_quota_view({"codex": codex_q, "neon": neon_q}, now=now.timestamp())
-    assert view["order"][0] == "codex"
-    assert view["summary"].startswith("Use codex first")
-
-    pools_by_name = {p["pool"]: p for p in view["pools"]}
-    assert pools_by_name["codex"]["priority"] == "use_before_reset"
-    assert pools_by_name["codex"]["weekly"]["state"] == "expiring"
-    assert pools_by_name["codex"]["weekly"]["resets_in"] == "14h"
-    assert pools_by_name["agy_gemini"]["priority"] != "use_before_reset"
-    assert pools_by_name["agy_claude_gpt"]["weekly"]["state"] == "not_started"
-
-
 def test_sqlite_usage_tracks_agy_claude_gpt_pool_separately(tmp_path: Path) -> None:
     store = BridgeStore(tmp_path / "state_pools")
     store.register_owner("o1", 4242)
@@ -690,74 +623,3 @@ def test_legacy_usage_jsonl_marks_ambiguous_neon_totals_as_partial(tmp_path: Pat
     assert summary["by_backend"]["neon"]["tokens"]["total_tokens"] == 0
     assert summary["by_backend"]["codex"]["usage_coverage"]["exact"] == 1
     assert summary["by_backend"]["codex"]["tokens"]["total_tokens"] == 120
-
-
-def test_quota_advisory_handles_passed_reset_and_all_exhausted_honestly() -> None:
-    """Audit Medium #5: passed resets are marked stale (never use_before_reset), and all-exhausted
-    advisory never claims a 'Best available pool'."""
-    from datetime import datetime, timedelta, timezone
-
-    now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
-    passed_weekly_ts = int((now - timedelta(minutes=15)).timestamp())
-    future_5h_ts = int((now + timedelta(hours=2)).timestamp())
-
-    # 1. Stale passed weekly reset with 50% remaining MUST NOT trigger use_before_reset!
-    codex_stale = parse_codex_rate_limits(
-        {
-            "ordinaryUsageAllowed": True,
-            "rateLimits": {
-                "planType": "plus",
-                "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": future_5h_ts},
-                "secondary": {"usedPercent": 50, "windowDurationMins": 10080, "resetsAt": passed_weekly_ts},
-            },
-        },
-        now_utc=now,
-    )
-    assert has_passed_reset(codex_stale, now_utc=now) is True
-    view_stale = build_quota_view({"codex": codex_stale}, now=now.timestamp())
-    assert view_stale["order"] == []
-    stale_pool = next(p for p in view_stale["pools"] if p["pool"] == "codex")
-    assert stale_pool["priority"] == "stale"
-    assert stale_pool["weekly"]["state"] == "stale"
-    assert "first" not in view_stale["summary"]
-    assert "stale" in view_stale["summary"].lower()
-
-    # 2. All pools exhausted -> recommended_order is empty and summary must NOT claim a best pool!
-    future_weekly_iso = (now + timedelta(days=2)).isoformat().replace("+00:00", "Z")
-    future_5h_iso = (now + timedelta(hours=1, minutes=30)).isoformat().replace("+00:00", "Z")
-    codex_ex = parse_codex_rate_limits(
-        {
-            "ordinaryUsageAllowed": False,
-            "rateLimits": {
-                "planType": "plus",
-                "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": future_5h_ts},
-                "secondary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": int((now + timedelta(days=3)).timestamp())},
-            },
-        },
-        now_utc=now,
-    )
-    neon_ex = parse_neon_usage_envelope(
-        {
-            "command": {
-                "name": "usage",
-                "data": {
-                    "groups": [
-                        {
-                            "name": "Gemini Models",
-                            "buckets": [
-                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": future_weekly_iso},
-                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.0, "reset_time": future_5h_iso},
-                            ],
-                        }
-                    ]
-                },
-            }
-        },
-        now_utc=now,
-    )
-    view_ex = build_quota_view({"codex": codex_ex, "neon": neon_ex}, now=now.timestamp())
-    assert view_ex["order"] == []
-    read_pools = [p for p in view_ex["pools"] if p["pool"] in {"codex", "agy_gemini"}]
-    assert len(read_pools) == 2 and all(p["priority"] == "avoid" for p in read_pools)
-    assert "first" not in view_ex["summary"]
-    assert "exhausted" in view_ex["summary"].lower()

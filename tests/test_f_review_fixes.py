@@ -1,11 +1,9 @@
-"""The faults a review of the phase F set found, each through the process it is in: the bridge's clean-up and its
-server, abc's own jobs, the Codex route, Claude Code's fresh start, and the state files two windows share."""
+"""The faults a review of the phase F set found, each through the process it is in: the bridge's server, abc's own jobs, the Codex route, Claude Code's fresh start, and the state files two windows share."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import os
 import threading
 import time
 from pathlib import Path
@@ -13,7 +11,6 @@ from types import SimpleNamespace
 
 import pytest
 from test_abc_agent_manager import Routes, make_manager, ready, request, settle, turn
-from test_bridge_review_fixes import _job_files, _row
 from test_chat_codex import RIVERS, Session, _at, _interrupted_end, _method, _steps
 from test_session import until_true
 from test_session_fresh_start import (  # noqa: F401 - `state` and `project` are fixtures
@@ -28,37 +25,6 @@ from agent_bridge.chat.contract import (Activity, ImageAttachment, ModelChoice, 
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.model_names import models_path
 from agent_bridge.server import forget_finished
-from agent_bridge.storage import JOB_FILES_MAX_AGE_SECONDS, REPLIES, BridgeStore
-
-MONTH = JOB_FILES_MAX_AGE_SECONDS + 3600
-
-
-def test_the_age_limit_deletes_only_files_named_as_a_job_s(tmp_path: Path) -> None:
-    state = tmp_path / "state"
-    store = BridgeStore(state)
-    gone = _job_files(state, "codex-0123abcd", age=MONTH)
-    kept = _job_files(state, "notes", age=MONTH) + _job_files(state, "my-plan-for-next-year", age=MONTH)
-    store.finalize_job(_row(store, "codex-89abcdef"))
-    assert [p.exists() for p in gone] == [False] * len(gone)
-    assert [p.exists() for p in kept] == [True] * len(kept)
-
-
-def test_the_age_limit_leaves_a_folder_that_is_a_link_alone(tmp_path: Path) -> None:
-    state, elsewhere = tmp_path / "state", tmp_path / "elsewhere"
-    store = BridgeStore(state)
-    elsewhere.mkdir()
-    old = elsewhere / "codex-0123abcd.md"
-    old.write_text("someone else's", encoding="utf-8")
-    os.utime(old, (time.time() - MONTH,) * 2)
-    link = state / REPLIES
-    if os.name == "nt":
-        import _winapi
-
-        _winapi.CreateJunction(str(elsewhere), str(link))
-    else:
-        link.symlink_to(elsewhere, target_is_directory=True)
-    store.finalize_job(_row(store, "codex-89abcdef"))
-    assert old.exists()
 
 
 def test_a_running_job_s_wish_for_a_saved_reply_outlives_the_cap() -> None:

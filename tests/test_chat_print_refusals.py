@@ -22,9 +22,11 @@ class _RefusedAtStart(ScriptedOrchestrator):
 
 
 async def test_a_setting_refused_before_the_message_says_nothing_was_sent() -> None:
-    result, out, err = await go(_RefusedAtStart(ready(), [turn("t1", act("message", text="never"))]))
+    orch = _RefusedAtStart(ready(), [turn("t1", act("message", text="never"))])
+    result, out, err = await go(orch)
     assert result.code == 1 and out == ""
     assert f"abc: {REFUSAL}. Nothing was sent.\n" in err
+    assert not orch.called("send")
 
 
 async def test_a_setting_refused_after_the_message_says_the_turn_is_stopped() -> None:
@@ -34,8 +36,9 @@ async def test_a_setting_refused_after_the_message_says_the_turn_is_stopped() ->
     await asyncio.sleep(0.05)
     orch.push(CallFailed("set_mode", REFUSAL))
     result, out, err = await run
-    assert result.code == 1
+    assert result.code == 1 and out == ""
     assert f"abc: {REFUSAL}. The turn is stopped.\n" in err
+    assert orch.called("interrupt")
 
 
 async def test_the_json_of_a_run_whose_setting_was_refused_is_a_failure_that_says_why() -> None:

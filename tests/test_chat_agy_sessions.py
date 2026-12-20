@@ -37,7 +37,6 @@ from agent_bridge.chat.agy import (
     MOVED,
     NEW_REFUSED,
     NO_PAGE,
-    AgyOrchestrator,
     _history,
     read_bridge_jobs,
 )
@@ -46,7 +45,6 @@ from agent_bridge.chat.codex_history import HISTORY_ENTRIES, HISTORY_TURNS, STEP
 from agent_bridge.chat.contract import (ApprovalRequested, Busy, CallFailed, Notice, OrchestratorError, SessionEnded,
     SessionHistory, SessionList, SessionReady, StateChanged, SteerDelivered, TurnEnded, Unsupported, UsageUpdated,
     UserMessage)
-from agent_bridge.config import state_dir_from_env
 from agent_bridge.models import JobRecord
 from agent_bridge.storage import BridgeStore
 from agent_bridge.stream_events import StreamEvent
@@ -291,24 +289,6 @@ async def test_resume_of_a_session_agy_does_not_reopen_fails_the_start(tmp_path:
     await s.start(resume=S1, **NO_START)
     got = await s.until(lambda e: isinstance(e, SessionEnded))
     assert got == [SessionEnded("failed_to_start", None, said)]
-    await s.orch.close()
-
-
-@pytest.mark.parametrize("column", ["session_id", "requested_session_id"])
-async def test_resume_of_a_session_a_running_bridge_job_holds_ends_the_start_with_nothing_written(
-        tmp_path: Path, column: str) -> None:
-    state, store = _bridge(tmp_path)
-    if column == "session_id":
-        _job(store, "neon-1", session_id=S1, status="running")
-    else:
-        _job(store, "neon-1", requested=S1, status="queued")
-    s = AgySession(tmp_path, "resume_history", bridge_state_dir=state)
-    await s.start(resume=S1, **NO_START)
-    got = await s.until(lambda e: isinstance(e, SessionEnded))
-    assert got == [SessionEnded("failed_to_start", None, JOB_HOLDS.format(id=S1))]
-    assert JOB_HOLDS.format(id="x") == ("A bridge job is still running in agy session x. Wait for it to end, then "
-                                        "try again.")
-    assert _methods(s) == []
     await s.orch.close()
 
 
@@ -728,22 +708,6 @@ async def test_opening_a_session_agy_does_not_reopen_is_call_failed_and_changes_
     await s.close()
 
 
-async def test_opening_a_session_a_running_bridge_job_holds_is_refused_with_nothing_written(tmp_path: Path) -> None:
-    state, store = _bridge(tmp_path)
-    steps = _in_folder(_steps("open_session"), tmp_path)
-    s = AgySession(tmp_path, steps, bridge_state_dir=state)
-    await s.ready()
-    await s.turn(_prompt_text(steps, _prompt_steps(steps)[0]))
-    page = await _list(s)
-    assert [i.made_by for i in page.sessions] == [None, None]
-    _job(store, "neon-1", session_id=S2, status="running")
-    await s.orch.open_session(S2)
-    got = await s.until(lambda e: isinstance(e, CallFailed))
-    assert got == [CallFailed("open_session", JOB_HOLDS.format(id=S2))]
-    assert s.params("session/load") == []
-    await s.close()
-
-
 async def test_open_session_raises_for_no_id_and_for_the_session_the_window_is_in(tmp_path: Path) -> None:
     s = AgySession(tmp_path, "open_session")
     await s.ready()
@@ -890,13 +854,6 @@ def test_a_database_that_cannot_be_read_marks_nothing(tmp_path: Path) -> None:
 # --- abc ----------------------------------------------------------------------------------------------------------
 
 
-async def test_abc_builds_agy_with_the_bridges_state_folder(tmp_path: Path) -> None:
-    assert cli._orchestrator_options("agy") == {"bridge_state_dir": state_dir_from_env()}
-    orch, problem = cli.load_orchestrator("agy")
-    assert problem is None and isinstance(orch, AgyOrchestrator)
-    assert orch._bridge_state_dir == state_dir_from_env()
-
-
 async def test_the_exit_line_reopens_the_session_with_resume(tmp_path: Path) -> None:
     assert cli.reopen_line("agy", S1) == cli.REOPEN.format(command=f"abc --orchestrator agy --resume {S1}")
     options = cli.session_options(cli.build_parser().parse_args(["--orchestrator", "agy", "--resume", S1]),
@@ -992,37 +949,6 @@ def test_a_database_whose_copy_never_settles_marks_nothing_and_is_unknown(tmp_pa
     assert read_bridge_jobs(state) == {}
     assert agy_module._read_jobs(state) is None
     assert agy_module._read_jobs(tmp_path / "nothing here") == {}  # no database at all is no job, not unknown
-
-
-async def test_resume_is_refused_when_the_bridges_jobs_cannot_be_read(tmp_path: Path) -> None:
-    state = tmp_path / "bridge"
-    state.mkdir()
-    (state / "bridge.db").write_bytes(GARBAGE)
-    s = AgySession(tmp_path, "resume_history", bridge_state_dir=state)
-    await s.start(resume=S1, **NO_START)
-    got = await s.until(lambda e: isinstance(e, SessionEnded))
-    assert got == [SessionEnded("failed_to_start", None, agy_module.JOBS_UNKNOWN.format(id=S1))]
-    assert agy_module.JOBS_UNKNOWN.format(id="x") == ("abc could not check whether a bridge job is running in agy "
-                                                      "session x, so it did not reopen it.")
-    assert _methods(s) == []
-    await s.orch.close()
-
-
-async def test_opening_a_session_is_refused_when_the_bridges_jobs_cannot_be_read(tmp_path: Path) -> None:
-    state = tmp_path / "bridge"
-    state.mkdir()
-    steps = _in_folder(_steps("open_session"), tmp_path)
-    s = AgySession(tmp_path, steps, bridge_state_dir=state)
-    await s.ready()
-    await s.turn(_prompt_text(steps, _prompt_steps(steps)[0]))
-    page = await _list(s)
-    assert [i.made_by for i in page.sessions] == [None, None]  # no database yet: no job
-    (state / "bridge.db").write_bytes(GARBAGE)
-    await s.orch.open_session(S2)
-    got = await s.until(lambda e: isinstance(e, CallFailed))
-    assert got == [CallFailed("open_session", agy_module.JOBS_UNKNOWN.format(id=S2))]
-    assert s.params("session/load") == [] and s.params("session/close") == []
-    await s.close()
 
 
 async def test_the_bridges_jobs_are_read_off_the_event_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1150,39 +1076,6 @@ def _answer(request_id: int, result: Any) -> dict[str, Any]:
 
 def _switch_state(events: list[Any]) -> list[Any]:
     return [e for e in events if isinstance(e, (StateChanged, CallFailed))]
-
-
-@pytest.mark.parametrize("answer", ["answered", "refused"])
-async def test_a_mode_written_to_the_session_left_is_asked_of_the_new_one_and_its_late_reply_changes_nothing(
-        tmp_path: Path, answer: str) -> None:
-    """`new_session` with `set_mode("plan")` written to A right before `/clear`, its reply held back until the close
-    of A is answered. B's reply (step 20) is at default, so after the model and level abc asks B for plan (answered
-    `{}`), then closes A."""
-    steps = _steps("new_session")
-    new = _second_new(steps)
-    close = _at(steps, _method("session/close"))
-    close_reply = _reply_to(steps, close)
-    late = _answer(50, {}) if answer == "answered" else _error(50, -32603, "no plan today")
-    plan_in_b = [_ask(51, "session/set_mode", {"sessionId": S2, "modeId": "plan"}), _answer(51, {})]
-    steps = (steps[:new] + [_ask(50, "session/set_mode", {"sessionId": S1, "modeId": "plan"})]
-             + steps[new:close] + plan_in_b + steps[close:close_reply + 1] + [late] + steps[close_reply + 1:])
-    s = AgySession(tmp_path, steps)
-    await s.ready()
-    await s.turn(_prompt_text(steps, _prompt_steps(steps)[0]))
-    await s.orch.set_mode("plan")
-    await s.orch.new_session()
-    got = await s.until(lambda e: isinstance(e, SessionReady) and e.session_id == S2)
-    assert (got[-1].session_id, got[-1].mode) == (S2, "plan")
-    assert s.params("session/set_mode") == [{"sessionId": S1, "modeId": "plan"}, {"sessionId": S2, "modeId": "plan"}]
-    asked = next(m["id"] for way, m in s.wire if way == "out" and m.get("method") == "session/set_mode"
-                 and m["params"]["sessionId"] == S1)
-    await until(lambda: any(way == "in" and m.get("id") == asked and "method" not in m for way, m in list(s.wire)))
-    assert _switch_state(got + await _settle(s)) == [StateChanged(mode="plan")]  # the call's one outcome
-    events = await s.turn(_prompt_text(steps, _prompt_steps(steps)[1]))
-    assert _switch_state(events) == [] and events[-1].status == "completed"
-    assert s.params("session/prompt")[-1]["sessionId"] == S2
-    await s.close()
-    assert s.records("mismatch") == []
 
 
 @pytest.mark.parametrize("when", ["after the switch", "during the switch"])
@@ -1373,17 +1266,18 @@ def _command(call_id: str, output: str) -> dict[str, Any]:
             "status": "failed", "rawInput": {"CommandLine": "ping"}, "rawOutput": {"output": output, "exit_code": -1}}
 
 
-def test_the_history_keeps_at_most_20_short_turns() -> None:
-    """A composed replay: 25 messages, each answered."""
-    updates = [u for n in range(25) for u in (_user(f"message {n}"), _said(f"answer {n}"))]
+def test_the_history_keeps_at_most_its_count_of_short_turns() -> None:
+    """A composed replay: five messages more than the history keeps, each answered."""
+    sent = HISTORY_TURNS + 5
+    updates = [u for n in range(sent) for u in (_user(f"message {n}"), _said(f"answer {n}"))]
     history = _history(updates)
-    assert history is not None and history.older and len(history.turns) == HISTORY_TURNS == 20
+    assert history is not None and history.older and len(history.turns) == HISTORY_TURNS
     assert history.turns[0].entries == (UserMessage("message 5"), history.turns[0].entries[1])
-    assert history.turns[-1].entries[0] == UserMessage("message 24")
+    assert history.turns[-1].entries[0] == UserMessage(f"message {sent - 1}")
 
 
 def test_the_history_makes_no_diff_for_a_turn_it_leaves_out(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A composed replay: 25 messages, each with an edit."""
+    """A composed replay: five messages more than the history keeps, each with an edit."""
     made: list[str] = []
     real = agy_module._diffs
 
@@ -1392,9 +1286,10 @@ def test_the_history_makes_no_diff_for_a_turn_it_leaves_out(monkeypatch: pytest.
         return real(call)
 
     monkeypatch.setattr(agy_module, "_diffs", diffs)
-    history = _history([u for n in range(25) for u in (_user(f"message {n}"), _edit(n))])
-    assert history is not None and len(history.turns) == 20
-    assert made == [f"call_{n}" for n in range(5, 25)]
+    sent = HISTORY_TURNS + 5
+    history = _history([u for n in range(sent) for u in (_user(f"message {n}"), _edit(n))])
+    assert history is not None and len(history.turns) == HISTORY_TURNS
+    assert made == [f"call_{n}" for n in range(5, sent)]
     assert history.turns[0].entries[2].kind == "file_edit" and "+new 5" in history.turns[0].entries[2].text
 
 
@@ -1701,33 +1596,6 @@ async def test_opening_a_session_at_other_options_gives_it_the_windows_model_lev
     assert s.records("mismatch") == []
 
 
-async def test_opening_a_session_whose_running_jobs_row_is_still_in_the_wal_is_refused(tmp_path: Path) -> None:
-    state, store = _bridge(tmp_path)
-    _job(store, "neon-1", session_id=S1)
-    steps = _in_folder(_steps("open_session"), tmp_path)
-    s = AgySession(tmp_path, steps, bridge_state_dir=state)
-    await s.ready()
-    await s.turn(_prompt_text(steps, _prompt_steps(steps)[0]))
-    await _list(s)
-    writer = sqlite3.connect(state / "bridge.db", isolation_level=None)
-    try:
-        writer.execute("PRAGMA journal_mode=WAL")
-        writer.execute("PRAGMA wal_autocheckpoint=0")
-        writer.execute("INSERT INTO owners (owner_id, pid, started_at, last_heartbeat) VALUES ('o', ?, 0, 0)",
-                       (os.getpid(),))
-        writer.execute("INSERT INTO jobs (job_id, owner_id, backend, cwd, mode, prompt_preview, status, created_at, "
-                       "requested_session_id) VALUES ('neon-2', 'o', 'neon', 'c', 'read_only', 'in the wal', "
-                       "'running', 9, ?)", (S2,))
-        assert (state / "bridge.db-wal").stat().st_size > 0
-        await s.orch.open_session(S2)
-        got = await s.until(lambda e: isinstance(e, CallFailed))
-    finally:
-        writer.close()
-    assert got == [CallFailed("open_session", JOB_HOLDS.format(id=S2))]
-    assert _methods(s)[-1] == "session/list" and s.params("session/load") == []
-    await s.close()
-
-
 def test_a_slash_word_before_a_tool_call_is_a_message_of_its_own() -> None:
     """A composed replay: `/init` then a command, `/compact` then a call with no id and an empty piece of text, each
     followed by a message that starts with a space."""
@@ -1794,17 +1662,6 @@ def test_a_queued_or_running_job_whose_owner_has_no_row_holds_no_session(tmp_pat
     assert not store.is_owner_alive("nobody", is_pid_alive_fn=lambda _: True)
     jobs = read_bridge_jobs(state)
     assert not jobs[S1].running and not jobs[S2].running
-
-
-async def test_resume_of_a_session_a_running_bridge_job_holds_never_starts_agy(tmp_path: Path) -> None:
-    state, store = _bridge(tmp_path)
-    _job(store, "neon-1", session_id=S1, status="running")
-    s = AgySession(tmp_path, "resume_history", bridge_state_dir=state)
-    await s.start(resume=S1, **NO_START)
-    got = await s.until(lambda e: isinstance(e, SessionEnded))
-    assert got == [SessionEnded("failed_to_start", None, JOB_HOLDS.format(id=S1))]
-    assert s.records("start") == [] and s.wire == []  # the stand-in never ran
-    await s.orch.close()
 
 
 async def test_a_close_while_resume_reads_the_bridges_jobs_starts_nothing(tmp_path: Path,

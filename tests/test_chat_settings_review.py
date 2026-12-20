@@ -284,13 +284,28 @@ def test_the_modes_the_agents_have_today_are_still_saved(tmp_path: Path) -> None
         assert load_settings(loaded.path).agent("a") == {"mode": mode}
 
 
-def test_every_agent_abc_has_lists_only_unattended_modes_the_never_saved_list_holds() -> None:
-    assert sorted(cli.ORCHESTRATORS) == ["agy", "claude", "codex", "nvidia", "openrouter"]  # a new agent: read its modes first
+def test_no_mode_an_agent_lists_as_asking_nothing_is_ever_saved_or_started_from_the_file(tmp_path: Path) -> None:
+    """Each agent abc has lists the modes that ask nothing (`unattended_modes`), which the window never offers for
+    saving: the settings file refuses to save each, and leaves each out when it finds one there. Every mode the file
+    never saves is listed by an agent, so the window offers none of them. The demo lists one of its own modes."""
+    from agent_bridge.chat.demo import CAPABILITIES
+
+    listed: dict[str, tuple[str, ...]] = {}
     for name in cli.ORCHESTRATORS:
         orchestrator, problem = cli.load_orchestrator(name)
         assert problem is None, name
-        for mode in orchestrator._capabilities().unattended_modes:
-            assert settings_mod.never_saved(mode) and mode in settings_mod.NEVER_SAVED_MODES, (name, mode)
+        listed[name] = orchestrator._capabilities().unattended_modes
+    assert set(CAPABILITIES.unattended_modes) <= {mode.id for mode in CAPABILITIES.modes}
+    assert {mode for modes in listed.values() for mode in modes} >= settings_mod.NEVER_SAVED_MODES
+    for name, modes in listed.items():
+        for mode in modes:
+            path = _file(tmp_path / name / mode, {"agents": {name: {"mode": mode, "model": "m"}}})
+            loaded = load_settings(path)
+            assert loaded.agent(name) == {"model": "m"}, (name, mode)
+            assert loaded.problem == (f"abc left out the mode {mode} saved for {name} in {path}. That mode asks "
+                                      "nothing, so abc never starts in it from the settings file."), (name, mode)
+            with pytest.raises(ValueError, match="asks nothing"):
+                loaded.save(("agents", name, "mode"), mode)
 
 
 def test_a_mode_agy_lists_that_abc_does_not_know_is_not_offered_for_saving() -> None:

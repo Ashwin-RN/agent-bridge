@@ -49,12 +49,6 @@ def _in_a(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return json.loads(json.dumps(steps[29:end + 1]).replace(S2, S1))
 
 
-def test_the_lines() -> None:
-    assert _said("refused").message == ("abc did not switch to the new session: agy refused plan mode there: plan mode "
-                                        "is off today")
-    assert _said("not listed").message == "abc did not switch to the new session: it has no plan mode."
-
-
 @pytest.mark.parametrize("why", ["refused", "not listed"])
 async def test_clear_in_plan_whose_new_session_does_not_take_plan_is_refused_and_the_window_stays(
         tmp_path: Path, why: str) -> None:

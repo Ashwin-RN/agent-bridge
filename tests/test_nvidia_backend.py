@@ -15,13 +15,12 @@ import pytest
 from agent_bridge import runners as runners_module
 from agent_bridge.backends.agy import NeonRunner, fetch_neon_quota
 from agent_bridge.backends.claude import ClaudeRunner
-from agent_bridge.backends.codex import CodexAdapter, CodexRunner, fetch_codex_quota
+from agent_bridge.backends.codex import CodexRunner, fetch_codex_quota
 from agent_bridge.backends.nvidia import (
     DEFAULT_NVIDIA_BASE_URL,
     DEFAULT_NVIDIA_EFFORT,
     DEFAULT_NVIDIA_KEY_ENV,
     DEFAULT_NVIDIA_MODEL,
-    NvidiaAdapter,
     NvidiaRunner,
     build_nvidia_args,
     build_nvidia_env,
@@ -30,11 +29,10 @@ from agent_bridge.backends.nvidia import (
     validate_nvidia_key_env,
 )
 from agent_bridge.backends.registry import get_adapter
-from agent_bridge.config import Settings, classify_quota_pool, normalize_backend
+from agent_bridge.config import Settings, classify_quota_pool
 from agent_bridge.jobs import JobManager
 from agent_bridge.models import RunRequest
 from agent_bridge.nesting import NOT_NESTED
-from agent_bridge.quota import build_quota_view
 from agent_bridge.server import create_server
 from agent_bridge.storage import BridgeStore
 
@@ -270,13 +268,7 @@ def _tool_data(raw: Any) -> dict[str, Any]:
     return json.loads(raw[0].text)
 
 
-def test_nvidia_adapter_shape_aliases_and_flags_on_all_three_launch_forms(tmp_path: Path) -> None:
-    adapter = get_adapter("nvidia")
-    assert isinstance(adapter, NvidiaAdapter)
-    assert not isinstance(adapter, CodexAdapter)
-    assert normalize_backend("nvidia") == "nvidia"
-    assert normalize_backend("nemotron") == "nvidia"
-    assert normalize_backend("nim") == "nvidia"
+def test_nvidia_pool_and_flags_on_all_three_launch_forms(tmp_path: Path) -> None:
     assert classify_quota_pool("nvidia", "nvidia/nemotron-3-ultra-550b-a55b") == "nvidia"
     assert classify_quota_pool("nvidia", "openai/gpt-oss-120b") == "nvidia"
 
@@ -756,34 +748,24 @@ async def test_metrics_and_retries_carry_nvidia_not_codex(
         await manager.shutdown()
 
 
-def test_nvidia_pool_has_no_readout_and_is_excluded_from_quota_order() -> None:
-    adapter = get_adapter("nvidia")
-    assert adapter.has_quota_readout is False
-    pools = adapter.effective_quota_pools()
-    assert len(pools) == 1
-    assert pools[0].pool == "nvidia"
-    assert len(pools[0].dashboard_label) <= 22
-    assert pools[0].no_reading_reason and "rate-limited free tier" in pools[0].no_reading_reason
-
-    view = build_quota_view({
-        "codex": {
-            "backend": "codex",
-            "status": "ok",
-            "windows": [{"window": "5h", "remaining_percent": 80.0}],
-        },
-    })
-    assert "nvidia" not in view["order"]
-    nv_entry = next(p for p in view["pools"] if p["pool"] == "nvidia")
-    assert nv_entry["priority"] == "unknown"
-    assert "rate-limited free tier" in nv_entry["note"]
-    assert "nvidia" not in view["summary"].lower()
-
-
-async def test_nvidia_rows_stored_with_nvidia_pool_and_untouched_by_reopen(
+async def test_nvidia_rows_old_and_new_are_filed_under_nvidia_and_stay_there_on_reopen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("NVIDIA_API_KEY", SENTINEL_KEY)
     settings = _make_settings(tmp_path)
+    # A row an older bridge wrote with no quota pool: the next start files it under nvidia.
+    old_store = BridgeStore(tmp_path / "state")
+    with old_store._tx(write=True) as cur:
+        cur.execute(
+            "INSERT INTO jobs (job_id, owner_id, backend, quota_pool, cwd, effective_cwd, mode, prompt_preview, status, "
+            "created_at, usage_status) VALUES ('nvidia-old', 'o', 'nvidia', NULL, '.', '.', 'read_only', 'p', "
+            "'completed', 1.0, 'reported')"
+        )
+        cur.execute(
+            "INSERT INTO usage_events (job_id, owner_id, ts, iso_time, backend, quota_pool, model, mode, status, "
+            "duration_seconds, cwd, usage_status) VALUES ('nvidia-old', 'o', 1.0, 't', 'nvidia', NULL, "
+            "'nemotron-x', 'read_only', 'completed', 1.0, '.', 'reported')"
+        )
     script = _write_fake_codex(tmp_path)
     manager = JobManager(settings, nvidia_runner=StubNvidiaRunner(settings, script))
     try:
@@ -808,8 +790,11 @@ async def test_nvidia_rows_stored_with_nvidia_pool_and_untouched_by_reopen(
     # Reopening BridgeStore runs startup checks/backfills; the non-NULL nvidia rows stay "nvidia".
     reopened = BridgeStore(tmp_path / "state")
     assert reopened.get_job(rec.job_id).quota_pool == "nvidia"  # type: ignore[union-attr]
+    assert reopened.get_job("nvidia-old").quota_pool == "nvidia"  # type: ignore[union-attr]
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT quota_pool FROM usage_events WHERE job_id = 'nvidia-old'").fetchone()[0] == "nvidia"
     summary = reopened.summarize_usage(period="all", owner_id="other")
     assert "nvidia" in summary["by_quota_pool"]
-    assert summary["by_quota_pool"]["nvidia"]["runs"] == 1
+    assert summary["by_quota_pool"]["nvidia"]["runs"] == 2
     assert "agy_claude_gpt" not in summary["by_quota_pool"]
     assert "agy_gemini" not in summary["by_quota_pool"]

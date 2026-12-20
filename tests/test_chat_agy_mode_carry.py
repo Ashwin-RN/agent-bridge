@@ -27,8 +27,7 @@ from test_chat_agy_sessions import (
 )
 from test_chat_codex import until
 
-from agent_bridge.chat import agy as agy_module
-from agent_bridge.chat.contract import CallFailed, SessionHistory, SessionReady, StateChanged
+from agent_bridge.chat.contract import SessionHistory, SessionReady, StateChanged
 
 PLAN_IN_A = {"sessionId": S1, "modeId": "plan"}
 
@@ -44,29 +43,38 @@ def _late(answer: str) -> dict[str, Any]:
     return _answer(50, {}) if answer == "answered" else _error(50, -32603, "no plan today")
 
 
+@pytest.mark.parametrize("when", ["during the switch", "after the close"])
 @pytest.mark.parametrize("answer", ["answered", "refused"])
-async def test_a_late_mode_reply_of_the_session_left_during_the_switch_changes_nothing(
-        tmp_path: Path, answer: str) -> None:
-    """`new_session` with `set_mode("plan")` written to A right before `/clear`; A's reply comes while B is set up,
-    between B's model reply (step 22) and abc's level write (step 23); then B is asked for plan (answered `{}`)."""
+async def test_a_mode_written_to_the_session_left_is_asked_of_the_new_one_and_its_late_reply_changes_nothing(
+        tmp_path: Path, answer: str, when: str) -> None:
+    """`new_session` with `set_mode("plan")` written to A right before `/clear`. B's reply (step 20) is at default, so
+    after the model and level abc asks B for plan (answered `{}`), then closes A. A's reply comes while B is set up,
+    between B's model reply (step 22) and abc's level write (step 23), or only once the close of A is answered."""
     steps = _steps("new_session")
     new = _second_new(steps)
     close = _at(steps, _method("session/close"))
+    close_reply = _reply_to(steps, close)
     assert steps[22]["dir"] == "in" and steps[23]["msg"]["params"]["configId"] == "thought_level"
     plan_in_b = [_ask(51, "session/set_mode", {"sessionId": S2, "modeId": "plan"}), _answer(51, {})]
-    steps = (steps[:new] + [_ask(50, "session/set_mode", PLAN_IN_A)] + steps[new:23] + [_late(answer)]
-             + steps[23:close] + plan_in_b + steps[close:])
+    if when == "during the switch":
+        steps = (steps[:new] + [_ask(50, "session/set_mode", PLAN_IN_A)] + steps[new:23] + [_late(answer)]
+                 + steps[23:close] + plan_in_b + steps[close:])
+    else:
+        steps = (steps[:new] + [_ask(50, "session/set_mode", PLAN_IN_A)] + steps[new:close] + plan_in_b
+                 + steps[close:close_reply + 1] + [_late(answer)] + steps[close_reply + 1:])
     s = AgySession(tmp_path, steps)
     await s.ready()
     await s.turn(_prompt_text(steps, _prompt_steps(steps)[0]))
     await s.orch.set_mode("plan")
     await s.orch.new_session()
     got = await s.until(lambda e: isinstance(e, SessionReady) and e.session_id == S2)
-    assert got[-1].mode == "plan"
-    assert _switch_state(got + await _settle(s)) == [StateChanged(mode="plan")]
+    assert (got[-1].session_id, got[-1].mode) == (S2, "plan")
     assert s.params("session/set_mode") == [PLAN_IN_A, {"sessionId": S2, "modeId": "plan"}]
+    await _late_reply_in(s)
+    assert _switch_state(got + await _settle(s)) == [StateChanged(mode="plan")]  # the call's one outcome
     events = await s.turn(_prompt_text(steps, _prompt_steps(steps)[1]))
     assert _switch_state(events) == [] and events[-1].status == "completed"
+    assert s.params("session/prompt")[-1]["sessionId"] == S2
     await s.close()
     assert s.records("mismatch") == []
 
@@ -98,42 +106,5 @@ async def test_resume_asks_the_opened_session_for_a_mode_written_to_the_session_
     events = await s.turn(_prompt_text(steps, _prompt_steps(steps)[1]))
     assert _switch_state(events) == [] and events[-1].status == "completed"
     assert s.params("session/prompt")[-1]["sessionId"] == S2
-    await s.close()
-    assert s.records("mismatch") == []
-
-
-async def test_a_switch_refused_after_it_carried_a_mode_lets_the_reply_of_the_windows_session_decide_it(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`new_session` with `set_mode("plan")` written to A right before `/clear`; A's reply (`{}`) comes while B is
-    set up, after abc writes B's model (step 21), and abc cannot read B's model reply (step 22: its reading is made
-    to fail for B only), so the switch is refused and B is closed."""
-    steps = _steps("new_session")
-    new = _second_new(steps)
-    assert steps[21]["msg"]["params"] == {"sessionId": S2, "configId": "model", "value": "gemini-4-hydrogen"}
-    close_b = [_ask(52, "session/close", {"sessionId": S2}), _answer(52, {})]
-    steps = steps[:new] + [_ask(50, "session/set_mode", PLAN_IN_A)] + steps[new:22] + [_answer(50, {}), steps[22]]
-    steps += close_b
-
-    apply_to = agy_module._apply_to
-
-    def unreadable(switch: Any, reply: Any) -> None:
-        if switch.target == S2:
-            raise ValueError("not a reply")
-        apply_to(switch, reply)
-
-    monkeypatch.setattr(agy_module, "_apply_to", unreadable)
-    s = AgySession(tmp_path, steps)
-    await s.ready()
-    await s.turn(_prompt_text(steps, _prompt_steps(steps)[0]))
-    await s.orch.set_mode("plan")
-    await s.orch.new_session()
-    got = await s.until(lambda e: isinstance(e, StateChanged))
-    assert not [e for e in got if isinstance(e, SessionReady)]
-    assert _switch_state(got + await _settle(s)) == [
-        CallFailed("new_session", "abc could not read agy's reply to session/set_config_option: ValueError: not a "
-                                  "reply"),
-        StateChanged(mode="plan")]
-    assert s.params("session/set_mode") == [PLAN_IN_A]
-    assert s.params("session/close") == [{"sessionId": S2}]
     await s.close()
     assert s.records("mismatch") == []

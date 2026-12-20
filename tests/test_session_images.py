@@ -194,6 +194,7 @@ async def test_a_pasted_image_path_attaches_the_file_and_the_message_carries_its
     one, window = await make(Starter(tmp_path, claude=[agent]))
     await window.until(SessionReady)
     mark = await one.attach_image(f'"{photo}"', "look at ")
+    assert mark == images.mark(1)
     await one.submit(f"look at {mark}")
     await window.until(TurnEnded)
     assert sends(agent) == [(f"look at {mark}", (ImageAttachment(data=PNG + b"png bytes"),))]

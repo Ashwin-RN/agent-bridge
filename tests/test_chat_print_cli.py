@@ -134,7 +134,18 @@ def test_no_message_or_a_blank_one_is_exit_2_with_a_usage_line(monkeypatch: pyte
     assert not session.called("start")
 
 
-def test_print_mode_skips_permissions_unless_a_mode_is_given(monkeypatch: pytest.MonkeyPatch) -> None:
+SKIP = "--dangerously-skip-permissions"
+
+
+@pytest.mark.parametrize(("argv", "skips"), [
+    ([], True), (["--mode", "default"], False), (["--mode", "plan", SKIP], True),
+    (["--orchestrator", "claude"], True), (["--orchestrator", "claude", SKIP], True),
+    (["--orchestrator", "agy"], True), (["--orchestrator", "agy", SKIP], True),
+    (["--orchestrator", "codex"], False), (["--orchestrator", "codex", SKIP], True),
+    (["--orchestrator", "nvidia"], False), (["--orchestrator", "nvidia", SKIP], True),
+])
+def test_print_mode_skips_permissions_on_claude_and_agy_unless_a_mode_is_given_and_elsewhere_only_by_the_flag(
+        monkeypatch: pytest.MonkeyPatch, argv: list[str], skips: bool) -> None:
     made: list[ScriptedOrchestrator] = []
 
     def load(name: str) -> tuple[Any, None]:
@@ -143,11 +154,8 @@ def test_print_mode_skips_permissions_unless_a_mode_is_given(monkeypatch: pytest
 
     monkeypatch.setattr(cli, "load_orchestrator", load)
     monkeypatch.setattr(sys, "stdin", _Stdin(tty=True))
-    assert cli.main(["-p", "hi"]) == 0
-    assert cli.main(["-p", "hi", "--mode", "default"]) == 0
-    assert cli.main(["-p", "hi", "--mode", "plan", "--dangerously-skip-permissions"]) == 0
-    skips = [orch.called("start")[0].args[0].skip_permissions for orch in made]
-    assert skips == [True, False, True]
+    assert cli.main(["-p", "hi", *argv]) == 0
+    assert [orch.called("start")[0].args[0].skip_permissions for orch in made] == [skips]
 
 
 def test_the_reopen_line_goes_to_stderr_and_stdout_holds_only_the_answer(

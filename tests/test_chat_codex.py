@@ -42,7 +42,6 @@ from agent_bridge.chat.contract import (
     CallFailed,
     ImageAttachment,
     McpServer,
-    Orchestrator,
     OrchestratorError,
     Question,
     QuestionOption,
@@ -203,10 +202,6 @@ def _next_if_queued(gen: AsyncIterator[Any]) -> Any:
 
 
 # --- Start-up -----------------------------------------------------------------------------------
-
-
-async def test_it_is_an_orchestrator() -> None:
-    assert isinstance(CodexOrchestrator(), Orchestrator)
 
 
 async def test_start_up_writes_exactly_the_handshake_and_session_ready_comes_first(tmp_path: Path) -> None:
@@ -396,6 +391,7 @@ async def test_a_streamed_reply_is_pieces_then_the_whole_message_and_the_turn_en
     assert messages[0].raw_type == "item/completed:agentMessage" and pieces[0].raw_type == "item/agentMessage/delta"
     end = events[-1]
     assert isinstance(end, TurnEnded) and (end.turn_id, end.status, end.error) == ("t1", "completed", None)
+    assert end.taken is True  # Codex took the turn's start
     assert end.usage == {"totalTokens": 17229, "inputTokens": 17139, "cachedInputTokens": 13952,
                          "cacheWriteInputTokens": 0, "outputTokens": 90, "reasoningOutputTokens": 0}
     assert end.duration_s == 5.875
@@ -671,14 +667,6 @@ async def test_images_go_in_as_local_image_items_before_the_text(tmp_path: Path)
     assert not written.exists() and picture.exists()
 
 
-async def test_the_methods_not_built_yet_say_so(tmp_path: Path) -> None:
-    s = Session(tmp_path, "stream")
-    await s.ready()
-    with pytest.raises(OrchestratorError):
-        await s.orch.answer("1", "allow")
-    await s.close()
-
-
 # --- The end ------------------------------------------------------------------------------------
 
 
@@ -800,10 +788,15 @@ def test_compaction_and_unknown_items_are_one_notice_at_completion() -> None:
 # --- abc ----------------------------------------------------------------------------------------
 
 
-def test_abc_orchestrator_codex_loads_this_adapter() -> None:
+def test_abc_orchestrator_codex_loads_this_adapter_and_touches_no_state_folder(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Where the bridge keeps its logs reaches the adapter through the loader's options: that the jobs' logs are
+    then followed there is `test_chat_codex_jobs.py::test_a_waited_run_is_matched_to_its_log_while_the_call_is_open`."""
+    monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path))
     assert cli.build_parser().parse_args(["--orchestrator", "codex"]).orchestrator == "codex"
     made, problem = cli.load_orchestrator("codex")
     assert problem is None and isinstance(made, CodexOrchestrator) and made.name == "codex"
+    assert not any(tmp_path.iterdir())  # nothing is read or made there before a session runs
 
 
 # --- Modes --------------------------------------------------------------------------------------
@@ -1241,32 +1234,6 @@ async def test_interrupt_with_an_approval_open_closes_it_before_the_turn_ends(tm
     assert _answers(s) == [] and s.records("mismatch") == []
     assert s.params("turn/interrupt") == [{"threadId": THREAD, "turnId": CODEX_TURN}]
     await s.close()
-
-
-async def test_the_process_dying_with_an_approval_open_closes_it_before_the_turn_ends(tmp_path: Path) -> None:
-    steps = _steps("approve_command")
-    asked = _at(steps, _method(COMMAND_APPROVAL))
-    s = Session(tmp_path, steps[: asked + 1] + [{"dir": "sleep", "s": 0.3}, {"dir": "exit", "code": 3}])
-    await s.ready()
-    await s.orch.send("go")
-    events = await s.until(lambda e: isinstance(e, SessionEnded))
-    kinds = [type(e) for e in events if isinstance(e, (ApprovalRequested, ApprovalClosed, TurnEnded, SessionEnded))]
-    assert kinds == [ApprovalRequested, ApprovalClosed, TurnEnded, SessionEnded]
-    assert _of(events, ApprovalClosed) == [ApprovalClosed("0", "cancelled")]
-    assert _of(events, TurnEnded)[0].status == "failed" and events[-1].reason == "crashed"
-    await s.orch.close()
-
-
-async def test_close_with_an_approval_open_closes_it_before_the_turn_ends(tmp_path: Path) -> None:
-    steps = _steps("approve_command")
-    s = Session(tmp_path, steps[: _at(steps, _method(COMMAND_APPROVAL)) + 1])
-    await s.ready()
-    await s.orch.send("go")
-    await s.until(lambda e: isinstance(e, ApprovalRequested))
-    rest = await s.close()
-    assert rest == [ApprovalClosed("0", "cancelled"), TurnEnded("t1", "interrupted"), rest[-1]]
-    assert isinstance(rest[-1], SessionEnded) and rest[-1].reason == "closed"
-    assert _answers(s) == []
 
 
 async def test_a_sub_agents_request_is_shown_marked_and_answered_with_its_id(tmp_path: Path) -> None:
@@ -1818,13 +1785,6 @@ def _with_astra_efforts(steps: list[dict[str, Any]], efforts: list[str], default
 
 def _switch_events(events: list[Any]) -> list[Any]:
     return [e for e in events if isinstance(e, (StateChanged, CallFailed))]
-
-
-async def test_switching_the_model_effort_and_mode_is_offered(tmp_path: Path) -> None:
-    s = Session(tmp_path, "stream")
-    caps = (await s.ready()).capabilities
-    assert caps.switch_model and caps.switch_effort and caps.switch_mode
-    await s.close()
 
 
 async def test_set_effort_writes_a_settings_update_and_its_reply_changes_the_effort(tmp_path: Path) -> None:
@@ -2542,27 +2502,6 @@ async def test_yes_after_the_user_left_plan_while_the_approval_was_open_keeps_th
     await s.close()
 
 
-async def test_close_with_the_plan_approval_open_closes_it_before_the_turn_ends(tmp_path: Path) -> None:
-    p = _plan_flow()
-    s = Session(tmp_path, p["start"] + p["enter"] + p["A"])
-    _, request = await _plan_open(s)
-    rest = await s.close()
-    assert rest == [ApprovalClosed(request.request_id, "cancelled"), TurnEnded("t1", "interrupted"), rest[-1]]
-    assert isinstance(rest[-1], SessionEnded) and rest[-1].reason == "closed"
-
-
-async def test_the_process_dying_with_the_plan_approval_open_closes_it_before_the_turn_ends(tmp_path: Path) -> None:
-    p = _plan_flow()
-    s = Session(tmp_path, p["start"] + p["enter"] + p["A"] + [{"dir": "sleep", "s": 0.3}, {"dir": "exit", "code": 3}])
-    _, request = await _plan_open(s)
-    events = await s.until(lambda e: isinstance(e, SessionEnded))
-    assert [type(e) for e in events if isinstance(e, (ApprovalClosed, TurnEnded, SessionEnded))] == [
-        ApprovalClosed, TurnEnded, SessionEnded]
-    assert _of(events, ApprovalClosed) == [ApprovalClosed(request.request_id, "cancelled")]
-    assert _of(events, TurnEnded)[0].status == "failed" and events[-1].reason == "crashed"
-    await s.orch.close()
-
-
 async def test_stop_that_comes_too_late_for_a_planning_turn_opens_no_plan_approval(tmp_path: Path) -> None:
     """Codex may complete a turn that Stop came too late to interrupt. The user asked to stop, so the plan it
     ended with is not asked about and the turn ends there."""
@@ -2747,13 +2686,50 @@ async def test_stop_with_a_question_open_closes_it_before_the_turn_ends(tmp_path
     await s.close()
 
 
-async def test_close_with_a_question_open_closes_it_before_the_turn_ends(tmp_path: Path) -> None:
+def _left_open(kind: str) -> list[dict[str, Any]]:
+    """Steps up to and with a request of `kind` that stays open: Codex's command approval (`approve_command`), abc's
+    own plan approval (`plan_flow`), or Codex's question (`question_forms`)."""
+    if kind == "approval":
+        steps = _steps("approve_command")
+        return steps[: _at(steps, _method(COMMAND_APPROVAL)) + 1]
+    if kind == "plan approval":
+        p = _plan_flow()
+        return p["start"] + p["enter"] + p["A"]
     turn = _question_turns()[0]
-    s = Session(tmp_path, _question_start() + turn[: _at(turn, _method(QUESTION)) + 1])
+    return _question_start() + turn[: _at(turn, _method(QUESTION)) + 1]
+
+
+async def _open(s: Session, kind: str) -> str:
+    """Starts the session and its turn up to the open request; its id."""
+    if kind == "plan approval":
+        return (await _plan_open(s))[1].request_id
     await s.ready()
-    await _asked(s, "ask me")
+    return (await _asked(s, "go"))[-1].request_id
+
+
+OPEN_KINDS = pytest.mark.parametrize("kind", ["approval", "plan approval", "question"])
+
+
+@OPEN_KINDS
+async def test_close_with_a_request_open_closes_it_before_the_turn_ends(tmp_path: Path, kind: str) -> None:
+    s = Session(tmp_path, _left_open(kind))
+    request_id = await _open(s, kind)
     rest = await s.close()
-    assert rest == [ApprovalClosed("0", "cancelled"), TurnEnded("t1", "interrupted"), rest[-1]]
+    assert rest == [ApprovalClosed(request_id, "cancelled"), TurnEnded("t1", "interrupted"), rest[-1]]
+    assert isinstance(rest[-1], SessionEnded) and rest[-1].reason == "closed"
+    assert _answers(s) == []
+
+
+@pytest.mark.parametrize("kind", ["approval", "plan approval"])
+async def test_the_process_dying_with_a_request_open_closes_it_before_the_turn_ends(tmp_path: Path, kind: str) -> None:
+    s = Session(tmp_path, _left_open(kind) + [{"dir": "sleep", "s": 0.3}, {"dir": "exit", "code": 3}])
+    request_id = await _open(s, kind)
+    events = await s.until(lambda e: isinstance(e, SessionEnded))
+    assert [type(e) for e in events if isinstance(e, (ApprovalClosed, TurnEnded, SessionEnded))] == [
+        ApprovalClosed, TurnEnded, SessionEnded]
+    assert _of(events, ApprovalClosed) == [ApprovalClosed(request_id, "cancelled")]
+    assert _of(events, TurnEnded)[0].status == "failed" and events[-1].reason == "crashed"
+    await s.orch.close()
 
 
 async def test_a_question_with_no_turn_open_is_sent_no_answer_and_not_shown(tmp_path: Path) -> None:

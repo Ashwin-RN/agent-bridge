@@ -23,7 +23,7 @@ import pytest
 from headless import ready
 from test_chat_doctor import _doctor
 
-from agent_bridge.chat import big_results, cli, trace
+from agent_bridge.chat import big_results, cli, record, trace
 from agent_bridge.chat.claude import ClaudeOrchestrator
 from agent_bridge.chat import contract as trace_contract
 from agent_bridge.chat.contract import SessionOptions, TurnEnded, TurnStarted
@@ -242,15 +242,20 @@ def test_a_database_before_the_migration_gains_no_table_and_a_session_runs_as_be
     assert lines[-1] == trace.NOT_RECORDING_DOCTOR
 
 
-def test_migrate_lists_the_step_and_applies_it_only_with_apply(state: Path,
-                                                                 capsys: pytest.CaptureFixture[str]) -> None:
+def test_migrate_lists_each_step_and_applies_them_only_with_apply(state: Path,
+                                                                    capsys: pytest.CaptureFixture[str]) -> None:
+    """The tracing table in the bridge's database, and the work record (`record.db`), its own file."""
     BridgeStore(state)
     assert cli.main(["migrate"]) == 0
     said = capsys.readouterr().out
-    assert trace.MIGRATION_ID in said and "Nothing was changed" in said
-    assert trace.TABLE not in _tables(state)
+    assert trace.MIGRATION_ID in said and record.MIGRATION_ID in said and "record.db" in said
+    assert "Nothing was changed" in said
+    assert trace.TABLE not in _tables(state) and not record.db_path(state).exists()
     assert cli.main(["migrate", "--apply"]) == 0
-    assert trace.TABLE in _tables(state)
+    said = capsys.readouterr().out
+    assert f"Applied {record.MIGRATION_ID}" in said
+    assert trace.TABLE in _tables(state) and record.state(state) == "ours"
+    assert record.db_path(state).read_bytes()[18] == 1  # rollback-journal mode: a reader makes no file beside it
     assert cli.main(["migrate"]) == 0
     assert "Nothing to do" in capsys.readouterr().out
 

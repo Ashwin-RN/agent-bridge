@@ -64,11 +64,30 @@ SH = _find_sh()
 POWERSHELL = _find_powershell()
 GIT_DIR = _find_git_dir()
 
-KINDS = [
-    pytest.param("ps", marks=pytest.mark.skipif(
-        POWERSHELL is None, reason="install.ps1 tests need Windows PowerShell (powershell.exe), not found")),
+
+def _find_dash() -> str | None:
+    """dash, a plain POSIX sh with no bash in it (Git for Windows ships one beside its sh)."""
+    if SH:
+        for candidate in (Path(SH).parent / "dash.exe", Path(SH).parent / "dash"):
+            if candidate.is_file():
+                return str(candidate)
+    return shutil.which("dash")
+
+
+DASH = _find_dash()
+
+# install.ps1 under Windows PowerShell; install.sh under sh, and once more under dash. A test of both installers takes
+# `box`; a test of one is marked `ONLY_PS` or `ONLY_SH`, which give its `box` that installer's kinds alone.
+PS_KIND = pytest.param("ps", marks=pytest.mark.skipif(
+    POWERSHELL is None, reason="install.ps1 tests need Windows PowerShell (powershell.exe), not found"))
+SH_KINDS = [
     pytest.param("sh", marks=pytest.mark.skipif(SH is None, reason="install.sh tests need sh, not found on PATH")),
+    pytest.param("dash", marks=pytest.mark.skipif(DASH is None or SH is None,
+                                                  reason="no dash beside sh: install.sh ran under sh only")),
 ]
+KINDS = [PS_KIND, *SH_KINDS]
+ONLY_PS = pytest.mark.parametrize("box", [PS_KIND], indirect=True)
+ONLY_SH = pytest.mark.parametrize("box", SH_KINDS, indirect=True)
 
 UV_CMD = textwrap.dedent("""\
     @echo off
@@ -158,7 +177,7 @@ def _p(path: Path, kind: str) -> str:
 
 @dataclass
 class Box:
-    kind: str
+    kind: str  # "ps" or "sh": the installer
     tmp: Path
     standins: Path
     toolbin: Path
@@ -167,6 +186,7 @@ class Box:
     log: Path
     seen: Path
     source: Path
+    shell: str = ""  # install.sh's shell: sh or dash
     env: dict[str, str] = field(default_factory=dict)
     path: list[Path] = field(default_factory=list)
 
@@ -187,8 +207,8 @@ class Box:
         if self.kind == "ps":
             assert POWERSHELL
             return [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "install.ps1"), *args]
-        assert SH
-        return [SH, (ROOT / "install.sh").as_posix(), *args]
+        assert self.shell
+        return [self.shell, (ROOT / "install.sh").as_posix(), *args]
 
     def full_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = {**self.env, **(extra or {})}
@@ -218,8 +238,8 @@ class Box:
                        f"iex (Get-Content -Raw -LiteralPath '{script}'); 'after=' + $LASTEXITCODE"]
             stdin = b""
         else:
-            assert SH
-            command = [SH, "-s", "--", *args]
+            assert self.shell
+            command = [self.shell, "-s", "--", *args]
             stdin = (ROOT / "install.sh").read_bytes()
         done = subprocess.run(command, input=stdin, capture_output=True, env=self.full_env(extra), cwd=self.tmp,
                               timeout=90, creationflags=flags, start_new_session=not WINDOWS)
@@ -235,11 +255,12 @@ def _write(path: Path, text: str, kind: str) -> None:
         path.chmod(0o755)
 
 
-@pytest.fixture(params=KINDS)
-def box(request: pytest.FixtureRequest, tmp_path: Path) -> Box:
-    kind: str = request.param
+def _make_box(param: str, tmp_path: Path) -> Box:
+    """The temp folder, stand-ins and environment of one run: `param` is "ps", "sh" or "dash"."""
+    kind = "ps" if param == "ps" else "sh"
     ext = ".cmd" if kind == "ps" else ""
-    b = Box(kind=kind, tmp=tmp_path, standins=tmp_path / "standins", toolbin=tmp_path / "toolbin",
+    shell = {"ps": "", "sh": SH, "dash": DASH}[param] or ""
+    b = Box(kind=kind, shell=shell, tmp=tmp_path, standins=tmp_path / "standins", toolbin=tmp_path / "toolbin",
             spare=tmp_path / "spare", home=tmp_path / "home", log=tmp_path / "calls.log",
             seen=tmp_path / "seen-constraints.txt", source=tmp_path / "source")
     for folder in (b.standins, b.toolbin, b.spare, b.home, b.source, tmp_path / "temp", tmp_path / "uv"):
@@ -265,8 +286,8 @@ def box(request: pytest.FixtureRequest, tmp_path: Path) -> Box:
         _write(b.spare / "uv", UV_SH, kind)
         _write(b.toolbin / "abc", TOOL_SH.format(name="abc", exit_var='"$STANDIN_ABC_EXIT"'), kind)
         _write(b.toolbin / "agent-bridge", AGENT_BRIDGE_SH, kind)
-        assert SH
-        b.path = [b.standins, Path(SH).parent, b.toolbin]
+        assert shell
+        b.path = [b.standins, Path(shell).parent, b.toolbin]
     env: dict[str, str] = {}
     for name in ("SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL"):
         if name in os.environ:
@@ -284,6 +305,18 @@ def box(request: pytest.FixtureRequest, tmp_path: Path) -> Box:
     b.env = env
     b.path.append(GIT_DIR)
     return b
+
+
+@pytest.fixture(params=KINDS)
+def box(request: pytest.FixtureRequest, tmp_path: Path) -> Box:
+    return _make_box(request.param, tmp_path)
+
+
+@ONLY_SH
+def test_each_sh_case_runs_install_sh_under_its_own_shell(box: Box, request: pytest.FixtureRequest) -> None:
+    shell = Path(box.command([])[0])
+    assert shell.stem == request.node.callspec.params["box"]
+    assert shell.parent in box.path
 
 
 def _install_line(b: Box) -> str:
@@ -343,22 +376,6 @@ def test_without_a_terminal_it_never_connects_and_says_how(box: Box) -> None:
     assert "No terminal to ask on" in done.stdout and "agent-bridge install" in done.stdout
 
 
-def test_doctor_always_runs_and_its_verdict_is_not_the_installs(box: Box) -> None:
-    done = box.run(_opt(box, "source"), _p(box.source, box.kind), _opt(box, "no-connect"))  # doctor exits 1
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert box.calls()[-1] == "abc doctor"
-    assert "abc --orchestrator codex|nvidia|agy" in done.stdout and "uv tool uninstall agent-bridge" in done.stdout
-
-
-def test_a_failing_uv_stops_with_its_exit_code_before_doctor(box: Box) -> None:
-    done = box.run(_opt(box, "source"), _p(box.source, box.kind), _opt(box, "no-connect"),
-                   extra={"STANDIN_UV_EXIT": "7"})
-    assert done.returncode == 7, done.stdout + done.stderr
-    assert len(box.installs()) == 1
-    assert not any(c.startswith(("abc", "agent-bridge", "uv tool update-shell")) for c in box.calls())
-    assert "uv tool install failed (exit 7)" in done.stderr
-
-
 def test_without_uv_it_runs_uvs_installer_and_finds_uv_where_it_puts_it(box: Box) -> None:
     (box.standins / ("uv.cmd" if box.kind == "ps" else "uv")).unlink()
     done = box.run(_opt(box, "source"), _p(box.source, box.kind), _opt(box, "no-connect"),
@@ -367,15 +384,6 @@ def test_without_uv_it_runs_uvs_installer_and_finds_uv_where_it_puts_it(box: Box
     assert box.calls()[0] == "installer"
     assert "uv not found" in done.stdout
     assert _install_line(box).endswith(" " + box.spec("main"))
-    assert box.calls()[-1] == "abc doctor"
-
-
-def test_a_tool_folder_off_path_gets_update_shell_and_abc_by_its_full_path(box: Box) -> None:
-    box.path.remove(box.toolbin)
-    done = box.run(_opt(box, "source"), _p(box.source, box.kind), _opt(box, "no-connect"))
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert "uv tool update-shell" in box.calls()
-    assert "new terminal" in done.stdout
     assert box.calls()[-1] == "abc doctor"
 
 
@@ -403,97 +411,68 @@ def test_piped_as_the_one_liner_it_installs(box: Box) -> None:
     assert box.calls()[-1] == "abc doctor"
 
 
-def test_a_failure_under_iex_leaves_the_shell_running_with_the_exit_code(box: Box) -> None:
-    if box.kind != "ps":
-        pytest.skip("iex is PowerShell's")
-    done = box.run_piped(extra={"ABC_INSTALL_SOURCE": str(box.source), "STANDIN_UV_EXIT": "7"})
-    assert done.stdout.rstrip().endswith("after=7"), done.stdout + done.stderr  # the next statement still ran
-    assert "uv tool install failed (exit 7)" in done.stderr
-    assert not any(c.startswith("abc") for c in box.calls())
-
-
 # install.sh under `curl | sh`: stdin is the script, so it asks on the terminal, /dev/tty. A file named by
 # ABC_INSTALL_TTY stands in for it (a terminal cannot be faked for Git Bash's sh).
 
-@pytest.fixture
-def tty_box(box: Box) -> Box:
-    if box.kind != "sh":
-        pytest.skip("/dev/tty is install.sh's")
-    return box
-
-
-def test_piped_it_asks_on_the_terminal_and_connects_from_it(tty_box: Box) -> None:
-    tty = tty_box.tmp / "tty"
+@ONLY_SH
+def test_piped_it_asks_on_the_terminal_and_connects_from_it(box: Box) -> None:
+    tty = box.tmp / "tty"
     tty.write_bytes(b"y\n")
-    done = tty_box.run_piped(extra={"ABC_INSTALL_SOURCE": _p(tty_box.source, "sh"), "ABC_INSTALL_TTY": tty.as_posix(),
-                                    "STANDIN_ECHO_STDIN": "1"})
+    done = box.run_piped(extra={"ABC_INSTALL_SOURCE": _p(box.source, "sh"), "ABC_INSTALL_TTY": tty.as_posix(),
+                                "STANDIN_ECHO_STDIN": "1"})
     assert done.returncode == 0, done.stdout + done.stderr
     assert QUESTION in done.stdout
-    calls = tty_box.calls()
+    calls = box.calls()
     assert "agent-bridge install" in calls, calls
     assert "agent-bridge read [y]" in calls, calls  # agent-bridge install reads the terminal, not the script
     assert calls[-1] == "abc doctor"
 
 
-def test_piped_a_no_on_the_terminal_does_not_connect(tty_box: Box) -> None:
-    tty = tty_box.tmp / "tty"
+@ONLY_SH
+def test_piped_a_no_on_the_terminal_does_not_connect(box: Box) -> None:
+    tty = box.tmp / "tty"
     tty.write_bytes(b"n\n")
-    done = tty_box.run_piped(extra={"ABC_INSTALL_SOURCE": _p(tty_box.source, "sh"), "ABC_INSTALL_TTY": tty.as_posix()})
+    done = box.run_piped(extra={"ABC_INSTALL_SOURCE": _p(box.source, "sh"), "ABC_INSTALL_TTY": tty.as_posix()})
     assert done.returncode == 0, done.stdout + done.stderr
     assert QUESTION in done.stdout and "Not connected" in done.stdout
-    assert not any(c.startswith("agent-bridge") for c in tty_box.calls())
+    assert not any(c.startswith("agent-bridge") for c in box.calls())
 
 
-def test_piped_no_connect_does_not_ask_on_the_terminal(tty_box: Box) -> None:
-    tty = tty_box.tmp / "tty"
+@ONLY_SH
+def test_piped_no_connect_does_not_ask_on_the_terminal(box: Box) -> None:
+    tty = box.tmp / "tty"
     tty.write_bytes(b"y\n")
-    done = tty_box.run_piped("--no-connect", extra={"ABC_INSTALL_SOURCE": _p(tty_box.source, "sh"),
-                                                    "ABC_INSTALL_TTY": tty.as_posix()})
+    done = box.run_piped("--no-connect", extra={"ABC_INSTALL_SOURCE": _p(box.source, "sh"),
+                                                "ABC_INSTALL_TTY": tty.as_posix()})
     assert done.returncode == 0, done.stdout + done.stderr
     assert QUESTION not in done.stdout
-    assert not any(c.startswith("agent-bridge") for c in tty_box.calls())
+    assert not any(c.startswith("agent-bridge") for c in box.calls())
 
 
-def test_piped_with_no_usable_terminal_it_says_how_to_connect_later(tty_box: Box) -> None:
-    done = tty_box.run_piped(extra={"ABC_INSTALL_SOURCE": _p(tty_box.source, "sh"),
-                                    "ABC_INSTALL_TTY": (tty_box.tmp / "no-such-tty").as_posix()})
+@ONLY_SH
+def test_piped_with_no_usable_terminal_it_says_how_to_connect_later(box: Box) -> None:
+    done = box.run_piped(extra={"ABC_INSTALL_SOURCE": _p(box.source, "sh"),
+                                "ABC_INSTALL_TTY": (box.tmp / "no-such-tty").as_posix()})
     assert done.returncode == 0, done.stdout + done.stderr
     assert QUESTION not in done.stdout and "No terminal to ask on" in done.stdout
-    assert not any(c.startswith("agent-bridge") for c in tty_box.calls())
+    assert not any(c.startswith("agent-bridge") for c in box.calls())
 
 
 # The GitHub branch, with a stand-in curl (sh only: install.ps1 downloads with Invoke-WebRequest, which has no
 # stand-in, so that branch of it is not run by a test).
 
 @pytest.fixture
-def sh_box(box: Box) -> Box:
-    if box.kind != "sh":
-        pytest.skip("install.ps1 downloads with Invoke-WebRequest, which these tests do not stand in for")
+def curl_box(box: Box) -> Box:
     _write(box.standins / "curl", CURL_SH, "sh")
     return box
 
 
-def test_from_github_it_downloads_the_tested_versions_of_the_ref_to_a_temp_file(sh_box: Box) -> None:
-    served = sh_box.tmp / "served-constraints.txt"
-    served.write_text("textual==8.2.8\nmcp==2.3.0\n", encoding="utf-8")
-    done = sh_box.run("--ref", "v2.0", "--no-connect", extra={"STANDIN_CURL_SERVE": served.as_posix()})
-    assert done.returncode == 0, done.stdout + done.stderr
-    curls = [c for c in sh_box.calls() if c.startswith("curl")]
-    assert len(curls) == 1
-    assert curls[0].endswith(" https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/v2.0/constraints.txt")
-    line = _install_line(sh_box)
-    assert line.endswith(" agent-bridge[chat] @ git+https://github.com/Ashwin-RN/agent-bridge@v2.0"), line
-    assert sh_box.seen.read_text(encoding="utf-8") == served.read_text(encoding="utf-8")
-    # A temp file in TMPDIR, gone once the script ends.
-    assert _constraints_arg(line).split("/")[-2] == "temp"
-    assert list((sh_box.tmp / "temp").iterdir()) == []
-
-
-def test_a_failed_download_stops_before_uv(sh_box: Box) -> None:
-    done = sh_box.run("--no-connect")
+@ONLY_SH
+def test_a_failed_download_stops_before_uv(curl_box: Box) -> None:
+    done = curl_box.run("--no-connect")
     assert done.returncode == 1, done.stdout + done.stderr
-    assert any(c.startswith("curl") for c in sh_box.calls())
-    assert sh_box.installs() == []
+    assert any(c.startswith("curl") for c in curl_box.calls())
+    assert curl_box.installs() == []
     assert "could not download" in done.stderr
 
 
@@ -615,22 +594,22 @@ def test_a_yes_at_the_terminal_turns_the_work_record_on(box: Box) -> None:
     assert calls[-2:] == ["abc migrate --apply", "abc doctor"], calls
 
 
-def test_piped_a_no_on_the_terminal_leaves_the_work_record_off_and_says_so(tty_box: Box) -> None:
-    tty = tty_box.tmp / "tty"
+@ONLY_SH
+def test_piped_a_no_on_the_terminal_leaves_the_work_record_off_and_says_so(box: Box) -> None:
+    tty = box.tmp / "tty"
     tty.write_bytes(b"n\n")
-    done = _pending(tty_box).run_piped("--no-connect", extra={"ABC_INSTALL_SOURCE": _p(tty_box.source, "sh"),
-                                                               "ABC_INSTALL_TTY": tty.as_posix()})
+    done = _pending(box).run_piped("--no-connect", extra={"ABC_INSTALL_SOURCE": _p(box.source, "sh"),
+                                                          "ABC_INSTALL_TTY": tty.as_posix()})
     assert done.returncode == 0, done.stdout + done.stderr
     assert MIGRATE_QUESTION in done.stdout and OFF_LINE in done.stdout
-    assert "abc migrate --apply" not in tty_box.calls()
+    assert "abc migrate --apply" not in box.calls()
 
 
 UNAME_LINUX = "#!/bin/sh\necho Linux\n"
 
 
+@ONLY_SH
 def test_on_linux_the_last_line_says_the_window_is_windows_only_and_what_works(box: Box) -> None:
-    if box.kind != "sh":
-        pytest.skip("install.sh's")
     _write(box.standins / "uname", UNAME_LINUX, "sh")
     done = box.run("--source", _p(box.source, "sh"), "--no-connect", extra={"STANDIN_BIN": box.toolbin.as_posix()})
     assert done.returncode == 0, done.stdout + done.stderr

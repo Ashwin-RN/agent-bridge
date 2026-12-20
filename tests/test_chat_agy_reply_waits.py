@@ -40,6 +40,7 @@ async def test_a_list_that_does_not_come_in_time_is_one_call_failed_and_a_late_o
     await s.orch.list_sessions()
     got = await s.until(lambda e: isinstance(e, (SessionList, CallFailed)))
     assert got[-1] == CallFailed("list_sessions", LIST_UNANSWERED.format(message=NO_REPLY.format(seconds=WAIT)))
+    assert got[-1].message.endswith("Try again.")  # says what to do next, as Codex's does
     await s.until(lambda e: False, timeout=1.5)
     assert any(way == "in" and "sessions" in (m.get("result") or {}) for way, m in s.wire)  # the late reply came
     assert not [e for e in s.events if isinstance(e, (SessionList, CallFailed))][1:]
@@ -96,4 +97,3 @@ async def test_a_list_on_its_way_when_the_session_closes_gets_one_call_failed_be
     assert [e for e in rest if isinstance(e, (SessionList, CallFailed, SessionEnded))] == [
         CallFailed("list_sessions", LIST_REFUSED.format(message=LIST_ENDED)), rest[-1]]
     assert isinstance(rest[-1], SessionEnded)
-    assert LIST_REFUSED.format(message=LIST_ENDED) == "agy did not list the sessions: the session ended first"

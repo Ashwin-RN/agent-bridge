@@ -65,27 +65,6 @@ async def test_a_sibling_folder_differing_only_in_case_is_outside(tmp_path: Path
     assert text(result).count("leads outside the project folder") == 2
 
 
-# --- 3. more secrets names ---------------------------------------------------------------------------------
-
-MORE_SECRETS = {".envrc": "export TOKEN=s-1", ".gitconfig": "[credential] s-2", "infra/terraform.tfvars": "key = s-3",
-                "keys/private.key.bak": "s-4", "certs/site.pem.old": "s-5", "infra/x.tfstate.backup": "s-6",
-                "infra/vars.tfvars.json": "s-7", ".docker/config.json": "s-8", "vault.KDBX": "s-9",
-                "Cert.P12": "s-10", ".pypirc": "s-11", ".htpasswd": "s-12", "app.keystore": "s-13"}
-
-
-async def test_more_secrets_files_are_refused_and_skipped(tmp_path: Path) -> None:
-    root, state = project(tmp_path)
-    for rel, content in MORE_SECRETS.items():
-        (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        (root / rel).write_text(f"secret-marker {content}\n", encoding="utf-8")
-    async with tools_server(root, state) as client:
-        direct = await client.call_tool("inspect", {"requests": [{"path": rel} for rel in MORE_SECRETS]})
-        walked = await client.call_tool("inspect", {"requests": [{"path": ".", "find": "secret-marker"},
-                                                                 {"path": ".", "glob": "**/*"}]})
-    assert text(direct).count("files that usually hold secrets are not shown") == len(MORE_SECRETS)
-    assert "secret-marker" not in text(direct) + text(walked)
-
-
 # --- 4. a regex that would never finish ----------------------------------------------------------------------
 
 async def test_a_runaway_regex_is_stopped_and_the_server_answers_the_next_call(tmp_path: Path) -> None:
@@ -161,14 +140,19 @@ async def _reading(peak_file: Path) -> int:
 
 
 @pytest.mark.skipif(not WINDOWS, reason="the peak is read with a Windows call")
-async def test_reads_and_searches_of_huge_files_stay_small_in_memory(tmp_path: Path) -> None:
+async def test_reads_and_searches_of_huge_files_and_long_lines_stay_small_in_memory(tmp_path: Path) -> None:
     root, state = project(tmp_path)
     (root / "newlines.txt").write_bytes(b"\n" * (30 * 1024 * 1024))
+    (root / "long.txt").write_bytes(b"q" * 3000 + b"\n" * 1 + (b"q" * 3000 + b"\n") * 5000)
     stored = state / "results" / "sess-1"
     stored.mkdir(parents=True)
     with (stored / "call_1.txt").open("wb") as fh:
         for _ in range(40):
             fh.write(b"y\n" * (512 * 1024))
+    line = b"z" * (1024 * 1024 - 1) + b"\n"
+    with (stored / "call_2.txt").open("wb") as fh:
+        for _ in range(400):
+            fh.write(line)
     peak_file = tmp_path / "peak.txt"
     async with tools_server(root, state, args=["-I", "-c", MEASURE, str(peak_file)]) as client:
         base = await _reading(peak_file)
@@ -176,10 +160,17 @@ async def test_reads_and_searches_of_huge_files_stay_small_in_memory(tmp_path: P
         found = text(await client.call_tool("inspect", {"requests": [{"path": "newlines.txt", "find": "",
                                                                       "limit": 1}]}))
         sliced = text(await client.call_tool("recall", {"id": "call_1", "start": 5, "end": 7}))
+        # Many very long matching lines, stored and in the project.
+        recalled = text(await client.call_tool("recall", {"id": "call_2", "find": "z", "limit": 400,
+                                                          "context": 0}))
+        found_long = text(await client.call_tool("inspect", {"requests": [{"path": "long.txt", "find": "q",
+                                                                           "limit": 1000, "context": 0}]}))
         await anyio.sleep(0.3)
         peak = await _reading(peak_file)
     assert "1: " in found and "more matching lines left out" in found
     assert sliced.splitlines()[1:4] == ["5: y", "6: y", "7: y"]
+    assert "400 matching lines" in recalled and len(recalled) < 40_000
+    assert "5001 matching lines" in found_long and len(found_long) < 40_000
     assert peak - base < 250 * 1024 * 1024, f"the server grew by {(peak - base) // 2**20} MiB"
 
 

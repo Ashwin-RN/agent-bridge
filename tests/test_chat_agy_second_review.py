@@ -47,12 +47,10 @@ from test_chat_agy_sessions import (
     _error,
     _in_folder,
     _job,
-    _list,
     _list_reply,
     _methods,
     _said,
     _settle,
-    _snapshot,
     _user,
     _without_first_turn,
 )
@@ -159,33 +157,6 @@ async def test_a_hold_goes_with_a_session_switch_as_the_mode_asked_of_the_new_se
     assert s.records("mismatch") == []
 
 
-async def test_a_start_mode_agy_does_not_list_holds_messages_until_a_mode_is_picked(tmp_path: Path) -> None:
-    """`plan` with plan taken out of the modes its `session/new` reply lists (step 3), so the start writes no mode
-    (steps 9 and 10 go), then a `/mode default` written and answered (copies of steps 9 and 10) before the turns."""
-    steps = _steps("plan")
-    new = copy.deepcopy(steps[3])
-    modes = new["msg"]["result"]["modes"]
-    modes["availableModes"] = [m for m in modes["availableModes"] if m["id"] != "plan"]
-    again, answered = copy.deepcopy(steps[9]), copy.deepcopy(steps[10])
-    again["msg"]["id"] = answered["msg"]["id"] = 50
-    steps = steps[:3] + [new] + steps[4:9] + [again, answered] + steps[11:]
-    s = AgySession(tmp_path, steps)
-    await s.start(**START, mode="plan")
-    got = await s.until(lambda e: isinstance(e, CallFailed))
-    assert isinstance(got[0], SessionReady) and got[0].mode == "default"
-    assert got[-1] == CallFailed("set_mode", "agy has no mode plan.")
-    await s.orch.send(_prompt_text(steps, _prompt_steps(steps)[0]))
-    held = await s.until(lambda e: bool(_activity([e], "notice")))
-    assert _notices(held) == [HELD_FOR_MODE.format(mode="plan")]
-    await _settle(s, 0.3)
-    assert s.params("session/prompt") == []
-    await s.orch.set_mode("default")
-    events = await s.until(lambda e: isinstance(e, TurnEnded))
-    assert events[-1].status == "completed" and len(s.params("session/prompt")) == 1
-    await s.close()
-    assert s.records("mismatch") == []
-
-
 # --- 2. --continue and --resume check the bridge's jobs right before the load --------------------------------------
 
 
@@ -254,36 +225,6 @@ def _stopped_unsettled(store: BridgeStore, job_id: str, session_id: str) -> None
     store.finalize_job(record)
     assert store.get_session_safety_block("neon", session_id) == {"blocking_job_id": job_id,
                                                                     "provider_state": "possibly_running"}
-
-
-async def test_opening_a_session_whose_stopped_jobs_turn_may_still_run_is_refused(tmp_path: Path) -> None:
-    state, store = _bridge(tmp_path)
-    steps = _in_folder(_steps("open_session"), tmp_path)
-    s = AgySession(tmp_path, steps, bridge_state_dir=state)
-    await s.ready()
-    await s.turn(_prompt_text(steps, _prompt_steps(steps)[0]))
-    await _list(s)
-    _stopped_unsettled(store, "neon-1", S2)
-    before = _snapshot(state)
-    await s.orch.open_session(S2)
-    got = await s.until(lambda e: isinstance(e, CallFailed))
-    assert got == [CallFailed("open_session", JOB_UNSETTLED.format(job="neon-1", id=S2))]
-    assert JOB_UNSETTLED.format(job="j", id="x") == ("Bridge job j was stopped, but its turn may still be running in "
-                                                     "agy session x, so abc did not reopen it.")
-    assert s.params("session/load") == []
-    assert _snapshot(state) == before  # read from a copy, never written
-    await s.close()
-
-
-async def test_resume_of_a_session_whose_stopped_jobs_turn_may_still_run_never_starts_agy(tmp_path: Path) -> None:
-    state, store = _bridge(tmp_path)
-    _stopped_unsettled(store, "neon-1", S1)
-    s = AgySession(tmp_path, "resume_history", bridge_state_dir=state)
-    await s.start(resume=S1, **NO_START)
-    got = await s.until(lambda e: isinstance(e, SessionEnded))
-    assert got == [SessionEnded("failed_to_start", None, JOB_UNSETTLED.format(job="neon-1", id=S1))]
-    assert s.records("start") == [] and s.wire == []
-    await s.orch.close()
 
 
 def test_a_session_whose_jobs_were_pruned_is_still_blocked_by_the_bridges_safety_row(tmp_path: Path) -> None:

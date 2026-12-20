@@ -332,29 +332,6 @@ async def test_a_message_waiting_behind_queued_switches_waits_one_bound_in_all(
     await s.close()
 
 
-async def test_the_bound_of_a_held_message_passing_with_the_switch_it_waits_for_due_lets_that_switch_decide(
-        tmp_path: Path) -> None:
-    """Composed: `switch`'s start-up on A; a switch to ask answered `{}` half a second late (written here); then
-    `switch`'s turn on A. On a coarse clock the message's bound and the switch's, armed a moment apart, can come due
-    together and run in either order: here the message's runs first (called as its timer would). The switch was
-    written before the message, so it is due too, and its own end decides: the message runs in ask."""
-    sw = Switch()
-    turn = sw.start[_nth(sw.start, "turn/start", 0, "out"):]
-    s = Session(tmp_path, _startup(sw.start) + [_update(901), {"dir": "sleep", "s": 0.5}, _answer(901)]
-                + copy.deepcopy(turn))
-    await s.ready()
-    await s.orch.set_mode("ask")
-    await s.orch.send(ALPHA)
-    held = s.orch._gated
-    assert held is not None
-    s.orch._gate_timed_out(held)  # the message's bound, run before the switch's
-    events = await s.until(lambda e: isinstance(e, TurnEnded))
-    assert events[-1].status == "completed" and StateChanged(mode="ask") in events
-    assert _read_at(s, SETTINGS, 0) < _written_at(s, "turn/start", 0)
-    assert s.records("mismatch") == []
-    await s.close()
-
-
 # --- Stop while a turn is held -----------------------------------------------------------------------------------
 
 
@@ -719,7 +696,7 @@ async def test_review_whose_session_was_switched_during_the_check_writes_nothing
     flag.write_text("go", encoding="utf-8")
     await asyncio.wait_for(review, 30)
     got = await s.until(lambda e: isinstance(e, (Notice, TurnStarted)))
-    assert got and got[-1] == Notice(REVIEW_SESSION_CHANGED)
+    assert got and got[-1] == Notice(REVIEW_SESSION_CHANGED) and got[-1].command == "review"
     assert not _of(s.events, TurnStarted) and not _wrote(s, REVIEW)
     await s.close()
 

@@ -1,123 +1,103 @@
 """Claude Code route: each setting call is settled by its own reply (contract rule 8). A `status` line that reports
-a mode a switch on its way asked for is held for that switch's reply and never confirms a call; a switch with no
-reply when the session ends fails. And `-r NAME` is refused only for a name equal, ignoring case, to the title of a
-session a bridge job holds (Claude Code resumes by exact match), with a line true whatever the job's state.
+a mode a switch on its way asked for is held for that switch's reply: it gives no call a second outcome, and it never
+confirms a call, also one made after it; a switch with no reply when the session ends fails. (`-r NAME`:
+`test_chat_claude_resume_name.py`.)
 
-The switches are played over `tests/chat_standin.py` from `live_controls` (Claude Code 2.1.337), as the status-credit
-tests build them; the session files and the bridge's database are made in the test's own folders, and no Claude
-Code is started for the name checks (`command` names a file that does not exist).
+The switches are played over `tests/chat_standin.py` from `live_controls` (Claude Code 2.1.337): its `/mode default`
+(step 2), its reply (step 3) and its `status` line (step 4), each copied for plan.
 """
 
 from __future__ import annotations
 
 import copy
-import os
-import subprocess
-import sys
-import time
 from pathlib import Path
 from typing import Any
 
-from test_chat_agy_sessions import _bridge
-from test_chat_claude import Session, _of, _ready
-from test_chat_claude_pick import D, _session
-from test_chat_claude_status_credit import _plan_twice
+import pytest
+from test_chat_claude import Session, _ready, _steps
 
-from agent_bridge.chat.claude import ENDED_UNCONFIRMED, NAME_HELD
+from agent_bridge.chat.claude import ENDED_UNCONFIRMED
 from agent_bridge.chat.contract import CallFailed, SessionEnded, StateChanged
-from agent_bridge.models import JobRecord
 
 
-def _first_refused(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """`_plan_twice` with the first reply (to `chat_2`) an error."""
-    steps = copy.deepcopy(steps)
-    first = next(s for s in steps if s["dir"] == "in" and s["msg"].get("type") == "control_response"
-                 and s["msg"]["response"]["request_id"] == "chat_2" and "mode" in str(s["msg"]["response"]))
-    first["msg"]["response"] = {"subtype": "error", "request_id": "chat_2", "error": "not now"}
-    return steps
+def _mode(steps: list[dict[str, Any]], at: int, request_id: str) -> dict[str, Any]:
+    """A copy of `live_controls`' `/mode default` (step 2) or its reply (step 3), for plan, with its own id."""
+    step = copy.deepcopy(steps[at])
+    msg = step["msg"]
+    if at == 2:
+        msg["request_id"], msg["request"]["mode"] = request_id, "plan"
+    else:
+        msg["response"]["request_id"], msg["response"]["response"]["mode"] = request_id, "plan"
+    return step
 
 
-async def test_a_status_line_then_a_refused_first_switch_gives_each_switch_one_outcome(tmp_path: Path) -> None:
-    """`/mode plan` twice, Claude Code's `status` for plan, then the first switch refused and the second answered:
-    the first call's outcome is its `CallFailed`, the second's its `StateChanged`, and nothing else."""
-    s = Session(tmp_path, _first_refused(_plan_twice(replies=True)))
+def _refused(request_id: str) -> dict[str, Any]:
+    return {"dir": "in", "msg": {"type": "control_response",
+                                 "response": {"subtype": "error", "request_id": request_id, "error": "not now"}}}
+
+
+def _status(steps: list[dict[str, Any]]) -> dict[str, Any]:
+    """A copy of `live_controls`' `status` line (step 4), for plan."""
+    status = copy.deepcopy(steps[4])
+    status["msg"]["permissionMode"] = "plan"
+    return status
+
+
+def _played(case: str) -> tuple[list[dict[str, Any]], int]:
+    """What Claude Code plays after its start (steps 0 and 1), and how many `/mode plan` calls abc makes."""
+    steps = _steps("live_controls")
+    asks = [_mode(steps, 2, "chat_2"), _mode(steps, 2, "chat_3")]
+    replies = {"answered": [_mode(steps, 3, "chat_2"), _mode(steps, 3, "chat_3")],
+               "first refused": [_refused("chat_2"), _mode(steps, 3, "chat_3")],
+               "both refused": [_refused("chat_2"), _refused("chat_3")],
+               "no replies": []}
+    if case == "one call, the line before its reply":
+        return steps[:2] + [asks[0], _status(steps), _mode(steps, 3, "chat_2")], 1
+    if case == "the line between the calls, only the first answered":
+        return steps[:2] + [asks[0], _status(steps), asks[1], _mode(steps, 3, "chat_2")], 2
+    return steps[:2] + asks + [_status(steps)] + replies[case.removeprefix("two calls, the line, ")], 2
+
+
+PLAN = StateChanged(mode="plan")
+REFUSED = CallFailed("set_mode", "Claude Code refused set_permission_mode: not now")
+UNCONFIRMED = CallFailed("set_mode", ENDED_UNCONFIRMED.format(what="mode"))
+
+
+SWITCHES = [
+    # Claude Code's `status` line for the mode asked comes before the reply: one outcome, not one for each.
+    ("one call, the line before its reply", [PLAN], []),
+    ("two calls, the line, answered", [PLAN, PLAN], []),
+    ("two calls, the line, first refused", [REFUSED, PLAN], []),
+    # Both refused: each call's `CallFailed`, then the mode Claude Code reported, on its own.
+    ("two calls, the line, both refused", [REFUSED, REFUSED, PLAN], []),
+    # The line is held for the replies, so at the close it confirms no call.
+    ("two calls, the line, no replies", [], [UNCONFIRMED, UNCONFIRMED]),
+    # A line that came before the second call was made confirms nothing of it.
+    ("the line between the calls, only the first answered", [PLAN], [UNCONFIRMED]),
+]
+
+
+@pytest.mark.parametrize(("case", "before_close", "at_close"), SWITCHES, ids=[case for case, *_ in SWITCHES])
+async def test_a_status_line_never_gives_a_mode_switch_a_second_outcome_or_confirms_one(
+        tmp_path: Path, case: str, before_close: list[Any], at_close: list[Any]) -> None:
+    steps, calls = _played(case)
+    s = Session(tmp_path, steps)
     await _ready(s)
-    await s.orch.set_mode("plan")
-    await s.orch.set_mode("plan")
-    got = await s.until(lambda e: isinstance(e, StateChanged))
+    got: list[Any] = []
+    for n in range(calls):
+        if n:
+            got += await s.until(lambda e: False, timeout=0.5)  # the line comes before the next call
+        await s.orch.set_mode("plan")
+    while len(_outcomes(got)) < len(before_close):
+        more = await s.until(lambda e: isinstance(e, (StateChanged, CallFailed)))
+        assert more, (case, _outcomes(got))
+        got += more
     got += await s.until(lambda e: False, timeout=0.5)
-    assert [e for e in got if isinstance(e, (StateChanged, CallFailed))] == [
-        CallFailed("set_mode", "Claude Code refused set_permission_mode: not now"), StateChanged(mode="plan")]
-    await s.close()
+    assert _outcomes(got) == before_close
+    rest = await s.close()
+    assert _outcomes(rest) == at_close and isinstance(rest[-1], SessionEnded)
     assert s.records("mismatch") == []
 
 
-async def test_at_the_end_a_held_status_line_confirms_no_switch_and_each_fails(tmp_path: Path) -> None:
-    s = Session(tmp_path, _plan_twice(replies=False))
-    await _ready(s)
-    await s.orch.set_mode("plan")
-    await s.orch.set_mode("plan")
-    assert not _of(await s.until(lambda e: False, timeout=0.5), StateChanged)  # held for the replies
-    rest = await s.close()
-    assert [e for e in rest if isinstance(e, (StateChanged, CallFailed))] == [
-        CallFailed("set_mode", ENDED_UNCONFIRMED.format(what="mode"))] * 2
-    assert isinstance(rest[-1], SessionEnded)
-
-
-def _named(tmp_path: Path, title: str, *, owner_alive: bool) -> tuple[Session, str]:
-    cwd = str(tmp_path / "work")
-    os.makedirs(cwd)
-    config = tmp_path / "base-config"
-    _session(config, cwd, D, "Move the API", at=2000.0, renamed=title)
-    state, store = _bridge(tmp_path)
-    if owner_alive:
-        store.register_owner("me", os.getpid())
-    else:
-        gone = subprocess.Popen([sys.executable, "-c", "pass"])
-        gone.wait()
-        store.register_owner("me", gone.pid)
-    store.insert_job(JobRecord(job_id="claude-1", owner_id="me", backend="claude", cwd=cwd, mode="read_only",
-                               requested_model=None, model=None, prompt_preview="p", session_id=D, status="running",
-                               started_at=time.time(), provider_invoked=True))
-    s = Session(tmp_path, [], command=[str(tmp_path / "no-claude-here")], bridge_state_dir=state,
-                base_env={"CLAUDE_CONFIG_DIR": str(config)})
-    return s, cwd
-
-
-async def _ended(s: Session, cwd: str, name: str) -> SessionEnded:
-    await s.start(resume=name, cwd=cwd)
-    return (await s.until(lambda e: isinstance(e, SessionEnded)))[-1]
-
-
-async def test_a_name_that_is_only_the_start_of_a_held_sessions_title_goes_to_claude_code(tmp_path: Path) -> None:
-    s, cwd = _named(tmp_path, "api migration", owner_alive=True)
-    ended = await _ended(s, cwd, "api")
-    assert ended.reason == "failed_to_start" and (ended.error or "").startswith("could not start")
-
-
-async def test_the_line_for_a_held_name_is_true_for_a_job_whose_bridge_ended(tmp_path: Path) -> None:
-    s, cwd = _named(tmp_path, "api migration", owner_alive=False)
-    assert await _ended(s, cwd, "API Migration") == SessionEnded(
-        "failed_to_start", None, f"A bridge job holds Claude Code session {D}, named API Migration, so abc did not "
-                                 "reopen it. Give the id of the session you want with -r.")
-    assert NAME_HELD.format(id=D, name="API Migration") == (
-        f"A bridge job holds Claude Code session {D}, named API Migration, so abc did not reopen it. Give the id of "
-        "the session you want with -r.")
-
-
-async def test_a_status_line_held_for_switches_that_are_all_refused_goes_out_after_them(tmp_path: Path) -> None:
-    """Both switches refused after the `status` for plan: each call's `CallFailed`, then the mode Claude Code
-    reported, on its own (nothing changes unless a `StateChanged` says so)."""
-    steps = _first_refused(_plan_twice(replies=True))
-    second = next(s for s in steps if s["dir"] == "in" and s["msg"].get("type") == "control_response"
-                  and s["msg"]["response"].get("request_id") == "chat_3")
-    second["msg"]["response"] = {"subtype": "error", "request_id": "chat_3", "error": "not now"}
-    s = Session(tmp_path, steps)
-    await _ready(s)
-    await s.orch.set_mode("plan")
-    await s.orch.set_mode("plan")
-    got = await s.until(lambda e: isinstance(e, StateChanged))
-    refused = CallFailed("set_mode", "Claude Code refused set_permission_mode: not now")
-    assert [e for e in got if isinstance(e, (StateChanged, CallFailed))] == [refused, refused,
-                                                                              StateChanged(mode="plan")]
-    await s.close()
+def _outcomes(events: list[Any]) -> list[Any]:
+    return [e for e in events if isinstance(e, (StateChanged, CallFailed))]

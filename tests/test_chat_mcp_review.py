@@ -1,13 +1,10 @@
-"""`/mcp add` after its last review: the guard's cost and the whole classes of characters it looks past, a URL whose
-password cannot be told apart, short values in an agent's own words, the question's row on screen, a near-miss line
+"""`/mcp add` after its last review (the guard's cost and the classes of characters it looks past are in
+`test_chat_mcp_guard.py`): a URL whose password cannot be told apart, short values in an agent's own words, the question's row on screen, a near-miss line
 left in the box, and a reply that comes after its bound kept out of the wire log. No real CLI starts."""
 
 from __future__ import annotations
 
 import json
-import sys
-import time
-import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -33,52 +30,6 @@ def _state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     state = tmp_path / "state"
     monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(state))
     return state
-
-
-def _of(*kinds: str) -> list[str]:
-    """Every character of these Unicode categories."""
-    return [chr(n) for n in range(sys.maxunicode + 1) if unicodedata.category(chr(n)) in kinds]
-
-
-# --- the guard: whole classes, and its cost -------------------------------------------------------------------------
-
-
-def test_every_format_control_and_separator_character_before_the_slash_hides_no_mcp_line() -> None:
-    """Not named samples: every character Unicode calls a format character, a control character or a separator."""
-    characters = _of("Cf", "Cc", "Zs", "Zl", "Zp")
-    assert len(characters) > 200
-    missed = [f"U+{ord(ch):04X}" for ch in characters
-              if mcp_edit.mcp_kind(f"{ch}/mcp add --env T={SECRET} p npx") is None]
-    assert missed == []
-
-
-def test_every_format_and_control_character_inside_the_command_hides_no_mcp_line() -> None:
-    """Right after the slash and right after the word: every format and control character (a line break there is
-    read as a space). Between the word's letters: every one that shows nothing; a space, a tab or a line break
-    there shows, and makes another word of it."""
-    characters = _of("Cf", "Cc")
-    unseen = [ch for ch in characters if not ch.isspace()]
-    assert len(characters) > 200 and len(unseen) > 180
-    missed = [f"U+{ord(ch):04X} {where}" for ch in characters for where, text in (
-        ("after the slash", f"/{ch}mcp add --env T={SECRET} p npx"),
-        ("after the word", f"/mcp{ch}add --env T={SECRET} p")) if mcp_edit.mcp_kind(text) is None]
-    missed += [f"U+{ord(ch):04X} in the word" for ch in unseen
-               if mcp_edit.mcp_kind(f"/m{ch}cp add --env T={SECRET} p npx") is None]
-    assert missed == []
-
-
-def test_the_guard_on_a_long_paste_takes_time_in_step_with_its_length() -> None:
-    """A paste of thousands of lines was read once per line from that line on: seconds for 300 lines, and the screen
-    held meanwhile. Each text here took minutes that way."""
-    paste = "\n".join(f"line {n}: see src/a/b.py and /etc/hosts, é / alone" for n in range(6000))
-    lone_slash = "/\n" + "\n" * 6000 + "mcp add probe npx"
-    slashes = ("/\n" + "\n" * 40) * 300
-    began = time.perf_counter()
-    assert mcp_edit.mcp_kind(paste) is None
-    assert mcp_edit.mcp_kind(f"{paste}\n/mcp add probe npx") == mcp_edit.MIXED  # still found, at its end
-    assert mcp_edit.mcp_kind(lone_slash) == mcp_edit.MIXED  # the slash alone, the word far below it
-    assert mcp_edit.mcp_kind(slashes) is None
-    assert time.perf_counter() - began < 5.0
 
 
 # --- a URL whose password cannot be told apart ----------------------------------------------------------------------

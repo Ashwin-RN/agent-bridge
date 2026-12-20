@@ -1,7 +1,7 @@
 """abc's OpenRouter route: NVIDIA's route over Codex with OpenRouter's free models, behind the bridge's locks.
 
 Codex is played by `tests/rpc_standin.py` through NVIDIA's recordings with the model's id changed to a free GLM id (a
-variant built in memory); OpenRouter by the local stand-in of `test_openrouter_backend.py`, whose address the
+variant built in memory); OpenRouter by the local stand-in of `keyed_standin.py`, whose address the
 provider is given. No real CLI starts and nothing reaches the network. The keys are made up and must appear nowhere
 abc writes.
 """
@@ -14,15 +14,15 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator
+from typing import Any
 
 import pytest
+from keyed_standin import (FREE_KEY, GEMMA, GLM, GLM_PAID, INTELLECT, PAID_KEY, PRICED, SUPER, ULTRA, OpenRouter,
+                           openrouter)  # noqa: F401 - `openrouter` is a fixture
 from test_chat_codex import STANDIN
 from test_chat_nvidia import KEY as NV_KEY
 from test_chat_nvidia import MODEL as NV_MODEL
 from test_chat_nvidia import NvSession, _clean_env, _ended, _settings, _steps
-from test_openrouter_backend import (FREE_KEY, GEMMA, GLM, GLM_PAID, INTELLECT, PAID_KEY, PRICED, SUPER, ULTRA,
-                                     OpenRouter)
 
 from agent_bridge import model_names
 from agent_bridge.backends import keyed, model_health
@@ -37,16 +37,6 @@ from agent_bridge.chat.nvidia import FREE_LABEL, FREE_REQUESTS, OPENROUTER_NO_MO
 
 HELLO = "Reply with the single word: hello. Use no tools."
 THREAD = "00000000-0000-7000-8000-000000000002"
-
-
-@pytest.fixture
-def openrouter() -> Iterator[OpenRouter]:
-    keyed._PRICES.clear()
-    served = OpenRouter()
-    yield served
-    served.server.shutdown()
-    served.server.server_close()
-    keyed._PRICES.clear()
 
 
 def _or_settings(tmp_path: Path, **overrides: Any) -> Any:
@@ -110,17 +100,10 @@ async def test_a_paid_model_or_a_key_that_can_spend_ends_the_start_and_codex_nev
 
 async def test_a_free_session_starts_on_its_own_home_and_address_with_the_free_key_only(
         tmp_path: Path, openrouter: OpenRouter) -> None:
-    settings = _or_settings(tmp_path)
-    argv, env = launch(settings, ["codex"], environ=child_env(_or_env(tmp_path), own_key="OPENROUTER_API_KEY_FREE"),
-                       provider=OPENROUTER, model=GLM, config_overrides=(NO_OWN_AGENTS,), is_windows=True)
-    values = argv[4::2]
-    assert argv[:3] == ["codex", "app-server", "--stdio"]
-    assert 'model_providers.openrouter.base_url="https://openrouter.ai/api/v1"' in values
-    assert 'model_providers.openrouter.env_key="OPENROUTER_API_KEY_FREE"' in values
-    assert 'model_provider="openrouter"' in values and 'web_search="disabled"' in values
-    assert f'review_model="{GLM}"' in values
-    assert 'shell_environment_policy.exclude=["OPENROUTER_API_KEY_FREE"]' in values
-    assert NO_OWN_AGENTS in values
+    # The values the launch gives Codex's environment (the stand-in logs only the names).
+    _, env = launch(_or_settings(tmp_path), ["codex"], environ=child_env(_or_env(tmp_path),
+                                                                        own_key="OPENROUTER_API_KEY_FREE"),
+                    provider=OPENROUTER, model=GLM, is_windows=True)
     assert env["CODEX_HOME"] == str(tmp_path / "codex-openrouter")
     assert env["OPENROUTER_API_KEY_FREE"] == FREE_KEY and "OPENROUTER_API_KEY" not in env
 
@@ -128,10 +111,14 @@ async def test_a_free_session_starts_on_its_own_home_and_address_with_the_free_k
     s = OrSession(tmp_path, openrouter)
     await s.ready(own_agents=True)
     started = s.records("start")[0]
-    assert f'model_providers.openrouter.base_url="{openrouter.base_url}"' in started["argv"]
-    assert f'review_model="{GLM}"' in started["argv"] and NO_OWN_AGENTS in started["argv"]
+    assert started["argv"][:2] == ["app-server", "--stdio"]
+    for flag in (f'model_providers.openrouter.base_url="{openrouter.base_url}"',
+                 'model_providers.openrouter.env_key="OPENROUTER_API_KEY_FREE"', 'model_provider="openrouter"',
+                 'web_search="disabled"', f'review_model="{GLM}"',
+                 'shell_environment_policy.exclude=["OPENROUTER_API_KEY_FREE"]', NO_OWN_AGENTS):
+        assert flag in started["argv"], flag
     names = {name.upper() for name in started["env_names"]}
-    assert "OPENROUTER_API_KEY_FREE" in names and "OPENROUTER_API_KEY" not in names
+    assert {"OPENROUTER_API_KEY_FREE", "CODEX_HOME"} <= names and "OPENROUTER_API_KEY" not in names
     assert [path for method, path, _, _ in openrouter.asked] == ["/api/v1/key", "/api/v1/models"]
     assert (tmp_path / "codex-openrouter").is_dir()
     assert s.params("thread/start")[0]["model"] == GLM
@@ -262,8 +249,9 @@ def test_a_cli_asked_its_version_or_updated_is_given_no_providers_key(
 # --- /usage and the picker ----------------------------------------------------------------------------------------
 
 
-async def test_usage_reads_todays_free_requests_from_the_key(tmp_path: Path, openrouter: OpenRouter) -> None:
-    s = OrSession(tmp_path, openrouter)
+async def test_usage_reads_todays_free_requests_from_the_key_in_words_the_window_shows(
+        tmp_path: Path, openrouter: OpenRouter) -> None:
+    s = OrSession(tmp_path, openrouter)  # the key says 32 of today's 1000 free requests are used, 968 left
     await s.ready()
     await s.orch.read_limits()
     got = await s.until(lambda e: isinstance(e, CallFailed) or (isinstance(e, UsageUpdated) and e.answers))
@@ -273,26 +261,14 @@ async def test_usage_reads_todays_free_requests_from_the_key(tmp_path: Path, ope
     assert (limits[0].name, limits[0].label, limits[0].used_percent) == (FREE_REQUESTS, FREE_LABEL, 3.2)
     assert limits[0].resets_at is not None and limits[0].resets_at.endswith("T00:00:00Z")
     assert fresh.plan_words(limits) == "free requests today 97% left"
+    status = limits[0].status or ""
+    assert "32 of 1000" in status and "968 left" in status  # beside the share used
 
     openrouter.key_body = {"data": {"limit": None}}
     await s.orch.read_limits()
     failed = await s.until(lambda e: isinstance(e, CallFailed))
     assert failed[-1] == CallFailed("read_limits", keyed.key_refusal(OPENROUTER, {"limit": None}))
     assert s.params("account/rateLimits/read") == []  # Codex is not asked: its answer is OpenAI's
-    await s.close()
-
-
-async def test_usage_says_how_many_free_requests_are_used_and_left_in_words_the_window_shows(
-        tmp_path: Path, openrouter: OpenRouter) -> None:
-    openrouter.key_body = {"data": {**openrouter.key_body["data"],
-                                    "free_model_daily_requests": {"used": 44, "limit": 1000, "remaining": 956}}}
-    s = OrSession(tmp_path, openrouter)
-    await s.ready()
-    await s.orch.read_limits()
-    got = await s.until(lambda e: isinstance(e, CallFailed) or (isinstance(e, UsageUpdated) and e.answers))
-    assert isinstance(got[-1], UsageUpdated), got
-    (limit,) = got[-1].limits
-    assert "44 of 1000" in (limit.status or "") and "956 left" in (limit.status or "")  # beside the share used
     await s.close()
 
 
@@ -376,10 +352,3 @@ def test_jobs_does_not_give_a_kind_a_paid_model_an_old_list_still_holds(tmp_path
     assert line.startswith(keyed.model_refusal(OPENROUTER, GLM_PAID, [])) and saved == []
     job_commands.jobs(SimpleNamespace(state_dir=state), settings, f"review {GLM}")
     assert saved == [(("jobs", "review"), f"openrouter {GLM}")]
-
-
-def test_the_trace_keeps_a_free_ids_suffix() -> None:
-    from agent_bridge.chat import trace
-
-    assert trace.safe_model(GLM, "openrouter") == GLM
-    assert trace.safe_model("z-ai/glm-5.3:paid", "openrouter") is None  # only `:free` is an id's suffix

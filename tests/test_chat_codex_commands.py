@@ -14,9 +14,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_chat_codex import THREAD, Session, _activity, _at, _method, _of, _steps
+from test_chat_codex import MARK, THREAD, Session, _activity, _at, _marked, _method, _of, _steps
+from test_chat_codex_mode_holds import _startup
 from test_chat_codex_resume import _reply, _resume_steps, _settled
+from test_chat_codex_sessions import Switch
 
+from agent_bridge.chat import codex as codex_adapter
 from agent_bridge.chat.codex import (
     COMMANDS,
     COMPACT,
@@ -27,6 +30,7 @@ from agent_bridge.chat.codex import (
     NO_NAME,
     RENAME,
     RENAME_REFUSED,
+    RENAME_UNCONFIRMED,
 )
 from agent_bridge.chat.contract import (
     Activity,
@@ -167,7 +171,7 @@ async def test_rename_writes_the_call_sends_session_ready_with_the_name_then_one
     again = _of(events, SessionReady)
     assert len(again) == 1 and again[0].name == "river notes"
     assert (again[0].session_id, again[0].model, again[0].slash_commands) == (THREAD, ready.model, COMMANDS)
-    assert events[-1] == Notice(NAMED.format(name="river notes"))
+    assert events[-1] == Notice(NAMED.format(name="river notes")) and events[-1].command == "rename"
     assert events.index(again[0]) < len(events) - 1  # the facts first, then the line
     assert not _of(events, CallFailed)
     await s.close()
@@ -180,7 +184,7 @@ async def test_rename_with_nothing_typed_says_the_name_and_how_to_set_one_and_wr
     await s.ready()
     await s.orch.run_command("rename", "")
     first = await s.until(lambda e: isinstance(e, Notice))
-    assert first[-1] == Notice(NO_NAME)
+    assert first[-1] == Notice(NO_NAME) and first[-1].command == "rename"
     assert RENAME not in _methods(s)
     await s.orch.run_command("rename", "river notes")
     await s.until(lambda e: isinstance(e, Notice))
@@ -203,7 +207,6 @@ async def test_a_name_of_spaces_is_sent_empty_and_codex_refusal_is_one_line(tmp_
     events = await s.until(lambda e: isinstance(e, (CallFailed, Notice)))
     assert s.params(RENAME)[-1] == {"threadId": THREAD, "name": ""}
     assert events[-1] == CallFailed("run_command", RENAME_REFUSED.format(message="thread name must not be empty"))
-    assert events[-1].message == "Codex did not rename the session: thread name must not be empty"
     assert not _of(events, SessionReady)  # the name is still the one before
     await s.orch.run_command("rename", "")
     still = await s.until(lambda e: isinstance(e, Notice))
@@ -223,4 +226,32 @@ async def test_a_reopened_session_has_its_name_from_the_resume_reply(tmp_path: P
     await s.orch.run_command("rename", "")
     said = await s.until(lambda e: isinstance(e, Notice))
     assert said[-1] == Notice(NAME_NOW.format(name="river notes"))
+    await s.close()
+
+
+def _out(rid: int, method: str) -> dict[str, Any]:
+    return {"dir": "out", "msg": {"id": rid, "method": method, "params": {}}}
+
+
+def _in(msg: dict[str, Any]) -> dict[str, Any]:
+    return {"dir": "in", "msg": msg}
+
+
+@pytest.fixture
+def short_holds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(codex_adapter, "HOLD_SECONDS", 1.0, raising=False)
+
+
+async def test_a_rename_answered_after_its_bound_is_not_confirmed_then_shows_the_name_with_no_second_outcome(
+        tmp_path: Path, short_holds: None) -> None:
+    """`switch`'s start-up; `thread/name/set` answered `{}` only after its bound (made up)."""
+    s = Session(tmp_path, _startup(Switch().start) + [_out(960, RENAME), {"dir": "sleep", "s": 1.6},
+                                                     _in({"id": 960, "result": {}}), MARK])
+    await s.ready()
+    await s.orch.run_command("rename", "river")
+    got = await s.until(_marked, timeout=5)
+    assert _of(s.events, CallFailed) == [CallFailed("run_command", RENAME_UNCONFIRMED.format(name="river"))]
+    late = [e for e in got if isinstance(e, SessionReady)]
+    assert late and late[-1].name == "river"
+    assert not [e for e in s.events if isinstance(e, Notice) and e.command == "rename"]
     await s.close()

@@ -107,12 +107,14 @@ def _fixture_models() -> set[str]:
     return found - {"", "<synthetic>"}
 
 
-@pytest.mark.parametrize(("route", "model"), [("nvidia", "private/plan.rst"), ("codex", "notes.rst"),
-                                              ("agy", "plan.txt"), ("nvidia", "nvidia/notes.md"),
-                                              ("codex", "release-1.2.zip"), ("nvidia", "a:b"),
-                                              ("codex", "gpt-6.3-astra\n")])
+@pytest.mark.parametrize(("route", "model", "stored"), [
+    ("nvidia", "private/plan.rst", None), ("codex", "notes.rst", None), ("agy", "plan.txt", None),
+    ("nvidia", "nvidia/notes.md", None), ("codex", "release-1.2.zip", None), ("nvidia", "a:b", None),
+    ("codex", "gpt-6.3-astra\n", None),
+    ("openrouter", "z-ai/glm-5.3:free", "z-ai/glm-5.3:free"),  # only OpenRouter's `:free` is an id's suffix
+    ("openrouter", "z-ai/glm-5.3:paid", None)])
 def test_a_model_id_a_route_reports_is_kept_and_a_files_name_never_reaches_the_record(
-        state: Path, route: str, model: str) -> None:
+        state: Path, route: str, model: str, stored: str | None) -> None:
     models = sorted(_fixture_models())
     assert len(models) > 20 and "gpt-6.2-sol" in models and "nvidia/nemotron-3-ultra-550b-a55b" in models
     assert trace.write(state, [trace.Row("usage", "turn", {"calls": 1}, model=m) for m in models])
@@ -124,8 +126,9 @@ def test_a_model_id_a_route_reports_is_kept_and_a_files_name_never_reaches_the_r
     assert session.writer.flush(2.0)
     rows = trace.read_rows(state) or []
     assert sorted(r.model for r in rows if r.kind == "usage") == models  # every id the routes report is kept
-    assert [r.model for r in rows if r.kind == "session"] == [None]  # the file's name is not stored: no model
-    assert model not in {r.model for r in rows}
+    assert [r.model for r in rows if r.kind == "session"] == [stored]  # a file's name is not stored: no model
+    if stored is None:
+        assert model not in {r.model for r in rows}
 
 
 # --- (ii) this window's counts only -------------------------------------------------------------------------------

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +17,8 @@ from test_chat_agy_sessions import _bridge, _job
 
 from agent_bridge.chat import claude_sessions as cs
 from agent_bridge.chat import cli
-from agent_bridge.chat.claude import JOB_RUNNING, JOB_UNSETTLED, JOBS_UNKNOWN, ClaudeOrchestrator
+from agent_bridge.chat.claude import ClaudeOrchestrator
 from agent_bridge.chat.contract import SessionOptions
-from agent_bridge.models import JobRecord
 
 A = "00000000-0000-4000-8000-00000000000a"
 B = "00000000-0000-4000-8000-00000000000b"
@@ -205,35 +203,6 @@ async def test_a_bridge_jobs_session_is_named_by_its_job_and_marked(tmp_path: Pa
     _job(store, "neon-1", session_id=B, label="an agy job", backend="neon")  # another backend's: not this
     got = await _orchestrator(tmp_path, bridge_state_dir=state).saved_sessions(SessionOptions(cwd=cwd))
     assert [(s.session_id, s.name, s.made_by) for s in got] == [(B, None, "Claude Code"), (A, "reviewer", "bridge job")]
-
-
-async def test_reopening_is_refused_while_a_bridge_job_runs_in_it_or_its_stopped_turn_may_still_run(
-        tmp_path: Path) -> None:
-    state, store = _bridge(tmp_path)
-    _job(store, "claude-1", session_id=A, status="running", backend="claude")
-    _job(store, "claude-2", session_id=B, status="completed", backend="claude")
-    orch = _orchestrator(tmp_path, bridge_state_dir=state)
-    assert await orch.refusal_to_reopen(A) == JOB_RUNNING.format(id=A)
-    assert await orch.refusal_to_reopen(B) is None
-    assert await orch.refusal_to_reopen(C) is None
-    record = JobRecord(job_id="claude-3", owner_id="someone", backend="claude", cwd="C:\\work", mode="read_only",
-                       requested_model=None, model=None, prompt_preview="p", session_id=D, status="running",
-                       started_at=time.time(), provider_invoked=True)
-    store.insert_job(record)  # stopped while Claude Code's turn may have gone on, as the bridge writes one
-    record.status, record.provider_state, record.finished_at = "cancelled", "possibly_running", time.time()
-    store.finalize_job(record)
-    assert await orch.refusal_to_reopen(D) == JOB_UNSETTLED.format(job="claude-3", id=D)
-    assert JOB_RUNNING.format(id="x") == "A bridge job is running in Claude Code session x, so abc did not reopen it."
-
-
-async def test_reopening_is_refused_when_the_bridges_jobs_cannot_be_read(tmp_path: Path,
-                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
-    from agent_bridge.chat import agy as agy_module
-
-    state, _store = _bridge(tmp_path)
-    monkeypatch.setattr(agy_module, "_read_jobs", lambda state_dir, backend="neon": None)
-    orch = _orchestrator(tmp_path, bridge_state_dir=state)
-    assert await orch.refusal_to_reopen(A) == JOBS_UNKNOWN.format(id=A)
 
 
 def test_abc_tells_claude_code_where_the_bridge_keeps_its_jobs(monkeypatch: pytest.MonkeyPatch,

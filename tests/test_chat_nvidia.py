@@ -14,6 +14,7 @@ import asyncio
 import copy
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -179,9 +180,6 @@ async def test_no_key_ends_the_start_with_one_line_and_starts_nothing(
     s = NvSession(tmp_path / "missing", "turns", base_env=_clean_env())
     await s.start()
     assert await _ended(s) == SessionEnded("failed_to_start", None, NO_KEY.format(name="NVIDIA_API_KEY"))
-    assert NO_KEY.format(name="NVIDIA_API_KEY") == (
-        "The NVIDIA route needs an API key in the environment variable NVIDIA_API_KEY, and it is not set. Set it in "
-        "the terminal that starts abc, then start abc again.")
     assert not s.log.exists() and not (tmp_path / "missing" / "codex-nvidia").exists()
     await s.orch.close()
 
@@ -207,20 +205,7 @@ async def test_codex_is_launched_with_its_own_home_and_the_provider_flags_and_no
     stale = "codex_home" if os.name == "nt" else "CODEX_HOME"  # replaced whatever its case on Windows
     argv, env = launch(settings, ["codex"], environ={stale: "elsewhere", "NVIDIA_API_KEY": KEY, "KEEP": "kept"},
                        config_overrides=["extra=1"], extra_args=("--flag",), is_windows=True)
-    assert argv == ["codex", "app-server", "--stdio",
-                    "-c", 'model_providers.nvidia.name="NVIDIA"',
-                    "-c", 'model_providers.nvidia.base_url="https://integrate.api.nvidia.com/v1"',
-                    "-c", 'model_providers.nvidia.env_key="NVIDIA_API_KEY"',
-                    "-c", 'model_providers.nvidia.wire_api="responses"',
-                    "-c", 'model_provider="nvidia"',
-                    "-c", 'web_search="disabled"',
-                    "-c", "features.goals=false",
-                    "-c", "features.prefer_mxc=true",
-                    "-c", 'windows.sandbox="unelevated"',
-                    "-c", 'shell_environment_policy.exclude=["NVIDIA_API_KEY"]',
-                    "-c", "suppress_unstable_features_warning=true",
-                    "-c", "extra=1", "--flag"]
-    assert env == {"CODEX_HOME": home, "NVIDIA_API_KEY": KEY, "KEEP": "kept"}
+    assert env == {"CODEX_HOME": home, "NVIDIA_API_KEY": KEY, "KEEP": "kept"}  # the values: the stand-in logs names
     assert not any("mcp_servers" in part for part in argv)
 
     # Through the stand-in: the argv it was started with, the home made at start, the key nowhere abc writes.
@@ -291,34 +276,77 @@ def test_the_key_and_the_job_markers_stay_out_of_the_handed_bridge_whatever_name
     assert config["mcp_servers"]["agent-bridge"]["env_vars"] == ["NVIDIA_API_KEY"]
 
 
-def test_the_handed_bridge_is_told_the_settings_state_folder_when_the_environment_names_none(tmp_path: Path) -> None:
-    # So the bridge Codex starts and abc's watch of its jobs read one folder, whatever the child's home resolves to.
-    config = bridge_server_config(_settings(tmp_path), command=["bridge.exe"], environ={"PATH": "x"})
-    assert config["mcp_servers"]["agent-bridge"]["env"] == {"AGENT_BRIDGE_STATE_DIR": str(tmp_path / "state"),
-                                                            "AGENT_BRIDGE_HOST_LIMIT_SECONDS": "600"}
+STATE, LIMIT = "AGENT_BRIDGE_STATE_DIR", "AGENT_BRIDGE_HOST_LIMIT_SECONDS"
+# What the environment says, what abc adds (`bridge_env`), and what the handed bridge is told of the state folder
+# ("settings": the settings' folder; "rel-state": that folder made absolute against the session's) and of its tool
+# limit. The bridge reads a blank folder as unset and falls back to `~/.agent-bridge`, so a blank one is not handed.
+# The limit is the one abc gives Codex (`tool_timeout_sec`), since the bridge cannot read the NVIDIA home's config.
+HANDED = [
+    ({"PATH": "x"}, None, "settings", "600"),
+    ({LIMIT: "60"}, None, "settings", "600"),
+    ({LIMIT: "60"}, {LIMIT: "1200"}, "settings", "1200"),
+    *(({name: blank, "PATH": "x"}, None, "settings", "600")
+      for name in ([STATE, STATE.lower()] if os.name == "nt" else [STATE]) for blank in ("", "  ", "\t")),
+    ({STATE: "rel-state", "PATH": "x"}, None, "rel-state", "600"),
+    *([({LIMIT.lower(): "60"}, None, "settings", "600")] if os.name == "nt" else []),  # one variable whatever its case
+]
 
 
-def test_the_handed_bridge_is_told_the_tool_limit_codex_is_given_whatever_the_environment_says(
-        tmp_path: Path) -> None:
-    # The bridge Codex starts cannot see the NVIDIA home's config, so it is told the limit abc gives Codex
-    # (`tool_timeout_sec`). Red when it is not set, when the environment's value (in any case on Windows) is kept,
-    # or when `bridge_env` can no longer override it.
-    def env_of(environ: dict[str, str], bridge_env: dict[str, str] | None = None) -> dict[str, str]:
-        config = bridge_server_config(_settings(tmp_path), command=["bridge.exe"], environ=environ,
-                                      bridge_env=bridge_env)
-        server = config["mcp_servers"]["agent-bridge"]
-        assert server["tool_timeout_sec"] == 600
-        return server["env"]
+@pytest.mark.parametrize(("environ", "bridge_env", "folder", "limit"), HANDED)
+def test_the_handed_bridge_is_told_the_state_folder_abc_reads_and_the_tool_limit_codex_is_given(
+        tmp_path: Path, environ: dict[str, str], bridge_env: dict[str, str] | None, folder: str, limit: str) -> None:
+    session = tmp_path / "project"
+    config = bridge_server_config(_settings(tmp_path), command=["bridge.exe"], environ=environ, bridge_env=bridge_env,
+                                  cwd=str(session))
+    server = config["mcp_servers"]["agent-bridge"]
+    state = str(tmp_path / "state") if folder == "settings" else str((session / folder).resolve())
+    assert server["env"] == {STATE: state, LIMIT: limit} and server["tool_timeout_sec"] == 600
 
-    state = str(tmp_path / "state")
-    assert env_of({"PATH": "x"}) == {"AGENT_BRIDGE_STATE_DIR": state, "AGENT_BRIDGE_HOST_LIMIT_SECONDS": "600"}
-    assert env_of({"AGENT_BRIDGE_HOST_LIMIT_SECONDS": "60"}) == {
-        "AGENT_BRIDGE_STATE_DIR": state, "AGENT_BRIDGE_HOST_LIMIT_SECONDS": "600"}
+
+def _link(link: Path, target: Path) -> None:
+    """A folder link: a junction on Windows (no privilege needed), else a symbolic link."""
     if os.name == "nt":
-        assert env_of({"agent_bridge_host_limit_seconds": "60"}) == {
-            "AGENT_BRIDGE_STATE_DIR": state, "AGENT_BRIDGE_HOST_LIMIT_SECONDS": "600"}
-    assert env_of({"AGENT_BRIDGE_HOST_LIMIT_SECONDS": "60"}, {"AGENT_BRIDGE_HOST_LIMIT_SECONDS": "1200"}) == {
-        "AGENT_BRIDGE_STATE_DIR": state, "AGENT_BRIDGE_HOST_LIMIT_SECONDS": "1200"}
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def test_a_relative_state_folder_with_dotdot_is_the_folder_a_process_in_a_linked_session_folder_makes(
+        tmp_path: Path) -> None:
+    """The session's folder is a link to a folder two levels down. The handed folder is the one a process started in
+    the session's folder (as Codex starts the bridge) makes from the relative value, whatever the system makes of
+    `..` after a link (POSIX follows the link; Windows reads `..` by name)."""
+    real = tmp_path / "deep" / "real"
+    real.mkdir(parents=True)
+    session = tmp_path / "project"
+    _link(session, real)
+    relative = os.path.join("..", "state")
+    config = bridge_server_config(_settings(tmp_path), command=["bridge.exe"],
+                                  environ={STATE: relative, "PATH": "x"}, cwd=str(session))
+    handed = Path(config["mcp_servers"]["agent-bridge"]["env"][STATE])
+    subprocess.run([sys.executable, "-c", f"import os; os.makedirs({relative!r})"], cwd=session, check=True)
+    assert handed.is_dir() and handed.is_absolute()
+
+
+@pytest.mark.parametrize(("value", "handed"), [("  ", "settings"), ("rel-state", "rel-state")])
+async def test_abc_watches_the_bridges_jobs_in_the_folder_it_hands_that_bridge(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str, handed: str) -> None:
+    """abc runs in another folder than the session's and was told another folder for the bridge's jobs: the bridge is
+    handed the settings' folder (for a blank value) or the relative one made absolute against the session's folder,
+    and abc watches the jobs there."""
+    elsewhere = tmp_path / "abc-cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    s = NvSession(tmp_path, "turns", base_env=_base_env(tmp_path, **{STATE: value}),
+                  bridge_state_dir=tmp_path / "told")
+    await s.ready()  # the session's folder is tmp_path
+    told = s.params("thread/start")[0]["config"]["mcp_servers"]["agent-bridge"]["env"][STATE]
+    assert told == (str(tmp_path / "state") if handed == "settings" else str((tmp_path / handed).resolve()))
+    assert s.orch._bridge.state_dir == Path(told)
+    assert s.records("mismatch") == []
+    await s.close()
 
 
 # --- 5. no silent retry -------------------------------------------------------------------------------------------
@@ -339,8 +367,6 @@ async def test_a_refused_config_is_not_sent_again_without_it(tmp_path: Path) -> 
 
 async def test_a_bridge_that_does_not_start_is_one_line_outside_any_turn(tmp_path: Path) -> None:
     line = Notice(BRIDGE_FAILED.format(error=BRIDGE_ERROR))
-    assert line.text == ("The bridge did not start, so its tools are missing from this session. Codex says: "
-                         + BRIDGE_ERROR)
     s = NvSession(tmp_path / "after", "bridge_failed", bridge_command=[str(tmp_path / "no_such_bridge.exe")])
     await s.ready()
     await s.until(lambda e: isinstance(e, Notice))

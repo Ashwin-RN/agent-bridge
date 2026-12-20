@@ -10,7 +10,9 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from agent_bridge.config import DEFAULT_CODEX_MODEL
+from agent_bridge.backends.registry import get_default_registry
+from agent_bridge.config import (DEFAULT_CLAUDE_EFFORT, DEFAULT_CLAUDE_MODEL, DEFAULT_CODEX_EFFORT,
+                                  DEFAULT_CODEX_MODEL)
 from agent_bridge.quota import claude_quota_from_rate_limit
 from agent_bridge.storage import BridgeStore
 
@@ -69,7 +71,6 @@ async def test_stdio_mcp_handshake_tools_and_default_timeout(
             assert "  Claude plan             " + "\u2588" * 8 + "\u2591" * 2 + "  75%" in dash_payload["text"]
             claude_pool = next(p for p in dash_payload["quota"]["pools"] if p["pool"] == "claude")
             assert (claude_pool["pool"], claude_pool["five_hour"]["left_percent"]) == ("claude", 75)
-            assert dash_payload["quota"]["pools"][-1]["pool"] == "openrouter"
 
             usage_res = await session.call_tool("usage", {"period": "session"})
             assert not usage_res.is_error
@@ -95,11 +96,11 @@ async def test_stdio_mcp_handshake_tools_and_default_timeout(
             assert lb_payload["backends"]["codex"]["healthy"] is False
             assert lb_payload["backends"]["codex"]["available"] is False
             assert lb_payload["backends"]["codex"]["default_model"] == DEFAULT_CODEX_MODEL
-            assert lb_payload["backends"]["codex"]["default_effort"] == "high"
+            assert lb_payload["backends"]["codex"]["default_effort"] == DEFAULT_CODEX_EFFORT
             assert lb_payload["backends"]["claude"]["command_found"] is False
             assert lb_payload["backends"]["claude"]["available"] is False
-            assert lb_payload["backends"]["claude"]["default_model"] == "sonnet"
-            assert lb_payload["backends"]["claude"]["default_effort"] == "high"
+            assert lb_payload["backends"]["claude"]["default_model"] == DEFAULT_CLAUDE_MODEL
+            assert lb_payload["backends"]["claude"]["default_effort"] == DEFAULT_CLAUDE_EFFORT
             assert lb_payload["nesting"] == {"nested": False}
 
             # The host is not assumed to be any one CLI, and every backend is offered to it.
@@ -117,4 +118,6 @@ async def test_stdio_mcp_handshake_tools_and_default_timeout(
                 {"backend": "neon", "prompt": "x", "mode": "edit", "worktree": True},
             )
             assert wt.is_error
-            assert "only supported for the 'codex', 'claude', 'nvidia', and 'openrouter' backends" in wt.content[0].text
+            # The refusal names every backend that can run in a worktree, and no other.
+            for adapter in get_default_registry().adapters():
+                assert (repr(adapter.name) in wt.content[0].text) is adapter.capabilities.worktree, adapter.name

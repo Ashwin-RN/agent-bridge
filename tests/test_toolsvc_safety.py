@@ -80,7 +80,14 @@ async def test_a_symlink_out_of_the_project_is_not_followed(tmp_path: Path) -> N
 SECRETS = {".env": "API_KEY=secret-value-1", "config/.env.local": "TOKEN=secret-value-2",
            "deploy/server.pem": "-----BEGIN secret-value-3", ".ssh/known": "secret-value-4",
            "id_rsa": "secret-value-5", ".npmrc": "//registry/:_authToken=secret-value-6",
-           "creds/credentials.json": "secret-value-7", ".git/config": "url = https://secret-value-8@host"}
+           "creds/credentials.json": "secret-value-7", ".git/config": "url = https://secret-value-8@host",
+           ".envrc": "export TOKEN=secret-value-a", ".gitconfig": "[credential] secret-value-b",
+           "infra/terraform.tfvars": "key = secret-value-c", "keys/private.key.bak": "secret-value-d",
+           "certs/site.pem.old": "secret-value-e", "infra/x.tfstate.backup": "secret-value-f",
+           "infra/vars.tfvars.json": "secret-value-g", ".docker/config.json": "secret-value-h",
+           "vault.KDBX": "secret-value-i", "Cert.P12": "secret-value-j", ".pypirc": "secret-value-k",
+           ".htpasswd": "secret-value-l", "app.keystore": "secret-value-m"}
+HIDDEN = [f"secret-value-{n}" for n in "123456789abcdefghijklm"]  # secret-value-0 is in no secrets file
 
 
 def _secrets_project(tmp_path: Path) -> tuple[Path, Path]:
@@ -99,8 +106,8 @@ async def test_a_secrets_file_named_directly_is_refused(tmp_path: Path) -> None:
     async with tools_server(root, state) as client:
         result = await client.call_tool("inspect", {"requests": requests})
     out = text(result)
-    for n in range(1, 9):
-        assert f"secret-value-{n}" not in out
+    for value in HIDDEN:
+        assert value not in out
     assert out.count("files that usually hold secrets are not shown") == len(requests)
 
 
@@ -114,8 +121,8 @@ async def test_a_secrets_file_is_skipped_by_search_and_glob_and_counted(tmp_path
             {"path": ".", "symbol": "secret_marker"}]})
     out = text(result)
     assert "## 4. .: no definition of secret_marker found" in out
-    for n in range(1, 10):
-        assert f"secret-value-{n}" not in out
+    for value in HIDDEN:
+        assert value not in out
     assert "secret-value-0" in out  # the search ran, and found the one file that is not a secret
     for rel in SECRETS:
         if rel != ".git/config":  # `config` is also the name of a plain folder here, rightly listed

@@ -22,6 +22,7 @@ from agent_bridge.chat.contract import ImageAttachment
 PNG = b"\x89PNG\r\n\x1a\n rest"
 JPEG = b"\xff\xd8\xff\xe0 rest"
 GIF = b"GIF87a rest"
+GIF89 = b"GIF89a rest"
 WEBP = b"RIFF\x10\x00\x00\x00WEBPVP8 "
 NOT_PNG = b"<html>not a picture</html>"
 
@@ -53,7 +54,8 @@ def test_a_file_named_as_a_picture_whose_bytes_are_none_is_refused(tmp_path: Pat
 
 
 @pytest.mark.parametrize("data, kind", [(PNG, "image/png"), (JPEG, "image/jpeg"), (GIF, "image/gif"),
-                                        (WEBP, "image/webp")], ids=["png", "jpeg", "gif", "webp"])
+                                        (GIF89, "image/gif"), (WEBP, "image/webp")],
+                         ids=["png", "jpeg", "gif87a", "gif89a", "webp"])
 @pytest.mark.parametrize("name", ["shot.png", "shot.jpg", "shot.gif", "shot.webp"])
 def test_a_picture_is_sent_as_what_its_bytes_say_whatever_its_name(tmp_path: Path, name: str, data: bytes,
                                                                   kind: str) -> None:

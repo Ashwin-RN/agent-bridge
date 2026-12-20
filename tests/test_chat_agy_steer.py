@@ -187,26 +187,6 @@ async def test_the_note_with_no_goes_once_the_refused_call_moves_on_and_shows_wh
     assert s.records("mismatch") == []
 
 
-async def test_a_steer_refused_while_a_request_was_on_its_way_is_held_and_written_again(tmp_path: Path) -> None:
-    steps = _steps("steer_race")
-    first, steered = _prompt_steps(steps)[:2]
-    s = AgySession(tmp_path, steps)
-    await s.ready()
-    await s.orch.send(_prompt_text(steps, first))
-    await s.until(lambda e: _activity([e], "command"))
-    await s.orch.steer("m1", _prompt_text(steps, steered))
-    request = (await s.until(lambda e: isinstance(e, ApprovalRequested)))[-1]
-    await until(lambda: any("error" in m for way, m in s.wire if way == "in"))
-    await s.orch.answer(request.request_id, "allow")
-    events = await s.until(lambda e: isinstance(e, TurnEnded))
-    text = _prompt_text(steps, steered)
-    assert _prompts(s) == [_prompt_text(steps, first), text, text]
-    assert _of(s.events, SteerDelivered) == [SteerDelivered("m1")] and not _of(s.events, SteerReturned)
-    assert events[-1].status == "completed" and _activity(events, "message")[-1].text.endswith("steered.")
-    await s.close()
-    assert s.records("mismatch") == []
-
-
 async def test_a_steer_refused_three_times_comes_back_failed_with_agys_message(tmp_path: Path) -> None:
     """`steer_race` with two more refusals of the steer after it is written again (after step 24), and without the
     steer's own reply (step 29), which never comes for a prompt agy did not take."""

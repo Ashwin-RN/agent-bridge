@@ -9,7 +9,6 @@ from pathlib import Path
 
 import anyio
 import pytest
-from test_toolsvc_review import MEASURE, _reading
 from toolsvc_client import project, text, tools_server
 
 WINDOWS = sys.platform == "win32"
@@ -39,32 +38,6 @@ async def test_a_state_folder_inside_the_project_is_never_shown_by_inspect(tmp_p
     assert ".abc-state" not in out.split("## 6.")[1].split("## 7.")[0]  # not even its name in the listing
     assert out.count("abc's own state folder") == 3
     assert "1: plain-text" in out
-
-
-# --- 2. a search of very long matching lines --------------------------------------------------------------
-
-@pytest.mark.skipif(not WINDOWS, reason="the peak is read with a Windows call")
-async def test_a_search_of_many_long_matching_lines_stays_small_in_memory(tmp_path: Path) -> None:
-    root, state = project(tmp_path)
-    stored = state / "results" / "sess-1"
-    stored.mkdir(parents=True)
-    line = b"z" * (1024 * 1024 - 1) + b"\n"
-    with (stored / "call_1.txt").open("wb") as fh:
-        for _ in range(400):
-            fh.write(line)
-    (root / "long.txt").write_bytes(b"q" * 3000 + b"\n" * 1 + (b"q" * 3000 + b"\n") * 5000)
-    peak_file = tmp_path / "peak.txt"
-    async with tools_server(root, state, args=["-I", "-c", MEASURE, str(peak_file)]) as client:
-        base = await _reading(peak_file)
-        assert base > 10 * 1024 * 1024
-        recalled = text(await client.call_tool("recall", {"id": "call_1", "find": "z", "limit": 400,
-                                                          "context": 0}))
-        found = text(await client.call_tool("inspect", {"requests": [{"path": "long.txt", "find": "q",
-                                                                      "limit": 1000, "context": 0}]}))
-        peak = await _reading(peak_file)
-    assert "400 matching lines" in recalled and len(recalled) < 40_000
-    assert "5001 matching lines" in found and len(found) < 40_000
-    assert peak - base < 250 * 1024 * 1024, f"the server grew by {(peak - base) // 2**20} MiB"
 
 
 # --- 3. the search worker ------------------------------------------------------------------------------

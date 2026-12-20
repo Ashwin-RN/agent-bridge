@@ -151,31 +151,3 @@ def test_save_refuses_a_mode_that_asks_nothing_a_wrong_type_and_an_unknown_key(
     with pytest.raises(ValueError):
         loaded.save(key, value)  # type: ignore[arg-type]
     assert not path.exists()
-
-
-# --- the modes that ask nothing, as each route lists them (Capabilities.unattended_modes) --------------------------
-
-
-def test_each_route_lists_its_unattended_modes() -> None:
-    from agent_bridge.chat.agy import AgyOrchestrator
-    from agent_bridge.chat.claude import ClaudeOrchestrator
-    from agent_bridge.chat.codex import FULL_ACCESS, CodexOrchestrator
-    from agent_bridge.chat.demo import CAPABILITIES
-    from agent_bridge.chat.nvidia import NvidiaOrchestrator
-
-    assert ClaudeOrchestrator()._capabilities().unattended_modes == ("bypassPermissions",)  # also when not offered
-    assert CodexOrchestrator()._capabilities().unattended_modes == (FULL_ACCESS,)
-    assert NvidiaOrchestrator()._capabilities().unattended_modes == (FULL_ACCESS,)
-    assert AgyOrchestrator()._capabilities().unattended_modes == ()
-    assert CAPABILITIES.unattended_modes == ("bypass",)
-    assert set(CAPABILITIES.unattended_modes) <= {mode.id for mode in CAPABILITIES.modes}
-
-
-def test_the_never_saved_list_holds_every_routes_unattended_modes() -> None:
-    from agent_bridge.chat.agy import AgyOrchestrator
-    from agent_bridge.chat.claude import ClaudeOrchestrator
-    from agent_bridge.chat.codex import CodexOrchestrator
-    from agent_bridge.chat.nvidia import NvidiaOrchestrator
-
-    for route in (ClaudeOrchestrator, CodexOrchestrator, NvidiaOrchestrator, AgyOrchestrator):
-        assert set(route()._capabilities().unattended_modes) <= NEVER_SAVED_MODES, route.__name__

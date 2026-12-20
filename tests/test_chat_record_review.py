@@ -337,61 +337,6 @@ def test_record_delete_with_wildcards_deletes_nothing(given: str, state: Path, p
     assert len(conversations(state)) == 1 and entries(state)
 
 
-# --- 11. what counts as a secrets file --------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("command", ["pytest -k credentials", "python -c 'item.key = 4'",
-                                     "python -c 'import secrets; print(secrets.token_hex(8))'",
-                                     "git status; echo see .git folder"])
-def test_commands_that_only_mention_a_secret_name_keep_the_turn(command: str, state: Path, project: Path,
-                                                                monkeypatch: pytest.MonkeyPatch) -> None:
-    migrate()
-    (project / ".git").mkdir()
-    (project / ".git" / "config").write_text("[core]\n", encoding="utf-8")
-    steps = [act("command", text=command, item_id="k1"),
-             act("command_result", text=command, output="ok", exit_code=0, item_id="k1")]
-    orch = ScriptedOrchestrator(ready(S1, project, "codex"), [claude_turn(project, *steps)])
-    assert play(monkeypatch, orch, "--orchestrator", "codex", "-p", ASK) == 0
-    assert "reply" in {row["kind"] for row in entries(state)}
-
-
-def test_a_search_whose_matched_text_names_a_secret_file_keeps_the_turn(state: Path, project: Path,
-                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
-    migrate()
-    steps = [act("tool_call", tool="Grep", input={"pattern": "credentials"}, item_id="g9"),
-             act("tool_result", tool="Grep", output="uploader.py:3:open('credentials.json')  # see .env", item_id="g9"),
-             act("command", text="rg -n token", item_id="k9"),
-             act("command_result", text="rg -n token", output="uploader.py:4:secrets.token_hex()", exit_code=0,
-                 item_id="k9")]
-    orch = ScriptedOrchestrator(ready(S1, project), [claude_turn(project, *steps)])
-    assert play(monkeypatch, orch, "-p", ASK) == 0
-    assert "reply" in {row["kind"] for row in entries(state)}
-
-
-@pytest.mark.parametrize("case", ["cat .env", "cat .git/config", "search hit in .env", "grep -l lists .env"])
-def test_reading_a_secrets_file_that_is_there_still_keeps_only_the_message(case: str, state: Path, project: Path,
-                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
-    migrate()
-    (project / ".env").write_text("X=1\n", encoding="utf-8")
-    (project / ".git").mkdir()
-    (project / ".git" / "config").write_text("[core]\n", encoding="utf-8")
-    steps = {
-        "cat .env": [act("command", text="cat .env", item_id="k1"),
-                     act("command_result", text="cat .env", output="X=1", exit_code=0, item_id="k1")],
-        "cat .git/config": [act("command", text="cat .git/config", item_id="k1"),
-                            act("command_result", text="cat .git/config", output="[core]", exit_code=0,
-                                item_id="k1")],
-        "search hit in .env": [act("tool_call", tool="Grep", input={"pattern": "X"}, item_id="g1"),
-                               act("tool_result", tool="Grep", output=f"{project / '.env'}:1:X=1", item_id="g1")],
-        "grep -l lists .env": [act("command", text="grep -rl X .", item_id="k1"),
-                               act("command_result", text="grep -rl X .", output="./uploader.py\n./.env", exit_code=0,
-                                   item_id="k1")],
-    }[case]
-    orch = ScriptedOrchestrator(ready(S1, project, "codex"), [claude_turn(project, *steps)])
-    assert play(monkeypatch, orch, "--orchestrator", "codex", "-p", ASK) == 0
-    assert [row["kind"] for row in entries(state)] == ["owner"]
-
-
 # --- 12. work on the screen's loop is capped ---------------------------------------------------------------------------
 
 
@@ -560,19 +505,6 @@ def test_a_long_entry_is_cut_around_the_word_that_matched(question: str, shown: 
     assert shown in line, line
 
 
-# --- 18. unsure ------------------------------------------------------------------------------------------------------
-
-
-def test_a_reply_that_says_what_it_did_not_check_is_marked_unsure(state: Path, project: Path,
-                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
-    migrate()
-    doubt = ("I haven't read the test file, so that cause is the message's claim, not something I checked.")
-    reply = f"The tests pass on main.\n\n{doubt}\n\nThe limit is five, read from uploader.py."
-    orch = ScriptedOrchestrator(ready(S1, project), [claude_turn(project, reply=reply)])
-    assert play(monkeypatch, orch, "-p", ASK) == 0
-    assert [row["text"] for row in entries(state) if row["kind"] == "unsure"] == [doubt]
-
-
 # --- 19. migrate names the file it could not change ------------------------------------------------------------------
 
 
@@ -653,15 +585,19 @@ def test_record_delete_asks_and_refuses_a_prefix_two_ids_share(state: Path, proj
     assert asked and "Delete conversation abcdef01-0000-4000-8000-000000000001" in asked[0]
 
 
-def test_recall_by_id_says_when_an_entry_was_replaced(state: Path, project: Path,
-                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_file_looked_at_twice_is_one_entry_and_an_edit_replaces_the_one_before_which_recall_says(
+        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     migrate()
     edit = act("file_edit", path=str(project / "uploader.py"), tool="Edit", status="ok", item_id="e1")
     for argv in (["-p", ASK], ["-r", S1, "-p", ASK]):
         orch = ScriptedOrchestrator(ready(S1, project), [claude_turn(project, edit)])
         assert play(monkeypatch, orch, *argv) == 0
-    old = next(row["id"] for row in entries(state) if row["kind"] == "changed" and row["status"] == "replaced")
-    done = recall(state, "--id", str(old))
+    got = entries(state)
+    assert len([row for row in got if row["kind"] == "looked" and row["path"] == str(project / "uploader.py")]) == 1
+    changed = [row for row in got if row["kind"] == "changed"]
+    assert [row["status"] for row in changed] == ["replaced", "current"]
+    assert changed[1]["replaces"] == changed[0]["id"]
+    done = recall(state, "--id", str(changed[0]["id"]))
     assert done.returncode == 0 and "(replaced by a later entry)" in done.stdout
 
 
@@ -749,41 +685,6 @@ def test_dropping_a_turn_keeps_the_history_of_a_files_edits_whole(dropped: int, 
         assert set(got) == {first, second}
         assert (got[first]["status"], got[second]["status"], got[second]["replaces"]) == ("replaced", "current",
                                                                                          first)
-
-
-@pytest.mark.parametrize("command,taints", [
-    ("cd sub && cat .env", True),
-    ("Set-Location sub; Get-Content .env", True),
-    ("git -C sub show HEAD:.env", True),
-    ("cd $HOME && cat .env", True),
-    ("pytest -k credentials", False),
-    ("cd src && pytest -k credentials", False),
-])
-def test_a_secrets_file_read_after_changing_folder_is_seen(command: str, taints: bool, state: Path, project: Path,
-                                                           monkeypatch: pytest.MonkeyPatch) -> None:
-    migrate()
-    (project / "sub").mkdir()
-    (project / "sub" / ".env").write_text("X=1\n", encoding="utf-8")
-    (project / "src").mkdir()
-    steps = [act("command", text=command, item_id="k1"),
-             act("command_result", text=command, output="X=1", exit_code=0, item_id="k1")]
-    orch = ScriptedOrchestrator(ready(S1, project, "codex"), [claude_turn(project, *steps)])
-    assert play(monkeypatch, orch, "--orchestrator", "codex", "-p", ASK) == 0
-    assert ([row["kind"] for row in entries(state)] == ["owner"]) is taints
-
-
-@pytest.mark.parametrize("command", ["rg -l X", "cd sub && rg -l X"])
-def test_a_search_that_lists_a_secrets_file_by_its_name_alone_keeps_only_the_message(
-        command: str, state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    migrate()
-    (project / "sub").mkdir()
-    (project / "sub" / ".env").write_text("X=1\n", encoding="utf-8")
-    listed = "uploader.py\nsub/.env" if command.startswith("rg") else ".env"
-    steps = [act("command", text=command, item_id="k1"),
-             act("command_result", text=command, output=listed, exit_code=0, item_id="k1")]
-    orch = ScriptedOrchestrator(ready(S1, project, "codex"), [claude_turn(project, *steps)])
-    assert play(monkeypatch, orch, "--orchestrator", "codex", "-p", ASK) == 0
-    assert [row["kind"] for row in entries(state)] == ["owner"]
 
 
 def test_a_project_folder_with_a_secret_in_its_name_is_stored_scrubbed(state: Path, project: Path,

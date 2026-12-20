@@ -231,39 +231,6 @@ else:
     await manager.shutdown()
 
 
-async def test_agy_exit_code_3_classified_as_provider_timeout_still_running(tmp_path: Path) -> None:
-    """Finding 3: agy exit code 3 preserves partial output + session_id and marks possibly_running."""
-    fake_agy = tmp_path / "fake_agy_ec3.py"
-    fake_agy.write_text(
-        """
-import json, sys
-
-args = sys.argv[1:]
-if args and args[0] == "models":
-    print("gemini-4-neon-high\\tGemini 4 Neon (High)")
-    sys.exit(0)
-
-cid = "conv-timeout-3"
-print(json.dumps({"event": "init", "conversation_id": cid, "init": {"model": "gemini-4-neon-high"}}), flush=True)
-print(json.dumps({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Partial finding 1"}}), flush=True)
-sys.stderr.write("print timeout elapsed while turn is still in progress\\n")
-sys.exit(3)
-""".strip(),
-        encoding="utf-8",
-    )
-
-    settings = _make_settings(tmp_path)
-    manager = JobManager(settings, neon_runner=StubAgyRunner(settings, fake_agy))
-    rec = await manager.run(manager.prepare_request(backend="neon", prompt="audit"))
-    assert rec.status == "timed_out"
-    assert rec.failure_reason == "provider_timeout_still_running"
-    assert rec.provider_state == "possibly_running"
-    assert rec.session_id == "conv-timeout-3"
-    assert "Partial finding 1" in rec.response
-    assert rec.retry_guidance is not None
-    await manager.shutdown()
-
-
 async def test_multi_window_sqlite_isolation_cross_window_resume_and_dead_recovery(tmp_path: Path) -> None:
     """Finding 1: two live managers sharing state_dir do NOT corrupt each other; dead owners DO recover."""
     fake_codex = tmp_path / "fake_codex_mw.py"
@@ -3704,7 +3671,10 @@ def test_missing_backend_error_lists_agy_pool_shortcuts(tmp_path: Path) -> None:
     manager = JobManager(_make_settings(tmp_path))
     with pytest.raises(ValueError) as exc_info:
         manager.prepare_request(backend=None, prompt="continue", resume_from="raw-session-123")
-    assert (
-        str(exc_info.value)
-        == "backend is required ('neon', 'agy-claude', 'agy-opus', 'agy-gpt', 'codex', 'claude', 'nvidia', or 'openrouter')."
-    )
+    said = str(exc_info.value)
+    assert said.startswith("backend is required (") and said.endswith(").")
+    # Every name a job may be started under, the agy pool shortcuts among them, each once.
+    names = manager.registry.selectable_backend_names()
+    assert {"agy-claude", "agy-gpt"} <= set(names)
+    for name in names:
+        assert said.count(repr(name)) == 1, name

@@ -39,7 +39,14 @@ from test_chat_codex import STANDIN, WAIT, _activity, _of, until
 
 from agent_bridge.backends.agy import resolve_agy_command
 from agent_bridge.chat import cli
-from agent_bridge.chat.agy import NEW_REFUSED, AgyOrchestrator, _history
+from agent_bridge.chat.agy import (
+    HELD_FOR_MODE,
+    NEW_REFUSED,
+    NO_MODE,
+    SWITCH_REFUSED,
+    AgyOrchestrator,
+    _history,
+)
 from agent_bridge.chat.contract import (
     ApprovalClosed,
     ApprovalRequested,
@@ -148,137 +155,81 @@ async def test_a_close_while_stop_is_on_its_way_does_not_cut_stop_off_before_it_
     await until(lambda: not any(is_pid_alive(pid) for pid in pids))
 
 
-# --- G9: a steer is delivered on evidence of its own ---------------------------------------------------------------
+# --- G9 and G12: a steer is delivered on evidence of its own ----------------------------------------------------------
 
 
-async def test_a_steer_agy_refuses_after_the_running_prompt_replied_is_not_delivered_and_goes_again(
-        tmp_path: Path) -> None:
-    """`steer_race` with the first prompt's reply (step 25) moved before agy's refusal of the steer (step 21): the
-    reply says nothing of the steer, so the steer is held, written again once the call moves on, and delivered."""
+def _refused_steer(case: str) -> list[dict[str, Any]]:
+    """`steer_race` (the steer, step 18, refused at step 21 while the command's request is on its way; the first
+    prompt's reply, step 25; the steer written again, step 24, and taken, step 27), played as `case` says."""
     steps = _steps("steer_race")
-    first, steered = _prompt_steps(steps)[:2]
-    reply, refusal = _reply_to(steps, first), _at(steps, lambda m: "error" in m)
-    assert (steered, refusal, reply) == (18, 21, 25)
-    s = AgySession(tmp_path, steps[:refusal] + [steps[reply]] + steps[refusal:reply] + steps[reply + 1:])
-    await s.ready()
-    await s.orch.send(_prompt_text(steps, first))
-    await s.until(lambda e: bool(_activity([e], "command")))
-    await s.orch.steer("m1", _prompt_text(steps, steered))
-    request = (await s.until(lambda e: isinstance(e, ApprovalRequested)))[-1]
-    await until(lambda: any("error" in m for way, m in s.wire if way == "in"))
-    await s.until(lambda e: False, timeout=0.3)
-    assert not _of(s.events, SteerDelivered) and not _of(s.events, TurnEnded)
-    await s.orch.answer(request.request_id, "allow")
-    events = await s.until(lambda e: isinstance(e, TurnEnded))
-    text = _prompt_text(steps, steered)
-    assert _prompts(s) == [_prompt_text(steps, first), text, text]
-    assert _of(s.events, SteerDelivered) == [SteerDelivered("m1")] and not _of(s.events, SteerReturned)
-    assert events[-1].status == "completed" and events[-1].error is None
-    await s.close()
-    assert s.records("mismatch") == []
-
-
-async def test_a_refused_steer_whose_call_never_moves_on_after_the_answer_goes_again_after_a_pause(
-        tmp_path: Path) -> None:
-    """The replay above without the call's updates after the answer (steps 23 and 26): every prompt written has
-    replied and agy never says the call moved on, so after a pause the steer is written again anyway, agy takes it
-    (a piece, step 27, then its reply) and the turn ends by itself."""
-    steps = _steps("steer_race")
-    first, steered = _prompt_steps(steps)[:2]
-    reply, refusal = _reply_to(steps, first), _at(steps, lambda m: "error" in m)
-    assert [steps[i]["msg"]["params"]["update"]["status"] for i in (23, 26)] == ["in_progress", "completed"]
-    s = AgySession(tmp_path, steps[:refusal] + [steps[reply]] + steps[refusal:23] + [steps[24]] + steps[27:])
-    await s.ready()
-    await s.orch.send(_prompt_text(steps, first))
-    await s.until(lambda e: bool(_activity([e], "command")))
-    text = _prompt_text(steps, steered)
-    await s.orch.steer("m1", text)
-    request = (await s.until(lambda e: isinstance(e, ApprovalRequested)))[-1]
-    await until(lambda: any("error" in m for way, m in list(s.wire) if way == "in"))
-    await s.orch.answer(request.request_id, "allow")
-    answered = time.monotonic()
-    await until(lambda: len(_steer_writes(s, text)) == 2)
-    assert time.monotonic() - answered >= 0.8
-    events = await s.until(lambda e: isinstance(e, TurnEnded))
-    assert _prompts(s) == [_prompt_text(steps, first), text, text]
-    assert _of(s.events, SteerDelivered) == [SteerDelivered("m1")] and not _of(s.events, SteerReturned)
-    assert events[-1].status == "completed" and events[-1].error is None
-    await s.close()
-    assert s.records("mismatch") == []
-
-
-# --- G12: a refusal that comes before the pending update -----------------------------------------------------------
-
-
-async def test_a_steer_refused_before_the_pending_update_waits_for_the_call_to_move_on(tmp_path: Path) -> None:
-    """`steer_race` with agy's refusal (step 21) moved before the command's pending update and request (steps 19 and
-    20): nothing is known to wait when the refusal comes, and the steer is written again once the call moves on."""
-    steps = _steps("steer_race")
-    first, steered = _prompt_steps(steps)[:2]
-    s = AgySession(tmp_path, steps[:19] + [steps[21]] + steps[19:21] + steps[22:])
-    await s.ready()
-    await s.orch.send(_prompt_text(steps, first))
-    await s.until(lambda e: bool(_activity([e], "command")))
-    await s.orch.steer("m1", _prompt_text(steps, steered))
-    request = (await s.until(lambda e: isinstance(e, ApprovalRequested)))[-1]
-    await s.orch.answer(request.request_id, "allow")
-    events = await s.until(lambda e: isinstance(e, TurnEnded))
-    text = _prompt_text(steps, steered)
-    assert _prompts(s) == [_prompt_text(steps, first), text, text]
-    answer = _wire_at(s, lambda way, m: way == "out" and m.get("id") == "1")
-    assert answer < _moved(s, answer) < _steer_writes(s, text)[1]
-    assert _of(s.events, SteerDelivered) == [SteerDelivered("m1")] and not _of(s.events, SteerReturned)
-    assert events[-1].status == "completed"
-    await s.close()
-    assert s.records("mismatch") == []
-
-
-async def test_a_steer_refused_with_nothing_waiting_and_nothing_coming_is_written_again_after_a_pause(
-        tmp_path: Path) -> None:
-    """`steer_race` without the approval (steps 19, 20, 22 and 23): agy refuses the steer, nothing about a
-    permission follows, and abc writes the steer again once its pause is over, not at once."""
-    steps = _steps("steer_race")
-    first, steered = _prompt_steps(steps)[:2]
-    s = AgySession(tmp_path, steps[:19] + [steps[21], steps[24]] + steps[25:])
-    await s.ready()
-    await s.orch.send(_prompt_text(steps, first))
-    await s.until(lambda e: bool(_activity([e], "command")))
-    await s.orch.steer("m1", _prompt_text(steps, steered))
-    text = _prompt_text(steps, steered)
-    await until(lambda: any("error" in m for way, m in list(s.wire) if way == "in"))
-    refused = time.monotonic()
-    await until(lambda: len(_steer_writes(s, text)) == 2)
-    assert time.monotonic() - refused >= 0.8
-    events = await s.until(lambda e: isinstance(e, TurnEnded))
-    assert _of(s.events, SteerDelivered) == [SteerDelivered("m1")] and not _of(s.events, SteerReturned)
-    assert events[-1].status == "completed"
-    await s.close()
-    assert s.records("mismatch") == []
-
-
-async def test_a_parked_steer_whose_call_waits_for_a_request_that_never_comes_goes_again_after_a_pause(
-        tmp_path: Path) -> None:
-    """`steer_race` with agy's refusal (step 21) and the first prompt's reply (step 25) before the command's pending
-    update (step 19), and neither the request nor any later update of the call (steps 20, 23 and 26): every prompt
-    written has replied, so after a pause the steer is written again (step 24), agy takes it (step 27) and the turn
-    ends by itself."""
-    steps = _steps("steer_race")
-    first, steered = _prompt_steps(steps)[:2]
+    first = _prompt_steps(steps)[0]
+    assert (_prompt_steps(steps)[1], _at(steps, lambda m: "error" in m), _reply_to(steps, first)) == (18, 21, 25)
     assert steps[19]["msg"]["params"]["update"]["status"] == "pending"
-    s = AgySession(tmp_path, steps[:19] + [steps[21], steps[25], steps[19], steps[24]] + steps[27:])
+    assert [steps[i]["msg"]["params"]["update"]["status"] for i in (23, 26)] == ["in_progress", "completed"]
+    if case == "the running prompt replied first":  # its reply says nothing of the steer
+        return steps[:21] + [steps[25]] + steps[21:25] + steps[26:]
+    if case == "the call never moves on after the answer":  # without the call's updates after it (steps 23 and 26)
+        return steps[:21] + [steps[25]] + steps[21:23] + [steps[24]] + steps[27:]
+    if case == "refused before the pending update":  # nothing is known to wait when the refusal comes
+        return steps[:19] + [steps[21]] + steps[19:21] + steps[22:]
+    if case == "refused with nothing waiting":  # without the approval (steps 19, 20, 22 and 23)
+        return steps[:19] + [steps[21], steps[24]] + steps[25:]
+    if case == "parked, the request never comes":  # the pending update after the reply, then nothing of the call
+        return steps[:19] + [steps[21], steps[25], steps[19], steps[24]] + steps[27:]
+    return steps
+
+
+# (case, whether an approval is asked, what the steer written again waits a pause after, if it does)
+REFUSED_STEERS = [
+    ("as recorded", True, None),
+    ("the running prompt replied first", True, None),
+    ("the call never moves on after the answer", True, "the answer"),
+    ("refused before the pending update", True, None),
+    ("refused with nothing waiting", False, "the refusal"),
+    ("parked, the request never comes", False, "the pending update"),
+]
+
+
+@pytest.mark.parametrize(("case", "approval", "pause_after"), REFUSED_STEERS, ids=[c for c, *_ in REFUSED_STEERS])
+async def test_a_refused_steer_is_held_and_written_again_once_the_call_moves_on_or_after_a_pause(
+        tmp_path: Path, case: str, approval: bool, pause_after: str | None) -> None:
+    """agy refuses a steer while the running prompt waits for a permission (or might): the steer is not delivered
+    by anything said before it, is written again once the call moves on (or, with nothing to say it will, after a
+    pause), delivered once, and the turn ends completed."""
+    steps = _refused_steer(case)
+    first, steered = _prompt_steps(_steps("steer_race"))[:2]
+    text = _prompt_text(steps, steered)
+    s = AgySession(tmp_path, steps)
     await s.ready()
     await s.orch.send(_prompt_text(steps, first))
     await s.until(lambda e: bool(_activity([e], "command")))
-    text = _prompt_text(steps, steered)
     await s.orch.steer("m1", text)
-    await until(lambda: any(m.get("params", {}).get("update", {}).get("status") == "pending"
-                            for way, m in list(s.wire) if way == "in"))
-    pending = time.monotonic()
-    await until(lambda: len(_steer_writes(s, text)) == 2)
-    assert time.monotonic() - pending >= 0.8
+    if approval:
+        request = (await s.until(lambda e: isinstance(e, ApprovalRequested)))[-1]
+    if pause_after == "the pending update":
+        await until(lambda: any(m.get("params", {}).get("update", {}).get("status") == "pending"
+                                for way, m in list(s.wire) if way == "in"))
+    else:
+        await until(lambda: any("error" in m for way, m in list(s.wire) if way == "in"))
+    if case == "the running prompt replied first":  # the reply says nothing of the steer: it is held
+        await s.until(lambda e: False, timeout=0.3)
+        assert not _of(s.events, SteerDelivered) and not _of(s.events, TurnEnded)
+    mark = time.monotonic()
+    if approval:
+        await s.orch.answer(request.request_id, "allow")
+        mark = time.monotonic()
+    if pause_after is not None:
+        await until(lambda: len(_steer_writes(s, text)) == 2)
+        assert time.monotonic() - mark >= 0.8  # written again after a pause, not at once
     events = await s.until(lambda e: isinstance(e, TurnEnded))
+    assert _prompts(s) == [_prompt_text(steps, first), text, text]
+    if case == "refused before the pending update":  # written again once the call moved on, after the answer
+        answer = _wire_at(s, lambda way, m: way == "out" and m.get("id") == "1")
+        assert answer < _moved(s, answer) < _steer_writes(s, text)[1]
     assert _of(s.events, SteerDelivered) == [SteerDelivered("m1")] and not _of(s.events, SteerReturned)
-    assert not _of(s.events, ApprovalRequested) and events[-1].status == "completed"
+    assert events[-1].status == "completed" and events[-1].error is None
+    assert _activity(events, "message")[-1].text.endswith("steered.")
+    assert approval or not _of(s.events, ApprovalRequested)
     await s.close()
     assert s.records("mismatch") == []
 
@@ -320,44 +271,55 @@ async def test_two_steers_waiting_behind_a_refusal_go_in_the_order_they_were_sen
     assert s.records("mismatch") == []
 
 
-# --- G10: a start mode agy refuses holds the messages --------------------------------------------------------------
+# --- G10: a start mode agy does not take holds the messages -----------------------------------------------------------
 
 
-def _plan_refused() -> list[dict[str, Any]]:
-    """`plan` with agy's session at auto (its `session/new` reply, step 3, changed in memory), its reply to the start's
-    switch to plan (step 10) an error, then a second switch to plan written and answered (copies of steps 9 and 10)
-    before the recorded turns."""
+def _start_mode_not_taken(why: str) -> list[dict[str, Any]]:
+    """`plan` with the start's switch to plan not taken, then a mode written and answered (copies of steps 9 and 10)
+    before the recorded turns. "refused": agy's session at auto (its `session/new` reply, step 3, changed in memory)
+    and its reply to the start's switch (step 10) an error; the mode picked after is plan again. "not listed": plan
+    taken out of the modes step 3 lists, so the start writes no mode (steps 9 and 10 go); the mode picked is default."""
     steps = _steps("plan")
     assert steps[9]["msg"]["method"] == "session/set_mode" and steps[10]["msg"]["result"] == {}
     new = copy.deepcopy(steps[3])
+    again, answered = copy.deepcopy(steps[9]), copy.deepcopy(steps[10])
+    again["msg"]["id"] = answered["msg"]["id"] = 50
+    if why == "not listed":
+        modes = new["msg"]["result"]["modes"]
+        modes["availableModes"] = [m for m in modes["availableModes"] if m["id"] != "plan"]
+        again["msg"]["params"]["modeId"] = "default"
+        return steps[:3] + [new] + steps[4:9] + [again, answered] + steps[11:]
     new["msg"]["result"]["modes"]["currentModeId"] = "auto"
     for option in new["msg"]["result"]["configOptions"]:
         if option["id"] == "mode":
             option["currentValue"] = "auto"
     refused = {"dir": "in", "msg": {"jsonrpc": "2.0", "id": 19, "error": {"code": -32603,
                                                                           "message": "plan mode is off today"}}}
-    again, answered = copy.deepcopy(steps[9]), copy.deepcopy(steps[10])
-    again["msg"]["id"] = answered["msg"]["id"] = 50
     return steps[:3] + [new] + steps[4:10] + [refused, again, answered] + steps[11:]
 
 
-async def test_a_start_mode_agy_refuses_holds_messages_until_a_mode_is_picked(tmp_path: Path) -> None:
-    steps = _plan_refused()
+@pytest.mark.parametrize(("why", "in_force", "failed", "picked"), [
+    ("refused", "auto", SWITCH_REFUSED.format(what="mode", message="plan mode is off today"), "plan"),
+    ("not listed", "default", NO_MODE.format(mode="plan"), "default"),
+])
+async def test_a_start_mode_agy_does_not_take_holds_messages_until_a_mode_is_picked(
+        tmp_path: Path, why: str, in_force: str, failed: str, picked: str) -> None:
+    steps = _start_mode_not_taken(why)
     s = AgySession(tmp_path, steps)
     await s.start(**START, mode="plan")
     got = await s.until(lambda e: isinstance(e, CallFailed))
-    assert isinstance(got[0], SessionReady) and got[0].mode == "auto"
-    assert got[-1] == CallFailed("set_mode", "agy refused the mode: plan mode is off today")
+    assert isinstance(got[0], SessionReady) and got[0].mode == in_force
+    assert got[-1] == CallFailed("set_mode", failed)
     await s.orch.send(_prompt_text(steps, _prompt_steps(steps)[0]))
     held = await s.until(lambda e: bool(_activity([e], "notice")))
-    assert [e.text for e in _activity(held, "notice")] == [
-        "agy did not switch to plan mode, so your message waits. Pick a mode with /mode."]
+    assert [e.text for e in _activity(held, "notice")] == [HELD_FOR_MODE.format(mode="plan")]
     await s.until(lambda e: False, timeout=0.3)
     assert s.params("session/prompt") == []
-    await s.orch.set_mode("plan")
+    await s.orch.set_mode(picked)
     events = await s.until(lambda e: isinstance(e, TurnEnded))
-    assert StateChanged(mode="plan") in events
     assert isinstance(events[-1], TurnEnded) and events[-1].status == "completed"
+    assert len(s.params("session/prompt")) == 1
+    assert StateChanged(mode=picked) in events
     mode_in = _wire_at(s, lambda way, m: way == "in" and m.get("id") == [
         m2["id"] for w2, m2 in s.wire if w2 == "out" and m2.get("method") == "session/set_mode"][-1])
     prompt_out = _wire_at(s, lambda way, m: way == "out" and m.get("method") == "session/prompt")

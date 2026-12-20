@@ -17,6 +17,8 @@ import pytest
 
 from agent_bridge.backends.claude import (
     CLAUDE_EDIT_DENY_RULES,
+    DEFAULT_CLAUDE_EFFORT,
+    DEFAULT_CLAUDE_MODEL,
     ClaudeRunner,
     normalize_claude_usage,
     parse_claude_stream_events,
@@ -686,10 +688,10 @@ def test_claude_model_and_effort_names(tmp_path: Path) -> None:
     assert split_claude_model_and_effort(None) == (None, None)
 
     runner = ClaudeRunner(_make_settings(tmp_path))
-    assert runner.effective_model_and_effort(None, None) == ("sonnet", "high")
+    assert runner.effective_model_and_effort(None, None) == (DEFAULT_CLAUDE_MODEL, DEFAULT_CLAUDE_EFFORT)
     assert runner.effective_model_and_effort("opus-low", None) == ("opus", "low")
     assert runner.effective_model_and_effort("opus-low", "xhigh") == ("opus", "xhigh")
-    assert runner.effective_model_and_effort("default", None) == (None, "high")
+    assert runner.effective_model_and_effort("default", None) == (None, DEFAULT_CLAUDE_EFFORT)
 
     inherit = ClaudeRunner(_make_settings(tmp_path, default_claude_model=None, default_claude_effort=None))
     assert inherit.effective_model_and_effort(None, None) == (None, None)
@@ -709,7 +711,8 @@ def test_claude_settings_from_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("AGENT_BRIDGE_CLAUDE_AUTH", raising=False)
     defaults = Settings.from_env()
-    assert (defaults.default_claude_model, defaults.default_claude_effort) == ("sonnet", "high")
+    assert (defaults.default_claude_model, defaults.default_claude_effort) == (DEFAULT_CLAUDE_MODEL,
+                                                                               DEFAULT_CLAUDE_EFFORT)
     assert defaults.claude_bin is None
     assert defaults.claude_auth == "plan"
 
@@ -852,7 +855,7 @@ async def test_backends_and_a_review_run_know_the_claude_backend(tmp_path: Path)
     claude = backends["backends"]["claude"]
     assert claude["healthy"] is True and "9.9.9" in claude["version"]
     assert claude["quota_pool"] == "claude"
-    assert (claude["default_model"], claude["default_effort"]) == ("sonnet", "high")
+    assert (claude["default_model"], claude["default_effort"]) == (DEFAULT_CLAUDE_MODEL, DEFAULT_CLAUDE_EFFORT)
     assert backends["nesting"] == {"nested": False}
     # The two CLIs that are not installed here are reported as such, not hidden.
     assert backends["backends"]["codex"]["command_found"] is False

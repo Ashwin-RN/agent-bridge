@@ -19,6 +19,7 @@ from mcp.client._memory import InMemoryTransport
 from mcp.client.session import ClientSession
 from mcp.types import Implementation
 
+from agent_bridge import dashboard as dashboard_module
 from agent_bridge import host_limits
 from agent_bridge import server as server_mod
 from agent_bridge.config import Settings
@@ -566,11 +567,11 @@ async def test_usage_with_quota_adds_the_one_quota_shape_for_every_pool(tmp_path
         quota = out["quota"]
         assert set(quota) == {"read_at", "pools", "order", "unread", "summary"}
         # Every pool once, whatever the filter, and no second copy of the readings anywhere.
-        assert [p["pool"] for p in quota["pools"]] == ["codex", "agy_gemini", "agy_claude_gpt", "claude", "nvidia", "openrouter"]
+        assert [p["pool"] for p in quota["pools"]] == list(dashboard_module.QUOTA_POOLS)
         assert "quota_advisory" not in out and "upcoming_resets" not in json.dumps(out)
         # Each pool was asked for, though none can be read here: none is missing for want of a reading.
         reasons = {u["pool"]: u["reason"] for u in quota["unread"]}
-        assert set(reasons) == {"codex", "agy_gemini", "agy_claude_gpt", "claude", "nvidia", "openrouter"}
+        assert list(reasons) == list(dashboard_module.QUOTA_POOLS)
         assert "no reading provided" not in reasons.values()
         assert reasons["claude"] == "no reading: no Claude job has reported one"
     finally:

@@ -199,68 +199,81 @@ def _kinds_after(state: Path, monkeypatch: pytest.MonkeyPatch, project: Path, *s
     return [row["kind"] for row in entries(state)]
 
 
-def test_a_search_hit_with_no_line_number_from_a_secrets_file_keeps_the_turn_out(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _command(command: str, output: str) -> tuple[Any, ...]:
     from test_chat_record import act
 
-    (project / ".env").write_text("COLOR=blue\n", encoding="utf-8")
-    steps = [act("command", text="grep -r COLOR .", tool="Bash", item_id="s1"),
-             act("command_result", text="grep -r COLOR .", tool="Bash", output="./.env:COLOR=blue", exit_code=0,
-                 item_id="s1")]
-    assert _kinds_after(state, monkeypatch, project, *steps) == ["owner"]
+    return (act("command", text=command, tool="Bash", item_id="s1"),
+            act("command_result", text=command, tool="Bash", output=output, exit_code=0, item_id="s1"))
 
 
-def test_a_search_tools_hit_in_a_secrets_file_under_its_own_path_keeps_the_turn_out(
-        state: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _tool(tool: str, given: dict[str, Any], output: str) -> tuple[Any, ...]:
     from test_chat_record import act
 
-    (project / "sub").mkdir()
-    (project / "sub" / ".env").write_text("SECRET=1\n", encoding="utf-8")
-    steps = [act("tool_call", tool="Grep", input={"pattern": "SECRET", "path": "sub"}, item_id="s1"),
-             act("tool_result", tool="Grep", output=".env:1:SECRET=1", item_id="s1", status="ok")]
-    assert _kinds_after(state, monkeypatch, project, *steps) == ["owner"]
+    return (act("tool_call", tool=tool, input=given, item_id="s1"),
+            act("tool_result", tool=tool, output=output, item_id="s1", status="ok"))
 
 
-@pytest.mark.parametrize("command", ['cat "my folder/.env"', 'cd "my folder" && cat .env', "cd -- sub && cat .env",
-                                     "cd -P sub && cat .env", "quoted store"])
-def test_a_secrets_file_named_in_quotes_or_after_cd_options_keeps_the_turn_out(
-        state: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str) -> None:
-    from test_chat_record import act
-
-    for folder in ("my folder", "sub"):
-        (project / folder).mkdir()
-        (project / folder / ".env").write_text("X=1\n", encoding="utf-8")
-    if command == "quoted store":
-        store = tmp_path / "home" / "GitHub CLI"
-        store.mkdir(parents=True)
-        (store / "hosts.yml").write_text("oauth_token: x\n", encoding="utf-8")
-        command = f'type "{store / "hosts.yml"}"'
-    steps = [act("command", text=command, tool="Bash", item_id="s1"),
-             act("command_result", text=command, tool="Bash", output="X=1", exit_code=0, item_id="s1")]
-    assert _kinds_after(state, monkeypatch, project, *steps) == ["owner"]
+ENV_IN_TWO = {"project/my folder/.env": "X=1\n", "project/sub/.env": "X=1\n"}
+BLUE_IN_SUB = {"project/sub/.env": "COLOR=blue\n"}
+CODEX_CONFIG = {"home/.codex/config.toml": "[mcp_servers.x]\n"}  # Codex's own folder: its config.toml can hold a token
 
 
-def test_a_file_tool_given_a_relative_path_in_a_secrets_folder_keeps_the_turn_out(
-        state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from test_chat_record import act
+# Each case: the files written under the test's folder, the folder the turn runs in (the project when None), and the
+# steps of the turn ({hosts} in a command is the path of the GitHub CLI's store written here). A file of None is a
+# folder.
+@pytest.mark.parametrize(("files", "cwd", "steps"), [
+    pytest.param({"project/.env": "COLOR=blue\n"}, None, ("command", "grep -r COLOR .", "./.env:COLOR=blue"),
+                 id="a search hit with no line number"),
+    pytest.param({"project/sub/.env": "SECRET=1\n"}, None,
+                 ("tool", "Grep", {"pattern": "SECRET", "path": "sub"}, ".env:1:SECRET=1"),
+                 id="a search tool's hit under its own path"),
+    *[pytest.param(ENV_IN_TWO, None, ("command", command, "X=1"), id=f"named in quotes or after cd options: {command}")
+      for command in ('cat "my folder/.env"', 'cd "my folder" && cat .env', "cd -- sub && cat .env",
+                      "cd -P sub && cat .env")],
+    pytest.param({**ENV_IN_TWO, "home/GitHub CLI/hosts.yml": "oauth_token: x\n"}, None,
+                 ("command", 'type "{hosts}"', "X=1"), id="a store in quotes"),
+    pytest.param(CODEX_CONFIG, "home/.codex", ("tool", "Read", {"file_path": "config.toml"}, "[mcp_servers.x]"),
+                 id="a file tool given a relative path in a secrets folder"),
+    *[pytest.param(BLUE_IN_SUB, None, ("command", command, "COLOR=blue"), id=f"a folder change inside: {command}")
+      for command in ('bash -c "cd sub && cat .env"', "sh -c 'cd sub; cat .env'",
+                      'powershell -Command "Set-Location sub; Get-Content .env"')],
+    *[pytest.param({**CODEX_CONFIG, "home/.codex/sub": None}, "home/.codex/sub",
+                   ("command", command, "[mcp_servers.x]"), id=f"a store reached through dot dot: {command}")
+      for command in ("cat ../config.toml", "cd .. && cd sub && cat ../config.toml")],
+])
+def test_a_turn_that_reads_a_secrets_file_is_kept_out_of_the_record(
+        state: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, str | None],
+        cwd: str | None, steps: tuple[Any, ...]) -> None:
+    for rel, content in files.items():
+        if content is None:
+            (tmp_path / rel).mkdir(parents=True)
+            continue
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(content, encoding="utf-8")
+    where = project if cwd is None else tmp_path / cwd
+    monkeypatch.chdir(where)
+    kind, *rest = steps
+    if kind == "command":
+        made = _command(rest[0].replace("{hosts}", str(tmp_path / "home" / "GitHub CLI" / "hosts.yml")), rest[1])
+    else:
+        made = _tool(*rest)
+    assert _kinds_after(state, monkeypatch, where, *made) == ["owner"]
 
-    home = tmp_path / "home" / ".codex"  # Codex's own folder, as the session's: its config.toml can hold a token
-    home.mkdir(parents=True)
-    (home / "config.toml").write_text("[mcp_servers.x]\n", encoding="utf-8")
-    monkeypatch.chdir(home)
-    steps = [act("tool_call", tool="Read", input={"file_path": "config.toml"}, item_id="s1"),
-             act("tool_result", tool="Read", output="[mcp_servers.x]", item_id="s1", status="ok")]
-    assert _kinds_after(state, monkeypatch, home, *steps) == ["owner"]
+
+VALUES = ("dXNlcjpwYXNzd29yZDEyMw", "tokA1b2C3d4E5f6G7h8", "ZXhhbXBsZTpzZWNyZXQ")
 
 
-@pytest.mark.parametrize("text", ['{"Authorization": "Basic ' + "dXNlcjpwYXNzd29yZDEyMw" + '"}',
-                                  'Authorization: "Basic ' + "dXNlcjpwYXNzd29yZDEyMw" + '"',
-                                  "'authorization': 'Bearer " + "tokA1b2C3d4E5f6G7h8" + "'"])
-def test_an_authorization_value_in_json_or_quotes_never_reaches_the_file(
+@pytest.mark.parametrize("text", ['{"Authorization": "Basic ' + VALUES[0] + '"}',
+                                  'Authorization: "Basic ' + VALUES[0] + '"',
+                                  "'authorization': 'Bearer " + VALUES[1] + "'",
+                                  '{"Authorization":" Basic ' + VALUES[2] + '"}',
+                                  "Authorization: Negotiate " + VALUES[2],
+                                  "authorization = ' Bearer " + VALUES[2] + "'"])
+def test_an_authorization_value_of_any_scheme_in_json_or_quotes_spaced_or_not_never_reaches_the_file(
         state: Path, project: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> None:
     assert "reply" in _kinds_after(state, monkeypatch, project, reply="The header was " + text)
     data = b"".join(path.read_bytes() for path in state.iterdir() if path.name.startswith(record.DB_NAME))
-    assert b"dXNlcjpwYXNzd29yZDEyMw" not in data and b"tokA1b2C3d4E5f6G7h8" not in data
+    assert not [value for value in VALUES if value.encode() in data]
     assert record.REMOVED.encode() in data
 
 
@@ -428,8 +441,8 @@ def test_a_file_read_again_by_a_sub_agent_keeps_the_sub_agents_own_route_and_mod
 # --- 20. abc recall --id ----------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("given", "code"), [("\u00b2", 2), ("\u0663", 2), ("9" * 30, 1)])
-def test_recall_by_an_id_that_is_no_plain_number_or_too_big_answers_with_a_line(
+@pytest.mark.parametrize(("given", "code"), [("\u00b2", 2), ("\u0663", 2), ("9" * 30, 1), ("9" * 5000, 1)])
+def test_recall_by_an_id_that_is_no_plain_number_or_too_big_answers_with_a_short_line(
         state: Path, project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
         given: str, code: int) -> None:
     from agent_bridge.chat import record_cli
@@ -441,7 +454,11 @@ def test_recall_by_an_id_that_is_no_plain_number_or_too_big_answers_with_a_line(
     capsys.readouterr()
     assert cli.main(["recall", "--id", given]) == code
     out = capsys.readouterr().out
-    assert (record_cli.RECALL_USAGE in out) if code == 2 else (f"no entry {given}" in out)
+    if code == 2:
+        assert record_cli.RECALL_USAGE in out
+    else:  # the id is named in full only when it is short enough to read
+        assert out.startswith("abc recall: no entry") and len(out) < 200
+        assert len(given) > 100 or f"no entry {given}" in out
 
 
 # --- the standing line ------------------------------------------------------------------------------------------------

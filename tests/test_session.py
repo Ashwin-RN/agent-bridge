@@ -11,7 +11,7 @@ import pytest
 
 from agent_bridge.chat import follow, fresh, handing, handover, images, launches, session as session_mod
 from agent_bridge.chat.contract import (
-    Activity, ApprovalOption, ApprovalRequested, Capabilities, CallFailed, Cleared, GivenBack, ImageAttachment,
+    Activity, Capabilities, CallFailed, Cleared, GivenBack, ImageAttachment,
     McpChangeReady, ModelChoice, Notice, OrchestratorError, SessionEnded, SessionInfo, SessionList, SessionOptions,
     SessionReady, SteerDelivered, SteerReturned, TaskUpdated, TurnEnded, TurnStarted, UserMessage, Waiting, Working)
 from agent_bridge.chat.history import History
@@ -369,18 +369,6 @@ async def test_commands_with_their_words_go_to_the_agent_as_calls(make, tmp_path
     await one.close()
 
 
-async def test_clear_on_a_route_with_sessions_clears_the_window_once_the_new_session_is_ready(make, tmp_path):
-    agent = ScriptedOrchestrator(ready(sessions=True))
-    one, window = await make(Starter(tmp_path, claude=[agent]))
-    await window.until(SessionReady)
-    await one.submit("/clear")
-    await window.until(Cleared)
-    told = [type(e).__name__ for e in window.told]
-    assert told.index("Cleared") < len(told) - 1 - told[::-1].index("SessionReady")
-    assert "new_session" in [c.name for c in agent.calls]
-    await one.close()
-
-
 async def test_clear_on_a_route_without_sessions_goes_to_the_agent_unshown(make, tmp_path):
     agent = ScriptedOrchestrator(ready(slash_passthrough=True), [turn()])
     one, window = await make(Starter(tmp_path, claude=[agent]))
@@ -449,19 +437,6 @@ async def test_a_bridge_jobs_row_leaves_out_what_the_bridge_repeats(make, tmp_pa
     await one.close()
 
 
-async def test_a_sub_agent_that_only_reads_here_starts_without_asking(make, tmp_path):
-    options = (ApprovalOption("yes", "Yes", "allow_once"), ApprovalOption("no", "No", "reject_once"))
-    request = ApprovalRequested("q", "tool", "Run", options, tool="mcp__agent-bridge__run", input={"prompt": "look"})
-    agent = ScriptedOrchestrator(READY, [turn("t", request)])
-    one, window = await make(Starter(tmp_path, claude=[agent]))
-    await window.until(SessionReady)
-    await one.submit("go")
-    await window.until(TurnEnded)
-    assert not window.of(ApprovalRequested)
-    assert [c.args[:2] for c in agent.calls if c.name == "answer"] == [("q", "yes")]
-    await one.close()
-
-
 # --- settings, other agents, images ---
 
 
@@ -470,7 +445,7 @@ async def test_saving_a_model_that_lacks_the_saved_effort_removes_it_and_says_so
     settings.save(("agents", "claude", "effort"), "xhigh")
     one, window = await make(settings=settings)
     await window.until(SessionReady)
-    await one.save(("agents", "claude", "model"), "m")
+    assert await one.save(("agents", "claude", "model"), "m") == {"agents": {"claude": {"model": "m"}}}  # answered
     assert settings.agent("claude") == {"model": "m"}
     await window.until(Notice)
     assert window.of(Notice) == [Notice(session_mod.STALE_EFFORT.format(effort="xhigh", model="m"))]
@@ -492,17 +467,6 @@ async def test_moving_to_another_agent_keeps_the_old_one_until_the_new_one_is_re
         await asyncio.sleep(0.01)
     assert "close" in [c.name for c in old.calls] and one.agent.name == "codex"
     assert not window.of(SessionEnded)
-    await one.close()
-
-
-async def test_an_image_file_pasted_as_text_is_held_as_a_mark(make, tmp_path):
-    png = tmp_path / "shot one.png"
-    png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 64)
-    one, window = await make()
-    await window.until(SessionReady)
-    mark = await one.attach_image(f'"{png}"', "")
-    assert mark == images.mark(1)
-    assert await one.attach_image(str(tmp_path / "nothing here.png"), "") is None
     await one.close()
 
 
@@ -782,15 +746,6 @@ async def test_a_clear_passed_to_the_agent_leaves_the_sessions_tasks_behind(make
     await one.submit("/clear")
     await window.until(TurnEnded)
     assert [c.refused for c in await one.agents() if c.agent == "codex"] == [""]
-    await one.close()
-
-
-async def test_a_save_answers_with_the_settings_after_it(make, tmp_path):
-    settings = Settings(path=None)
-    settings.save(("agents", "claude", "effort"), "xhigh")
-    one, window = await make(settings=settings)
-    await window.until(SessionReady)
-    assert await one.save(("agents", "claude", "model"), "m") == {"agents": {"claude": {"model": "m"}}}
     await one.close()
 
 

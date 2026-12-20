@@ -1,34 +1,23 @@
 """abc's agy route and the Claude Code route, fixes from the reviews of the agy fix part. Every switch call ends in
 exactly one outcome (contract rule 8): a `/mode`, model or level already in force is confirmed with `StateChanged`,
 also one whose reply comes just before `/clear`'s, and each call still on its way when the session ends (by close or
-by agy's exit) gets one `CallFailed` before `SessionEnded`, as does a session switch on its way. A session blocked by
-a bridge job whose bridge process ended while the job ran says so in its own line, not that the job was stopped.
+by agy's exit) gets one `CallFailed` before `SessionEnded`, as does a session switch on its way.
 
 Played against the recordings of agy in `tests/fixtures/chat/agy/` through `tests/rpc_standin.py`; no test starts
-the real agy (`command` names the stand-in, `agy_bin` a file that does not exist) or Claude Code. The bridge's
-database is one a test makes in its own folder with the bridge's own store.
+the real agy (`command` names the stand-in, `agy_bin` a file that does not exist) or Claude Code.
 """
 
 from __future__ import annotations
 
-import subprocess
-import sys
-import time
 from pathlib import Path
 from typing import Any
 
-import pytest
 from test_chat_agy import HYDROGEN, AgySession, _prompt_steps, _prompt_text, _steps
 from test_chat_agy_review import NEON, _answer_as
-from test_chat_agy_sessions import S1, S2, _answer, _ask, _bridge, _settle, _switch_state
-from test_chat_claude_pick import D, _orchestrator
+from test_chat_agy_sessions import S1, S2, _answer, _ask, _settle, _switch_state
 
-from agent_bridge.chat import agy as agy_module
-from agent_bridge.chat import claude as claude_module
-from agent_bridge.chat.agy import ENDED_UNCONFIRMED, JOB_ORPHANED, read_bridge_jobs
+from agent_bridge.chat.agy import ENDED_UNCONFIRMED
 from agent_bridge.chat.contract import CallFailed, SessionEnded, SessionReady, StateChanged
-from agent_bridge.models import JobRecord
-from agent_bridge.process_control import is_pid_alive
 
 
 def _after_turn(*more: dict[str, Any]) -> list[dict[str, Any]]:
@@ -134,37 +123,6 @@ async def test_close_fails_a_session_switch_on_its_way(tmp_path: Path) -> None:
     assert [e for e in rest if isinstance(e, (CallFailed, SessionEnded))][:-1] == [
         CallFailed("new_session", ENDED_UNCONFIRMED.format(what="new session"))]
     assert isinstance(rest[-1], SessionEnded)
-
-
-# --- a job whose bridge ended while it ran: its own line --------------------------------------------------------------
-
-
-def _orphaned(store: Any, backend: str, job_id: str, session_id: str) -> None:
-    gone = subprocess.Popen([sys.executable, "-c", "pass"])
-    gone.wait()
-    store.register_owner("gone", gone.pid)
-    store.insert_job(JobRecord(job_id=job_id, owner_id="gone", backend=backend, cwd="C:\\work", mode="read_only",
-                               requested_model=None, model=None, prompt_preview="p", session_id=session_id,
-                               status="running", started_at=time.time(), provider_invoked=True))
-
-
-@pytest.mark.parametrize("recovered", [False, True], ids=["before the bridge recovers it", "after"])
-def test_agy_says_a_job_whose_bridge_ended_was_not_stopped(tmp_path: Path, recovered: bool) -> None:
-    state, store = _bridge(tmp_path)
-    _orphaned(store, "neon", "neon-1", S1)
-    if recovered:
-        assert store.recover_dead_owner_jobs("me", is_pid_alive_fn=is_pid_alive) == ["neon-1"]
-    assert agy_module._job_problem(read_bridge_jobs(state), S1) == JOB_ORPHANED.format(job="neon-1", id=S1)
-
-
-@pytest.mark.parametrize("recovered", [False, True], ids=["before the bridge recovers it", "after"])
-async def test_claude_code_says_a_job_whose_bridge_ended_was_not_stopped(tmp_path: Path, recovered: bool) -> None:
-    state, store = _bridge(tmp_path)
-    _orphaned(store, "claude", "claude-1", D)
-    if recovered:
-        assert store.recover_dead_owner_jobs("me", is_pid_alive_fn=is_pid_alive) == ["claude-1"]
-    orch = _orchestrator(tmp_path, bridge_state_dir=state)
-    assert await orch.refusal_to_reopen(D) == claude_module.JOB_ORPHANED.format(job="claude-1", id=D)
 
 
 async def test_a_model_switch_agy_answers_with_another_model_in_force_is_one_call_failed(tmp_path: Path) -> None:

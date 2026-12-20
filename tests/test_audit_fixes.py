@@ -83,31 +83,64 @@ AGY_REFUSAL = (
 )
 
 
-def _agy_refused(tmp_path: Path, *, also: str = "") -> Path:
-    script = tmp_path / "agy_refused.py"
+TIMEOUT_LINE = "print timeout elapsed while turn is still in progress\n"
+
+
+def _agy_exit_3(tmp_path: Path, *, said: str | None, stderr: str) -> Path:
+    """A stand-in agy that starts conversation `conv-3`, says `said` as a step of its reply, writes `stderr` and ends
+    with exit code 3."""
+    step = (
+        "print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'conv-3', 'step_index': 1, "
+        f"'state': 'ACTIVE', 'step_type': 'agent_response', 'text_delta': {said!r}}}}}), flush=True)\n"
+        if said else ""
+    )
+    script = tmp_path / "agy_exit_3.py"
     script.write_text(
         AGY_HEAD
-        + "print(json.dumps({'event': 'init', 'conversation_id': 'conv-refused', "
+        + "print(json.dumps({'event': 'init', 'conversation_id': 'conv-3', "
         "'init': {'model': 'gemini-4-neon-high'}}), flush=True)\n"
-        + f"sys.stderr.write({AGY_REFUSAL!r})\n"
-        + (f"sys.stderr.write({also + chr(10)!r})\n" if also else "")
+        + step
+        + f"sys.stderr.write({stderr!r})\n"
         + "sys.exit(3)\n",
         encoding="utf-8",
     )
     return script
 
 
-# --- L-278 ---
+STILL_RUNNING = ("timed_out", "provider_timeout_still_running", "possibly_running")
 
 
-async def test_an_agy_quota_refusal_that_ends_with_exit_code_3_is_a_quota_failure_with_its_reset_time(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("said", "stderr", "expected"),
+    [
+        # agy's own word that the turn goes on: the turn may still be running, so the session is blocked.
+        ("Partial finding 1", TIMEOUT_LINE, STILL_RUNNING),
+        # agy's own quota refusal alone: a quota failure, and nothing says a turn goes on.
+        (None, AGY_REFUSAL, ("failed", "quota_exceeded", "stopped")),
+        # the refusal beside agy's word that the turn goes on: that word wins.
+        (None, AGY_REFUSAL + TIMEOUT_LINE, STILL_RUNNING),
+        # the model's own words about a quota are not agy's refusal.
+        ("The usage limit reached its quota of 429 requests, so the rate limit code", "", STILL_RUNNING),
+    ],
+    ids=["turn-goes-on", "quota-refusal", "refusal-and-turn-goes-on", "reply-talks-of-quota"],
+)
+async def test_an_agy_job_that_ends_with_exit_code_3_is_read_by_what_agy_itself_said(
+    tmp_path: Path, said: str | None, stderr: str, expected: tuple[str, str, str],
 ) -> None:
     settings = _settings(tmp_path)
-    manager = JobManager(settings, neon_runner=StubAgyRunner(settings, _agy_refused(tmp_path)))
+    manager = JobManager(settings, neon_runner=StubAgyRunner(settings, _agy_exit_3(tmp_path, said=said, stderr=stderr)))
     try:
         job = await manager.run(manager.prepare_request(backend="neon", prompt="go"))
-        assert (job.status, job.failure_reason, job.provider_state) == ("failed", "quota_exceeded", "stopped")
+        assert (job.status, job.failure_reason, job.provider_state) == expected
+        assert job.session_id == "conv-3" and job.retry_guidance
+        if said:
+            assert said in (job.response or "")  # the partial reply is kept
+        if AGY_REFUSAL in stderr:
+            assert QUOTA_TEXT in (job.error or "") + (job.stderr_tail or "")
+        blocked = manager.store.get_session_safety_block("neon", "conv-3")
+        if expected == STILL_RUNNING:
+            assert blocked is not None
+            return
         assert job.exit_code == 3 and QUOTA_TEXT in (job.error or "")
         # the reset, which agy gives as a length of time, is given as a time of day as well
         guidance = job.retry_guidance or ""
@@ -118,54 +151,9 @@ async def test_an_agy_quota_refusal_that_ends_with_exit_code_3_is_a_quota_failur
         assert job.finished_at is not None
         assert abs(at - (job.finished_at + 4 * 3600 + 56 * 60 + 3)) < 120
         # nothing says a turn goes on, so the session is not blocked: it is resumed with no confirmation
-        assert manager.store.get_session_safety_block("neon", "conv-refused") is None
+        assert blocked is None
         again = await manager.run(manager.prepare_request(backend="neon", prompt="again", resume_from=job.job_id))
         assert again.failure_reason == "quota_exceeded"
-    finally:
-        await manager.shutdown()
-
-
-async def test_an_agy_quota_refusal_beside_its_own_word_that_the_turn_goes_on_keeps_the_session_blocked(
-    tmp_path: Path,
-) -> None:
-    settings = _settings(tmp_path)
-    script = _agy_refused(tmp_path, also="print timeout elapsed while turn is still in progress")
-    manager = JobManager(settings, neon_runner=StubAgyRunner(settings, script))
-    try:
-        job = await manager.run(manager.prepare_request(backend="neon", prompt="go"))
-        assert (job.status, job.failure_reason, job.provider_state) == (
-            "timed_out", "provider_timeout_still_running", "possibly_running",
-        )
-        assert manager.store.get_session_safety_block("neon", "conv-refused") is not None
-        assert QUOTA_TEXT in (job.error or "") + (job.stderr_tail or "")
-    finally:
-        await manager.shutdown()
-
-
-async def test_an_agy_reply_that_talks_of_quota_and_ends_with_exit_code_3_still_keeps_the_session_blocked(
-    tmp_path: Path,
-) -> None:
-    # agy's own error lines are what says a turn was refused: the model's words about a quota are not
-    script = tmp_path / "agy_talks.py"
-    script.write_text(
-        AGY_HEAD
-        + "cid = 'conv-talks'\n"
-        "print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'model': 'gemini-4-neon-high'}}), "
-        "flush=True)\n"
-        "print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 1, "
-        "'state': 'ACTIVE', 'step_type': 'agent_response', 'text_delta': 'The usage limit reached its quota of 429 "
-        "requests, so the rate limit code'}}), flush=True)\n"
-        "sys.exit(3)\n",
-        encoding="utf-8",
-    )
-    settings = _settings(tmp_path)
-    manager = JobManager(settings, neon_runner=StubAgyRunner(settings, script))
-    try:
-        job = await manager.run(manager.prepare_request(backend="neon", prompt="go"))
-        assert (job.status, job.failure_reason, job.provider_state) == (
-            "timed_out", "provider_timeout_still_running", "possibly_running",
-        )
-        assert manager.store.get_session_safety_block("neon", "conv-talks") is not None
     finally:
         await manager.shutdown()
 
