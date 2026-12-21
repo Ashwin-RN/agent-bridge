@@ -36,7 +36,7 @@ abc --dangerously-skip-permissions
 
 ## Update
 
-Close abc and every agent window that runs the bridge (Claude Code, Codex, agy), then run the install line again. If an update fails because a window was still open, close them all and follow [the note on updating](docs/install.md#install-abc-with-one-line).
+Close abc and every agent window that runs the bridge (Claude Code, Codex, agy), then run the install line again. abc and the bridge your agents run are an installed copy of their own, so a pull or a push of this repository does not change them: only the install line does. If an update fails because a window was still open, close them all and follow [the note on updating](docs/install.md#install-abc-with-one-line).
 
 ## What abc adds
 
