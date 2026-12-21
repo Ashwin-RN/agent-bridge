@@ -138,6 +138,8 @@ GUESS_NVIDIA = ("off", "on")  # the first is abc's default: nothing goes to NVID
 # unasked. Kept here as words, so the command line need not load a route to read the settings; a test pins that this
 # holds every route's `Capabilities.unattended_modes`.
 NEVER_SAVED_MODES = frozenset({"bypassPermissions", "full-access"})
+# The demo's own mode that asks nothing: never saved for the demo, and a word any other agent may use.
+NEVER_SAVED_OF: Mapping[str, frozenset[str]] = {"demo": frozenset({"bypass"})}
 # agy's modes are the ones its session lists, so one that asks nothing has no id to name here ahead of time. For agy
 # only these, the modes agy 1.5 lists, each of which asks or plans, are saved, or started from the file. Any other mode
 # of agy's is one abc does not know: it is still there to switch to in the window, or with --mode, and is not offered as
@@ -156,9 +158,10 @@ def _plain(mode: str) -> str:
 _NEVER_SAVED_PLAIN = frozenset(_plain(mode) for mode in NEVER_SAVED_MODES)
 
 
-def never_saved(mode: str) -> bool:
-    """Whether `mode` is one abc never saves, whatever its case and punctuation."""
-    return _plain(mode) in _NEVER_SAVED_PLAIN
+def never_saved(mode: str, agent: str = "") -> bool:
+    """Whether `mode` is one abc never saves, for any agent or for `agent`, whatever its case and punctuation."""
+    plain = _plain(mode)
+    return plain in _NEVER_SAVED_PLAIN or plain in {_plain(own) for own in NEVER_SAVED_OF.get(agent, ())}
 
 
 UNREADABLE = "abc could not read its settings file {path}. It starts with its own defaults."
@@ -376,7 +379,7 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
                 value = entry[key]
                 if not _text(value) or (key == "mode" and not _MODE_ID.match(value)):
                     bad.append(f"agents.{name}.{key}")
-                elif key == "mode" and never_saved(value):
+                elif key == "mode" and never_saved(value, name):
                     dropped.append(MODE_NOT_SAVED.format(mode=value, agent=name, path=path))
                 elif key == "mode" and value not in SAVED_MODES_ONLY.get(name, (value,)):
                     dropped.append(MODE_NOT_KNOWN.format(mode=value, agent=name, path=path))
@@ -409,7 +412,7 @@ def _check(key: tuple[str, ...], value: str | bool | None) -> None:
         ok = value is None or _text(value)
         if ok and value is not None and key[2] == "mode":
             ok = bool(_MODE_ID.match(value))  # type: ignore[arg-type]
-            if ok and never_saved(value):  # type: ignore[arg-type]
+            if ok and never_saved(value, key[1]):  # type: ignore[arg-type]
                 raise ValueError(f"the mode {value} asks nothing, and abc never saves it")
             if ok and value not in SAVED_MODES_ONLY.get(key[1], (value,)):
                 raise ValueError(f"abc does not know the mode {value} of {key[1]}'s, and never saves it")

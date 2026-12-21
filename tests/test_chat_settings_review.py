@@ -375,3 +375,25 @@ def test_the_second_starts_line_names_only_the_saved_values_a_picked_session_lea
     assert cli.main(["-r"]) == 0
     assert Headless.made[0].lines[-1].startswith(
         "The session did not start with the saved mode ask, so abc started")
+
+
+def test_the_demos_mode_that_asks_nothing_is_never_saved_or_started_from_the_file(tmp_path: Path) -> None:
+    """The demo lists a mode that asks nothing, as the agents do: the settings file refuses to save it for the demo
+    and leaves it out when it finds it there. The demo's other modes are saved, and the word is another agent's to
+    use."""
+    from agent_bridge.chat.demo import CAPABILITIES
+
+    assert CAPABILITIES.unattended_modes
+    for mode in CAPABILITIES.unattended_modes:
+        path = _file(tmp_path / mode, {"agents": {"demo": {"mode": mode, "model": "m"}, "a": {"mode": mode}}})
+        loaded = load_settings(path)
+        assert loaded.agent("demo") == {"model": "m"}
+        assert loaded.agent("a") == {"mode": mode}
+        assert loaded.problem == settings_mod.MODE_NOT_SAVED.format(mode=mode, agent="demo", path=path)
+        with pytest.raises(ValueError, match="asks nothing"):
+            loaded.save(("agents", "demo", "mode"), mode)
+    asking = [mode.id for mode in CAPABILITIES.modes if mode.id not in CAPABILITIES.unattended_modes]
+    loaded = load_settings(_file(tmp_path / "asking", {}))
+    for mode in asking:
+        assert loaded.save(("agents", "demo", "mode"), mode) is None
+        assert load_settings(loaded.path).agent("demo") == {"mode": mode}
