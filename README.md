@@ -261,7 +261,10 @@ list.
   refuses marks it as down.
 - **A job that names no model** runs on the default. If the provider refuses the
   default, the job runs once more on the next model known to work, and
-  `model_notice` says so. A model you named is never swapped.
+  `model_notice` says so. A 429 on the default counts as a refusal too, unless
+  OpenRouter's count of today's free requests says none are left; NVIDIA gives
+  no such count, so there the job always moves once. A 429 never marks a model
+  as down. A model you named is never swapped.
 - **A refused model** comes back as `model_unavailable`, with a line that names
   the models known to work.
 - **Short names.** `super`, `qwen`, `lightning` or `nemotron super` find the

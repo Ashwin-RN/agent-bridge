@@ -348,6 +348,6 @@ A stream that exits 0 without its final event fails with `failure_reason: "cli_e
 
 ## What the bridge retries by itself
 
-- A rejected model is retried once with another model in the same pool on `neon`, or with the CLI's default on `codex`. On `nvidia` and `openrouter`, a job that named no model runs once more on a model known to work when the provider refuses the default, and `model_notice` says so; a model you named is not swapped. The `claude` backend returns the rejection.
+- A rejected model is retried once with another model in the same pool on `neon`, or with the CLI's default on `codex`. On `nvidia` and `openrouter`, a job that named no model runs once more on a model known to work when the provider refuses the default, a 429 included unless OpenRouter says the day's free requests are used up, and `model_notice` says so; a model you named is not swapped. The `claude` backend returns the rejection.
 - A `transient_service` error: once, only for a new `read_only` job that made no progress.
 - Nothing else: no auto-retry on timeouts, quota, auth, cut-short streams, resumed sessions, or any `edit` job.

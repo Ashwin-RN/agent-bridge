@@ -185,6 +185,43 @@ async def test_a_job_naming_no_model_runs_once_more_on_a_working_one_when_the_de
         "down", "works")
 
 
+@pytest.mark.parametrize("backend", list(FALLBACKS))
+async def test_a_job_naming_no_model_runs_once_more_on_a_working_one_when_the_default_is_rate_limited(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, backend: str) -> None:
+    # Seen live on OpenRouter, 2026-12-22: the default (GLM 5.3, free) failed with 429 twice while a job on another
+    # free model of the same key passed in the same second, so the limit was the model's, not the account's.
+    default, working, _, _ = FALLBACKS[backend]
+    provider = _served(request, backend).provider if backend == "openrouter" else None
+    settings = _settings(tmp_path, **{f"default_{backend}_model": default})
+    model_health.note(settings.state_dir, backend, working, "works", "a job completed")
+    jobs = manager(tmp_path, monkeypatch, settings, provider, {default: RATE_LIMITED_EVENT})
+    try:
+        rec = await jobs.run(jobs.prepare_request(backend=backend, prompt="hello", cwd=str(tmp_path)))
+    finally:
+        await jobs.shutdown()
+    assert _models(tmp_path) == [default, working]
+    assert rec.status == "completed" and rec.response == f"ran on {working}" and rec.model == working
+    assert default in (rec.model_notice or "") and working in (rec.model_notice or "")
+    assert "rate-limited" in (rec.model_notice or "")
+    assert rec.attempts is not None and [a["model"] for a in rec.attempts] == [default, working]
+    assert _state(settings.state_dir, default, backend) is None  # a 429 is never down
+
+
+async def test_a_default_rate_limited_when_the_accounts_free_requests_are_used_up_is_not_run_again(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, openrouter: Any) -> None:
+    openrouter.key_body = {"data": {**openrouter.key_body["data"],
+                                    "free_model_daily_requests": {"used": 1000, "limit": 1000, "remaining": 0}}}
+    settings = _settings(tmp_path, default_openrouter_model=ULTRA)
+    model_health.note(settings.state_dir, "openrouter", INTELLECT, "works", "a job completed")
+    jobs = manager(tmp_path, monkeypatch, settings, openrouter.provider, {ULTRA: RATE_LIMITED_EVENT})
+    try:
+        rec = await jobs.run(jobs.prepare_request(backend="openrouter", prompt="hello", cwd=str(tmp_path)))
+    finally:
+        await jobs.shutdown()
+    assert _models(tmp_path) == [ULTRA]  # another model would meet the same empty day
+    assert rec.status == "failed" and rec.failure_reason == "quota_exceeded" and not rec.model_notice
+
+
 async def test_with_no_working_model_known_the_check_runs_first_and_chooses(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, endpoint: Standin) -> None:
     endpoint.list(DOWN, KIMI, SUPER)

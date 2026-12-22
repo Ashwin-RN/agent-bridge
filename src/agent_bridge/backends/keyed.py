@@ -466,6 +466,14 @@ def free_requests(data: Mapping[str, Any]) -> dict[str, int] | None:
     return out or None
 
 
+def free_requests_out(data: Mapping[str, Any]) -> bool:
+    """Whether `GET <base>/key` says today's free requests are all used: none left, or as many used as allowed."""
+    counts = free_requests(data) or {}
+    if "remaining" in counts:
+        return counts["remaining"] <= 0
+    return "used" in counts and "limit" in counts and counts["used"] >= counts["limit"]
+
+
 def free_id(model: str) -> bool:
     """A model id of the free kind: it ends in `:free` and is not a moving `~` alias."""
     return model.endswith(":free") and not model.startswith("~")
@@ -747,6 +755,21 @@ class KeyedRunner:
             await asyncio.to_thread(model_health.check, self.provider.name, self.provider.base_url_in(self._settings),
                                     key, self._settings.state_dir, until=deadline - FALLBACK_MIN_REMAINING_SECONDS)
 
+    async def _account_out(self) -> bool:
+        """Whether the provider says the key's own allowance for today is used up, so a 429 was the account's and
+        another model would meet it too. Only a provider that counts its free requests (`GET <base>/key`, read by
+        the guard of each job) can say; with no such count, or a read that fails, it is not known to be out."""
+        import asyncio
+
+        key = lookup_key(self.provider, self._settings)
+        if not self.provider.guarded or key is None:
+            return False
+        try:
+            data = await asyncio.to_thread(read_key, self.provider.base_url_in(self._settings), key)
+        except Exception:  # noqa: BLE001 - not known to be out
+            return False
+        return free_requests_out(data)
+
     async def _next_working(self, refused: str, deadline: float, on_activity: OnActivityCallback | None) -> str | None:
         """The model a job that named none runs on once its default is refused: the first the record says works,
         after a check of the provider's models when it knows none."""
@@ -822,24 +845,32 @@ class KeyedRunner:
 
         # Never retry model_unavailable by dropping -m: the provider always needs an explicit model. A job that
         # named no model and whose default the provider refused runs once more on a model known to work, and says
-        # so; a model someone named is never swapped, and one the locks refused is not run at all.
+        # so; a model someone named is never swapped, and one the locks refused is not run at all. Refused covers
+        # a 429 too: Codex reports a free tier's limit on one model and the account's alike ("429 Too Many
+        # Requests", no more), so the default is left only when the provider does not say the account itself is
+        # out (`_account_out`). A 429 is still never kept as the model's state.
+        rate_limited = result.failure_reason == "quota_exceeded"
         if (
             not provider.names_a_model(request.model)
             and result.status == "failed"
-            and result.failure_reason == "model_unavailable"
+            and result.failure_reason in ("model_unavailable", "quota_exceeded")
             and result.provider_invoked
+            # A 429 refuses the model before any work, as model_unavailable does: the same check of progress.
             and runners._can_auto_retry_attempt(request, result, kind="model_unavailable")
             and (overall_deadline - time.monotonic()) > FALLBACK_MIN_REMAINING_SECONDS
+            and not (rate_limited and await self._account_out())
         ):
-            refused = _refused_as(result)
+            refused = None if rate_limited else _refused_as(result)
             state = refused[0] if refused else None
             other = await self._next_working(effective_model, overall_deadline, on_activity)
             if other is None:  # said again: a check may have run since
-                result.retry_guidance = model_health.unavailable(self._settings.state_dir, provider.name,
-                                                                 effective_model, state)
+                if not rate_limited:  # a 429's own guidance stands: wait, or another backend
+                    result.retry_guidance = model_health.unavailable(self._settings.state_dir, provider.name,
+                                                                     effective_model, state)
                 return result
-            notice = (f"The default model {effective_model} {model_health.refused_words(provider.name, state)}; "
-                      f"this job ran on {other}, a model known to work.")
+            why = (f"was rate-limited at {provider.label} (429)" if rate_limited
+                   else model_health.refused_words(provider.name, state))
+            notice = f"The default model {effective_model} {why}; this job ran on {other}, a model known to work."
             await runners._maybe_await(on_attempt, runners._make_attempt_summary(1, result, backend=provider.name))
             if on_activity:
                 on_activity(f"default model refused; running on {other}")
