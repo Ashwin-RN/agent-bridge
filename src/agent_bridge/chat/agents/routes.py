@@ -53,6 +53,8 @@ LEAD_NOTE = ("Sub-agents: in the shell, `abc agent start --kind " + "|".join(KIN
 # own shell. A job that edits asks the user before it runs a command, and on Claude Code and agy that shell reaches
 # the network; Codex's and NVIDIA's sandboxes keep it off, and a job that only reads runs no command it is not let.
 PAGE_ROUTES = ("claude", "agy")
+# Said to a job that cannot, when its brief tells it to: a lead passes on what its own line says of `abc page`.
+NO_PAGE_NOTE = "`abc page` does not run in this job: read web pages with your own web tools, only the parts you need."
 # What a variable a job must not have is given in its `SessionOptions.env`: None, which takes the name out of the
 # child's environment (`contract.add_env`), so the job's CLI sees no such variable, not an empty one.
 REMOVED = None
@@ -139,6 +141,10 @@ def job_env(base: Mapping[str, str] | None, job_id: str, *, route: str, settings
     return out
 
 
+def runs_page(route: str, mode: str) -> bool:
+    return mode == EDIT and route in PAGE_ROUTES
+
+
 def job_options(base: SessionOptions | None, *, route: str, mode: str, cwd: str, model: str | None,
                 effort: str | None, job_id: str, settings: Settings, resume: str | None = None) -> SessionOptions:
     """The session options of a job: abc's own start options (`base`, as the window started the lead) with the job's
@@ -153,5 +159,5 @@ def job_options(base: SessionOptions | None, *, route: str, mode: str, cwd: str,
               "env": job_env(base.env if base is not None else None, job_id, route=route, settings=settings),
               "guess": False, "guess_nvidia": False, "fresh_start": False, "fresh_start_warm": False,
               "bridge_server": False, "own_agents": False,
-              "agents_note": PAGE_NOTE if mode == EDIT and route in PAGE_ROUTES else None}
+              "agents_note": PAGE_NOTE if runs_page(route, mode) else None}
     return dataclasses.replace(base, **fields) if base is not None else SessionOptions(**fields)

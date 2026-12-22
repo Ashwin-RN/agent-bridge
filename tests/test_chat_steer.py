@@ -1,19 +1,14 @@
-"""Steering in the contract: the Codex adapter's bookkeeping on its own, the scripted stand-in, and Claude
-Code saying it cannot."""
+"""Steering in the contract: the Codex adapter's bookkeeping on its own, and the scripted stand-in."""
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
-from pathlib import Path
 from typing import Any
 
 import pytest
 from headless import CAPS, ready
-from test_chat_claude import Session as ClaudeSession
-from test_chat_claude import _ready as claude_ready
 
-from agent_bridge.chat.claude import ClaudeOrchestrator
 from agent_bridge.chat.codex_steer import SESSION_ENDED, Steer, Steers
 from agent_bridge.chat.contract import (
     ChatEvent,
@@ -149,15 +144,3 @@ async def test_the_scripted_stand_in_cannot_steer_unless_its_capabilities_say_so
     assert not CAPS.steer
     with pytest.raises(Unsupported):
         await orch.steer("m1", "hello")
-
-
-# --- Claude Code ------------------------------------------------------------------------------------
-
-
-async def test_claude_code_cannot_steer_and_says_so(tmp_path: Path) -> None:
-    with pytest.raises(Unsupported):
-        await ClaudeOrchestrator().steer("m1", "hello")
-    s = ClaudeSession(tmp_path, "permission")
-    caps = (await claude_ready(s)).capabilities
-    assert not caps.steer
-    await s.close()

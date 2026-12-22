@@ -11,9 +11,9 @@ only a refusal the user can act on (`OrchestratorError`) goes back to the window
 The session holds abc's own sub-agents for its life (`jobs`, an `agents.manager.AgentManager`): every lead is given
 its address, its jobs' events go out as the lead's tasks do, what an edit job asks comes to the window as an approval
 named for the job, and the lead is told when a job's run ends (`_job_ended`): into its running turn where the route
-steers, else in a turn of its own once the owner's queued messages have gone, as a `Notice`, never as the owner's
-words. The jobs go on when the window moves to another agent, and are stopped when the conversation is left
-(/clear, another session)."""
+steers (not on Claude Code, which takes a steered message for the owner's words), else in a turn of its own once the
+owner's queued messages have gone, as a `Notice`, never as the owner's words. The jobs go on when the window moves to
+another agent, and are stopped when the conversation is left (/clear, another session)."""
 
 from __future__ import annotations
 
@@ -195,8 +195,8 @@ class Session:
         self._asks: dict[str, tuple[str, str]] = {}  # an edit job's question, as the window has it: (job, its id)
         self._runs_ended: list[str] = []  # jobs whose runs ended, to tell the lead of
         self._telling: asyncio.TimerHandle | None = None
-        self._lead_notes: list[str] = []  # lines for the lead, waiting for its turn to end or for it to be idle
-        self._note_steers: dict[str, str] = {}  # those steered into its running turn, by message id
+        self._lead_notes: list[str] = []  # of these, the jobs whose line waits for its turn to end or for it to be idle
+        self._note_steers: dict[str, tuple[str, list[str]]] = {}  # lines steered into its turn, and their jobs
 
     # --- the link ---
 
@@ -437,7 +437,7 @@ class Session:
                 self.tell(said)
         elif isinstance(event, SteerDelivered):
             if (note := self._note_steers.pop(event.message_id, None)) is not None:
-                self.tell(Notice(note))
+                self.tell(Notice(note[0]))
             elif (entry := self.steering.pop(event.message_id, None)) is not None:
                 self._steer_notes.pop(event.message_id, None)
                 self._waiting()
@@ -570,7 +570,7 @@ class Session:
 
     def _steer_returned(self, event: SteerReturned) -> None:
         if (note := self._note_steers.pop(event.message_id, None)) is not None:
-            self._lead_notes.insert(0, note)  # it goes in a turn of its own
+            self._lead_notes[:0] = note[1]  # they go in a turn of their own
             if not self.busy:
                 self._go()
             return
@@ -633,7 +633,7 @@ class Session:
         live = self.agent is not None and not self.agent.ended and self.switching is None and self._coming is None
         if self.queue and live:
             self._spawn(self._send_queued(self.queue.pop(0)))
-        elif self._lead_notes and live and self.fresh is None:
+        elif live and self.fresh is None and self._untold():
             self._spawn(self._send_note())
         else:
             self.busy = False
@@ -657,10 +657,12 @@ class Session:
             self._next()
 
     async def _send_note(self) -> None:
-        text = "\n".join(self._lead_notes)
+        jobs = self._untold()
         self._lead_notes.clear()
+        if not jobs:
+            return self._next()
         try:
-            await self._send(text, own=False)
+            await self._send(job_replies.ended(jobs), ended=[job.id for job in jobs])
         except OrchestratorError as exc:
             self.tell(CallFailed("send", str(exc)))
             self._next()
@@ -722,12 +724,18 @@ class Session:
         self._taking()
         if not self.busy and self._coming is None:
             await self._send(text)
-        elif self.turn is not None and self.fresh is None and self.agent.ready.capabilities.steer:  # type: ignore[union-attr]
+        elif self.turn is not None and self.fresh is None and self._joins_turn(text):
             await self._steer(text)
         else:
             self.queue.append(text)
             self._waiting()
         return True
+
+    def _joins_turn(self, text: str) -> bool:
+        """Whether `text` goes into the running turn. A command the agent runs from a message (`slash_passthrough`) needs
+        a turn of its own, and there what is typed stays behind all that is queued."""
+        caps = self.agent.ready.capabilities  # type: ignore[union-attr]
+        return caps.steer and not (caps.slash_passthrough and (self.queue or text.lstrip().startswith("/")))
 
     async def send_now(self, text: str) -> bool:
         """`text` (if any) and what is queued, into the running turn now; where the route takes nothing into a turn, the
@@ -763,9 +771,10 @@ class Session:
         self._waiting()
         return True
 
-    async def _send(self, text: str, *, shown: bool = True, own: bool = True) -> None:
-        """`text` as the next turn: the owner's message, or, not `own`, abc's line for the lead (shown as a `Notice`,
-        never kept as the owner's words, and nothing of the owner's goes with it)."""
+    async def _send(self, text: str, *, shown: bool = True, ended: Sequence[str] = ()) -> None:
+        """`text` as the next turn: the owner's message, or, with `ended`, abc's line for the lead that those jobs ended
+        (shown as a `Notice`, never kept as the owner's words, and nothing of the owner's goes with it)."""
+        own = not ended
         agent = self._live()
         carried = images.for_message(self.images, text, agent.ready.capabilities.images)  # type: ignore[union-attr]
         if carried.refused:
@@ -806,7 +815,7 @@ class Session:
                     self.queue.insert(0, text)
                     self._waiting()
                 else:
-                    self._lead_notes.insert(0, text)
+                    self._lead_notes[:0] = ended
                 return
             self.busy = False
             self._working()
@@ -1325,32 +1334,41 @@ class Session:
     def _tell_lead(self) -> None:
         """The jobs whose runs ended, in one line for the lead, unless it is reading them already."""
         self._telling = None
-        ids, self._runs_ended = list(dict.fromkeys(self._runs_ended)), []
-        jobs = [job for i in ids if (job := self.jobs.jobs.get(i)) is not None
-                and not job.run_open and not job.lead_has_it()]  # one at work again is told when that run ends
-        if not jobs:
+        if not self._untold():
             return
-        self._lead_notes.append(job_replies.ended(jobs))
         agent = self.agent
         if (agent is None or agent.ready is None or agent.ended or self.switching is not None or self.fresh is not None
                 or self._coming is not None):
             return  # it goes once the lead can take it (`_next`, or the agent moved to once it is ready)
         if not self.busy:
             self._go()
-        elif self.turn is not None and not self._preparing and agent.ready.capabilities.steer:
+        elif (self.turn is not None and not self._preparing and agent.ready.capabilities.steer
+                and agent.ready.orchestrator != handover.ROUTE):  # Claude Code is told a steered message is the user's
             self._spawn(self._steer_note(agent))
 
+    def _untold(self) -> list[Job]:
+        """The jobs whose line waits, as things stand now: one the lead has read since, or is reading, needs none, and
+        one at work again is told when that run ends. Those still being gathered are among them, so none is told twice."""
+        self._lead_notes += self._runs_ended
+        self._runs_ended.clear()
+        jobs = [job for i in dict.fromkeys(self._lead_notes) if (job := self.jobs.jobs.get(i)) is not None
+                and not job.run_open and not job.lead_has_it()]
+        self._lead_notes = [job.id for job in jobs]
+        return jobs
+
     async def _steer_note(self, agent: Agent) -> None:
-        text = "\n".join(self._lead_notes)
+        jobs = self._untold()
         self._lead_notes.clear()
+        if not jobs:
+            return
         self._steered += 1
-        message_id = f"note-{self._steered}"
-        self._note_steers[message_id] = text
+        message_id, text = f"note-{self._steered}", job_replies.ended(jobs)
+        self._note_steers[message_id] = (text, [job.id for job in jobs])
         try:
             await agent.orchestrator.steer(message_id, text)
         except OrchestratorError:
-            if self._note_steers.pop(message_id, None) is not None:
-                self._lead_notes.insert(0, text)  # it goes when the turn ends, or now when it has
+            if (note := self._note_steers.pop(message_id, None)) is not None:
+                self._lead_notes[:0] = note[1]  # they go when the turn ends, or now when it has
                 if not self.busy:
                     self._go()
 

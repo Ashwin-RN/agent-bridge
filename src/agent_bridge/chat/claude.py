@@ -41,9 +41,8 @@ The rules of `contract.py` hold here:
 5. Tool calls and results pair by the tool use id; `parent_id` names the sub-agent's tool call.
 6. An approval stays open until `answer()` or `ApprovalClosed`. `interrupt()` closes open approvals
    as `cancelled` before the turn's `TurnEnded("interrupted")`.
-7. `send()` while a turn is running raises `Busy`. `steer()` raises `Unsupported`: this route sends
-   nothing into a running turn, and `Capabilities.steer` is off, so the screen queues the message.
-   `run_command()` raises `Unsupported` too: Claude Code runs its commands from a "/name" message.
+7. `send()` while a turn is running raises `Busy`; `steer()` sends into it (see Steering). `run_command()`
+   raises `Unsupported`: Claude Code runs its commands from a "/name" message.
 8. No method waits for Claude's reply; replies come back as events.
 9. `SessionEnded` is the last event, whichever way the session stopped, and `events()` then ends.
 15. `read_limits()` writes `get_usage {"skip_behaviors": true}`, which Claude Code 2.1.345 answered at once with no
@@ -53,6 +52,21 @@ The rules of `contract.py` hold here:
    from before the line is written, so a Claude Code that has stopped reading is bounded too), or the session's
    end first.
    The windows Claude Code pushes itself (`rate_limit_event`) carry the same names, with labels for those it names.
+
+Steering (contract rule 10), as seen on Claude Code 2.1.354. `steer()` writes the message as a `user` line with a `uuid`
+of abc's, `priority: "next"` and `origin: {"kind": "human"}`; Claude Code puts words of its own around it. A
+`command_lifecycle` line says what becomes of that uuid: `queued`, `started` once Claude Code has taken it up (after
+the tool calls that run), `cancelled`, `completed`. `started` is the `SteerDelivered`. A `result` that comes with a
+message not taken up, by those lines and by its own `user_message_uuids`, is not the end of abc's turn: Claude Code
+starts a turn for the message by itself right after it, also after an error (an API error, `--max-turns`, a budget
+spent), so the two are one turn here, as with `send_now()`, and abc never sends the message again. A message of
+`steer()` and one of `send_now()` are answered in a turn each, the second's first. What waits is one list in sending
+order (`_waiting`), and between a `result` and the next `init` the ending that result gave is held (`_between`): it is
+the turn's own once nothing that waits can still start a turn, which is known when Claude Code cancelled it, answered a
+`cancel_async_message` for it, or counts none in `queued_turn_count` though it had said `queued`. A stop takes back
+what is not taken up with `cancel_async_message`. Only from
+`STEER_VERSION` on, and not in the session of an `abc agent` job, whose messages keep going by `send_now()`; elsewhere
+`Capabilities.steer` is off, `steer()` raises `Unsupported` and the screen queues the message.
 
 Saved sessions. Claude Code lists no sessions over this route, so `Capabilities.sessions` stays off and `/clear`
 and `/resume` keep Claude Code's own behaviour. For `abc -r` with no id the screen asks, before `start()`, for
@@ -298,6 +312,9 @@ LIMITS_BUSY = "abc is reading the limits from Claude Code already: the answer co
 LIMITS_UNANSWERED = "Claude Code did not report the limits within {seconds:g} seconds, so they were not read."
 LIMITS_ENDED = "The session ended before Claude Code reported the limits."
 LIMITS_UNREADABLE = "Claude Code reported the limits in a form abc cannot read, so they were not read."
+# The first Claude Code whose running turn is known to take a `next` message and answer it (see Steering).
+STEER_VERSION = (2, 1, 286)
+NO_STEER = "This Claude Code cannot take a message into a running turn here; it is queued instead."
 # The faster tier (contract rule 17): Claude Code's fast mode is not offered here.
 NO_FAST = ("abc does not offer Claude Code's fast mode: it runs on usage credits bought apart, and Claude Code gives "
            "abc no way to read or set it.")
@@ -587,6 +604,15 @@ class _Pending:
 
 
 @dataclass
+class _Sent:
+    """A message sent into the running turn, until what became of it is known (see Steering)."""
+
+    message_id: str
+    now: bool  # by `send_now()`, else by `steer()`
+    state: str = "sent"  # then "queued", "taken" (its turn is about to begin) or "gone" (Claude Code has it no more)
+
+
+@dataclass
 class _Facts:
     session_id: str | None = None
     model: str | None = None
@@ -658,8 +684,9 @@ class ClaudeOrchestrator:
         self._started = False
         self._closing = False
         self._ended = False
-        self._sent_now: dict[str, str] = {}  # sent into the turn, not taken up yet: Claude Code's id for it, and ours
-        self._cut_short = False  # Claude Code has ended its turn for them and is about to take them up
+        self._waiting: dict[str, _Sent] = {}  # sent into the turn, by Claude Code's id for each, in sending order
+        # Claude Code's turn has ended, the one it starts for them has not begun: how it ended (`_close_turn`'s words)
+        self._between: dict[str, Any] | None = None
 
         self._turn_id: str | None = None
         self._turn_count = 0
@@ -974,33 +1001,57 @@ class ClaudeOrchestrator:
             raise  # the supervisor ends the turn when the process is gone
 
     async def steer(self, message_id: str, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
-        raise Unsupported("Claude Code cannot take a message into a running turn here; it is queued instead.")
+        """What Enter does in Claude Code's own window: Claude reads the message in this turn, once the tool calls that
+        run have ended (see Steering)."""
+        if not self._steers():
+            raise Unsupported(NO_STEER)
+        content = await self._content_for_turn(message_id, text, attachments)
+        if content is None:
+            return
+        sent = str(uuid.uuid4())
+        self._waiting[sent] = _Sent(message_id, now=False)
+        try:
+            await self._write({"type": "user", "uuid": sent, "priority": "next", "origin": {"kind": "human"},
+                               "parent_tool_use_id": None, "message": {"role": "user", "content": content}})
+        except OrchestratorError:
+            if self._waiting.pop(sent, None) is not None:
+                raise
+
+    def _steers(self) -> bool:
+        """Whether `steer()` works here (see Steering); a version not known is not new enough."""
+        if self._options is not None and ENV_PARENT_JOB in (self._options.env or {}):
+            return False
+        version = re.match(r"(\d+)\.(\d+)\.(\d+)", self._facts.version or "")
+        return version is not None and tuple(map(int, version.groups())) >= STEER_VERSION
+
+    async def _content_for_turn(self, message_id: str, text: str,
+                                attachments: Sequence[ImageAttachment]) -> list[dict[str, Any]] | None:
+        """The content of a message for the running turn; None, and the message given back, when no turn can take it."""
+        self._require_running()
+        content = None
+        if self._turn_id is not None and not self._interrupting:
+            content = [*await _image_blocks(attachments), {"type": "text", "text": text}]
+        if self._turn_id is None or self._interrupting:  # also when it ended, or was stopped, while a file was read
+            self._emit(SteerReturned(message_id, "no_turn" if self._turn_id is None else "stopped"))
+            return None
+        return content
 
     async def send_now(self, message_id: str, text: str, attachments: Sequence[ImageAttachment] = ()) -> None:
         """What Ctrl+Enter does in Claude Code's own window: running commands and sub-agents go on in the background
         and Claude reads the message next. Claude Code ends its turn with a `result` and takes up every message that
         waits, together, in a turn of its own, whose `init` line is the sign of it. Here the two are one turn
         (`_on_result`)."""
-        self._require_running()
-        if self._turn_id is None:
-            self._emit(SteerReturned(message_id, "no_turn"))
-            return
-        if self._interrupting:
-            self._emit(SteerReturned(message_id, "stopped"))
-            return
-        content = await _image_blocks(attachments)
-        content.append({"type": "text", "text": text})
-        if self._turn_id is None or self._interrupting:  # it ended, or is being stopped, while a file was read
-            self._emit(SteerReturned(message_id, "no_turn" if self._turn_id is None else "stopped"))
+        content = await self._content_for_turn(message_id, text, attachments)
+        if content is None:
             return
         sent = str(uuid.uuid4())
-        self._sent_now[sent] = message_id
+        self._waiting[sent] = _Sent(message_id, now=True)
         try:
             await self._control({"subtype": "background_tasks"})
             await self._write({"type": "user", "uuid": sent, "priority": "now",
                                "message": {"role": "user", "content": content}})
         except OrchestratorError:
-            if self._sent_now.pop(sent, None) is not None:
+            if self._waiting.pop(sent, None) is not None:
                 raise
 
     async def interrupt(self) -> None:
@@ -1012,8 +1063,9 @@ class ClaudeOrchestrator:
                 "behavior": "deny", "message": "The user interrupted the turn.", "interrupt": True,
             })
         self._close_approvals("cancelled")
-        for sent in list(self._sent_now):  # not taken up yet: it goes back to the user, not into a turn after the stop
-            await self._control({"subtype": "cancel_async_message", "message_uuid": sent})
+        # not taken up yet: it goes back to the user, not into a turn after the stop
+        for sent in [s for s, m in self._waiting.items() if m.state in ("sent", "queued")]:
+            await self._control({"subtype": "cancel_async_message", "message_uuid": sent}, value=sent)
         await self._control({"subtype": "interrupt"})
         turn = self._turn_id
         if self._interrupt_watch is None or self._interrupt_watch.done():
@@ -1456,11 +1508,11 @@ class ClaudeOrchestrator:
             if self._approvals.pop(request_id, None) is not None:
                 self._closed(request_id, "cancelled")
         elif etype == "system":
-            if self._cut_short and obj.get("subtype") == "init":
-                self._cut_short, taken, self._sent_now = False, self._sent_now, {}
-                for message_id in taken.values():
-                    self._emit(SteerDelivered(message_id))
+            if self._between is not None and obj.get("subtype") == "init":
+                self._turn_for_waiting()
             self._on_system(obj)
+        elif etype == "command_lifecycle":
+            self._on_lifecycle(str(obj.get("command_uuid")), _str(obj.get("state")))
         elif etype == "rate_limit_event":
             self._on_rate_limit(obj)
         elif etype == "prompt_suggestion":
@@ -1498,6 +1550,12 @@ class ClaudeOrchestrator:
             if not pending.value.done():
                 pending.value.set_result(body if resp.get("subtype") == "success" else None)
             return
+        if pending.subtype == "cancel_async_message":
+            sent = str(pending.value)
+            message = self._waiting.get(sent)
+            if message is not None and message.now and (resp.get("subtype") != "success" or body.get("cancelled") is False):
+                return  # not taken back: Claude Code has it, and its turn or the stopped one's `result` follows
+            self._gone(sent)
         if pending.subtype in ("background_tasks", "cancel_async_message"):
             return  # steps on the way of `send_now` and `interrupt`: the message's own event says what came of it
         if pending.subtype == LIMITS_REQUEST["subtype"]:
@@ -1824,6 +1882,57 @@ class ClaudeOrchestrator:
         if self._turn_id is not None:
             self._activity(self._parser.feed_object(obj))
 
+    def _on_lifecycle(self, sent: str, state: str | None) -> None:
+        """What Claude Code says of a message `steer()` wrote (see Steering). One of `send_now()` goes by the turn that
+        takes it up (`_turn_for_waiting`); any other is not in the list."""
+        message = self._waiting.get(sent)
+        if message is None or message.now or message.state == "taken":
+            return
+        if state in ("started", "completed"):
+            self._emit(SteerDelivered(message.message_id))
+            if self._between is None:
+                del self._waiting[sent]
+            else:
+                message.state = "taken"
+        elif state == "queued":
+            message.state = "queued"
+        else:
+            self._gone(sent)
+
+    def _gone(self, sent: str) -> None:
+        """Claude Code has the message no more: it comes back as the turn ends, which is now when Claude Code's own has
+        ended and nothing that waits can start another."""
+        message = self._waiting.get(sent)
+        if message is None or message.state == "taken":
+            return
+        message.state = "gone"
+        if self._between is not None and all(m.state == "gone" for m in self._waiting.values()):
+            self._close_turn(**({**self._between, "status": "interrupted", "error": None} if self._interrupting
+                                else self._between))
+
+    def _turn_for_waiting(self) -> None:
+        """An `init` after a `result`: the turn for what waits begins. It is that of the messages said to be taken, or,
+        with none, of those `send_now()` wrote."""
+        self._between = None
+        taken = [sent for sent, m in self._waiting.items() if m.state == "taken"]
+        for sent in taken or [sent for sent, m in self._waiting.items() if m.now and m.state != "gone"]:
+            message = self._waiting.pop(sent)
+            if message.state != "taken":
+                self._emit(SteerDelivered(message.message_id))
+        self._rules_soon()
+
+    def _settle_answered(self, result: dict[str, Any]) -> None:
+        """What a `result` says of the messages that wait: those it names were answered, and with none counted as waiting,
+        one Claude Code had queued starts no turn (it counts none of `send_now()`'s, which say no origin)."""
+        named = result.get("user_message_uuids")
+        for sent, message in list(self._waiting.items()):
+            if message.state == "taken" or isinstance(named, list) and sent in named:
+                del self._waiting[sent]
+                if message.state != "taken":
+                    self._emit(SteerDelivered(message.message_id))
+            elif message.state == "queued" and result.get("queued_turn_count") == 0:
+                message.state = "gone"
+
     def _on_result(self, obj: dict[str, Any]) -> None:
         usage = _counts(obj.get("usage"))
         cost = obj.get("total_cost_usd")
@@ -1840,17 +1949,19 @@ class ClaudeOrchestrator:
                 errors = obj.get("errors")
                 error = ("; ".join(str(e) for e in errors) if isinstance(errors, list) and errors else None) or _str(
                     obj.get("result")) or _str(obj.get("subtype"))
-            if self._sent_now and not interrupted:
-                self._cut_short = True
-                self._emit(UsageUpdated(tokens=usage, cost_usd=cost_usd))
-                return  # cut short for a message on its way, which Claude takes up next: the same turn to the user
             duration = obj.get("duration_ms")
-            self._close_turn(
-                "interrupted" if interrupted else ("failed" if failed else "completed"),
-                error=error,
-                usage=usage,
-                duration_s=round(duration / 1000, 3) if isinstance(duration, (int, float)) else None,
-            )
+            ending = {
+                "status": "interrupted" if interrupted else ("failed" if failed else "completed"),
+                "error": error,
+                "usage": usage,
+                "duration_s": round(duration / 1000, 3) if isinstance(duration, (int, float)) else None,
+            }
+            self._settle_answered(obj)
+            if any(m.state != "gone" and not (interrupted and m.now) for m in self._waiting.values()):
+                self._between = ending
+                self._emit(UsageUpdated(tokens=usage, cost_usd=cost_usd))
+                return  # a message is on its way, which Claude takes up next: the same turn to the user
+            self._close_turn(**ending)
         self._emit(UsageUpdated(tokens=usage, cost_usd=cost_usd))
 
     def _on_task(self, obj: dict[str, Any]) -> None:
@@ -1955,19 +2066,24 @@ class ClaudeOrchestrator:
     def _ensure_turn(self) -> None:
         if self._turn_id is None:
             self._open_turn("agent")
-            if self._launch_files is not None:  # a turn Claude Code started itself: the rules follow as soon as can be
-                work = asyncio.get_running_loop().create_task(self._rules_before_turn())
-                self._hook_work.add(work)
-                work.add_done_callback(self._hook_work.discard)
+            self._rules_soon()
+
+    def _rules_soon(self) -> None:
+        """For a turn Claude Code started itself: the rules follow as soon as can be."""
+        if self._launch_files is not None:
+            work = asyncio.get_running_loop().create_task(self._rules_before_turn())
+            self._hook_work.add(work)
+            work.add_done_callback(self._hook_work.discard)
 
     def _close_turn(self, status: str, *, error: str | None = None, usage: dict[str, int] | None = None,
                     duration_s: float | None = None) -> None:
         if self._turn_id is None:
             return
         self._close_approvals("cancelled")
-        waiting, self._sent_now, self._cut_short = self._sent_now, {}, False
-        for message_id in waiting.values():
-            self._emit(SteerReturned(message_id, "stopped" if status == "interrupted" else "failed", error))
+        waiting, self._waiting, self._between = self._waiting, {}, None
+        for message in waiting.values():
+            if message.state != "taken":
+                self._emit(SteerReturned(message.message_id, "stopped" if status == "interrupted" else "failed", error))
         turn, self._turn_id = self._turn_id, None
         self._interrupting = False
         self._emit(TurnEnded(turn, status, error, usage, duration_s))  # type: ignore[arg-type]
@@ -2078,6 +2194,7 @@ class ClaudeOrchestrator:
             slash_passthrough=True,
             background_tasks=True,
             stop_task=True,
+            steer=self._steers(),
             send_now=True,
             unattended_modes=(UNATTENDED_MODE,),  # listed also when this session does not offer it
             mcp_edit=True,

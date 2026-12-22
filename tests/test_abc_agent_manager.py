@@ -434,6 +434,35 @@ async def test_a_job_is_not_handed_keys_that_would_bill_by_use(tmp_path: Path) -
         assert child[ENV_PARENT_JOB] == "abc-a1"
 
 
+@pytest.mark.parametrize(("route", "mode", "brief", "told"), [
+    ("codex", "read", 'Search the web. Read pages with `abc page URL "question"`.', True),
+    ("claude", "read", 'Search the web. Read pages with `abc page URL "question"`.', True),
+    ("claude", "edit", 'Search the web. Read pages with `abc page URL "question"`.', False),
+    ("codex", "read", "Search the web.", False)])
+async def test_a_job_told_to_run_abc_page_where_it_cannot_is_told_so(tmp_path, route, mode, brief, told) -> None:
+    session = ScriptedOrchestrator(ready({"claude": {"read": "dontAsk", "edit": "acceptEdits"}, "codex": {"read": "read-only"}}[
+        route][mode]), [turn("t1", "Done.")])
+    events: list[Any] = []
+    manager = make_manager(tmp_path, Routes(**{route: [session]}), events)
+    model = {"claude": "claude:opus", "codex": "codex:gpt-6.3-astra"}[route]
+    job = await manager.start(request(tmp_path, mode=mode, kind="build" if mode == "edit" else "look-up", brief=brief, model=model))
+    await settle(manager, job.id)
+    [call] = session.called("send")
+    assert call.args[0].startswith(brief) and ("does not run in this job" in call.args[0]) is told
+    assert [e.event.text for e in events if isinstance(e, TaskActivity) and isinstance(e.event, UserMessage)] == [brief]
+    await manager.close()
+
+
+async def test_an_answer_as_long_as_a_researchers_comes_whole_on_the_first_read(tmp_path: Path) -> None:
+    # Jobs' answers in the research runs of 2026-12-22 had about 2,000 to 5,500 characters.
+    report = "\n".join(f"finding {n}: " + "x" * 60 for n in range(75))
+    manager = make_manager(tmp_path, Routes(claude=[ScriptedOrchestrator(ready("dontAsk"), [turn("t1", report)])]), [])
+    job = await manager.start(request(tmp_path))
+    first = await settle(manager, job.id)
+    assert report in first and "more characters" not in first
+    await manager.close()
+
+
 async def test_a_long_answer_is_given_in_parts(tmp_path: Path) -> None:
     long = "\n".join(f"finding {n}: " + "x" * 60 for n in range(1000))
     route = ScriptedOrchestrator(ready("dontAsk"), [turn("t1", long)])

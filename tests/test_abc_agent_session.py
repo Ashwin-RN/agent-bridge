@@ -22,7 +22,7 @@ from agent_bridge.chat import cli, record_cli, trace
 from agent_bridge.chat.agents import replies, wire
 from agent_bridge.chat.agents.routes import LEAD_NOTE
 from agent_bridge.chat.contract import (ApprovalClosed, ApprovalRequested, Notice, SessionOptions, SessionReady,
-    SteerDelivered, TaskActivity, TaskUpdated, TurnEnded, TurnStarted, UserMessage)
+    SteerDelivered, SteerReturned, TaskActivity, TaskUpdated, TurnEnded, TurnStarted, UserMessage)
 from agent_bridge.chat.history import History
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.chat.session import TOLD_GATHER, Session
@@ -176,6 +176,75 @@ async def test_a_lead_that_waits_for_the_job_or_has_read_it_is_not_told(make, tm
     await one.jobs.settle(job.id, 5)  # `abc agent read --wait`
     await asyncio.sleep(TOLD_GATHER * 3)
     assert sent(lead) == []
+    await one.close()
+
+
+async def test_a_lead_that_reads_a_job_after_it_ended_is_not_told_of_it_when_its_turn_ends(make, tmp_path):
+    lead = ScriptedOrchestrator(READY, [turn("busy"), turn("told")], delay=0.6)
+    one, window = await make(Starter(tmp_path, claude=[lead]))
+    await window.until(SessionReady)
+    await one.submit("Work on it.")
+    await window.until(TurnStarted)
+    jobs_on(one, tmp_path, claude=[job_route(), job_route("Also.")])
+    read = await one.jobs.start(request(tmp_path, name="one"))
+    other = await one.jobs.start(request(tmp_path, name="two"))
+    await until(lambda: one._lead_notes)  # both ended while the lead works: their line waits for its turn's end
+    await one.jobs.settle(read.id, 0)  # `abc agent read`
+    await window.until(TurnEnded, 2, seconds=8)
+    assert sent(lead) == ["Work on it.", replies.ended([one.jobs.jobs[other.id]])]  # the unread one alone
+    await one.close()
+
+
+async def test_a_lead_that_has_read_every_job_when_its_turn_ends_is_left_at_rest(make, tmp_path):
+    lead = ScriptedOrchestrator(READY, [turn("busy"), turn("told")], delay=0.6)
+    one, window = await make(Starter(tmp_path, claude=[lead]))
+    await window.until(SessionReady)
+    await one.submit("Work on it.")
+    await window.until(TurnStarted)
+    jobs_on(one, tmp_path, claude=[job_route()])
+    job = await one.jobs.start(request(tmp_path))
+    await until(lambda: one._lead_notes)
+    await one.jobs.settle(job.id, 0)
+    await window.until(TurnEnded, seconds=8)
+    await asyncio.sleep(TOLD_GATHER * 3)
+    assert sent(lead) == ["Work on it."] and not window.of(Notice) and not one.busy
+    await one.close()
+
+
+async def test_a_job_that_ends_twice_before_the_leads_turn_does_is_told_of_once(make, tmp_path, monkeypatch):
+    lead = ScriptedOrchestrator(READY, [turn("busy"), turn("told"), turn("again")], delay=1.5)
+    one, window = await make(Starter(tmp_path, claude=[lead]))
+    await window.until(SessionReady)
+    await one.submit("Work on it.")
+    await window.until(TurnStarted)
+    jobs_on(one, tmp_path, claude=[ScriptedOrchestrator(job_ready("dontAsk"), [job_turn("t1", "Found it."), job_turn("t2", "More.")])])
+    job = await one.jobs.start(request(tmp_path))
+    await until(lambda: one._lead_notes)  # the first run's line waits for the turn's end
+    monkeypatch.setattr("agent_bridge.chat.session.TOLD_GATHER", 2.0)  # the second's is still being gathered then
+    await one.jobs.tell(job.id, "Look again.")
+    await until(lambda: one._runs_ended)
+    await window.until(TurnEnded, 2, seconds=8)
+    await asyncio.sleep(1.5)
+    assert sent(lead) == ["Work on it.", replies.ended([one.jobs.jobs[job.id]])]
+    await one.close()
+
+
+async def test_a_line_that_missed_the_turn_goes_next_only_for_the_jobs_still_unread(make, tmp_path):
+    lead = ScriptedOrchestrator(ready(steer=True), [turn("busy"), turn("told")], delay=1.0)
+    one, window = await make(Starter(tmp_path, claude=[lead]))
+    await window.until(SessionReady)
+    await one.submit("Work on it.")
+    await window.until(TurnStarted)
+    jobs_on(one, tmp_path, claude=[job_route(), job_route("Also.")])
+    read = await one.jobs.start(request(tmp_path, name="one"))
+    other = await one.jobs.start(request(tmp_path, name="two"))
+    await until(lambda: [c for c in lead.calls if c.name == "steer"])
+    [steer] = [c for c in lead.calls if c.name == "steer"]
+    assert read.id in steer.args[1] and other.id in steer.args[1]
+    await one.jobs.settle(read.id, 0)
+    lead.push(SteerReturned(steer.args[0], "no_turn"))
+    await window.until(TurnEnded, 2, seconds=8)
+    assert sent(lead) == ["Work on it.", replies.ended([one.jobs.jobs[other.id]])]
     await one.close()
 
 

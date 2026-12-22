@@ -254,6 +254,8 @@ class AgentManager:
             more = len(files) - FILES_TOLD_MOST
             text += (f"\n\nThe files you were given ({job.scope.words()}):\n{listed}"
                      + (f"\n- and {more:,} more" if more > 0 else ""))
+        if "abc page" in job.brief and not routes.runs_page(job.chosen.route, job.mode):
+            text += f"\n\n{routes.NO_PAGE_NOTE}"
         return text
 
     # --- one job's session ---

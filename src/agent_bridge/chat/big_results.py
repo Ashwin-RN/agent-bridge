@@ -13,7 +13,8 @@ was left out and where the whole text is. Codex puts that in place of the result
 short version starts by saying the command ran.
 
 What is left whole (the hook prints nothing): a result of `LIMIT` characters or fewer; a command that reads a file
-(`reads_a_file`): a model cannot safely edit a file part of which it never saw; a result that is not plain text (only
+(`reads_a_file`): a model cannot safely edit a file part of which it never saw; `abc agent read`, whose answer abc
+has cut to size itself (`agents/replies.py`); a result that is not plain text (only
 shell commands are matched, `MATCHER`: an MCP tool's result is an object, and replacing one was never checked); and
 anything that goes wrong in the hook, which ends with exit 0 and prints nothing: it never loses a result or stops
 work. Codex gives the hook no exit code, so a failed command is shortened like any other: its head and tail are
@@ -111,7 +112,7 @@ SCRIPTED = frozenset({"sed", "awk"})  # their first word that is not an option i
 VALUED = {"head": {"-n", "-c", "--lines", "--bytes"}, "tail": {"-n", "-c", "--lines", "--bytes"},
           "sed": {"-e", "-f", "--expression", "--file"}, "awk": {"-f", "-v", "-F", "--file"}}
 SHELLS = frozenset({"bash", "sh", "zsh", "dash", "pwsh", "powershell", "cmd"})
-PREFIXES = frozenset({"sudo", "env", "time", "command", "nohup", "&"})
+PREFIXES = frozenset({"sudo", "env", "time", "command", "nohup", "&", "do", "then", "else", "if", "while", "until", "!"})
 PUNCTUATION = ";&|()<>{}\n"  # a word made only of these ends a command: `;`, `|`, `&&`, `;` then a line end, `(`
 _ASSIGN = re.compile(r"^(\$[\w:]+|[A-Za-z_]\w*=.*)$")  # `$x` (PowerShell, then `=`) or `X=1` (bash)
 _SAFE = re.compile(r"[^A-Za-z0-9._-]")
@@ -184,7 +185,7 @@ def reads_a_file(command: Any, depth: int = 0) -> bool:
     bracket and brace (so a command inside `( )`, `$( )` or `{ }` is one of its own), and it is a read when any of
     them, wherever it stands, is a reader (`READERS`) given a file: a word that is not an option, nor an option's
     value, nor `sed`'s or `awk`'s script (`cat x`, `head -n 40 x`, `sed -n 1,20p x`); `Get-Content` (`gc`), which
-    also reads the paths piped to it; `xargs <reader>`; or `git show`/`git cat-file` with a `<rev>:<path>`. A shell
+    also reads the paths piped to it; `abc agent read`, a job's answer; `xargs <reader>`; or `git show`/`git cat-file` with a `<rev>:<path>`. A shell
     given a command (`bash -lc "..."`, `powershell -Command ...`) is looked into, and so is a double-quoted text
     holding `$( )` or backticks. A reader given no file only
     filters what is piped to it (`git log | head -n 50`). Not seen: a file read by a program's own code
@@ -227,6 +228,8 @@ def _command_reads(words: list[str], depth: int) -> bool:
     rest = words[1:]
     if verb in ("gc", "get-content"):
         return True
+    if verb == "abc":
+        return [_unquote(word) for word in rest[:2]] == ["agent", "read"]
     if verb == "xargs":
         named = [word for word in rest if not word.startswith("-")]
         return bool(named) and _verb(named[0]) in READERS

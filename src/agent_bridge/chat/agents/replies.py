@@ -8,7 +8,7 @@ from typing import Any
 from agent_bridge.chat.agents.job import ENDED, QUEUED, WAITING, Job, one_line
 from agent_bridge.chat.agents.scope import listed
 
-SHORT_ANSWER = 1500  # characters of an answer `read` gives without --full
+SHORT_ANSWER = 8000  # characters of an answer `read` gives without --full: more than most answers have
 PAGE = 20_000  # characters of an answer one `read --offset` gives
 FULL_MOST = 60_000  # characters `read --full` gives at once
 

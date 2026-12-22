@@ -485,3 +485,20 @@ async def test_with_no_safe_form_abc_leaves_the_hook_off_and_says_so(tmp_path: P
     [line] = _hook_notices(s.events)
     assert line.text == big_results.NO_SAFE_HOOK.format(path="C:/bad\npath/python.exe")
     assert s.events.index(line) > next(i for i, e in enumerate(s.events) if isinstance(e, SessionReady))
+
+
+@pytest.mark.parametrize("command", ["abc agent read a1", "abc agent read a1 --wait 300 2>&1; echo ===; abc agent read a2 --full",
+                                     "abc agent stop a3; abc agent read a1 --full | tail -c 9000",
+                                     "for id in a1 a2; do abc agent read \"$id\"; done", "if true; then abc agent read a1; fi",
+                                     "\"C:\\Users\\me\\.local\\bin\\abc.exe\" agent read a1", "bash -lc \"abc agent read a1\"",
+                                     "abc \"agent\" 'read' a1"])
+def test_a_jobs_answer_is_not_cut_a_second_time(tmp_path: Path, command: str) -> None:
+    done = _run_hook(tmp_path, _given(_big(), command))
+    assert done.returncode == 0 and done.stdout == b""
+    assert _saved(tmp_path) == []
+
+
+@pytest.mark.parametrize("command", ["abc agent list", "abc agent start --help", "abc doctor", "echo abc agent read a1"])
+def test_abcs_other_commands_are_shortened_like_any(tmp_path: Path, command: str) -> None:
+    done = _run_hook(tmp_path, _given(_big(), command))
+    assert json.loads(done.stdout)["decision"] == "block"
