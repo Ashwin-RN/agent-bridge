@@ -52,7 +52,7 @@ Give `run` a `kind` (look-up, read, edit, writing, build, review, hard) and a `s
 ## Brief
 
 - Name the deliverable and its length: "file:line findings, most severe first, under 300 words".
-- Each subagent's CLI loads its own global rules file as it always does. Give the task and its context, not standing rules.
+- Each subagent's CLI loads its own global rules file as it always does. Give the task and its context, and leave standing rules out, except any that your instruction files or another skill say to put in a brief: copy those in.
 - A `claude` job has no MCP servers. Put anything it needs from a connector into the brief.
 
 ## Collect
