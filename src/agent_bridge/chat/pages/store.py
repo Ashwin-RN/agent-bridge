@@ -6,8 +6,9 @@ stems, so `limits` finds `limit`). A file of the project is read again at every 
 are put in a table in memory. A question is ranked by BM25 over a passage's heading path (weighted up) and its
 text; no model is asked. Files not kept again for `KEEP_DAYS` are deleted (`kept.drop_old`) before a page is kept.
 
-Every answer stays under abc's own hook's limit (`big_results.LIMIT`), so the hook never cuts it in the middle, and
-says how much of the whole it shows and how to see the rest. The page's text, its title too, is put between two marks
+A page of up to `WHOLE` answers' length is given whole; of a longer one an answer stays under `big_results.LIMIT` and
+says how much of the whole it shows and how to see the rest. abc's own hook leaves both as they are, several asked in
+one command too. The page's text, its title too, is put between two marks
 the page cannot know, as data.
 """
 
@@ -30,6 +31,7 @@ from agent_bridge.chat.pages.extract import Doc, clean
 KEEP_DAYS = 7
 REPLACE_TRIES, REPLACE_PAUSE = 10, 0.02  # a page's file put in place: times tried, and seconds between them
 BUDGET = LIMIT - 1000  # characters of page text in one answer at most; `_room` says how many fit beside the rest
+WHOLE = 2.5  # a page up to this many times an answer's page text is given whole: less than going back to it costs
 CHUNK = 500  # characters a passage is cut at, at a line's end
 PER_SECTION = 2  # passages from one section in one answer, so that two places both fit
 WEAK = 0.3  # a passage scoring under this share of the best one is left out
@@ -288,7 +290,7 @@ def show_passages(folder: Path, kept: Kept, question: str) -> str:
     doc = kept.doc
     out = heading_lines(kept)
     short = "The whole text is short, so all of it is here."
-    if doc.chars <= _room(kept, [*out, short]):
+    if doc.chars <= WHOLE * _room(kept, [*out, short]):
         out.append(short)
         return "\n".join(out + fenced(kept, ["\n".join(doc.lines)]))
     terms = words(question)
@@ -376,8 +378,8 @@ def show_lines(kept: Kept, given: str) -> str:
         taken.append(line)
         size += len(line) + 1
     last = start + len(taken) - 1
-    out.append(f"Lines {start:,}-{last:,} of {len(doc.lines):,}, at {place(doc, start - 1, last - 1)}:")
-    out += fenced(kept, ["\n".join(taken)])
+    out.append(f"Lines {start:,}-{last:,} of {len(doc.lines):,}:")
+    out += fenced(kept, [place(doc, start - 1, last - 1), "\n".join(taken)])
     if last < end:
         out.append(f"Stopped at line {last:,} to keep this short; go on with `--lines {last + 1}-{end}`.")
     return "\n".join(out)

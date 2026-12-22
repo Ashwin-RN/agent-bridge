@@ -115,6 +115,48 @@ def test_markdown_keeps_its_headings_but_not_inside_code_and_plain_text_has_none
     assert extract.read(text.encode(), "text/plain", None, "notes.txt").heads == []
 
 
+def test_the_numbered_headings_of_a_plain_text_document_are_its_headings() -> None:
+    text = """Some Standard
+
+   1.  Overview  . . . . . . . 1
+     1.1.  Terms . . . . . . . 2
+
+2. Copies ............... 3
+
+3. Samples . . . . . . . . 4
+
+1.  Overview
+
+   Streams are cheap.
+
+1.1.  Terms
+
+   1.  a step of a list
+
+   In the year
+
+2026 it was written, in
+
+12 parts of a paragraph
+that goes on.
+
+  2. Copies.
+
+Appendix A.  Samples
+
+A.1.  Decoding
+
+   The end.
+"""
+    doc = extract.read(text.encode(), "text/plain", None, "standard.txt")
+    assert [(level, heading) for _, level, heading in doc.heads] == [
+        (1, "1. Overview"), (2, "1.1. Terms"), (1, "2. Copies."), (1, "Appendix A. Samples"), (2, "A.1. Decoding")]
+    assert [doc.lines[line].split()[-1] for line, _, _ in doc.heads] == ["Overview", "Terms", "Copies.", "Samples", "Decoding"]
+    assert not doc.title  # its first section is not what it is called
+    steps = b"Steps:\n\n1. Open Settings.\n\n2. Click Save.\n\nDone.\n"  # a list, as no number has a second part
+    assert not extract.read(steps, "text/plain", None, "steps.txt").heads
+
+
 def test_a_long_paragraph_is_cut_into_lines_at_sentence_ends() -> None:
     sentence = "This sentence is about forty characters. "
     doc = extract.read(("<p>" + sentence * 30 + "</p>").encode(), "text/html", None, "")

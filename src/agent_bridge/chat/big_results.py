@@ -185,7 +185,7 @@ def reads_a_file(command: Any, depth: int = 0) -> bool:
     bracket and brace (so a command inside `( )`, `$( )` or `{ }` is one of its own), and it is a read when any of
     them, wherever it stands, is a reader (`READERS`) given a file: a word that is not an option, nor an option's
     value, nor `sed`'s or `awk`'s script (`cat x`, `head -n 40 x`, `sed -n 1,20p x`); `Get-Content` (`gc`), which
-    also reads the paths piped to it; `abc agent read`, a job's answer; `xargs <reader>`; or `git show`/`git cat-file` with a `<rev>:<path>`. A shell
+    also reads the paths piped to it; `abc agent read`, a job's answer, and `abc page`, what was asked of a page (both keep themselves short); `xargs <reader>`; or `git show`/`git cat-file` with a `<rev>:<path>`. A shell
     given a command (`bash -lc "..."`, `powershell -Command ...`) is looked into, and so is a double-quoted text
     holding `$( )` or backticks. A reader given no file only
     filters what is piped to it (`git log | head -n 50`). Not seen: a file read by a program's own code
@@ -229,7 +229,8 @@ def _command_reads(words: list[str], depth: int) -> bool:
     if verb in ("gc", "get-content"):
         return True
     if verb == "abc":
-        return [_unquote(word) for word in rest[:2]] == ["agent", "read"]
+        named = [_unquote(word) for word in rest[:2]]
+        return named == ["agent", "read"] or named[:1] == ["page"]
     if verb == "xargs":
         named = [word for word in rest if not word.startswith("-")]
         return bool(named) and _verb(named[0]) in READERS

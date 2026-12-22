@@ -4,7 +4,7 @@ HTML becomes Markdown-like lines: `#` headings, `- ` list items, `| a | b |` tab
 navigation, footers, asides, forms and hidden parts are left out, and when the page marks its main part (`<main>`)
 only that part is kept. A PDF is read page by page (pypdf), its bookmarks taken as headings, and a word cut across two
 of its lines is put together again. A Word file (.docx) is read from its XML, its heading styles taken as headings.
-Markdown keeps its own headings; plain text has none. A line longer than `WRAP` characters (a table row: twice that)
+Markdown keeps its own headings; plain text has the numbered ones that stand alone on a line (`19.8.  STREAM Frames`), if any number has a second part. A line longer than `WRAP` characters (a table row: twice that)
 is cut at a sentence end, else a space, so a place is never far from its text and no line is long. Control characters (an escape sequence's first byte too) and the
 characters that reorder text are dropped.
 """
@@ -26,6 +26,8 @@ WRAP = 400
 MAX_DOCX_XML = 64 * 1024 * 1024
 _UNSEEN = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\u202a-\u202e\u2066-\u2069\ufeff]")
 _HEADING = re.compile(r"^(#{1,6})\s+(.+)$")
+# a numbered heading of plain text; one further in is an item of a list or of the contents
+_SECTION = re.compile(r"^(?!.*(?:\. ?){4}) {0,2}(?:Appendix [A-Z]|[A-Z](?=\.\d)|\d{1,3})((?:\.\d{1,3})*)\.? +\S.{0,90}$")
 _META_CHARSET = re.compile(rb"""<meta[^>]+charset\s*=\s*["']?\s*([A-Za-z0-9._-]+)""", re.IGNORECASE)
 _SENTENCE = re.compile(r"[.!?;:]\s")
 _BROKEN = re.compile(r"[a-z]-$")  # a PDF line ending in a word cut at its end
@@ -110,7 +112,8 @@ def from_markdown(text: str, title: str, kind: str) -> Doc:
     lines: list[str] = []
     heads: list[tuple[int, int, str]] = []
     fenced = False
-    for raw in text.splitlines():
+    given = text.splitlines()
+    for n, raw in enumerate(given):
         line = clean(raw).rstrip()
         if not line and (not lines or not lines[-1]):
             continue
@@ -119,10 +122,15 @@ def from_markdown(text: str, title: str, kind: str) -> Doc:
         heading = None if fenced or kind == "text" else _HEADING.match(line)
         if heading:
             heads.append((len(lines), len(heading.group(1)), heading.group(2).strip(" #")))
+        elif (kind == "text" and (not lines or not lines[-1]) and not "".join(given[n + 1:n + 2]).strip()
+              and (section := _SECTION.match(line))):
+            heads.append((len(lines), min(1 + section.group(1).count("."), 6), " ".join(line.split())))
         lines.extend([line] if line.startswith("|") and len(line) <= 2 * WRAP else wrap(line))
     while lines and not lines[-1]:
         lines.pop()
-    return Doc(" ".join(clean(title).split()) or (heads[0][2] if heads else ""), kind, lines, heads)
+    if kind == "text" and all(level == 1 for _, level, _ in heads):
+        heads = []  # a list, as far as can be told
+    return Doc(" ".join(clean(title).split()) or (heads[0][2] if heads and kind != "text" else ""), kind, lines, heads)
 
 
 def from_html(text: str) -> Doc:

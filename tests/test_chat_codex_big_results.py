@@ -498,6 +498,14 @@ def test_a_jobs_answer_is_not_cut_a_second_time(tmp_path: Path, command: str) ->
     assert _saved(tmp_path) == []
 
 
+@pytest.mark.parametrize("command", ["abc page https://a.example/x \"how\"", "abc page https://a.example/x --lines 1-60 2>&1 | tail -40",
+                                     "U=https://a.example/x\nabc page $U \"one\"; echo ==; abc page $U \"two\"",
+                                     "for q in one two; do abc page https://a.example/x \"$q\"; done"])
+def test_what_was_asked_of_a_page_is_not_cut_a_second_time(tmp_path: Path, command: str) -> None:
+    done = _run_hook(tmp_path, _given(_big(), command))
+    assert done.returncode == 0 and done.stdout == b"" and _saved(tmp_path) == []
+
+
 @pytest.mark.parametrize("command", ["abc agent list", "abc agent start --help", "abc doctor", "echo abc agent read a1"])
 def test_abcs_other_commands_are_shortened_like_any(tmp_path: Path, command: str) -> None:
     done = _run_hook(tmp_path, _given(_big(), command))

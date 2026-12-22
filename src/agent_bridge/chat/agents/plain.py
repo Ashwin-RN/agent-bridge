@@ -80,11 +80,13 @@ def plain(line: object, folder: str, pages: Path) -> bool:
         return False
     if given[1] == "agent":
         from agent_bridge.chat.agents.client import build_parser
+
+        parse = build_parser().parse_args
     else:
-        from agent_bridge.chat.pages.command import build_parser
+        from agent_bridge.chat.pages.command import parse
     try:
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            args = build_parser().parse_args(given[2:])
+            args = parse(given[2:])
     except SystemExit as exc:
         return exc.code == 0  # argparse ends with 0 only after printing a help
     if given[1] == "page":

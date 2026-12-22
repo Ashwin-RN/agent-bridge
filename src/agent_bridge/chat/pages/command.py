@@ -40,12 +40,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def parse(argv: Sequence[str]) -> argparse.Namespace:
+    """The arguments; argparse alone refuses a question that comes after an option."""
+    parser = build_parser()
+    args, late = parser.parse_known_args(argv)
+    if any(word.startswith("-") for word in late):
+        parser.error(f"unrecognized arguments: {' '.join(late)}")
+    args.question += late
+    return args
+
+
 def main(argv: Sequence[str] | None = None, *, environ: Any = None, stdout: Any = None, stderr: Any = None) -> int:
     environ = os.environ if environ is None else environ
     stdout = sys.stdout if stdout is None else stdout
     stderr = sys.stderr if stderr is None else stderr
     try:
-        args = build_parser().parse_args(list(sys.argv[1:] if argv is None else argv))
+        args = parse(list(sys.argv[1:] if argv is None else argv))
     except SystemExit as exc:
         return int(exc.code or 0) if isinstance(exc.code, int) else 2
     source = args.source
