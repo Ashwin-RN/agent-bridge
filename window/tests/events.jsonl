@@ -16,7 +16,7 @@
 {"method": "SessionHistory", "params": {"turns": [{"entries": [{"kind": "kind", "text": "text", "tool": "tool", "input": {"one": "input"}, "output": "output", "exit_code": 7, "path": "path", "item_id": "item_id", "parent_id": "parent_id", "usage": {"one": 7}, "raw_type": "raw_type", "status": "status", "paths": ["paths"]}], "status": "completed", "error": "error"}], "older": true}}
 {"method": "Notice", "params": {"text": "text", "command": "command", "always": true}}
 {"method": "SessionList", "params": {"sessions": [{"session_id": "session_id", "name": "name", "preview": "preview", "used_at": 1.5, "made_by": "made_by", "current": true}], "cursor": "cursor", "next_cursor": "next_cursor"}}
-{"method": "TurnEnded", "params": {"turn_id": "turn_id", "status": "completed", "error": "error", "usage": {"one": 7}, "duration_s": 1.5, "taken": true}}
+{"method": "TurnEnded", "params": {"turn_id": "turn_id", "status": "completed", "error": "error", "usage": {"one": 7}, "duration_s": 1.5, "taken": true, "limited": true}}
 {"method": "SessionEnded", "params": {"reason": "reason", "exit_code": 7, "error": "error"}}
 {"method": "McpChangeReady", "params": {"change_id": "change_id", "lines": ["lines"], "replaces": true, "loads": "loads"}}
 {"method": "McpChanged", "params": {"change_id": "change_id", "lines": ["lines"]}}
@@ -25,4 +25,6 @@
 {"method": "Working", "params": {"on": true}}
 {"method": "Waiting", "params": {"queued": ["queued"], "steering": ["steering"]}}
 {"method": "GivenBack", "params": {"text": "text"}}
+{"method": "Resuming", "params": {"at": "at"}}
+{"method": "PlanLimits", "params": {"plan": "plan", "title": "title", "limits": [{"name": "name", "used_percent": 1.5, "resets_at": "resets_at", "status": "status", "label": "label"}], "read_at": "read_at", "note": "note", "reading": true}}
 {"method": "Cleared", "params": {}}

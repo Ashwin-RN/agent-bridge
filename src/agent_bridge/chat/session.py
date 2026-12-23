@@ -48,6 +48,8 @@ from agent_bridge.chat.fresh import plan_words
 from agent_bridge.chat.mcp_ask import McpAsk
 from agent_bridge.chat.guess import Asked, Guesser
 from agent_bridge.chat.history import History
+from agent_bridge.chat.limit_wait import CONTINUE, LimitWait
+from agent_bridge.chat.plans import Plans
 from agent_bridge.stream_events import StreamEvent
 
 TITLES = {**carrying.ROUTE_NAMES, "nvidia": "Open models",  # the agents' names, in the picker's order
@@ -195,6 +197,11 @@ class Session:
         self._asks: dict[str, tuple[str, str]] = {}  # an edit job's question, as the window has it: (job, its id)
         self._runs_ended: list[str] = []  # jobs whose runs ended, to tell the lead of
         self._telling: asyncio.TimerHandle | None = None
+        self.plans = Plans(self.state_dir, lambda: self.jobs.settings)
+        self._showing: asyncio.Task[Any] | None = None  # what is left of the plans, being read for `/usage`
+        self.limit = LimitWait(self.plans, self.tell, self._spawn, self._carry_on, self._not_a_limit,
+                               self._give_queue_back,
+                               lambda: self.busy or self.switching is not None or self._coming is not None)
         self._lead_notes: list[str] = []  # of these, the jobs whose line waits for its turn to end or for it to be idle
         self._note_steers: dict[str, tuple[str, list[str]]] = {}  # lines steered into its turn, and their jobs
 
@@ -428,8 +435,11 @@ class Session:
             self.tell(event)
         elif isinstance(event, StateChanged):
             facts = {k: v for k in ("model", "effort", "mode", "fast") if (v := getattr(event, k)) is not None}
+            before = agent.ready
             agent.ready = dataclasses.replace(agent.ready, **facts) if agent.ready else None
             self.tell(event)
+            if before is not None and agent.ready.model != before.model:  # type: ignore[union-attr]
+                self.limit.switched(agent.ready.model)  # type: ignore[union-attr]
         elif isinstance(event, CallFailed):
             self._call_failed(agent, event)
         elif isinstance(event, (McpChangeReady, McpChanged)):
@@ -507,6 +517,7 @@ class Session:
         jobs = {task_id: task for task_id, task in self.tasks.known.items() if task_id in self.jobs.jobs}
         self.tasks.clear()
         self.tasks.known.update(jobs)
+        self.limit.over()
         self.busy, self.turn = False, None
         self._working()
 
@@ -529,11 +540,15 @@ class Session:
         self.turn = None
         if not event.taken:
             self.reopenable = self._reopenable_before  # the agent never took it: no conversation came of it
+        if event.limited:
+            self.limit.stopped(agent.name, agent.ready.model if agent.ready else None)
+        elif event.status == "completed":
+            self.limit.went_through()
         self._steer_errors.clear()
         self.tell(event)
         saved = [f"{key} {agent.saved[key]}" for key in ("model", "effort")
                  if key in agent.saved and key not in self._asked | self._saved_said]
-        if event.status == "failed" and saved and not self._turns_ended:
+        if event.status == "failed" and saved and not self._turns_ended and not event.limited:
             self._saved_said.update(("model", "effort"))  # an agent may take a saved value it lacks and refuse the turn
             self.tell(Notice(SAVED_TURN_FAILED.format(values=" and ".join(saved))))
         self._turns_ended += 1
@@ -602,6 +617,7 @@ class Session:
         if agent.ready is None:
             return
         self.mcp.gone(ended=True)
+        self.limit.over()
         self._give_first_back()
         for _, text in self.steering.values():  # rule 10 returns each before this; any a route left goes back too
             self.tell(GivenBack(text))
@@ -630,7 +646,8 @@ class Session:
 
     def _next(self) -> None:
         """The turn is over: the next queued message goes, else a line for the lead, else the window is at rest."""
-        live = self.agent is not None and not self.agent.ended and self.switching is None and self._coming is None
+        live = (self.agent is not None and not self.agent.ended and self.switching is None and self._coming is None
+                and not self.limit.holds)
         if self.queue and live:
             self._spawn(self._send_queued(self.queue.pop(0)))
         elif live and self.fresh is None and self._untold():
@@ -644,6 +661,21 @@ class Session:
         self.busy = True
         self._working()
         self._next()
+
+    async def _carry_on(self, why: str) -> None:
+        """The plan that stopped the conversation gives again: the lead goes on, in this conversation alone. abc's jobs
+        and the agent's own sub-agents are started by nobody but the lead. Never a fresh start, however long the wait
+        was: what is to be gone on with is the turn that was cut off, and a handover does not hold it."""
+        self.tell(Notice(why))
+        try:
+            await self._send(CONTINUE, fresh=False)
+        except OrchestratorError as exc:
+            self.tell(CallFailed("send", str(exc)))
+
+    def _not_a_limit(self) -> None:
+        """No allowance of the plan had run out: what waits goes on, as after any turn that failed."""
+        if not self.busy and (self.queue or self._untold()):
+            self._go()
 
     async def _send_queued(self, text: str) -> None:
         if self._front:
@@ -722,8 +754,21 @@ class Session:
         if text.startswith("/") and await self._command(text):
             return True
         self._taking()
-        if not self.busy and self._coming is None:
-            await self._send(text)
+        self.limit.heard()
+        waited = self.limit.pending
+        if not self.busy:
+            self.limit.over()
+        if not self.busy and self._coming is None and self.queue:  # held for a limit until now: they go in their order
+            self.queue.append(text)
+            self._waiting()
+            self._go()
+        elif not self.busy and self._coming is None:
+            try:
+                await self._send(text)
+            except OrchestratorError:  # it did not go (an image it names is gone, say): what was waited for still is
+                if waited and self.agent is not None and self.agent.ready is not None:
+                    self.limit.stopped(self.agent.name, self.agent.ready.model)
+                raise
         elif self.turn is not None and self.fresh is None and self._joins_turn(text):
             await self._steer(text)
         else:
@@ -742,8 +787,16 @@ class Session:
         turn is stopped and they go when it has ended. Outside a turn it is a message as `submit` takes it."""
         if (not self.busy or self.turn is None or self.fresh is not None or text.startswith(("/", "!"))
                 or _mcp_kind(text) is not None):
-            return await self.submit(text) if text.strip() else True
+            if text.strip():
+                return await self.submit(text)
+            if not self.busy and self._coming is None and self.queue:  # held for a limit: the owner sends them now
+                self._taking()
+                self.limit.heard()
+                self.limit.over()
+                self._go()
+            return True
         agent = self._taking()
+        self.limit.heard()
         caps = agent.ready.capabilities  # type: ignore[union-attr]
         if text.strip():
             self.history.add(text)
@@ -771,7 +824,7 @@ class Session:
         self._waiting()
         return True
 
-    async def _send(self, text: str, *, shown: bool = True, ended: Sequence[str] = ()) -> None:
+    async def _send(self, text: str, *, shown: bool = True, ended: Sequence[str] = (), fresh: bool = True) -> None:
         """`text` as the next turn: the owner's message, or, with `ended`, abc's line for the lead that those jobs ended
         (shown as a `Notice`, never kept as the owner's words, and nothing of the owner's goes with it)."""
         own = not ended
@@ -787,7 +840,7 @@ class Session:
             sent = text
             if carrying:
                 sent = await handing.carried(agent, text, self.tell)
-            elif own and self._fresh_due(agent, text):
+            elif own and fresh and self._fresh_due(agent, text):
                 sent = await handing.fresh_start(agent, text, self.tell, self._hold_clear)
             elif own:
                 sent = await handing.with_earlier(agent, text)
@@ -929,11 +982,15 @@ class Session:
             self.fresh.stop.set()  # the wait for it ends, its turn is stopped and the message goes (`handing.py`)
         elif self._preparing:  # the agent has nothing to stop yet
             self._stopped = True
+        elif self.limit.waiting and not self.busy:
+            self.limit.cancel()
         elif self.agent is not None and self.agent.ready is not None and not self.agent.ended:
             await self.agent.orchestrator.interrupt()
 
     async def answer(self, request_id: str, option_id: str, edited_input: dict[str, Any] | str | None = None,
                      message: str | None = None, answers: Mapping[str, Sequence[str]] | None = None) -> None:
+        if self.limit.answer(request_id, option_id):
+            return
         extra = {"answers": answers} if answers is not None else {}
         if (asked := self._asks.get(request_id)) is not None:  # an edit job's
             await self.jobs.answer(*asked, option_id, edited_input=edited_input, message=message, **extra)
@@ -1043,6 +1100,13 @@ class Session:
     async def read_limits(self) -> None:
         await self._live().orchestrator.read_limits()
 
+    async def read_plans(self) -> None:
+        agent = self.agent
+        here = agent.name if agent is not None and agent.ready is not None and not agent.ended else None
+        if self._showing is not None:
+            self._showing.cancel()  # what it still reads may be of the agent in use now
+        self._showing = self._spawn(self.plans.show(self.tell, but=here))
+
     async def counts(self) -> tuple[str, ...]:
         agent = self.agent
         if agent is None or agent.trace is None:
@@ -1140,7 +1204,7 @@ class Session:
         if (self.picked is not None or self.switching or self._coming is not None
                 or agent is not None and agent.ready is None and not agent.ended):
             return NO_MOVE_STARTING
-        if self.busy or self.queue or self.steering:
+        if self.busy or self.queue and not self.limit.holds or self.steering:  # held, it goes to the agent moved to
             return NO_MOVE_TURN
         return NO_MOVE_TASKS if self.tasks.running(but=self.jobs.jobs) else ""
 
@@ -1338,7 +1402,7 @@ class Session:
             return
         agent = self.agent
         if (agent is None or agent.ready is None or agent.ended or self.switching is not None or self.fresh is not None
-                or self._coming is not None):
+                or self._coming is not None or self.limit.holds):
             return  # it goes once the lead can take it (`_next`, or the agent moved to once it is ready)
         if not self.busy:
             self._go()

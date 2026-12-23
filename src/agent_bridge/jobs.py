@@ -42,7 +42,7 @@ from agent_bridge.process_control import (
     ProcessTracker,
     is_pid_alive,
 )
-from agent_bridge.quota import build_quota_view
+from agent_bridge.quota import build_quota_view, read_plans
 from agent_bridge.runners import ModelSource, prepare_job_worktree
 from agent_bridge.storage import (
     BridgeStore,
@@ -147,7 +147,6 @@ def _resume_model(backend: str, requested_model: str | None, model: str | None) 
     return model if model != placeholder else None
 
 
-REST_SECONDS = 3600.0  # how long no job is given unasked to a plan that just refused one for its limits
 QUOTA_ASKED_EVERY = 600.0  # seconds between two readings of the plans for the picks
 
 
@@ -1143,7 +1142,7 @@ class JobManager:
         if record.pick is not None:  # here, where every end of a job passes: each sets its own metrics before
             record.provider_metrics = {**(record.provider_metrics or {}), "pick": record.pick}
         if record.failure_reason == "quota_exceeded":
-            self._resting[record.pool()] = time.monotonic() + REST_SECONDS
+            self._resting[record.pool()] = time.monotonic() + picking.REST_SECONDS
         self._finalizing_records[record.job_id] = record
         stalled = asyncio.Event()  # set once a write has failed with something other than a lock
 
@@ -2604,21 +2603,8 @@ class JobManager:
         store: bool = True,
     ) -> dict[str, Any]:
         """Each backend's quota reading. `store=False` keeps a fresh reading out of the cache."""
-
-        async def _probe_one(bname: str) -> tuple[str, dict[str, Any] | None]:
-            adapter = self.registry.get(bname)
-            runner = self._runner_for(adapter.name)
-            res = await adapter.read_quota(
-                runner,
-                store=self.store,
-                db_call=self._db,
-                ttl_seconds=self.settings.quota_cache_ttl_seconds,
-                save_to_cache=store,
-            )
-            return bname, res
-
-        pairs = await asyncio.gather(*(_probe_one(b) for b in backends))
-        return {name: reading for name, reading in pairs if reading is not None}
+        return await read_plans(backends, registry=self.registry, runner_for=self._runner_for, store=self.store,
+                                db_call=self._db, ttl_seconds=self.settings.quota_cache_ttl_seconds, save=store)
 
     async def shutdown(self, *, flush_timeout: float = 20.0) -> None:
         if self._quota_task is not None and not self._quota_task.done():

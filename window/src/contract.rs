@@ -142,6 +142,14 @@ said! {
         limits: Vec<RateLimit>,
         answers: Option<String>,
     }
+    PlanLimits {
+        plan: String,
+        title: String,
+        limits: Vec<RateLimit>,
+        read_at: Option<String>,
+        note: Option<String>,
+        reading: bool,
+    }
     StateChanged { model: Option<String>, effort: Option<String>, mode: Option<String>, fast: Option<bool> }
     SessionInfo {
         session_id: String,
@@ -200,6 +208,11 @@ pub enum Event {
     GivenBack {
         text: String,
     },
+    /// When abc sends "continue" by itself; None when it does not, or no longer.
+    Resuming {
+        at: Option<String>,
+    },
+    PlanLimits(PlanLimits),
     TurnStarted {
         #[serde(default)]
         origin: String,

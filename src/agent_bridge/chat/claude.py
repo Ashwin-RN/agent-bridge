@@ -691,6 +691,7 @@ class ClaudeOrchestrator:
         self._turn_id: str | None = None
         self._turn_count = 0
         self._interrupting = False
+        self._refused = False  # the plan refused the running turn for its usage limit
         self._interrupt_watch: asyncio.Task[None] | None = None
 
         self._request_count = 0
@@ -1524,6 +1525,8 @@ class ClaudeOrchestrator:
         elif etype in {"assistant", "stream_event"} or (etype == "user" and _has_tool_result(obj)):
             self._ensure_turn()
             self._track_tools(obj)
+            if etype == "assistant" and not obj.get("parent_tool_use_id"):  # a sub-agent's refusal is not the turn's
+                self._refused = obj.get("error") == "rate_limit"  # nor one after which the main agent went on
             self._activity(self._parser.feed_object(obj))
         elif etype == "user":
             # A prompt echoed back, or a local command's output (`set_model` writes one between turns):
@@ -1907,13 +1910,14 @@ class ClaudeOrchestrator:
             return
         message.state = "gone"
         if self._between is not None and all(m.state == "gone" for m in self._waiting.values()):
-            self._close_turn(**({**self._between, "status": "interrupted", "error": None} if self._interrupting
+            self._close_turn(**({**self._between, "status": "interrupted", "error": None, "limited": False}
+                                if self._interrupting
                                 else self._between))
 
     def _turn_for_waiting(self) -> None:
         """An `init` after a `result`: the turn for what waits begins. It is that of the messages said to be taken, or,
         with none, of those `send_now()` wrote."""
-        self._between = None
+        self._between, self._refused = None, False
         taken = [sent for sent, m in self._waiting.items() if m.state == "taken"]
         for sent in taken or [sent for sent, m in self._waiting.items() if m.now and m.state != "gone"]:
             message = self._waiting.pop(sent)
@@ -1943,7 +1947,7 @@ class ClaudeOrchestrator:
             if interrupted:
                 events = [e for e in events if e.kind != "error"]
             self._activity(events)
-            failed = bool(obj.get("is_error")) and not interrupted
+            failed = (bool(obj.get("is_error")) or self._refused) and not interrupted
             error = None
             if failed:
                 errors = obj.get("errors")
@@ -1955,6 +1959,7 @@ class ClaudeOrchestrator:
                 "error": error,
                 "usage": usage,
                 "duration_s": round(duration / 1000, 3) if isinstance(duration, (int, float)) else None,
+                "limited": failed and (self._refused or obj.get("api_error_status") == 429),
             }
             self._settle_answered(obj)
             if any(m.state != "gone" and not (interrupted and m.now) for m in self._waiting.values()):
@@ -2060,7 +2065,7 @@ class ClaudeOrchestrator:
     def _open_turn(self, origin: str) -> None:
         self._turn_count += 1
         self._turn_id = f"turn-{self._turn_count}"
-        self._interrupting = False
+        self._interrupting = self._refused = False
         self._emit(TurnStarted(self._turn_id, origin))  # type: ignore[arg-type]
 
     def _ensure_turn(self) -> None:
@@ -2076,7 +2081,7 @@ class ClaudeOrchestrator:
             work.add_done_callback(self._hook_work.discard)
 
     def _close_turn(self, status: str, *, error: str | None = None, usage: dict[str, int] | None = None,
-                    duration_s: float | None = None) -> None:
+                    duration_s: float | None = None, limited: bool = False) -> None:
         if self._turn_id is None:
             return
         self._close_approvals("cancelled")
@@ -2086,7 +2091,7 @@ class ClaudeOrchestrator:
                 self._emit(SteerReturned(message.message_id, "stopped" if status == "interrupted" else "failed", error))
         turn, self._turn_id = self._turn_id, None
         self._interrupting = False
-        self._emit(TurnEnded(turn, status, error, usage, duration_s))  # type: ignore[arg-type]
+        self._emit(TurnEnded(turn, status, error, usage, duration_s, limited=limited))  # type: ignore[arg-type]
 
     def _close_approvals(self, reason: str) -> None:
         for request_id in list(self._approvals):

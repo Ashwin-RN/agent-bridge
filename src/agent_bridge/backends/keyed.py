@@ -920,7 +920,7 @@ def _refused_as(result: RunResult) -> tuple[str, str] | None:
     return model_health.verdict(f"{result.error or ''}\n{result.stderr_tail or ''}")
 
 
-_RATE_LIMITED = re.compile(r"rate[\s-]*limited", re.I)  # OpenRouter's "temporarily rate-limited upstream"
+RATE_LIMITED = re.compile(r"rate[\s-]*limited", re.I)  # OpenRouter's "temporarily rate-limited upstream"
 
 
 # --- The adapter ---
@@ -1123,7 +1123,7 @@ class KeyedAdapter(BackendAdapter):
         if any(p.search(combined) for p in _AUTH_PATTERNS):
             return ("failed", "auth_error", local_state, auth_guidance(self.provider,
                                                                        configured_key_env(self.provider)))
-        if any(p.search(combined) for p in _QUOTA_PATTERNS) or _RATE_LIMITED.search(combined):
+        if any(p.search(combined) for p in _QUOTA_PATTERNS) or RATE_LIMITED.search(combined):
             return (
                 "failed",
                 "quota_exceeded",

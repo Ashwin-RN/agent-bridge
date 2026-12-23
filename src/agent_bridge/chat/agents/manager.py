@@ -40,6 +40,7 @@ from collections.abc import Callable, Coroutine, Sequence
 from pathlib import Path
 from typing import Any, cast
 
+from agent_bridge import pick
 from agent_bridge.chat.agents import replies, routes, scope as scoping, wire
 from agent_bridge.chat.agents.choose import ChooseError, Chosen, choose
 from agent_bridge.chat.agents.job import (ENDED, QUEUED, RUNNING, STARTING, WAITING, AgentError, Job, StartRequest,
@@ -69,7 +70,8 @@ from agent_bridge.chat.contract import (
 )
 from agent_bridge.chat.kept import drop_old
 from agent_bridge.chat.trace import SessionTrace
-from agent_bridge.config import Settings
+from agent_bridge.config import Settings, classify_quota_pool
+from agent_bridge.pick import REST_SECONDS
 from agent_bridge.stream_events import StreamEvent
 
 MAX_RUNNING = 4  # jobs whose sessions start at once; more wait their turn
@@ -136,6 +138,7 @@ class AgentManager:
         self.window_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
         self.jobs: dict[str, Job] = {}
         self._count = 0
+        self._resting: dict[str, float] = {}  # pools that refused a job for their limits, and until when none is picked
         self.traces: list[SessionTrace] = []  # the counts of each job's sessions, for the lead's `/usage`
         self._left: list[Job] = []  # the jobs of conversations left (`forget`), stopped
         self._closed = False
@@ -175,9 +178,11 @@ class AgentManager:
     # --- starting ---
 
     def _choose(self, kind: str, size: str, model: str | None, exclude: Sequence[str] = ()) -> Chosen:
+        now = time.monotonic()
         try:
             return choose(kind, size, model=model, state_dir=self.state_dir, settings=self.settings,
-                          routes=self.routes, exclude=exclude)
+                          routes=self.routes, exclude=exclude,
+                          resting=[pool for pool, until in dict(self._resting).items() if until > now])
         except ChooseError as exc:
             raise AgentError(str(exc)) from exc
 
@@ -400,6 +405,9 @@ class AgentManager:
             if not job.run_tokens and event.usage:
                 job.run_tokens = dict(event.usage)
             await asyncio.to_thread(job.reads.catch_up)  # for what it read, kept with the answer
+            if event.limited:
+                pool = classify_quota_pool(pick.AGENTS.get(job.chosen.route, job.chosen.route), job.chosen.model)
+                self._resting[pool] = time.monotonic() + REST_SECONDS
             self._end_run(job, RUN_END.get(event.status, "failed"), event.error)
             if not job.stopping:
                 self._send_next(job)

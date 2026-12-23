@@ -33,6 +33,7 @@ CHEAPER_MOST, DEARER_MOST = 0.5, 4.0  # how far a plan's pace can move a cost
 KEPT_BACK = {"agy_claude_gpt": 3.0, "claude": 1.5}
 NAMED_ONLY = frozenset({"fable"})  # the dearest, with a week of its own on the plan: only when it is asked for
 NEARLY_OUT = 10.0  # percent left under which a plan is kept for jobs that name it
+REST_SECONDS = 3600.0  # how long no job is given unasked to a plan that just refused one for its limits
 KNOWN_IDS = {"codex": ("Astra", "Sol", "Terra", "Luna"), "agy": ("Neon", "Carbon", "Hydrogen")}  # with no list kept
 
 

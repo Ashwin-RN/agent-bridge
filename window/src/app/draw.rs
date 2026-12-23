@@ -100,6 +100,11 @@ impl App {
         if let Some(since) = self.working {
             under.line(&Ln::default(), None);
             under.line(&self.working_line(since), None);
+        } else if let Some(at) = &self.resuming {
+            let mut line = Ln::of(palette.fg("BRAND"), format!("Resuming at {at}"));
+            line.push(palette.fg("DIM"), &format!(" · {} to cancel", self.esc()));
+            under.line(&Ln::default(), None);
+            under.line(&line, None);
         }
         under.line(&Ln::default(), None);
 

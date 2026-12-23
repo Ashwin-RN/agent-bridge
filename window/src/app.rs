@@ -9,7 +9,7 @@ mod tests;
 
 use crate::contract::{self, Event, Hello, Incoming, SessionInfo, SessionList, SessionReady, TaskUpdated};
 use crate::dialog::{Answer, Ask, Dialog, Done, Item, List, Models, Picked, What};
-use crate::facts::{Facts, Panel, span};
+use crate::facts::{Facts, Panel, clock, span};
 use crate::prompt::{Act, Prompt};
 use crate::rows::{Painter, short_path};
 use crate::scene::Scene;
@@ -95,6 +95,7 @@ pub struct App {
     sessions: Vec<SessionInfo>, // those in the list, and where the next page starts
     more_sessions: Option<String>,
     working: Option<Instant>,
+    resuming: Option<String>, // when abc carries on by itself after a limit, as its line says it
     turn: Option<Instant>,
     queued: Vec<String>,
     steering: Vec<String>,
@@ -130,6 +131,7 @@ impl App {
             sessions: Vec::new(),
             more_sessions: None,
             working: None,
+            resuming: None,
             turn: None,
             queued: Vec::new(),
             steering: Vec::new(),
@@ -262,6 +264,8 @@ impl App {
             }
             Event::Waiting { queued, steering } => (self.queued, self.steering) = (queued, steering),
             Event::GivenBack { text } => self.prompt.give_back(&text),
+            Event::Resuming { at } => self.resuming = at.as_deref().and_then(|at| clock(at, Local::now())),
+            Event::PlanLimits(plan) => self.facts.plan(plan),
             Event::TurnStarted { origin } => {
                 self.facts.counted = false;
                 self.turn = Some(Instant::now());
@@ -645,6 +649,8 @@ impl App {
             "usage" => {
                 self.open(Dialog::Panel(Panel::Usage, 0));
                 self.ask("counts", json!({}), Asked::Counts);
+                self.facts.plans.clear();
+                self.call("read_plans", json!({}));
                 if !self.facts.ended {
                     self.facts.reading = true;
                     self.ask("read_limits", json!({}), Asked::Limits);
@@ -760,7 +766,7 @@ impl App {
         if self.tasks.at.take().is_some() || self.prompt.escape() {
         } else if self.tasks.open.is_some() {
             self.open_task(None);
-        } else if self.working.is_some() {
+        } else if self.working.is_some() || self.resuming.is_some() {
             self.call("interrupt", json!({}));
         } else if !self.prompt.editor.text.is_empty() && self.prompt.vim.is_none() {
             if again {

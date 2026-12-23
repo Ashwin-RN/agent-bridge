@@ -73,11 +73,13 @@ def _named(model: str, state_dir: Path, settings: Settings, routes: Collection[s
 
 
 def choose(kind: str, size: str, *, model: str | None, state_dir: Path, settings: Settings, routes: Collection[str],
-           exclude: Collection[str] = ()) -> Chosen:
-    """The model for a job. Raises `ChooseError` with a line fit to show. Codex on a ChatGPT plan takes no family's
+           exclude: Collection[str] = (), resting: Collection[str] = ()) -> Chosen:
+    """The model for a job. Raises `ChooseError` with a line fit to show. `resting` are the pools that just refused a job
+    for their limits: none is picked while another can take it. Codex on a ChatGPT plan takes no family's
     bare name ("luna", as the picker has it before the plans' lists are read): it gets the id Codex lists for it, as
     the bridge's Codex jobs do (`codex_family_model`)."""
-    chosen = _choose(kind, size, model=model, state_dir=state_dir, settings=settings, routes=routes, exclude=exclude)
+    chosen = _choose(kind, size, model=model, state_dir=state_dir, settings=settings, routes=routes, exclude=exclude,
+                     resting=resting)
     if chosen.route != "codex" or not chosen.model:
         return chosen
     from agent_bridge.backends.codex import codex_family_model
@@ -86,7 +88,7 @@ def choose(kind: str, size: str, *, model: str | None, state_dir: Path, settings
 
 
 def _choose(kind: str, size: str, *, model: str | None, state_dir: Path, settings: Settings, routes: Collection[str],
-            exclude: Collection[str]) -> Chosen:
+            exclude: Collection[str], resting: Collection[str]) -> Chosen:
     if kind not in pick.KINDS:
         raise ChooseError(f"abc agent: --kind is one of {', '.join(pick.KINDS)}, not {kind!r}.")
     if size not in pick.SIZES:
@@ -103,7 +105,10 @@ def _choose(kind: str, size: str, *, model: str | None, state_dir: Path, setting
 
     backends = {pick.AGENTS[route] for route in usable}
     found = [one for one in pick.candidates(state_dir) if one.backend in backends]
-    picked = pick.pick(found, kind, size, plan_pools(state_dir), pool_of=classify_quota_pool)
+    pools = plan_pools(state_dir)
+    # with every plan resting the job is tried all the same: a limit may have been lifted since
+    picked = (pick.pick(found, kind, size, pools, pool_of=classify_quota_pool, resting=resting)
+              or pick.pick(found, kind, size, pools, pool_of=classify_quota_pool))
     if picked is None:
         job = " ".join([*([size] if size != "normal" else []), kind, "job"])
         raise ChooseError(NO_PICK.format(job=job))

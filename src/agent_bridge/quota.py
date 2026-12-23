@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import math
 import re
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -274,6 +276,28 @@ def enrich_quota_reading(
                 out = candidate.enrich_quota_reading(out, enrich_win)
                 break
     return out
+
+
+async def read_plans(
+    backends: Iterable[str],
+    *,
+    registry: Any,
+    runner_for: Callable[[str], Any],
+    store: Any,
+    db_call: Callable[..., Awaitable[Any]],
+    ttl_seconds: float,
+    save: bool = True,
+) -> dict[str, Any]:
+    """Each backend's quota reading, all asked at once: the bridge's jobs and abc's window both read the plans here.
+    A reading kept in `store` for less than `ttl_seconds` is taken as it is. `save=False` keeps a fresh one out of it."""
+
+    async def read_one(name: str) -> tuple[str, dict[str, Any] | None]:
+        adapter = registry.get(name)
+        return name, await adapter.read_quota(
+            runner_for(adapter.name), store=store, db_call=db_call, ttl_seconds=ttl_seconds, save_to_cache=save)
+
+    pairs = await asyncio.gather(*(read_one(name) for name in backends))
+    return {name: reading for name, reading in pairs if reading is not None}
 
 
 def _clean_pct(val: float) -> int | float:

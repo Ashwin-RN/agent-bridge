@@ -683,6 +683,7 @@ class TurnEnded:
     # written): as far as the route can tell the session got no turn from it. A route that cannot tell leaves it True (agy and Claude Code do). Not
     # compared.
     taken: bool = field(default=True, compare=False)
+    limited: bool = False  # it failed because the plan it runs on refused it for its usage limit
 
 
 @dataclass(frozen=True)
@@ -916,6 +917,27 @@ class GivenBack:
 
 
 @dataclass(frozen=True)
+class Resuming:
+    """The conversation's plan ran out, and abc sends "continue" itself at `at` (ISO 8601, UTC), unless Esc (`interrupt`)
+    cancels it. None: it does not, or no longer."""
+
+    at: str | None = None
+
+
+@dataclass(frozen=True)
+class PlanLimits:
+    """What is left of one plan, for `/usage` (`read_plans`), whole each time: what was last known comes first, then what
+    the plan says now."""
+
+    plan: str
+    title: str
+    limits: tuple[RateLimit, ...] = ()
+    read_at: str | None = None  # when `limits` were read (ISO 8601, UTC)
+    note: str | None = None  # why there are none, or none newer
+    reading: bool = False  # it is being asked now
+
+
+@dataclass(frozen=True)
 class Cleared:
     """The conversation on the screen is over: its rows and its tasks go."""
 
@@ -937,7 +959,7 @@ class AgentColumn:
 
 # A message of the user's that went to the agent, a step of a past turn and a step in a task's work are told by the
 # same `UserMessage` and `StreamEvent`: `TaskActivity.event` may be either.
-WindowEvent = ChatEvent | Hello | UserMessage | Working | Waiting | GivenBack | Cleared
+WindowEvent = (ChatEvent | Hello | UserMessage | Working | Waiting | GivenBack | Resuming | PlanLimits | Cleared)
 
 
 class WindowCalls(Protocol):
@@ -953,7 +975,7 @@ class WindowCalls(Protocol):
         """`submit`, with all that waits: into the running turn at once, or in place of it."""
 
     async def interrupt(self) -> None:
-        """Stops the user's shell command if one runs, else the turn."""
+        """Stops the user's shell command if one runs, else the turn, else the wait `Resuming` told of."""
 
     async def answer(self, request_id: str, option_id: str, edited_input: dict[str, Any] | str | None = None,
                      message: str | None = None, answers: Mapping[str, Sequence[str]] | None = None) -> None: ...
@@ -976,6 +998,9 @@ class WindowCalls(Protocol):
         """Opens a saved session; None, where `Hello.pick_session` asked, starts a new one."""
 
     async def read_limits(self) -> None: ...
+
+    async def read_plans(self) -> None:
+        """Asks what is left of every plan but the one in use, which `read_limits` tells: `PlanLimits` for each."""
 
     async def counts(self) -> tuple[str, ...]:
         """What abc's own record says of this session's use, a line each, for `/usage`."""

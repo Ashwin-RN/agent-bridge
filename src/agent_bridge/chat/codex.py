@@ -4077,6 +4077,7 @@ class CodexOrchestrator:
             error=message if status == "failed" else None,
             usage=self._turn_tokens,
             duration_s=self._duration(),
+            limited=status == "failed" and _refused_for_limit(error),
         )
         if status == "interrupted":
             # Stop cancels the bridge jobs the turn started; one Stop came too late for (the turn completed by
@@ -4351,7 +4352,7 @@ class CodexOrchestrator:
         self._emit(CallFailed("interrupt", message))
 
     def _close_turn(self, status: str, *, error: str | None = None, usage: dict[str, int] | None = None,
-                    duration_s: float | None = None) -> None:
+                    duration_s: float | None = None, limited: bool = False) -> None:
         if self._turn_id is None:
             return
         self._stopped_turn = self._turn_id if status == "interrupted" else None
@@ -4372,7 +4373,7 @@ class CodexOrchestrator:
         self._codex_turn_planning = False
         self._turn_ms = None
         self._emit(TurnEnded(turn, status, error, usage, duration_s,  # type: ignore[arg-type]
-                             taken=self._turn_taken))
+                             taken=self._turn_taken, limited=limited))
 
     def _end_codex_turn(self) -> None:
         """What belongs to one Codex turn, reset at its end, whether or not the abc turn ends with it: its open
@@ -4823,6 +4824,16 @@ def _model_choice(raw: dict[str, Any]) -> ModelChoice:
         efforts=efforts,
         default_effort=_str(raw.get("defaultReasoningEffort")),
     )
+
+
+def _refused_for_limit(error: dict[str, Any]) -> bool:
+    """Whether a turn's error is the plan's usage limit: Codex names it so, and a provider reached with a key (NVIDIA,
+    OpenRouter) says 429 or "rate-limited" in the text."""
+    from agent_bridge.backends.keyed import RATE_LIMITED
+    from agent_bridge.runners import is_quota_error
+
+    said = _str(error.get("message")) or ""
+    return error.get("codexErrorInfo") == "usageLimitExceeded" or is_quota_error(said) or bool(RATE_LIMITED.search(said))
 
 
 def _labelled_limits(result: Any) -> tuple[RateLimit, ...]:

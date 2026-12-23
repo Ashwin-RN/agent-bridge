@@ -1,6 +1,6 @@
 //! What is known of the session, and the panels that say it: `/status`, `/usage`, `/mcp` and `/help`.
 
-use crate::contract::{Hello, ModelChoice, RateLimit, SessionReady, StateChanged, UsageUpdated};
+use crate::contract::{Hello, ModelChoice, PlanLimits, RateLimit, SessionReady, StateChanged, UsageUpdated};
 use crate::style::Run;
 use chrono::{DateTime, Local, TimeDelta};
 use std::collections::BTreeMap;
@@ -46,6 +46,7 @@ pub struct Facts {
     pub counted: bool, // the turn's tokens came before its end
     pub counts: Vec<String>,
     pub usage: UsageUpdated,
+    pub plans: Vec<PlanLimits>, // those of the other agents
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -133,6 +134,14 @@ impl Facts {
         }
     }
 
+    /// What is known of another agent's plan now, in the place it had.
+    pub fn plan(&mut self, now: PlanLimits) {
+        match self.plans.iter_mut().find(|plan| plan.plan == now.plan) {
+            Some(old) => *old = now,
+            None => self.plans.push(now),
+        }
+    }
+
     /// A turn ended: its tokens, unless they came before; a turn that ran no model has none, and the last ones stay.
     pub fn turn_ended(&mut self, tokens: BTreeMap<String, i64>) {
         if !self.counted && tokens.values().any(|n| *n > 0) {
@@ -161,6 +170,7 @@ impl Facts {
             }
         }
         if panel == Panel::Usage {
+            lines.extend(self.other_plans(Local::now()));
             lines.extend(self.counts.iter().map(|line| vec![(line.clone(), "DIM")]));
         }
         lines
@@ -233,6 +243,36 @@ impl Facts {
         rows
     }
 
+    /// The other agents' plans: each under its name, with how old its figures are when they are not of now.
+    fn other_plans(&self, now: DateTime<Local>) -> Vec<Vec<Run>> {
+        if self.plans.is_empty() {
+            return Vec::new();
+        }
+        let names = self.plans.iter().flat_map(|plan| &plan.limits).map(|limit| limit_name(limit).width());
+        let short = names.max().unwrap_or(0);
+        let mut lines = vec![vec![("Other plans".into(), "ACCENT b")]];
+        // one with nothing to say is told of in the line of another, as agy's two plans are when agy is not here
+        let told = |plan: &&PlanLimits| plan.reading || plan.note.is_some() || !plan.limits.is_empty();
+        for plan in self.plans.iter().filter(told) {
+            let read = plan.read_at.as_deref().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+            let age = read.map(|at| now - at.with_timezone(&Local)).filter(|age| *age >= TimeDelta::minutes(1));
+            let said = [
+                age.map(|age| format!("read {} ago", span(age))),
+                plan.note.clone(),
+                plan.reading.then(|| "reading…".into()),
+            ];
+            let said: String = said.into_iter().flatten().map(|said| format!(" · {said}")).collect();
+            lines.push(vec![(format!("  {}", plan.title), "TEXT"), (said, "DIM")]);
+            for limit in &plan.limits {
+                let name = limit_name(limit);
+                let gap = " ".repeat(short + 2 - name.width());
+                let left = format!("{} {}", bar(limit.used_percent), limit_words(limit, now));
+                lines.push(vec![(format!("    {name}{gap}"), "DIM"), (left, "TEXT")]);
+            }
+        }
+        lines
+    }
+
     fn mcp(&self) -> Vec<(String, String)> {
         let servers = &self.ready.mcp_servers;
         if servers.is_empty() {
@@ -263,11 +303,16 @@ fn limit_words(limit: &RateLimit, now: DateTime<Local>) -> String {
     [Some(used), resets, limit.status.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
-/// "resets in 2h 14m (14:30)", with the date when it is not today.
-fn resets(at: &str, now: DateTime<Local>) -> Option<String> {
+/// "14:30", with the date when it is not today.
+pub fn clock(at: &str, now: DateTime<Local>) -> Option<String> {
     let at = DateTime::parse_from_rfc3339(at.trim()).ok()?.with_timezone(&Local);
-    let clock = at.format(if at.date_naive() == now.date_naive() { "%H:%M" } else { "%-d %b %H:%M" });
-    let left = at - now;
+    Some(at.format(if at.date_naive() == now.date_naive() { "%H:%M" } else { "%-d %b %H:%M" }).to_string())
+}
+
+/// "resets in 2h 14m (14:30)"
+fn resets(at: &str, now: DateTime<Local>) -> Option<String> {
+    let clock = clock(at, now)?;
+    let left = DateTime::parse_from_rfc3339(at.trim()).ok()?.with_timezone(&Local) - now;
     Some(if left <= TimeDelta::zero() {
         format!("reset at {clock}")
     } else {

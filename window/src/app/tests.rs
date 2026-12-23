@@ -922,3 +922,41 @@ fn the_pick_a_start_waits_for_is_shown_whatever_is_open() {
     w.say("SessionList", json!({"sessions": [{"session_id": "a", "preview": "an old talk"}]}));
     assert!(w.shows("an old talk"));
 }
+
+#[test]
+fn a_wait_for_the_plans_reset_says_when_abc_goes_on_and_escape_cancels_it() {
+    let mut window = Window::new();
+    let at = Local::now().with_timezone(&chrono::Utc).to_rfc3339();
+    window.say("Resuming", json!({"at": at}));
+    let line = format!("Resuming at {} · esc to cancel", clock(&at, Local::now()).unwrap());
+    assert!(window.screen().iter().any(|row| row.contains(&line)), "{:?}", window.screen());
+    window.press(KeyCode::Esc);
+    assert_eq!(window.only_call().1, "interrupt");
+    window.say("Resuming", json!({}));
+    assert!(!window.screen().iter().any(|row| row.contains("Resuming")));
+    window.press(KeyCode::Esc);
+    assert!(window.calls().is_empty());
+}
+
+#[test]
+fn usage_asks_for_every_plan_and_each_line_fills_in_as_it_comes() {
+    let mut window = Window::new();
+    window.write("/usage");
+    window.press(KeyCode::Enter);
+    let asked: Vec<String> = window.calls().into_iter().map(|call| call.1).collect();
+    assert!(asked.contains(&"read_limits".into()) && asked.contains(&"read_plans".into()), "{asked:?}");
+    let old = (Local::now() - TimeDelta::minutes(200)).to_rfc3339();
+    let week = |used: f64| json!([{"name": "weekly", "label": "Week", "used_percent": used}]);
+    window.say("PlanLimits", json!({"plan": "claude", "title": "Claude plan", "limits": week(40.0), "read_at": old,
+        "reading": true}));
+    window.say("PlanLimits", json!({"plan": "nvidia", "title": "NVIDIA free tier", "note": "reports no limits"}));
+    window.say("PlanLimits", json!({"plan": "agy_claude_gpt", "title": "Told of in another line"}));
+    let rows = |window: &mut Window| window.screen().join("\n");
+    let shown = rows(&mut window);
+    assert!(shown.contains("Claude plan · read 3h 20m ago · reading…") && shown.contains("40% used"), "{shown}");
+    assert!(shown.contains("NVIDIA free tier · reports no limits") && !shown.contains("Told of"), "{shown}");
+    let now = Local::now().to_rfc3339();
+    window.say("PlanLimits", json!({"plan": "claude", "title": "Claude plan", "limits": week(43.0), "read_at": now}));
+    let shown = rows(&mut window);
+    assert!(shown.contains("43% used") && !shown.contains("40% used") && !shown.contains("reading… "), "{shown}");
+}

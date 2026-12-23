@@ -314,6 +314,11 @@ def _repo_worktree_lock(repo_root_key: str) -> asyncio.Lock:
     return lock
 
 
+def is_quota_error(text: str | None) -> bool:
+    """Whether an error's text says that a plan's quota or a rate limit refused the work."""
+    return bool(text) and any(p.search(text) for p in _QUOTA_PATTERNS)
+
+
 def classify_failure(
     *,
     backend: str,
@@ -362,7 +367,7 @@ def classify_failure(
             "`claude auth login`) and retry.",
         )
 
-    if any(p.search(combined) for p in _QUOTA_PATTERNS):
+    if is_quota_error(combined):
         return (
             "failed",
             "quota_exceeded",

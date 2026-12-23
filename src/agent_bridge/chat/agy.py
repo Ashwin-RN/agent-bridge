@@ -2778,7 +2778,8 @@ class AgyOrchestrator:
         over, self._over_agents = self._over_agents, None
         if over is not None:
             status, error = "failed", over
-        self._emit(TurnEnded(turn, status, error, tokens))  # type: ignore[arg-type]
+        self._emit(TurnEnded(turn, status, error, tokens,  # type: ignore[arg-type]
+                             limited=status == "failed" and over is None and _refused_for_limit(error)))
 
     # --- the end ------------------------------------------------------------------------------
 
@@ -2909,6 +2910,14 @@ class AgyOrchestrator:
 
 
 # --- helpers ------------------------------------------------------------------------------------
+
+
+def _refused_for_limit(error: str | None) -> bool:
+    """Whether agy refused the turn for its quota, in its own words ("5-hour third-party usage limit reached",
+    "RESOURCE_EXHAUSTED (code 429)")."""
+    from agent_bridge.runners import is_quota_error
+
+    return "RESOURCE_EXHAUSTED" in (error or "") or is_quota_error(error)
 
 
 def agy_limits(stdout: str) -> UsageUpdated | CallFailed:
