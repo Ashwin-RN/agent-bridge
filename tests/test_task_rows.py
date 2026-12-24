@@ -122,7 +122,10 @@ async def test_a_host_that_declares_tasks_gets_a_task_row_and_its_last_get_carri
         assert reply["line"] == done["statusMessage"] or reply["line"].startswith("codex · ")
         assert json.loads(done["result"]["content"][0]["text"]) == reply
 
-        # Reading the row writes nothing.
+        # Reading the row writes nothing, once the job's own end is stored: the row may tell of it a moment before.
+        async with asyncio.timeout(10):
+            while manager.store.get_job(job_id).status != "completed":
+                await asyncio.sleep(0.02)
         before = _jobs_table(manager)
         await _task(client, "tasks/get", job_id)
         assert _jobs_table(manager) == before

@@ -86,7 +86,7 @@ def _row_for_prompt(manager: JobManager, prompt: str) -> JobRecord:
 
 async def _wait_for_file(path: Path, timeout: float = 15.0) -> None:
     async with asyncio.timeout(timeout):
-        while not path.exists():
+        while not path.exists() or not path.stat().st_size:  # there, and written
             await asyncio.sleep(0.02)
 
 
