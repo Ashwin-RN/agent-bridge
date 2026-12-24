@@ -47,8 +47,9 @@ def _own_state_folder(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.
 @pytest.fixture(autouse=True)
 def _no_openrouter_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     """No test reaches OpenRouter with the owner's keys: `usage(quota=True)` reads the free key's count from
-    openrouter.ai whenever the key is set. A test that needs a key sets a made-up one and its own address."""
-    for name in ("OPENROUTER_API_KEY_FREE", "OPENROUTER_API_KEY"):
+    openrouter.ai whenever the key is set. A test that needs a key sets a made-up one and its own address.
+    Nor does one see the owner's Discord key, which abc gives to no program it starts."""
+    for name in ("OPENROUTER_API_KEY_FREE", "OPENROUTER_API_KEY", "ABC_DISCORD_TOKEN"):
         monkeypatch.delenv(name, raising=False)
 
 

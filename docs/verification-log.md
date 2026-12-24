@@ -364,8 +364,15 @@ The 14 are the 13 that make no sense in abc's window, and `bridge-routing`. This
 - Lightning followed `grilling` when it only read. Its edit job had not finished after 80 seconds.
 - Found on the way, and repaired: an agy job that only reads ended with no answer when abc refused it a command.
 
-**Not met:** the finished version on the real Codex; OpenRouter, whose free model refused every request that day; Nemotron 3.5 Super, where none of five tries ended in the 70 to 85 seconds they had.
+**On the real Codex, before the merge** (GPT-6.3 Astra at low effort, short sessions of abc's window)
+
+- Two questions about a CSV file that need no skill: the Excel skill was opened in 0 of 6 runs. Its reworded line works.
+- One task each for the Excel, the Word and the `grilling` skill: the right one opened, 3 of 3. The Word task named its skill.
+- The Word skill (8,439 characters) reached the model whole, by Codex's own record of the session. The run was stopped at 100 seconds, so its Word file was not judged.
+- A sub-agent that only reads, told to use `grilling`, opened it and answered from it, 2 of 2, and the user was asked nothing.
+
+**Not met:** a Codex sub-agent that edits, with a skill; OpenRouter, whose free model refused every request that day; Nemotron 3.5 Super, where none of five tries ended in the 70 to 85 seconds they had.
 
 **Reviews.** Neon at high and Fable 5.2 read the part for the window, and both found its three main faults: a sub-agent got the list of the agent that started it, a reopened chat could change its list, and a user's own limit on descriptions was joined with the hidden skills. Neon read the part for sub-agents and found seven more. The faults were repaired; what was left as it is, and why: a user's own list of blocked servers needs nothing, as Claude Code keeps it beside abc's (tried); an option typed before the skill's name fails, with a line that says so.
 
-**Tests.** Each new behaviour was broken on purpose and seen caught. Of the 1,180 tests around the change 1,179 passed. The other one, of a chat leaving Discord, failed on a busy PC, on main too: it gave the played Discord 0.3 seconds to answer. It has 4.5 now and passed 16 of 16 runs on a busy PC. The full suite was not run.
+**Tests.** Each new behaviour was broken on purpose and seen caught. Of the 1,180 tests around the change 1,179 passed. The other one, of a chat leaving Discord, failed on a busy PC, on main too: it gave the played Discord 0.3 seconds to answer. It has 4.5 now and passed 16 of 16 runs on a busy PC. The full suite, four files at a time and those that time things alone: 4,373 passed, 2 skipped, 3 failed. One was a time limit of 5 seconds missed by 0.3 under that load; it passed alone. The other two compare the environment abc gives an agent with the user's own, and the PC had `ABC_DISCORD_TOKEN` set since that day, which abc gives to no program. On the owner's yes the tests' shared setup now takes that key away, as it does OpenRouter's, and both pass; the full suite was not run again.

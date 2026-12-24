@@ -43,7 +43,7 @@ Close abc and every agent window that runs the bridge (Claude Code, Codex, agy),
 abc tries to spend less of your plan than the agent's own CLI does on the same work. What it adds, all of it on your PC and, unless the line says otherwise, each with its own switch:
 
 - **A smaller start on Claude Code**: the account connectors and three rarely used tool groups are left out until you put them back.
-- **Your skills on every agent**: Codex, agy, NVIDIA and OpenRouter can open most of the skills you have for Claude Code, and so can sub-agents (no switch, and not yet tried on the real Codex). Claude Code carries a shorter list of them, which `--claude-with skills` makes whole again. See [Skills](docs/abc.md#skills-abc-skill).
+- **Your skills on every agent**: Codex, agy, NVIDIA and OpenRouter can open most of the skills you have for Claude Code, and so can sub-agents (no switch). Claude Code carries a shorter list of them, which `--claude-with skills` makes whole again. See [Skills](docs/abc.md#skills-abc-skill).
 - **Big command results kept outside the conversation** on Claude Code and Codex: the model gets the start and the end, and the whole text stays in a file.
 - **A work record of each conversation** (`record.db`), which a later session, a sub-agent or another model looks up with `abc recall "question"` instead of working it out again. Claude Code, Codex and agy sessions are recorded, and each can look it up.
 - **Carrying a conversation on** in a new session, on Claude Code, Codex or agy, from that record (`abc --carry-on`).
