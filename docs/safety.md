@@ -105,9 +105,21 @@ The chat app (`abc --orchestrator codex`) sets Codex's approval policy and sandb
 
 `/config` saves the agent, model, effort and permission mode abc starts with (see [Settings and /config](abc.md#settings-and-config)). A mode in which the agent asks nothing and is not held to the project folder is never saved: `bypassPermissions` on Claude Code, `full-access` on Codex and NVIDIA. Each route lists such modes in `Capabilities.unattended_modes`, `/config` does not offer them, and abc leaves one out with one line if the file holds it anyway, whatever its case and punctuation; a saved mode is a plain id, so nothing unseen (a space, a zero-width mark) reaches the agent's command line with it. On agy, a mode agy lists that abc does not know (today it knows `default`, `accept-edits`, `auto` and `plan`) is not offered for saving either, since abc cannot tell what it asks, and is left out with one line if the file holds it anyway. So plain `abc` never starts unasked in a mode that asks nothing: that takes `--dangerously-skip-permissions` each time. `abc -p` never takes a saved mode at all.
 
+## The MCP servers in abc's own list
+
+`abc mcp` keeps a list of MCP servers that every agent of abc's window can use (see [MCP servers for every agent](abc.md#mcp-servers-for-every-agent-abc-mcp-and-abc-tool)).
+
+- **You are asked before a call, in every mode.** The question shows the server, the tool and all that is sent. "Always" is kept with a mark of the server's address or command and of the tool's own description, and ends when either changes.
+- **Only you change the list.** `abc mcp` needs a terminal for everything but showing it. An agent that may run any command on your PC runs as you and could get round this; the question protects you from its mistakes.
+- **Keys stay out of reach of the agents and of readable files.** They are encrypted with your Windows account (DPAPI) in the state folder. The window alone uses them, and sends them only to the server they are for and to the service's own address for renewing a sign-in. A program that runs as you can ask Windows to decrypt them, as with any store of this kind.
+- **Addresses have to be https**, but for a server on this PC.
+- **A server that is a program** is started in the window's folder with the variables you gave it and none of abc's own. It is taken from the PATH and never from the project folder, and it runs with your rights, as any program you start.
+- **What a server writes is marked** as its own words, not orders, in descriptions and results. A model can still be misled by such text, which is one more reason for the question.
+- **What an agent reads from a server** goes to that agent's own provider, as everything in the conversation does.
+
 ## abc and the agent's MCP servers
 
-`/mcp add` and `/mcp remove` (see [MCP servers](abc.md#mcp-servers-mcp-add-and-mcp-remove)) change a file the agent reads at its next start, so they keep three rules.
+`/mcp add` and `/mcp remove` (see [The agent's own MCP servers](abc.md#the-agents-own-mcp-servers-mcp-add-and-mcp-remove)) change a file the agent reads at its next start, so they keep three rules.
 
 - **Only through the agent.** abc runs the agent's own command or call (`claude mcp add-json` and `claude mcp remove`, Codex's `config/value/write`, `agy mcp add` and `agy mcp remove`) and never edits a config file itself. It never runs `claude mcp get`, `claude mcp list` or `codex mcp add`.
 - **Asked each time.** Nothing is written before the agent has said what it would do, abc has shown it, and you have answered Yes. No is the first answer and the default, Esc is No, and a number typed ahead picks nothing. A change asked about is good for one Yes; it is dropped at the next `/mcp`, at a session switch and at the end, and when the agent asks for something first.

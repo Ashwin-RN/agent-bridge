@@ -42,7 +42,7 @@ from agent_bridge.process_control import is_pid_alive
 HOST = "127.0.0.1"
 DROP_POLL = 0.1
 IGNORED = ".gitignore"
-OPS = frozenset({"start", "list", "read", "tell", "stop", "page"})  # `page`: `abc page` (`chat/pages`)
+OPS = frozenset({"start", "list", "read", "tell", "stop", "page", "tool"})  # `page`: `abc page` (`chat/pages`); `tool`: `abc tool` (`chat/tools`)
 NO_TOKEN = "abc agent: refused: the request did not carry this window's token."
 
 
@@ -180,6 +180,10 @@ class AgentServer:
             from agent_bridge.chat.pages.answer import answer
 
             return await answer(args, root=manager.cwd, state_dir=manager.state_dir, window=manager.window_id)
+        if op == "tool":
+            if manager.tools is None:
+                raise AgentError("abc tool: this window has no MCP servers.")
+            return await manager.tools.answer(args)
         if op == "start":
             files = args.get("files") or []
             if not isinstance(files, list) or not all(isinstance(one, str) for one in files):

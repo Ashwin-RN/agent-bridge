@@ -490,13 +490,13 @@ def _patch(raw: dict[str, Any], key: tuple[str, ...], value: str | bool | None) 
 
 
 @contextlib.contextmanager
-def _locked(path: Path) -> Iterator[None]:
+def _locked(path: Path, wait: float = LOCK_WAIT) -> Iterator[None]:
     """Holds a state file's lock for the length of one save (the settings file's, and `models_seen`'s and the prompt
     history's): the file `<name>.lock`, made only if it is not there and removed after the save. A lock left by a window that died (older than `LOCK_STALE`) is removed.
-    A lock that cannot be made, or is not had within `LOCK_WAIT`, does not stop the save: it goes on without it."""
+    A lock that cannot be made, or is not had within `wait`, does not stop the save: it goes on without it."""
     lock = path.with_name(path.name + LOCK_SUFFIX)
     held = False
-    end = time.monotonic() + LOCK_WAIT
+    end = time.monotonic() + wait
     refused = 0
     while True:
         try:

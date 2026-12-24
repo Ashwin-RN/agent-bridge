@@ -355,6 +355,15 @@ def is_connector(tool: Any) -> bool:
     return server in CONNECTOR_SERVERS or any(word in squashed for word in CONNECTOR_WORDS)
 
 
+_ABC_TOOL = re.compile(r"\babc(?:\.\w+)?[\"']?\s+tool\s+(?:call\s+(\S+)\s+(\S+)|result\b)", re.I)
+
+
+def reaches_connector(command: str) -> bool:
+    """Whether a command uses one of those services through abc (`abc tool call SERVER TOOL`), by the names of the server and
+    the tool. `abc tool result` names neither, so it counts, towards dropping."""
+    return any(found[1] is None or is_connector(f"{found[1]} {found[2]}") for found in _ABC_TOOL.finditer(command))
+
+
 def _parts(path: str) -> list[str]:
     return [part for part in re.split(r"[\\/]+", path.strip().strip("'\"")) if part]
 
@@ -1895,7 +1904,7 @@ class SessionRecord:
             if self.route == "agy" and _own_folder(step.input):
                 self._taint(turn, task)  # run in a folder of its own: what it names is not looked for there
                 return
-            if names_a_secret(command, self.cwd):
+            if names_a_secret(command, self.cwd) or reaches_connector(command):
                 self._taint(turn, task)
                 return
             read, searched = command_files(command)
@@ -1911,7 +1920,7 @@ class SessionRecord:
             late = self.route == "agy" and (step.item_id or "") in self._pending  # its line comes only now
             if command.strip():
                 self._pending.discard(step.item_id or "")
-            if names_a_secret(command, self.cwd):
+            if names_a_secret(command, self.cwd) or reaches_connector(command):
                 self._taint(turn, task)
                 return
             if late and command.strip():

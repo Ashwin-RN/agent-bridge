@@ -338,6 +338,9 @@ class SessionOptions:
     # What the session starts with for the owner's skills (`skills.Shown`; `skills.reach` fills it): the lines on
     # those the agent does not list by itself, sent after `agents_note`; on Claude Code what its `--settings` takes.
     skills: Any = None
+    # A lead's line on the owner's MCP servers it has not got itself (`skills.Shown`; `tools.servers.reach` fills it), sent
+    # after the others.
+    tools: Any = None
 
 
 @dataclass(frozen=True)

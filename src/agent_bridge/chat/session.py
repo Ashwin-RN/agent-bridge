@@ -51,6 +51,7 @@ from agent_bridge.chat.guess import Asked, Guesser
 from agent_bridge.chat.history import History
 from agent_bridge.chat.limit_wait import CONTINUE, LimitWait
 from agent_bridge.chat.plans import Plans
+from agent_bridge.chat.tools.calls import Tools
 from agent_bridge.chat.remote import Remote
 from agent_bridge.stream_events import StreamEvent
 
@@ -201,6 +202,8 @@ class Session:
         self.images = images.ImageStore(first=images.first_number(history.entries), recalled=lambda: history.entries)
         self.jobs = AgentManager(self._job_event, cwd=starter.cwd, state_dir=self.state_dir, on_approval=self._job_asks,
                                  on_ended=self._job_ended, lead_session=self._lead_session)
+        self.tools = Tools(self.tell, state_dir=self.state_dir, cwd=starter.cwd, window=lambda: self.jobs.window_id)
+        self.jobs.tools = self.tools
         self._asks: dict[str, tuple[str, str]] = {}  # an edit job's question, as the window has it: (job, its id)
         self._runs_ended: list[str] = []  # jobs whose runs ended, to tell the lead of
         self._telling: asyncio.TimerHandle | None = None
@@ -491,8 +494,9 @@ class Session:
         first = agent.ready is None
         moved = not first and ready.session_id != agent.ready.session_id  # type: ignore[union-attr]
         agent.ready = ready
-        if agent.options.skills is not None:
-            agent.options.skills.keep(ready.session_id)
+        for shown in (agent.options.skills, agent.options.tools):
+            if shown is not None:
+                shown.keep(ready.session_id)
         if moved:
             agent.carry = None  # the handover was for the first session only
             if self.fresh is None:
@@ -560,6 +564,7 @@ class Session:
 
     def _turn_ended(self, agent: Agent, event: TurnEnded) -> None:
         self.turn = None
+        self.tools.let_go()
         if not event.taken:
             self.reopenable = self._reopenable_before  # the agent never took it: no conversation came of it
         if event.limited:
@@ -1028,7 +1033,7 @@ class Session:
 
     async def answer(self, request_id: str, option_id: str, edited_input: dict[str, Any] | str | None = None,
                      message: str | None = None, answers: Mapping[str, Sequence[str]] | None = None) -> None:
-        if self.limit.answer(request_id, option_id):
+        if self.limit.answer(request_id, option_id) or self.tools.answered(request_id, option_id, message):
             return
         extra = {"answers": answers} if answers is not None else {}
         if (asked := self._asks.get(request_id)) is not None:  # an edit job's
@@ -1487,6 +1492,7 @@ class Session:
         for request_id in self._asks:
             self.tell(ApprovalClosed(request_id, "cancelled"))
         self._asks.clear()
+        self.tools.left()
         self._spawn(self.jobs.forget())
 
     # --- the end ---
@@ -1501,7 +1507,7 @@ class Session:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)  # a shell's own clean-up, and a refused call's line
         away = [self.remote.close()] if self.remote is not None else []
-        faults = await asyncio.gather(self.jobs.close(), *away, *self._closing, *(self._finish(a) for a in self._agents),
+        faults = await asyncio.gather(self.jobs.close(), self.tools.close(), *away, *self._closing, *(self._finish(a) for a in self._agents),
                                       return_exceptions=True)
         self.images.clear()
         for fault in faults:

@@ -266,6 +266,8 @@ TAINTS: dict[str, tuple[str, Any, bool]] = {
     "Set-Location sub; Get-Content .env": ("codex", lambda p: _command("Set-Location sub; Get-Content .env"), True),
     "git -C sub show HEAD:.env": ("codex", lambda p: _command("git -C sub show HEAD:.env"), True),
     "cd $HOME && cat .env": ("codex", lambda p: _command("cd $HOME && cat .env"), True),
+    "gmail through abc tool": ("codex", lambda p: _command("abc tool call gmail search_threads query=x", "3 threads"), True),
+    "another server through abc tool": ("codex", lambda p: _command("abc tool call body get_weights", "80 kg"), False),
     # Commands and searches that only mention a secret's name, or a secrets file, read none.
     "pytest -k credentials": ("codex", lambda p: _command("pytest -k credentials", "ok"), False),
     "cd src && pytest -k credentials": ("codex", lambda p: _command("cd src && pytest -k credentials", "ok"), False),

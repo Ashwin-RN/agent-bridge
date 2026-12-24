@@ -564,7 +564,8 @@ def build_args(options: SessionOptions, *, session_id: str | None = None, tools_
 
     # abc's standing lines: the work record's when it is on and shared, and how a lead starts sub-agents
     standing = [*((STANDING_LINE,) if options.share_note else ()),
-                *((options.agents_note,) if options.agents_note else ())]
+                *((options.agents_note,) if options.agents_note else ()),
+                *((told,) if options.tools is not None and (told := options.tools.of(options.resume)) else ())]
     if standing:
         # One flag: the user's own appended texts first, then the lines, so neither is lost to the other. With the
         # user's own `--append-system-prompt-file` abc adds nothing: how Claude Code takes both is not known.

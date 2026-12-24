@@ -148,6 +148,7 @@ class AgentManager:
         self._left: list[Job] = []  # the jobs of conversations left (`forget`), stopped
         self._closed = False
         self._server: Any = None
+        self.tools: Any = None  # the owner's MCP servers (`tools.calls.Tools`), which `abc tool` asks for; the session's
         self._tasks: set[asyncio.Task[None]] = set()  # idle sessions being closed, queued messages being sent
 
     @property

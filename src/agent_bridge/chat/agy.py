@@ -1586,7 +1586,7 @@ class AgyOrchestrator:
     def _standing(self, switch: _Switch) -> dict[str, Any]:
         """What `session/new` and `session/load` carry for abc's standing lines: the work record's
         (`record_cli.AGY_STANDING_LINE`) when it is on and shared (`share_note`), and how a lead starts sub-agents
-        (`SessionOptions.agents_note`), and the skills agy does not list, as this session was told of them
+        (`SessionOptions.agents_note`), and the skills and MCP servers agy has not got itself, as this session was told of them
         (`skills.Shown`): `_meta.antigravity.systemPrompt.append`, which agy appends to
         the session's own instructions (seen on agy 1.5.30, on both calls; on `initialize` and `session/prompt` it was
         not taken). Only when agy's `initialize` reply offers it (`agentCapabilities._meta.antigravity.systemPrompt.
@@ -1595,10 +1595,10 @@ class AgyOrchestrator:
         from agent_bridge.chat.record_cli import AGY_STANDING_LINE
 
         options = self._options
-        skills = options.skills.of(switch.target) if options is not None and options.skills is not None else ""
+        told = [text for shown in ((options.skills, options.tools) if options is not None else ())
+                if shown is not None and (text := shown.of(switch.target))]
         standing = [] if options is None else [*((AGY_STANDING_LINE,) if options.share_note else ()),
-                                                *((options.agents_note,) if options.agents_note else ()),
-                                                *((skills,) if skills else ())]
+                                                *((options.agents_note,) if options.agents_note else ()), *told]
         if not standing:
             return {}
         meta = self._agent_capabilities.get("_meta")

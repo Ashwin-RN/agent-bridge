@@ -2912,16 +2912,16 @@ class CodexOrchestrator:
 
     def _standing(self, thread_id: str | None = None) -> list[str]:
         """abc's standing lines for the model: the work record's (`record_cli.STANDING_LINE`) when it is on and shared,
-        how a lead starts sub-agents (`SessionOptions.agents_note`), and the skills Codex does not list, as thread
-        `thread_id` was told of them (`skills.Shown`; None: a new one)."""
+        how a lead starts sub-agents (`SessionOptions.agents_note`), and the skills and MCP servers Codex has not got itself, as
+        thread `thread_id` was told of them (`skills.Shown`; None: a new one)."""
         from agent_bridge.chat.record_cli import STANDING_LINE
 
         options = self._options
         if options is None:
             return []
-        skills = options.skills.of(thread_id) if options.skills is not None else ""
+        told = [text for shown in (options.skills, options.tools) if shown is not None and (text := shown.of(thread_id))]
         return [*((STANDING_LINE,) if options.share_note else ()),
-                *((options.agents_note,) if options.agents_note else ()), *((skills,) if skills else ())]
+                *((options.agents_note,) if options.agents_note else ()), *told]
 
     def _developer_instructions(self, thread_id: str | None = None) -> str | None:
         """What a thread is opened with as `developerInstructions`, which Codex puts in place of the owner's own

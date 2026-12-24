@@ -272,7 +272,40 @@ Your own Claude Code settings win: what you set in `skillOverrides` stays, and i
 
 The agent in abc's window reads a web page, a PDF, a Word file or a long text with `abc page SOURCE "what you want to know"`. It gets the passages that answer, each with its place, in place of the whole text. `--outline` gives the headings and `--lines START-END` any lines. abc fetches the page itself, finds the passages without a model, and keeps the text in its state folder for 7 days. A page that refuses a plain fetch is asked of Firecrawl only when `FIRECRAWL_API_KEY` is set. A job started with `abc agent` can run it only when it edits, on Claude Code or agy; any other job whose brief names `abc page` is told to use its own web tools.
 
-### MCP servers: /mcp add and /mcp remove
+### MCP servers for every agent: `abc mcp` and `abc tool`
+
+An MCP server is a program or an online service that gives an agent tools, such as a fitness log or an issue tracker. Without abc you set each one up, and sign in to it, in every agent. abc keeps one list, and every agent you talk to in its window can use what is in it.
+
+**Setting one up.** You do this in a terminal:
+
+```text
+abc mcp add spotter https://spottermcp.com/mcp           an online service; abc offers the sign-in in your browser
+abc mcp add --env TOKEN files npx -y some-mcp-server     a program; abc asks for TOKEN, and it does not show
+abc mcp import                                           take over servers Claude Code, Codex or agy have, one by one
+abc mcp                                                  the list, and the tools you always allow
+abc mcp login spotter                                    sign in again
+abc mcp ask spotter                                      ask again before each tool of it
+abc mcp remove spotter                                   take it and its keys out
+```
+
+`--about "my fitness log"` before the name tells the agents what a server is for. `--header NAME` is for a service that gives you a key instead of a sign-in. Import leaves the agents' own settings as they are, and a service you signed in to there needs that once for abc too.
+
+**How an agent uses it.** At the start of a conversation the agent is told in one line which servers it can reach through abc; those it has in its own settings are left out. It finds a tool with `abc tool find "words"`, reads what it takes with `abc tool show SERVER TOOL`, and uses it with `abc tool call SERVER TOOL name="value"`. abc's window makes the call, so the agent never sees a key. A long result is kept in a file for 30 days, and the agent reads it in parts.
+
+**What you are asked.** Before a call you see the server, the tool and everything that is sent, on the screen and on your phone. You say yes once, for this chat, or always. abc asks this also when the agent acts without asking (`--dangerously-skip-permissions`), as such a tool can reach outside your PC. The question comes back when the server changes the tool. It goes when the agent's turn ends.
+
+**Where the keys are.** In a file under the state folder (`chat/keys`) that only your Windows account can decrypt. abc renews a sign-in by itself. An address or an argument is kept readable, so do not put a key there: use `--header` or `--env`.
+
+**What it does not do:**
+
+- It works in abc's window, not with `abc -p`, and not for sub-agents.
+- macOS and Linux have no key store in abc yet, so there only servers without a key or a sign-in work.
+- Online servers of the older kind, which speak only SSE, are not supported.
+- An agent that has a server in its own settings goes on using it there, with its own questions.
+- An agent that may run any command on your PC runs as you. The question protects you from mistakes, not from a program that sets out to get round it.
+- abc's work record leaves out turns that used mail, a calendar, Drive or a browser. For a server in this list it goes by the names of the server and the tool, so name a mail server so that it shows (`gmail`).
+
+### The agent's own MCP servers: /mcp add and /mcp remove
 
 On the screen, abc can add a server to the agent's own MCP servers, or remove one, by running the agent's own command for it. abc never edits an agent's config file itself.
 

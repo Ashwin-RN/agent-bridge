@@ -230,7 +230,7 @@ def _command_reads(words: list[str], depth: int) -> bool:
         return True
     if verb == "abc":
         named = [_unquote(word) for word in rest[:2]]
-        return named == ["agent", "read"] or named[:1] in (["page"], ["skill"])
+        return named == ["agent", "read"] or named[:1] in (["page"], ["skill"], ["tool"])
     if verb == "xargs":
         named = [word for word in rest if not word.startswith("-")]
         return bool(named) and _verb(named[0]) in READERS

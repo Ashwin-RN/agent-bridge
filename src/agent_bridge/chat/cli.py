@@ -609,10 +609,11 @@ def record_reach(options: Any, agent: str) -> Any:
         return options
 
 
-# The commands a lead of abc's window runs in its shell, by their modules; the first two ask the window
+MCP_WORDS = ("list", "add", "import", "login", "ask", "remove", "-h", "--help")  # `tools/owner.py`
+# The commands a lead of abc's window runs in its shell, by their modules; all but `skill` ask the window
 # (`agents/server.py`)
 WINDOW_COMMANDS = {"agent": "agent_bridge.chat.agents.client", "page": "agent_bridge.chat.pages.command",
-                   "skill": "agent_bridge.chat.skills"}
+                   "skill": "agent_bridge.chat.skills", "tool": "agent_bridge.chat.tools.command"}
 
 
 def lead_options(options: Any) -> Any:
@@ -632,12 +633,19 @@ def lead_options(options: Any) -> Any:
 
 
 def skill_reach(options: Any, agent: str) -> Any:
-    """The options with the owner's skills in reach (`skills.reach`). An agent other than Claude Code reads a skill with
+    """The options with the owner's skills in reach (`skills.reach`), and for a lead their MCP servers
+    (`tools.servers.reach`). An agent other than Claude Code reads a skill with
     `abc skill`, so one that does not reach `abc` (print mode, or no launchers) is told of none."""
     from agent_bridge.chat import skills
     from agent_bridge.config import state_dir_from_env
 
-    return options if agent != "claude" and options.agents_note is None else skills.reach(options, agent, state_dir_from_env())
+    if options.agents_note is not None:
+        from agent_bridge.chat.tools import servers
+
+        options = servers.reach(options, agent, state_dir_from_env())
+    elif agent != "claude":
+        return options
+    return skills.reach(options, agent, state_dir_from_env())
 
 
 def trace_off_line(options: Any = None) -> str | None:
@@ -691,6 +699,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         from agent_bridge.chat.trace import migrate_main
 
         return migrate_main(argv[1:])
+    if argv[:1] == ["mcp"] and (len(argv) == 1 or argv[1] in MCP_WORDS):
+        # As doctor: with any other word after it the line is a message.
+        from agent_bridge.chat.tools.owner import main as mcp
+
+        return mcp(argv[1:])
     if argv[:1] == ["link-skills"]:
         from agent_bridge.chat.skill_links import main as link_skills
 

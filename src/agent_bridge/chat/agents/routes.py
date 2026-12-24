@@ -159,5 +159,5 @@ def job_options(base: SessionOptions | None, *, route: str, mode: str, cwd: str,
               "env": job_env(base.env if base is not None else None, job_id, route=route, settings=settings),
               "guess": False, "guess_nvidia": False, "fresh_start": False, "fresh_start_warm": False,
               "bridge_server": False, "own_agents": False,
-              "agents_note": PAGE_NOTE if runs_page(route, mode) else None, "skills": None}
+              "agents_note": PAGE_NOTE if runs_page(route, mode) else None, "skills": None, "tools": None}
     return dataclasses.replace(base, **fields) if base is not None else SessionOptions(**fields)
