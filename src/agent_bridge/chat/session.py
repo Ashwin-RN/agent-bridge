@@ -50,6 +50,7 @@ from agent_bridge.chat.guess import Asked, Guesser
 from agent_bridge.chat.history import History
 from agent_bridge.chat.limit_wait import CONTINUE, LimitWait
 from agent_bridge.chat.plans import Plans
+from agent_bridge.chat.remote import Remote
 from agent_bridge.stream_events import StreamEvent
 
 TITLES = {**carrying.ROUTE_NAMES, "nvidia": "Open models",  # the agents' names, in the picker's order
@@ -85,7 +86,7 @@ LOST = "The agent stopped without a word."
 NO_FAST, FAST_STARTING = "This session has no faster tier.", "The session is starting. Switch the faster tier once it is ready."
 FAST_TAKES = "/fast takes on or off, or nothing to switch it."
 MCP_SWITCHING = "The window is switching sessions. Add or remove the server once it is done."
-_NOT_SETTINGS = ("path", "problem", "record_unknown", "record_share_unknown")
+_NOT_SETTINGS = ("path", "problem", "record_unknown", "record_share_unknown", "discord_user", "discord_name")
 
 
 @dataclass
@@ -152,12 +153,15 @@ class Session:
                  clipboard_reader: Callable[[], ImageAttachment | None] = clipboard.read_image) -> None:
         self.starter, self.settings, self.history, self.state_dir = starter, settings, history, Path(state_dir)
         self.refresher, self.clipboard_reader, self._first_agent = refresher, clipboard_reader, agent
+        self.remote: Remote | None = None  # `/rc`
+        self.chats = 0  # those left here so far: the number of the one that is open
         message = message if message and message.strip() else None
         self.held = message if hold or pick else None  # waits in the prompt box (`Hello.prompt`)
         self.first = None if hold or pick else message  # sent once the session is open and its history shown
         self.pick = pick
         self._chosen = starter.chosen  # the user chose the agent: one that does not start goes back to them
-        self._out: asyncio.Queue[WindowEvent | BaseException] = asyncio.Queue()
+        self._unread: asyncio.Queue[WindowEvent | BaseException] | None = asyncio.Queue()  # until its reader comes
+        self._readers = [self._unread]  # each hears all that is told: the window, and the phone (`discord/`)
         self._tasks: set[asyncio.Task[Any]] = set()
         self.agent: Agent | None = None  # the agent whose session the window shows
         self._coming: Agent | None = None  # one being moved to, until its session is ready
@@ -213,15 +217,26 @@ class Session:
                      str(path) if path else None, tuple(Choice(n, TITLES.get(n, n)) for n in self._names()),
                      tuple(self.history.entries), self.held or "", self.pick)
 
-    async def events(self) -> AsyncIterator[WindowEvent]:
-        while True:
-            event = await self._out.get()
-            if isinstance(event, BaseException):
-                raise event
-            yield event
+    def events(self) -> AsyncIterator[WindowEvent]:
+        """All that is told, for one reader: the first hears it from the session's making, each further one from now."""
+        queue, self._unread = self._unread, None
+        if queue is None:
+            self._readers.append(queue := asyncio.Queue())
+        return self._read(queue)
 
-    def tell(self, event: WindowEvent) -> None:
-        self._out.put_nowait(event)
+    async def _read(self, queue: asyncio.Queue[WindowEvent | BaseException]) -> AsyncIterator[WindowEvent]:
+        try:
+            while True:
+                event = await queue.get()
+                if isinstance(event, BaseException):
+                    raise event
+                yield event
+        finally:
+            self._readers.remove(queue)  # nothing more is kept for one that is gone
+
+    def tell(self, event: WindowEvent | BaseException) -> None:
+        for queue in self._readers:
+            queue.put_nowait(event)
 
     def _spawn(self, work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
         task = asyncio.create_task(work)
@@ -232,7 +247,7 @@ class Session:
     def _done(self, task: asyncio.Task[Any]) -> None:
         self._tasks.discard(task)
         if not task.cancelled() and (fault := task.exception()) is not None:
-            self._out.put_nowait(fault)
+            self.tell(fault)
 
     # --- start, and the agents' events ---
 
@@ -527,6 +542,7 @@ class Session:
         self._forget_jobs()
         self._leave_session()
         self._give_queue_back()
+        self.chats += 1
         self.tell(Cleared())
 
     def _give_queue_back(self, *before: str) -> None:
@@ -1013,6 +1029,9 @@ class Session:
             self.update_wanted = self.update_wanted if wanted is None else wanted
             self.tell(Notice(line))
             return True
+        if name == "rc" and self.remote is not None:
+            self.tell(Notice(await self.remote.turn(arg, folder=self._cwd(), working=lambda: self._shown_working)))
+            return True
         if name == "fast" and await self._fast(arg.lower()):
             return True
         agent = self._live()
@@ -1458,7 +1477,8 @@ class Session:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)  # a shell's own clean-up, and a refused call's line
-        faults = await asyncio.gather(self.jobs.close(), *self._closing, *(self._finish(a) for a in self._agents),
+        away = [self.remote.close()] if self.remote is not None else []
+        faults = await asyncio.gather(self.jobs.close(), *away, *self._closing, *(self._finish(a) for a in self._agents),
                                       return_exceptions=True)
         self.images.clear()
         for fault in faults:

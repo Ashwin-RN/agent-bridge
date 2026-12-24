@@ -7,7 +7,8 @@
                       "subagent-adviser": true, "all": true},
      "codex_results": "short", "claude_results": "short", "claude_tools": "off", "codex_tools": "off",
      "tracing": "on", "record": "on", "fresh_start": "on", "record_share": "on", "guess": "on", "strip": "on",
-     "guess_nvidia": "off", "updates": "ask", "jobs": {"edit": "codex gpt-6.1-terra medium"}}
+     "guess_nvidia": "off", "updates": "ask", "jobs": {"edit": "codex gpt-6.1-terra medium"},
+     "discord_user": "123456789012345678", "discord_name": "study"}
 
 Every key is optional. Reading never stops abc: a missing file is no settings, said by nobody; a file that cannot be
 read, or is not a JSON object, is left out as a whole, and a known key whose value has the wrong type is left out on
@@ -24,6 +25,10 @@ it was. A file that could not be read as a whole is kept as `config.json.bad` fi
 A permission mode that asks nothing is never saved (`NEVER_SAVED_MODES`): `save` refuses one, and one found in the
 file is left out when it is read, in any case and punctuation; a saved mode with anything but plain id characters
 in it is a value of the wrong type. `theme`, `scene` and `vim` are kept here for the parts of abc that use them.
+
+`discord_user` is the one Discord account abc hears from the phone (`discord/`), saved by `abc discord on`; without it
+Discord is off. It is a string of digits, as JSON's numbers do not hold one whole everywhere. `discord_name` is what the
+owner calls this PC, at the head of its chats' threads there (`abc discord name`).
 
 `claude_start` turns back on the parts of Claude Code's start that abc leaves out by default (the small start, see
 `claude.py`): each of `CLAUDE_SWITCHES` set to true is put back, and `all` true starts Claude Code as it starts by
@@ -201,6 +206,8 @@ class Settings:
     strip: str | None = None  # one of `STRIP`, when the file sets it
     guess_nvidia: str | None = None  # one of `GUESS_NVIDIA`, when the file sets it
     updates: str | None = None  # one of `UPDATES`, when the file sets it
+    discord_user: str | None = None  # the owner's Discord user ID, when Discord is on
+    discord_name: str | None = None  # what they call this PC there
     jobs: dict[str, str] = field(default_factory=dict)  # kind of job: backend, model and level, in one line
     problem: str | None = None
     # The file could not be read, or its `record` was left out: whether the owner turned the work record off cannot
@@ -252,6 +259,8 @@ class Settings:
         self.strip = values.strip
         self.guess_nvidia = values.guess_nvidia
         self.updates = values.updates
+        self.discord_user = values.discord_user
+        self.discord_name = values.discord_name
         self.jobs = values.jobs
         return None
 
@@ -311,6 +320,14 @@ def _text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _pc_name(value: Any) -> bool:
+    return _text(value) and len(value) <= 30 and value.isprintable()
+
+
+def _discord_id(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9]{15,21}", value) is not None
+
+
 def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
     """The known keys whose values have the right type, and the lines about what was left out."""
     settings = Settings(path)
@@ -356,6 +373,16 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
                 setattr(settings, key, raw[key])
             else:
                 bad.append(key)
+    if "discord_user" in raw:
+        if _discord_id(raw["discord_user"]):
+            settings.discord_user = raw["discord_user"]
+        else:
+            bad.append("discord_user")
+    if "discord_name" in raw:
+        if _pc_name(raw["discord_name"]):
+            settings.discord_name = raw["discord_name"]
+        else:
+            bad.append("discord_name")
     jobs = raw.get("jobs")
     if "jobs" in raw and not isinstance(jobs, dict):
         bad.append("jobs")
@@ -404,6 +431,10 @@ def _check(key: tuple[str, ...], value: str | bool | None) -> None:
         ok = value is None or value in STRIP
     elif key == ("updates",):
         ok = value is None or value in UPDATES
+    elif key == ("discord_user",):
+        ok = value is None or _discord_id(value)
+    elif key == ("discord_name",):
+        ok = value is None or _pc_name(value)
     elif key == ("guess_nvidia",):
         ok = value is None or value in GUESS_NVIDIA
     elif len(key) == 2 and key[0] == "jobs" and _text(key[1]):

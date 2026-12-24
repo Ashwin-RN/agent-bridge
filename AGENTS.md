@@ -7,7 +7,7 @@ This holds for every part of the build, not one step. The aim is to be the best,
 - **Fast:** as fast as any other harness, or faster.
 - **Functional:** more capable than any other CLI integration, on every route and model the build supports.
 - **Open-ended:** adding or removing a model or a route is easy.
-- **Safe to host:** nothing leaves the local repo. A cloud model's provider sees what it sees, its own traces included, but the build adds no tracing or telemetry of its own and sends nothing anywhere else.
+- **Safe to host:** nothing leaves the local repo. A cloud model's provider sees what it sees, its own traces included, but the build adds no tracing or telemetry of its own and sends nothing anywhere else, except a chat the owner puts on Discord with `/rc`.
 - **Easy to install:** anyone can download it and set it up easily.
 - **One roof:** jobs and sub-agents can be compared directly, with windows that open on each, and everything else planned, all in one app.
 - **One repo:** the whole thing is one repository and one folder, named `agent-bridge`. abc (Agent Base Console) is the main product; the MCP server is its lite version, the same thing used from inside another CLI. Docs and naming lead with abc. No long-lived worktrees or side repos are added.

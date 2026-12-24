@@ -153,6 +153,16 @@ abc keeps a record of what each conversation worked out (see [abc's work record 
 - **The way in.** The window listens on 127.0.0.1 only, on a port of its own, and answers only with that window's token, which the lead gets in its environment. A lead that cannot reach it (NVIDIA) leaves its requests in `.abc-agent/` in the project folder, kept out of Git and removed at the end.
 - **A page is fetched from public addresses only,** checked again at each redirect, with nothing about you in the request. Its text is given to the agent marked as data.
 
+## abc on Discord
+
+Off unless you set it up ([From your phone](install.md#from-your-phone-discord)), and then only for a chat you put there with `/rc`. It is the one part of abc that sends a conversation anywhere but to the agent's own provider: what you write on the phone, the beginning of what you type in the window, the agent's answers, what it asks leave for (a command whole, an edit by the names of its files) and the names of its jobs pass through Discord. They stay in the chat's thread until the chat is taken off, which deletes the thread. What Discord itself keeps of deleted messages is Discord's to say.
+
+- **Out only.** abc connects to `gateway.discord.gg` and `discord.com`, and opens no port.
+- **One account.** `abc discord on` saves the account of the server's owner, once you say that its test message reached you. Messages and presses count only from that account, and only in the thread of that chat. With the bot in a second server `/rc` refuses, as others may be in it. Whoever has your Discord account can write to the agent: turn on two-factor sign-in there.
+- **No more rights than the window.** What asks in the window asks on the phone; a session started without permission prompts asks in neither.
+- **The bot's key** is read from `ABC_DISCORD_TOKEN`, taken out of abc's own environment at the start, and left out of every job of the bridge's. No line, error or log holds it, and it is sent to Discord alone. As a variable of your Windows account it can be read by any program you run, an agent's shell commands included. A key that got out is made worthless by **Reset Token** on the bot's page.
+- **Left out of what is sent:** diffs, and what looks like a key (see [Known limits](known-limits.md) for what that misses).
+
 ## abc's saved results and its counts
 
 - **Big command results** that abc shortens for the model are kept whole under `results/` in the state folder, as plain text, never outside it. Each is deleted 30 days after it was kept, when a window of abc opens; delete the folder yourself to be rid of them sooner. `"codex_results": "whole"` and `"claude_results": "whole"` stop the shortening and the saving.

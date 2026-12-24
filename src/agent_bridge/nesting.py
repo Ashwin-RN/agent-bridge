@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+DISCORD_TOKEN_ENV = "ABC_DISCORD_TOKEN"  # the key of the owner's Discord bot (`chat/discord/`): no process abc or the bridge starts is given it
+
 ENV_PARENT_JOB = "AGENT_BRIDGE_PARENT_JOB"
 ENV_PARENT_OWNER = "AGENT_BRIDGE_PARENT_OWNER"
 

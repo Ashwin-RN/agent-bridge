@@ -52,12 +52,13 @@ const OWN: [(&str, &str); 10] = [
     ("config", "abc's settings"),
 ];
 /// The commands abc (Python) runs.
-const ABCS: [(&str, &str); 5] = [
+const ABCS: [(&str, &str); 6] = [
     ("clear", "Clear the conversation and start a fresh session"),
     ("update", "Install newer versions of Claude Code and Codex when this window closes"),
     ("install", "The same as /update"),
     ("jobs", "Which model each kind of sub-agent job goes to, and giving one another: /jobs edit terra"),
     ("fast", "The agent's faster tier, where it offers one: on or off for this session"),
+    ("rc", "Put this chat on your phone, through Discord; /rc off takes it off and deletes it there"),
 ];
 const RESUME: (&str, &str) = ("resume", "Open a saved session of this folder");
 

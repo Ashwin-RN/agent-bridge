@@ -30,6 +30,10 @@ DEFAULT_AGENT = "claude"  # the agent with no --orchestrator and no default agen
 
 DOCTOR_FLAGS = {"--json", "-h", "--help"}  # `abc doctor` takes only these
 MIGRATE_FLAGS = {"--apply", "-h", "--help"}  # `abc migrate` takes only these
+DISCORD_WORDS = ([], ["on"], ["off"], ["name"], ["-h"], ["--help"])  # what `abc discord` takes; `name` one word more too
+DISCORD_NOT_SET_UP = ("abc is not set up for Discord yet: the steps are in docs/install.md, \"From your phone\". They end with "
+                      "abc discord on.")
+DISCORD_NO_TOKEN = "{name} is not set in this window's terminal. If you have just set it, open abc in a new terminal."
 # The work record's two commands (`record_cli.py`): the word first is always the command, whatever follows it (a
 # model's question is free text, and starting the screen from a model's shell would hang it). `abc -- recall` sends
 # the word as a message.
@@ -656,6 +660,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     from agent_bridge.toolsvc.launch import absolute_state
 
     absolute_state(os.environ)  # type: ignore[arg-type]
+    from agent_bridge.nesting import DISCORD_TOKEN_ENV
+
+    token = os.environ.pop(DISCORD_TOKEN_ENV, "").strip()  # out of the environment of all that is started from here
+    if argv[:1] == ["discord"] and (argv[1:] in DISCORD_WORDS or argv[1:2] == ["name"] and len(argv) == 3):
+        # As doctor: any other word after it makes the line a message.
+        from agent_bridge.chat.discord.setup import run as discord
+
+        return discord(argv[1:], token)
     if argv[:1] == ["doctor"] and set(argv[1:]) <= DOCTOR_FLAGS:
         # Doctor runs where abc cannot start. With any other option (`abc doctor -c`), or
         # after `--` (`abc -- doctor`), the word doctor is a message.
@@ -698,12 +710,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("abc doctor takes no -p, and -p would send the word doctor to the agent: to send the word "
                          "doctor, put -- before it (abc -p -- doctor)")
         return print_main(args)
-    return _window(args)
+    return _window(args, token)
 
 
-def _window(args: argparse.Namespace) -> int:
+def _window(args: argparse.Namespace, token: str) -> int:
     """abc's window: the conversation is a `session.Session`, the window's program draws it (`window.py`)."""
-    from agent_bridge.chat import carry, updates, window
+    from agent_bridge.chat import carry, remote, updates, window
+    from agent_bridge.nesting import DISCORD_TOKEN_ENV
     from agent_bridge.chat.history import History, default_history_path
     from agent_bridge.chat.session import Session
     from agent_bridge.config import state_dir_from_env
@@ -730,6 +743,27 @@ def _window(args: argparse.Namespace) -> int:
     session = Session(starter, agent, saved,
                       History(default_history_path()), state_dir_from_env(), refresher=fresh, message=args.message,
                       pick=args.resume is PICK)
+
+    def phone(**chat: Any) -> Any:
+        from agent_bridge.chat.contract import OrchestratorError
+
+        saved = load_saved()  # it may have been set up meanwhile
+        if not (owner := saved.discord_user):
+            raise OrchestratorError(DISCORD_NOT_SET_UP)
+        if not token:
+            raise OrchestratorError(DISCORD_NO_TOKEN.format(name=DISCORD_TOKEN_ENV))
+        from agent_bridge.chat.discord.phone import Phone
+        from agent_bridge.chat.discord.wire import Discord
+        from agent_bridge.chat.settings import UNREADABLE
+
+        def still_on() -> bool:
+            now = load_saved()  # a file that cannot be read just now turns nothing off
+            return now.discord_user == owner or now.problem == UNREADABLE.format(path=now.path)
+
+        return Phone(session, Discord(token), owner, session.state_dir, (token,), pc=saved.discord_name or "",
+                     allowed=still_on, **chat)
+
+    session.remote = remote.Remote(session, phone)
     code = window.Window(session).run()
     if wanted := session.updates_to_install():
         updates.install(wanted, fresh.settings)

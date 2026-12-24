@@ -58,6 +58,7 @@ from agent_bridge.backends.codex import (
     resolve_codex_command,
     run_codex_turn,
 )
+from agent_bridge.nesting import DISCORD_TOKEN_ENV
 from agent_bridge.status_text import MODEL_FACTS
 
 if TYPE_CHECKING:
@@ -73,7 +74,8 @@ if TYPE_CHECKING:
 
 KEY_ENV_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 DEFAULT_MODEL_TOKENS: frozenset[str] = frozenset({"default", "auto", "latest", "inherit", "cli"})
-NEVER_HANDED = ("OPENROUTER_API_KEY",)  # never read, and left out of every job and probe whatever the settings say
+# never read for a provider, and left out of every job and probe whatever the settings say
+NEVER_HANDED = ("OPENROUTER_API_KEY", DISCORD_TOKEN_ENV)
 FALLBACK_MIN_REMAINING_SECONDS = 8.0  # time a job must have left to run once more on another model
 REFRESH_SECONDS = 45.0  # `backends(refresh_models=True)`: the model check stops asking after this, the reads included
 KEY_TIMEOUT = 5.0  # seconds for `GET <base>/key`
