@@ -489,6 +489,16 @@ async def test_a_long_question_can_be_settled(tmp_path):
         assert "**Yes, and always" in shown["content"]
 
 
+async def test_all_a_tool_would_send_is_there_before_the_yes(tmp_path):
+    sent = {"to": "a@b.example", "body": "word " * 300, "bcc": "the last thing sent"}
+    ask = ApprovalRequested("r1", "mcp", "Use send of mail", YES_NO, input=sent, detail=json.dumps(sent, indent=2))
+    async with beside(tmp_path, [TurnStarted("t"), ask]) as (discord, session, window, agent):
+        await session.submit("write to them")
+        await discord.until("Use send of mail")
+        shown = await discord.until("the last thing sent")
+        assert shown["components"]  # the yes stands under the last of it
+
+
 async def test_a_message_given_back_is_not_taken_for_another_that_holds_its_words(tmp_path):
     async with beside(tmp_path, [TurnStarted("t")]) as (discord, session, window, agent):
         await session.submit("build it")

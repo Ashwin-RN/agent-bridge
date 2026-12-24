@@ -73,10 +73,11 @@ def main(argv: Sequence[str] | None = None, *, environ: Any = None, stdout: Any 
     if not address or not token:
         print(NO_WINDOW, file=stderr)
         return 1
-    sent = {key: value for key, value in vars(args).items() if key != "file"}
+    sent = dict(vars(args))
     if args.do == "find":
         sent["words"] = " ".join(args.words)
     if getattr(args, "file", None):
+        sent["file"] = os.path.abspath(args.file)  # the window checks where it is: it may think of another folder
         try:
             with open(args.file, encoding="utf-8-sig") as file:
                 sent["object"] = json.load(file)

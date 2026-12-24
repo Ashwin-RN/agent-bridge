@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from agent_bridge.chat.contract import SessionOptions
 
 FILE = "mcp.json"
+THIS_PC = ("127.0.0.1", "localhost", "::1")  # hosts to which an address need not be encrypted
 KEPT = "mcp"  # in the state folder: what each session was told of the servers, by its id (`skills.Shown`)
 LINE = ("MCP servers you reach through abc: {names}. In the shell, each alone on its line: `abc tool find \"words\"` finds "
         "a tool, `abc tool show SERVER TOOL` says what it takes, `abc tool call SERVER TOOL name=\"value\"` uses it; the "
@@ -47,6 +48,11 @@ class LinkError(Exception):
     def __init__(self, message: str, lost: bool = True) -> None:
         super().__init__(message)
         self.lost = lost
+
+
+def plain(text: str) -> str:
+    """`text` with nothing in it that could change how a line is drawn or read."""
+    return "".join(ch if ch.isprintable() or ch == "\n" else " " for ch in text)
 
 
 @dataclass(frozen=True)
@@ -226,8 +232,9 @@ def reach(options: SessionOptions, agent: str, state_dir: Path) -> SessionOption
 
     env = {**os.environ, **{key: value for key, value in (options.env or {}).items() if value is not None}}
     try:
-        own = theirs(agent, Path(options.cwd), env)
-        told = [f"{one.name} ({one.about})" if one.about else one.name for one in load(state_dir).values()
+        known = load(state_dir)
+        own = theirs(agent, Path(options.cwd), env) if known else []
+        told = [f"{one.name} ({one.about})" if one.about else one.name for one in known.values()
                 if not any(_same(one, other) for other in own)]
         return dataclasses.replace(options, tools=Shown(LINE.format(names=", ".join(told)) if told else "", state_dir / KEPT))
     except Exception:  # noqa: BLE001 - never a reason not to start

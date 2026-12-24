@@ -26,7 +26,7 @@ from agent_bridge.chat.settings import _write_atomic, locked
 FOLDER = "keys"
 _ENTROPY = b"agent-bridge mcp"  # not a secret: it keeps these apart from other programs' encrypted data
 EARLY = 30.0  # seconds before its end that a key is renewed
-RENEW_SECONDS = 8.0  # for the renewal's request; under `settings.LOCK_STALE`, after which a lock counts as left behind
+RENEW_LIMITS = httpx2.Timeout(5.0, connect=2.5, write=1.0, pool=1.0)  # together under `settings.LOCK_STALE`, after which a lock counts as left behind
 RENEW_WAIT = 15.0  # for another window's renewal
 
 
@@ -122,7 +122,7 @@ def _renew(name: str, kept: dict[str, Any]) -> dict[str, Any]:
     elif secret:
         form["client_secret"] = secret
     try:
-        reply = httpx2.post(kept["token_endpoint"], data=form, headers=headers, timeout=RENEW_SECONDS)
+        reply = httpx2.post(kept["token_endpoint"], data=form, headers=headers, timeout=RENEW_LIMITS)
         if reply.status_code in (400, 401, 403):
             raise SignIn(name)
         given = reply.json() if reply.status_code == 200 else {}

@@ -19,8 +19,8 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 
 
 class Online:
-    def __init__(self, sign_in: bool = True, registers: bool = True) -> None:
-        self.sign_in, self.registers = sign_in, registers
+    def __init__(self, sign_in: bool = True, registers: bool = True, refuses: str = "") -> None:
+        self.sign_in, self.registers, self.refuses = sign_in, registers, refuses  # `refuses`: its answer to everything
         self.log: list[str] = []
         self.good: set[str] = set()
         self.second: set[str] = set()
@@ -55,6 +55,10 @@ class Online:
         if path == "/mcp":
             key = request.headers.get("authorization", "").removeprefix("Bearer ")
             self.headers.append(dict(request.headers))
+            if self.refuses:
+                asked = (await request.json()).get("id") if request.method == "POST" else None
+                error = {"jsonrpc": "2.0", "id": asked, "error": {"code": -32603, "message": self.refuses}}
+                return await JSONResponse(error)(scope, receive, send)
             if not self.sign_in or key in self.good:
                 return await self.mcp(scope, receive, send)
             self.log.append("refused")

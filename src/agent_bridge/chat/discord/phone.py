@@ -47,7 +47,6 @@ AGAIN = 10.0  # seconds before what could not be sent is tried again
 CLOSE_WAIT = 4.0  # seconds the thread's deletion may take
 LOOK = 5.0  # seconds between two looks whether Discord is still on for abc
 GREEN, RED, GREY = 3, 4, 2
-DETAIL_MOST = 900  # characters of a tool's input that are shown
 QUOTED = 300  # characters of a message written on the PC that are repeated in the thread
 FILES_MOST = 20  # files of an edit that are named
 PAGE = 100  # messages Discord gives at once
@@ -681,5 +680,5 @@ def _ask_text(event: ApprovalRequested) -> str:
     elif event.kind == "edit":
         said += _files(event)
     elif event.detail:
-        said.append(_block(event.detail if len(event.detail) <= DETAIL_MOST else event.detail[:DETAIL_MOST] + "…"))
+        said.append(_block(event.detail))  # whole: the yes is for all of it
     return "\n".join(line for line in (*said, event.question) if line)

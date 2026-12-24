@@ -2,8 +2,8 @@
 kind of online server, which speaks SSE only, is not supported.)
 
 A program gets the environment the `mcp` package holds safe and the variables the owner set for it, nothing else of
-abc's; it runs in the window's folder, and is never taken from that folder by its bare name, as a project could bring a
-program of the same name along. What it writes on its error output is kept aside, and its end is shown when it fails.
+abc's. It runs in the owner's home folder and is not looked for in the project's, as a project could bring along a
+program of the same name, or a file that Python or npx takes from the folder they start in. What it writes on its error output is kept aside, and its end is shown when it fails.
 """
 
 from __future__ import annotations
@@ -26,6 +26,8 @@ from mcp.shared._httpx_utils import create_mcp_http_client
 from mcp.shared.exceptions import MCPError
 from mcp_types import CONNECTION_CLOSED
 
+from agent_bridge.chat import mcp_edit
+from agent_bridge.chat.contract import McpChange
 from agent_bridge.chat.tools import keys
 from agent_bridge.chat.tools.servers import LinkError, Server
 
@@ -44,7 +46,7 @@ def program(command: str) -> str | None:
 
 
 @asynccontextmanager
-async def client(server: Server, values: dict[str, Any], auth: httpx2.Auth | None, cwd: str, errors: Any) -> AsyncIterator[Client]:
+async def client(server: Server, values: dict[str, Any], auth: httpx2.Auth | None, errors: Any) -> AsyncIterator[Client]:
     """The package's client, connected. `values`: the server's keys (`keys.read`)."""
     if server.url:
         given = values.get("headers") or {}
@@ -56,7 +58,7 @@ async def client(server: Server, values: dict[str, Any], auth: httpx2.Auth | Non
     if command is None:
         raise LinkError(f"{server.name}: the program {server.command} was not found on this PC.")
     given = values.get("env") or {}
-    started = StdioServerParameters(command=command, args=list(server.args), cwd=cwd,
+    started = StdioServerParameters(command=command, args=list(server.args), cwd=str(Path.home()),
                                     env={name: given[name] for name in server.env if name in given})
     async with Client(stdio_client(started, errlog=errors), read_timeout_seconds=CALL_SECONDS) as one:
         yield one
@@ -74,12 +76,20 @@ def words(exc: BaseException) -> str:
     return (exc.error.message if isinstance(exc, MCPError) else str(exc)) or type(exc).__name__
 
 
+def _without(text: str, values: dict[str, Any]) -> str:
+    """The end of what a program wrote, with its keys masked; nothing when one still stands there, broken over lines."""
+    given = tuple((values.get("env") or {}).items())
+    said = " ".join(mcp_edit.mask_text(text, McpChange("add", "", env=given)).split())
+    close = "".join(said.split())
+    return "" if any(len(value) >= mcp_edit.LONG and "".join(value.split()) in close for _, value in given) else said[-600:]
+
+
 class Link:
     """One server, connected for as long as the window needs it. The package wants its connection opened and closed in
     one task, so it has a task of its own (`_hold`)."""
 
-    def __init__(self, server: Server, state_dir: Path, cwd: str) -> None:
-        self.server, self.state_dir, self.cwd = server, state_dir, cwd
+    def __init__(self, server: Server, state_dir: Path) -> None:
+        self.server, self.state_dir = server, state_dir
         self.auth = keys.Signed(state_dir, server.name) if server.url else None
         self._ready: asyncio.Future[Client] = asyncio.get_running_loop().create_future()
         self._stop = asyncio.Event()
@@ -92,7 +102,7 @@ class Link:
             try:
                 async with asyncio.timeout(CONNECT_SECONDS) as limit:
                     values = await asyncio.to_thread(keys.read, self.state_dir, self.server.name)
-                    async with client(self.server, values, self.auth, self.cwd, errors) as one:
+                    async with client(self.server, values, self.auth, errors) as one:
                         limit.reschedule(None)
                         self._ready.set_result(one)
                         await self._stop.wait()
@@ -110,21 +120,19 @@ class Link:
         if self.auth is not None and self.auth.problem is not None:
             return LinkError(str(self.auth.problem))
         errors.seek(0, os.SEEK_END)
-        errors.seek(max(0, errors.tell() - 600))
-        said = " ".join(errors.read().decode("utf-8", "replace").split())
-        for value in (values.get("env") or {}).values():
-            said = said.replace(value, "****") if value else said
+        errors.seek(max(0, errors.tell() - 60_000))
+        said = _without(errors.read().decode("utf-8", "replace"), values)
         return LinkError(f"{self.server.name} could not be reached: {words(exc)}" + (f". It said: {said}" if said else ""))
 
     @property
     def over(self) -> bool:
         return self.task.done()
 
-    async def tools(self) -> list[Any]:
-        """The server's tools, asked anew after `LIST_SECONDS`."""
+    async def tools(self, anew: bool = False) -> list[Any]:
+        """The server's tools, asked `anew` or after `LIST_SECONDS`."""
         one = await asyncio.shield(self._ready)
         async with self._listing:
-            if self._tools is None or time.monotonic() - self._tools[0] > LIST_SECONDS:
+            if anew or self._tools is None or time.monotonic() - self._tools[0] > LIST_SECONDS:
                 found, cursor = [], None
                 try:
                     async with asyncio.timeout(CONNECT_SECONDS):

@@ -376,3 +376,38 @@ The 14 are the 13 that make no sense in abc's window, and `bridge-routing`. This
 **Reviews.** Neon at high and Fable 5.2 read the part for the window, and both found its three main faults: a sub-agent got the list of the agent that started it, a reopened chat could change its list, and a user's own limit on descriptions was joined with the hidden skills. Neon read the part for sub-agents and found seven more. The faults were repaired; what was left as it is, and why: a user's own list of blocked servers needs nothing, as Claude Code keeps it beside abc's (tried); an option typed before the skill's name fails, with a line that says so.
 
 **Tests.** Each new behaviour was broken on purpose and seen caught. Of the 1,180 tests around the change 1,179 passed. The other one, of a chat leaving Discord, failed on a busy PC, on main too: it gave the played Discord 0.3 seconds to answer. It has 4.5 now and passed 16 of 16 runs on a busy PC. The full suite, four files at a time and those that time things alone: 4,373 passed, 2 skipped, 3 failed. One was a time limit of 5 seconds missed by 0.3 under that load; it passed alone. The other two compare the environment abc gives an agent with the user's own, and the PC had `ABC_DISCORD_TOKEN` set since that day, which abc gives to no program. On the owner's yes the tests' shared setup now takes that key away, as it does OpenRouter's, and both pass; the full suite was not run again.
+
+## MCP servers for every agent, links for skills, and the themes' pages (2026-12-24, Windows 11, branch `skills-everywhere`)
+
+Three things: `abc mcp` and `abc tool`, with which every agent in abc's window can use one list of MCP servers; `abc link-skills`, which puts one folder of skills in reach of Claude Code and agy; and a page colour for each theme.
+
+**Before building: can abc stay signed in to an online service?** Tried on a real one, with a small script and the user's yes. The first sign-in worked. A new start without a browser took 1.7 seconds. The key was renewed after it had run out, once its end and the address for renewing it were saved beside it: the `mcp` package (2.3.0) keeps neither.
+
+**On real agents, with a made-up server** (Claude Code in real sessions of abc's window, low effort)
+
+- Haiku: 6 of 6 tasks as meant. Two of them need no tool, and it used none.
+- Opus: 3 of 4. In the first it joined the call to other commands, which abc refuses as a tool's call. `abc tool show` now says to run a call alone, and the next 3 went well. In a result of 1,600 lines it read only the few it needed.
+- The question came before each call, also with `--dangerously-skip-permissions`. In the real window the second call in the same chat, after "do not ask again in this chat", was not asked about.
+- With a similar service in Claude Code's own settings, Haiku once used that one. `docs/known-limits.md` has it.
+
+**Should Claude Code read its skills through `abc skill` too?** No. 264 runs, each of 22 tasks three times a side:
+
+| | Right skill, now | Right skill, moved | Tokens of one short call, now | Moved |
+| --- | --- | --- | --- | --- |
+| Haiku 5.5 | 19 of 30 | 12 of 30 | 22,774 | 21,691 |
+| Opus 5.6 | 28 of 30 | 30 of 30 | 19,762 | 19,781 |
+
+The counts are for the ten tasks whose skill is a folder of files, the only kind that can move. On Opus nothing is saved, as abc already cuts Claude Code's descriptions to the length of its own lines.
+
+**The themes.** In the real window Light was put on while a conversation was open, on a black terminal, and Dark on a white one: all text could be read. Read in pictures made by the capture rig, not in VS Code's terminal.
+
+**The review.** Fable 5.2 read the whole branch and tried much of it out. It found 13 faults, all repaired. The worst:
+
+- On the phone a long input was cut, and the Yes stood under it all the same.
+- An agent could give a file from outside the project to a tool that was already allowed, as abc judged the path from another folder than the command read it from.
+- On Windows `abc mcp` took the null device, which an agent's shell often has for its input, for a terminal.
+- A key in the error text of a failing program was masked only when it stood there whole.
+- A server that changed a tool in an open window kept the "always" for up to ten minutes.
+- What a call gave could still be read after `/clear`, and a program server ran in the project's folder.
+
+Each repair has a test, and each was broken on purpose and seen caught, 15 of 15. 49 tests of `abc tool` and 390 around the change passed.

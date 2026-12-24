@@ -961,8 +961,8 @@ fn usage_asks_for_every_plan_and_each_line_fills_in_as_it_comes() {
     assert!(shown.contains("43% used") && !shown.contains("40% used") && !shown.contains("reading… "), "{shown}");
 }
 
-/// Whatever the terminal's own colours: nothing on the screen is left to them, in either theme, with a scene, a dialog
-/// and an answer open, and after a change of theme.
+/// Whatever the terminal's own colours: nothing on the screen is left to them, in either theme, with a scene and
+/// the command menu open, and after a change of theme.
 #[test]
 fn every_cell_has_the_themes_own_colours_and_the_empty_ones_its_page() {
     use ratatui::style::Color;

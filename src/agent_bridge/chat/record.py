@@ -355,13 +355,17 @@ def is_connector(tool: Any) -> bool:
     return server in CONNECTOR_SERVERS or any(word in squashed for word in CONNECTOR_WORDS)
 
 
-_ABC_TOOL = re.compile(r"\babc(?:\.\w+)?[\"']?\s+tool\s+(?:call\s+(\S+)\s+(\S+)|result\b)", re.I)
+_ABC_TOOL = re.compile(r"\babc(?:\.\w+)?[\"']?\s+tool\s+(call|result)\b([^\n;|&]*)", re.I)
+_OPTION = re.compile(r"\s--(?:file|wait)(?:=|\s+)(?:\"[^\"]*\"|'[^']*'|\S+)")
 
 
 def reaches_connector(command: str) -> bool:
     """Whether a command uses one of those services through abc (`abc tool call SERVER TOOL`), by the names of the server and
     the tool. `abc tool result` names neither, so it counts, towards dropping."""
-    return any(found[1] is None or is_connector(f"{found[1]} {found[2]}") for found in _ABC_TOOL.finditer(command))
+    def named(rest: str) -> str:
+        return " ".join(word.strip("\"'") for word in _OPTION.sub(" ", rest).split()[:2])
+
+    return any(found[1].lower() == "result" or is_connector(named(found[2])) for found in _ABC_TOOL.finditer(command))
 
 
 def _parts(path: str) -> list[str]:

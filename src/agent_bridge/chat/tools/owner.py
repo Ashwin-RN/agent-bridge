@@ -11,9 +11,11 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from agent_bridge.chat import mcp_edit
 from agent_bridge.chat.contract import McpChange, OrchestratorError
+from agent_bridge.chat.record_cli import terminal
 from agent_bridge.chat.tools import keys, servers
 from agent_bridge.config import state_dir_from_env
 
@@ -55,16 +57,24 @@ def main(argv: Sequence[str], *, state_dir: Path | None = None, environ: Mapping
         return int(exc.code or 0) if isinstance(exc.code, int) else 2
     state = state_dir or state_dir_from_env()
     environ = os.environ if environ is None else environ
+    say, put = out, ask or input  # a server's words, or a settings file's, are shown with nothing in them that draws
+
+    def out(text: str) -> None:
+        say(servers.plain(text))
+
+    def ask(question: str) -> str:
+        return put(servers.plain(question))
+
     try:
         if args.do in (None, "list"):
             return _list(state, out)
-        if not (sys.stdin.isatty() if tty is None else tty):
+        if not (terminal() and sys.stdout.isatty() if tty is None else tty):
             out(NO_TERMINAL)
             return 1
         if args.do == "import":
-            return _import(state, environ, out, ask or input)
+            return _import(state, environ, out, ask)
         if args.do == "add":
-            return _add(state, _typed(args, hidden or getpass.getpass), args.about, out, ask or input, show)
+            return _add(state, _typed(args, hidden or getpass.getpass), args.about, out, ask, show)
         known = servers.load(state)
         if args.name not in known:
             out(f"abc has no server named {args.name}." + (f" It has: {', '.join(known)}" if known else ""))
@@ -121,7 +131,7 @@ def _keep(state: Path, change: McpChange, about: str = "") -> servers.Server:
     """Check a server and put it in the list, its keys first."""
     mcp_edit.check(change)
     if change.url and not change.url.lower().startswith("https://") and (
-            change.url.split("/")[2].rsplit(":", 1)[0].lower() not in ("127.0.0.1", "localhost", "[::1]")):
+            urlsplit(change.url).hostname not in servers.THIS_PC):
         raise OrchestratorError("the address has to start with https://, or be on this PC.")
     known = servers.load(state)
     if (other := next((name for name in known if name.lower() == change.name.lower()), None)) is not None:
@@ -151,7 +161,7 @@ def _add(state: Path, change: McpChange, about: str, out: Callable[[str], Any], 
 async def _try(state: Path, server: servers.Server) -> tuple[list[Any], Exception | None]:
     from agent_bridge.chat.tools.links import Link, LinkError
 
-    link = Link(server, state, os.getcwd())
+    link = Link(server, state)
     try:
         return await link.tools(), None
     except LinkError as exc:

@@ -290,16 +290,17 @@ abc mcp ask fitness                                      ask again before each t
 abc mcp remove fitness                                   take it and its keys out
 ```
 
-`--about "my fitness log"` before the name tells the agents what a server is for. `--header NAME` is for a service that gives you a key instead of a sign-in. Import leaves the agents' own settings as they are, and a service you signed in to there needs that once for abc too.
+`--about "my fitness log"` before the name tells the agents what a server is for. `--header NAME` is for a service that gives you a key instead of a sign-in. A program starts in your home folder, not in the project's, so give it whole paths. Import leaves the agents' own settings as they are, and a service you signed in to there needs that once for abc too.
 
-**How an agent uses it.** At the start of a conversation the agent is told in one line which servers it can reach through abc; those it has in its own settings are left out. It finds a tool with `abc tool find "words"`, reads what it takes with `abc tool show SERVER TOOL`, and uses it with `abc tool call SERVER TOOL name="value"`. abc's window makes the call, so the agent never sees a key. A long result is kept in a file for 30 days, and the agent reads it in parts.
+**How an agent uses it.** At the start of a conversation the agent is told in one line which servers it can reach through abc; those it has in its own settings are left out. It finds a tool with `abc tool find "words"`, reads what it takes with `abc tool show SERVER TOOL`, and uses it with `abc tool call SERVER TOOL name="value"`. abc's window makes the call, so the agent never sees a key. A long result is kept in a file for 30 days, and the agent reads it in parts; after `/clear` it can no longer ask for it.
 
-**What you are asked.** Before a call you see the server, the tool and everything that is sent, on the screen and on your phone. You say yes once, for this chat, or always. abc asks this also when the agent acts without asking (`--dangerously-skip-permissions`), as such a tool can reach outside your PC. The question comes back when the server changes the tool. It goes when the agent's turn ends.
+**What you are asked.** Before a call you see the server, the tool and everything that is sent, on the screen and on your phone. You say yes once, for this chat, or always. abc asks this also when the agent acts without asking (`--dangerously-skip-permissions`), as such a tool can reach outside your PC. Before each call you no longer see, abc reads the tool anew, and the question comes back when the server has changed it. It goes when the agent's turn ends.
 
 **Where the keys are.** In a file under the state folder (`chat/keys`) that only your Windows account can decrypt. abc renews a sign-in by itself. An address or an argument is kept readable, so do not put a key there: use `--header` or `--env`.
 
 **What it does not do:**
 
+- An agent can take a call's input from a file, but only from one in the project's folder that does not usually hold secrets.
 - It works in abc's window, not with `abc -p`, and not for sub-agents.
 - macOS and Linux have no key store in abc yet, so there only servers without a key or a sign-in work.
 - Online servers of the older kind, which speak only SSE, are not supported.

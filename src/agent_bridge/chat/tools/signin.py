@@ -8,7 +8,6 @@ that is free at the time.
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 import webbrowser
 from collections.abc import Callable
@@ -20,7 +19,7 @@ from mcp.client.auth import OAuthClientProvider, OAuthRegistrationError
 from mcp.client.auth.oauth2 import AuthorizationCodeResult
 from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 
-from agent_bridge.chat.tools import keys, links
+from agent_bridge.chat.tools import keys, links, servers
 from agent_bridge.chat.tools.servers import Server
 
 SIGN_IN_SECONDS = 300.0
@@ -71,7 +70,7 @@ async def login(state_dir: Path, server: Server, *, say: Callable[[str], Any] = 
             writer.close()
 
     async def ask(url: str) -> None:
-        if urlsplit(url).scheme != "https" and urlsplit(url).hostname not in ("127.0.0.1", "localhost"):
+        if urlsplit(url).scheme != "https" and urlsplit(url).hostname not in servers.THIS_PC:
             raise keys.KeysError(f"{server.name} wants the sign-in on an address that is not safe, so abc did not open it.")
         say(f"Your browser opens: say yes to Agent Base Console there. If it does not open, go to\n{url}")
         show(url)
@@ -97,7 +96,7 @@ async def login(state_dir: Path, server: Server, *, say: Callable[[str], Any] = 
         problem: BaseException | None = None
         tools: list[Any] = []
         try:
-            async with links.client(server, kept, auth, os.getcwd(), None) as one:
+            async with links.client(server, kept, auth, None) as one:
                 tools = (await one.list_tools()).tools
         except Exception as exc:  # noqa: BLE001 - told below, unless the key came
             problem = links.innermost(exc)

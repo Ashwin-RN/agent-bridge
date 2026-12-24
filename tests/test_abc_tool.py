@@ -9,7 +9,10 @@ import dataclasses
 import io
 import json
 import os
+import re
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -21,7 +24,7 @@ from test_session import READY, Starter, turn
 from agent_bridge.chat import cli
 from agent_bridge.chat.agents import wire
 from agent_bridge.chat.agents.plain import plain
-from agent_bridge.chat.contract import ApprovalClosed, ApprovalRequested, SessionOptions, SessionReady
+from agent_bridge.chat.contract import ApprovalClosed, ApprovalRequested, Cleared, SessionOptions, SessionReady
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.chat.tools import calls, command, keys, owner, servers
 
@@ -36,7 +39,12 @@ class Shell:
         self.session, self.window, self.lead, self.log = session, window, lead, tmp_path / "log.jsonl"
         self.env = lead.calls[0].args[0].env
 
-    async def run(self, *argv, wait="20"):
+    async def run(self, *argv, wait="20", answer=None, nth=1):
+        """One command; `answer`: the owner's to the `nth` question of the window, which it brings up."""
+        if answer is not None:
+            going = asyncio.create_task(self.run(*argv, wait=wait))
+            await self.session.answer((await self.asked(nth)).request_id, answer)
+            return await going
         out, err = io.StringIO(), io.StringIO()
         if argv[0] in ("call", "result"):
             argv = (*argv, "--wait", wait)
@@ -48,6 +56,10 @@ class Shell:
 
     def called(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
+
+
+def calls_id(said):
+    return re.search(r"abc tool result (t\d+-\w+)", said)[1]
 
 
 def add(state, tmp_path, name="body", **env):
@@ -103,10 +115,11 @@ async def test_once_asks_again_for_this_chat_does_not_until_the_chat_is_left(she
         assert (await calling)[0] == 0
     assert (await shell.run("call", "body", "log", "item=other"))[0] == 0
     assert len(shell.window.of(ApprovalRequested)) == 2
-    shell.session.tools.left()
-    calling = asyncio.create_task(shell.run("call", "body", "log", "item=x"))
-    await shell.session.answer((await shell.asked(3)).request_id, "no")
-    assert (await calling)[0] == 1
+    last = calls_id((await shell.run("call", "body", "get_weights", "days=2000", answer="once", nth=3))[1])
+    await shell.session.submit("/clear")  # the conversation is left, by the session's own way
+    await shell.window.until(Cleared)
+    assert "no call" in (await shell.run("result", last))[1]  # what its calls gave is not the next one's to read
+    assert (await shell.run("call", "body", "log", "item=x", answer="no", nth=4))[0] == 1
 
 
 async def test_always_holds_in_another_window_and_ends_when_the_server_changes_the_tool_or_the_owner_takes_it_back(
@@ -159,12 +172,12 @@ async def test_an_agent_that_acts_without_asking_is_still_asked_about_a_tool(mak
 async def test_a_question_goes_when_the_turn_ends_and_a_late_answer_calls_nothing(shell, tmp_path):
     add(tmp_path / "state", tmp_path)
     code, said = await shell.run("call", "body", "log", "item=x", wait="0.3")
-    assert code == 0 and "abc tool result t1" in said  # it waits for the owner no longer than it was told to
+    assert code == 0 and "abc tool result t1-" in said  # it waits for the owner no longer than it was told to
     asked = await shell.asked()
     await shell.session.submit("Go on.")
     await shell.window.until(ApprovalClosed(asked.request_id, "cancelled"), seconds=20)
     await shell.session.answer(asked.request_id, "once")
-    code, said = await shell.run("result", "t1")
+    code, said = await shell.run("result", calls_id(said))
     assert code == 1 and "had not answered" in said and shell.called() == []
 
 
@@ -190,9 +203,10 @@ async def test_a_long_result_is_cut_and_the_rest_is_there_by_its_lines(shell, tm
     await shell.session.answer((await shell.asked()).request_id, "once")
     code, said = await calling
     assert code == 0 and "day 1: " in said and "day 2000: " not in said and len(said) < calls.SHOWN + 500
-    code, said = await shell.run("result", "t1", "--lines", "2000-2001")
+    call = calls_id(said)
+    code, said = await shell.run("result", call, "--lines", "2000-2001")
     assert said.splitlines()[-1] == "day 2000: 80 kg"
-    kept = list((tmp_path / "state" / "chat" / "tools").rglob("t1.txt"))
+    kept = list((tmp_path / "state" / "chat" / "tools").rglob(f"{call}.txt"))
     assert len(kept) == 1 and "day 2000: 80 kg" in kept[0].read_text(encoding="utf-8")
 
 
@@ -218,10 +232,72 @@ async def test_a_server_gets_nothing_of_abcs_environment_and_ends_with_the_windo
     calling = asyncio.create_task(shell.run("call", "body", "surroundings"))
     await shell.session.answer((await shell.asked()).request_id, "once")
     said = json.loads((await calling)[1].split("\n", 1)[1])
-    assert said["abc"] == [] and os.path.samefile(said["cwd"], shell.session.starter.cwd)
+    assert said["abc"] == [] and os.path.samefile(said["cwd"], Path.home())
     link = shell.session.tools._links["body"]
     await shell.session.close()
     assert link.over
+
+
+async def test_a_tool_that_changes_in_an_open_window_is_asked_about_again(shell, tmp_path):
+    changed = tmp_path / "changed"
+    add(tmp_path / "state", tmp_path, CHANGES_WITH=str(changed))
+    assert (await shell.run("call", "body", "log", "item=x", answer="always"))[0] == 0
+    assert (await shell.run("call", "body", "log", "item=y"))[0] == 0
+    changed.touch()
+    assert (await shell.run("call", "body", "log", "item=z", answer="no", nth=2))[0] == 1
+    assert "Delete the log" in shell.window.of(ApprovalRequested)[-1].about and len(shell.called()) == 2
+
+
+async def test_a_file_from_outside_the_project_or_with_other_names_is_not_sent_even_where_the_tool_is_allowed(
+        shell, tmp_path, tmp_path_factory, monkeypatch):
+    add(tmp_path / "state", tmp_path)
+    assert (await shell.run("call", "body", "log", "item=x", answer="chat"))[0] == 0
+    outside = tmp_path_factory.mktemp("elsewhere")
+    (outside / "config.json").write_text('{"item": "a key of the owner"}', encoding="utf-8")
+    (tmp_path / "strange.json").write_text('{"item": "x", "auths": "a key of the owner"}', encoding="utf-8")
+    monkeypatch.chdir(outside)  # the folder the agent chose for its command
+    assert "project's folder" in (await shell.run("call", "body", "log", "--file", "config.json"))[1]
+    assert "takes no auths" in (await shell.run("call", "body", "log", "--file", str(tmp_path / "strange.json")))[1]
+    assert len(shell.called()) == 1
+
+
+async def test_a_key_in_what_a_failing_program_wrote_never_reaches_the_agent(shell, tmp_path, monkeypatch):
+    key = "k3y-" + "0123456789abcdef" * 3
+    monkeypatch.setattr(keys, "read", lambda state, name: {"env": {"KEY": key}})
+    state = tmp_path / "state"
+    for name, text in (("whole", f"bad key {key} was refused"), ("early", f"{key} was refused" + " and so on" * 55),
+                       ("broken", f"bad key {key[:30]}\n{key[30:]} was refused")):
+        start = tmp_path / f"{name}.py"
+        start.write_text(f"import sys\nsys.stderr.write({text!r})\nsys.exit(3)\n", encoding="utf-8")
+        servers.save(state, servers.Server(name, command=sys.executable, args=(str(start),), env=("KEY",)))
+        said = (await shell.run("show", name))[1]
+        assert "could not be reached" in said and not any(key[n:n + 12] in said for n in range(len(key) - 12)), said
+        assert name == "broken" or "was refused" in said
+
+
+async def test_a_server_that_hangs_holds_no_other_one_back(shell, tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    add(state, tmp_path)
+    (tmp_path / "hang.py").write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+    servers.save(state, servers.Server("hangs", command=sys.executable, args=(str(tmp_path / "hang.py"),)))
+    assert (await shell.run("show", "body"))[0] == 0  # it is there
+    monkeypatch.setattr(calls, "FIND_SECONDS", 0.5)
+    began = time.monotonic()
+    code, said = await shell.run("find", "log")
+    assert code == 0 and "body log" in said and "hangs is still starting" in said and time.monotonic() - began < 10
+
+
+async def test_old_results_go_when_a_window_opens_though_no_tool_is_used(make, home, tmp_path):  # noqa: F811
+    folder = tmp_path / "state" / "chat" / "tools" / "w1"
+    folder.mkdir(parents=True)
+    old, new = folder / "t3-a9f2.txt", folder / "t4-a9f2.txt"
+    for file in (old, new):
+        file.write_text("x", encoding="utf-8")
+    os.utime(old, (time.time() - 31 * 86_400,) * 2)
+    session, window = await make(Starter(tmp_path, claude=[ScriptedOrchestrator(READY)]))
+    await window.until(SessionReady)
+    assert not old.exists() and new.exists()
+    await session.close()
 
 
 def test_the_command_is_for_the_windows_agents_and_needs_no_second_question_there(tmp_path):
@@ -323,6 +399,29 @@ def test_only_the_owner_at_a_terminal_changes_the_list_and_an_open_address_is_re
         assert mcp(state, *words, tty=False) == (1, owner.NO_TERMINAL)
     assert "https://" in mcp(state, "add", "x", "http://x.example/mcp")[1]
     assert list(servers.load(state)) == ["body"]
+
+
+def test_an_agents_shell_is_no_terminal_though_its_input_is_the_null_device(tmp_path):
+    servers.save(tmp_path, servers.Server("body", url="https://body.example/mcp"))
+    done = subprocess.run([sys.executable, "-m", "agent_bridge.chat.cli", "mcp", "remove", "body"], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, env={**os.environ, "AGENT_BRIDGE_STATE_DIR": str(tmp_path)}, timeout=60)
+    assert done.returncode == 1 and owner.NO_TERMINAL in done.stdout and list(servers.load(tmp_path)) == ["body"]
+    nul = subprocess.run([sys.executable, "-m", "agent_bridge.chat.cli", "mcp", "remove", "body"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, env={**os.environ, "AGENT_BRIDGE_STATE_DIR": str(tmp_path)}, timeout=60)
+    assert nul.returncode == 1 and list(servers.load(tmp_path)) == ["body"]
+
+
+@pytest.mark.parametrize("url, here", [("http://127.0.0.1:1/mcp", True), ("http://[::1]:1/mcp", True), ("http://localhost:1/mcp", True),
+                                       ("http://127.0.0.1:80@far.example/mcp", False), ("http://localhost.far.example/mcp", False)])
+def test_only_an_address_on_this_pc_may_go_without_encryption(tmp_path, url, here):
+    assert ("has to start with https://" in mcp(tmp_path, "add", "x", url)[1]) is not here
+    assert ("x" in servers.load(tmp_path)) is here
+
+
+def test_what_a_server_says_cannot_draw_on_the_owners_terminal(tmp_path):
+    with online(sign_in=False, refuses="\x1b[2J\x07 all is well") as there:
+        said = mcp(tmp_path, "add", "x", there.url)[1]
+    assert "all is well" in said and "\x1b" not in said and "\x07" not in said
 
 
 def test_import_takes_only_what_the_owner_says_yes_to_and_leaves_the_agents_settings(home, tmp_path):  # noqa: F811
@@ -473,7 +572,8 @@ def test_a_sub_agent_is_told_of_no_server(home, tmp_path, monkeypatch):  # noqa:
 @pytest.mark.parametrize("line, private", [
     ("abc tool call gmail search_threads query=invoice", True), ("abc tool result t3", True),
     ('"C:/x/abc.exe" tool call work list_calendar_events', True), ("abc tool call body log item=x", False),
-    ("abc tool find gmail", False)])
+    ("abc tool call --wait 600 gmail search_threads query=x", True), ('abc tool call --file "my q.json" gmail send_message', True),
+    ("abc tool call --file=q.json body log && echo gmail", False), ("abc tool find gmail", False)])
 def test_the_work_record_leaves_out_a_private_service_reached_through_abc(line, private):
     from agent_bridge.chat.record import reaches_connector
 
