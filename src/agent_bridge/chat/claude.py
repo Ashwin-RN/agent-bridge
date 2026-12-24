@@ -558,6 +558,8 @@ def build_args(options: SessionOptions, *, session_id: str | None = None, tools_
         args += ["--session-id", session_id]
     if options.chrome:
         args.append("--chrome")
+    if options.skills is not None and (settings := options.skills.of(options.resume)):
+        args += [tools_policy.SETTINGS_FLAG, settings]
     from agent_bridge.chat.record_cli import STANDING_LINE
 
     # abc's standing lines: the work record's when it is on and shared, and how a lead starts sub-agents

@@ -72,14 +72,18 @@ def inside(path: str, folder: str) -> bool:
 def plain(line: object, folder: str, pages: Path) -> bool:
     """Whether `line` is one command of the window's that needs no question: a `--help`; `abc agent` list, read,
     tell, stop, or start of a job that only reads, given only files in `folder`; `abc page` of a page kept in
-    `pages`."""
+    `pages`; `abc skill`, which only prints a skill of the owner's."""
     if not isinstance(line, str):
         return False
     given = words(unwrapped(line))
-    if not given or given[0] != "abc" or given[1:2] not in (["agent"], ["page"]):
+    if not given or given[0] != "abc" or given[1:2] not in (["agent"], ["page"], ["skill"]):
         return False
     if given[1] == "agent":
         from agent_bridge.chat.agents.client import build_parser
+
+        parse = build_parser().parse_args
+    elif given[1] == "skill":
+        from agent_bridge.chat.skills import build_parser
 
         parse = build_parser().parse_args
     else:
@@ -89,6 +93,8 @@ def plain(line: object, folder: str, pages: Path) -> bool:
             args = parse(given[2:])
     except SystemExit as exc:
         return exc.code == 0  # argparse ends with 0 only after printing a help
+    if given[1] == "skill":
+        return True
     if given[1] == "page":
         from agent_bridge.chat.pages.answer import is_url
         from agent_bridge.chat.pages.store import place_file

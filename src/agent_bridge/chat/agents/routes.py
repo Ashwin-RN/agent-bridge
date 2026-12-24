@@ -150,7 +150,7 @@ def job_options(base: SessionOptions | None, *, route: str, mode: str, cwd: str,
     """The session options of a job: abc's own start options (`base`, as the window started the lead) with the job's
     folder, model, effort and mode, its flags, and its environment. Nothing of the lead's own session carries over (its
     flags, a session to reopen, the next-message guess, a fresh start, the bridge's MCP server, its own sub-agents, the
-    lead's line about `abc agent`). A job that can run `abc page` (`PAGE_ROUTES`) is told of it."""
+    lead's line about `abc agent`, what it was told of the owner's skills). A job that can run `abc page` (`PAGE_ROUTES`) is told of it."""
     chosen = route_mode(route, mode)
     if chosen is None:
         raise ValueError(f"abc has no {mode} mode for {route} jobs.")
@@ -159,5 +159,5 @@ def job_options(base: SessionOptions | None, *, route: str, mode: str, cwd: str,
               "env": job_env(base.env if base is not None else None, job_id, route=route, settings=settings),
               "guess": False, "guess_nvidia": False, "fresh_start": False, "fresh_start_warm": False,
               "bridge_server": False, "own_agents": False,
-              "agents_note": PAGE_NOTE if runs_page(route, mode) else None}
+              "agents_note": PAGE_NOTE if runs_page(route, mode) else None, "skills": None}
     return dataclasses.replace(base, **fields) if base is not None else SessionOptions(**fields)

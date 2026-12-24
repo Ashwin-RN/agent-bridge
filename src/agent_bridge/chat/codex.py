@@ -2910,22 +2910,24 @@ class CodexOrchestrator:
             params["model"] = model
         return params
 
-    def _standing(self) -> list[str]:
+    def _standing(self, thread_id: str | None = None) -> list[str]:
         """abc's standing lines for the model: the work record's (`record_cli.STANDING_LINE`) when it is on and shared,
-        and how a lead starts sub-agents (`SessionOptions.agents_note`)."""
+        how a lead starts sub-agents (`SessionOptions.agents_note`), and the skills Codex does not list, as thread
+        `thread_id` was told of them (`skills.Shown`; None: a new one)."""
         from agent_bridge.chat.record_cli import STANDING_LINE
 
         options = self._options
         if options is None:
             return []
+        skills = options.skills.of(thread_id) if options.skills is not None else ""
         return [*((STANDING_LINE,) if options.share_note else ()),
-                *((options.agents_note,) if options.agents_note else ())]
+                *((options.agents_note,) if options.agents_note else ()), *((skills,) if skills else ())]
 
-    def _developer_instructions(self) -> str | None:
+    def _developer_instructions(self, thread_id: str | None = None) -> str | None:
         """What a thread is opened with as `developerInstructions`, which Codex puts in place of the owner's own
         `developer_instructions`: theirs, then abc's standing lines (`_standing`), or the lines alone when they have
         none. None, and nothing is sent, without a line to send or when theirs could not be read."""
-        standing = self._standing()
+        standing = self._standing(thread_id)
         if not standing or self._own_instructions is None:
             return None
         own = self._own_instructions.rstrip()
@@ -2950,7 +2952,7 @@ class CodexOrchestrator:
         reply (`_on_thread_started` by default); `fail` and `alive` are `_call`'s."""
         assert self._options is not None
         plain = {**extra, **(base if base is not None else self._thread_params(model=self._options.model))}
-        instructions = self._developer_instructions()  # the record on and shared: at every start and resume
+        instructions = self._developer_instructions(thread_id)  # at every start and resume
         if instructions is not None:
             plain["developerInstructions"] = instructions
 

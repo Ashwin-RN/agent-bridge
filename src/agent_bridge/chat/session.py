@@ -487,6 +487,8 @@ class Session:
         first = agent.ready is None
         moved = not first and ready.session_id != agent.ready.session_id  # type: ignore[union-attr]
         agent.ready = ready
+        if agent.options.skills is not None:
+            agent.options.skills.keep(ready.session_id)
         if moved:
             agent.carry = None  # the handover was for the first session only
             if self.fresh is None:

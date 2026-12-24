@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import dataclasses
 import importlib
+import json
 import os
 import shlex
 import sys
@@ -608,8 +609,10 @@ def record_reach(options: Any, agent: str) -> Any:
         return options
 
 
-# The commands a lead of abc's window runs in its shell, which ask the window (`agents/server.py`), by their modules
-WINDOW_COMMANDS = {"agent": "agent_bridge.chat.agents.client", "page": "agent_bridge.chat.pages.command"}
+# The commands a lead of abc's window runs in its shell, by their modules; the first two ask the window
+# (`agents/server.py`)
+WINDOW_COMMANDS = {"agent": "agent_bridge.chat.agents.client", "page": "agent_bridge.chat.pages.command",
+                   "skill": "agent_bridge.chat.skills"}
 
 
 def lead_options(options: Any) -> Any:
@@ -626,6 +629,31 @@ def lead_options(options: Any) -> Any:
         return options
     env = record_cli.path_env(options.env, folder)
     return dataclasses.replace(options, env=env, bridge_server=False, own_agents=False, agents_note=LEAD_NOTE)
+
+
+def skill_reach(options: Any, agent: str) -> Any:
+    """The options with the owner's skills in reach (`skills.py`): Claude Code, which has them, gets a smaller list,
+    unless `claude_start` puts it back, and in a window the bridge's server is not started, as its tools are refused
+    there; the other agents, as leads that reach `abc`, get a line for each skill they do not list by themselves. The
+    options as they were when anything fails."""
+    from agent_bridge.chat import skills
+    from agent_bridge.chat.settings import CLAUDE_SKILLS
+    from agent_bridge.config import state_dir_from_env
+
+    env = {**os.environ, **{key: value for key, value in (options.env or {}).items() if value is not None}}
+    try:
+        if agent == "claude":
+            given = skills.claude_settings(
+                options.model or env.get("ANTHROPIC_MODEL"), skills.own_settings(options.cwd, env),
+                shorter=CLAUDE_SKILLS in options.left_out, lead=not options.bridge_server)
+            text = json.dumps(given) if given else ""
+        elif options.agents_note is None:
+            return options
+        else:
+            text = skills.lines(agent, skills.found(options.cwd, env))
+        return dataclasses.replace(options, skills=skills.Shown(text, state_dir_from_env() / skills.KEPT))
+    except Exception:  # noqa: BLE001 - never a reason not to start
+        return options
 
 
 def trace_off_line(options: Any = None) -> str | None:
@@ -848,7 +876,7 @@ class _Starter:
         orchestrator, problem = load_orchestrator(agent)
         if orchestrator is None:
             raise OrchestratorError(_problem_words(problem) or NOT_STARTED.format(agent=agent))
-        options = lead_options(options)
+        options = skill_reach(lead_options(options), agent)
         trace = session_trace(orchestrator, agent, options)
         made = Agent(agent, orchestrator, options, trace=trace, trace_off=None if trace else trace_off_line(options),
                      record=session_record(orchestrator, agent, options), carry=carried, saved=dict(used),
@@ -1043,6 +1071,7 @@ def _print_agent(args: argparse.Namespace, saved: Any, agent: str, message: str,
         run_options = (dataclasses.replace(options, resume=None, continue_last=False,
                                            model=options.model or fresh.model, effort=options.effort or fresh.effort)
                        if fresh else options)
+        run_options = skill_reach(run_options, agent)
         trace = session_trace(orchestrator, agent, run_options)
         work_record = session_record(orchestrator, agent, run_options)
         if fresh is not None:

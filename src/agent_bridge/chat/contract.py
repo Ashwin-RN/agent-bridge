@@ -335,6 +335,9 @@ class SessionOptions:
     # A line for the model's standing instructions, beside the record's (`share_note`): how a lead starts sub-agents
     # (`agents.routes.LEAD_NOTE`). Sent where the route sends the record's line.
     agents_note: str | None = None
+    # What the session starts with for the owner's skills (`skills.Shown`; `cli.skill_reach` fills it): the lines on
+    # those the agent does not list by itself, sent after `agents_note`; on Claude Code what its `--settings` takes.
+    skills: Any = None
 
 
 @dataclass(frozen=True)

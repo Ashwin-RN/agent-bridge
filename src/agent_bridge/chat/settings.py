@@ -117,7 +117,9 @@ CLAUDE_PARTS = ("connectors", "workflow", "scheduling", "findings")
 # Not a part Claude Code loads but a word abc adds: by default every sub-agent is asked not to consult the adviser
 # unless its task says to (`claude.py`); turned on, sub-agents keep the adviser as Claude Code gives it.
 CLAUDE_SUBAGENT_ADVISER = "subagent-adviser"
-CLAUDE_SWITCHES = (*CLAUDE_PARTS, CLAUDE_SUBAGENT_ADVISER)  # every word `claude_start` and `--claude-with` take
+# Claude Code's list of skills made smaller (`skills.claude_settings`); turned on, the list is as Claude Code makes it.
+CLAUDE_SKILLS = "skills"
+CLAUDE_SWITCHES = (*CLAUDE_PARTS, CLAUDE_SUBAGENT_ADVISER, CLAUDE_SKILLS)  # every word `claude_start` and `--claude-with` take
 CLAUDE_ALL = "all"
 # How abc's Codex sessions take a big command result (`big_results.py`): the first is abc's default.
 CODEX_RESULTS = ("short", "whole")
