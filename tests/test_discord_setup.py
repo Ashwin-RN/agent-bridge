@@ -186,7 +186,7 @@ def test_a_chat_goes_on_the_phone_from_the_window_and_off_at_its_end(tmp_path, m
     program.write_text(STAND_IN + 'until("SessionReady")\nsay(1, "submit", text="/rc")\nuntil("Notice")\nuntil("Notice")\n'
                        'say(2, "submit", text="build it")\nuntil("TurnEnded")\nimport time; time.sleep(1.0)\n', encoding="utf-8")
     monkeypatch.setattr(window, "program", lambda: [sys.executable, str(program), str(tmp_path / "heard")])
-    monkeypatch.setattr(phone_mod, "CLOSE_WAIT", 0.3)
+    monkeypatch.setattr(phone_mod, "CLOSE_WAIT", 0.3 if hangs else 4.5)
     agent = ScriptedOrchestrator(READY, [[TurnStarted("t"), Activity(StreamEvent("message", text="Built.")), TurnEnded("t")]])
     session = Session(Starter(str(tmp_path), agent), "claude", Settings(path=None), History(None), tmp_path / "state")
     session.remote = remote.Remote(session, lambda **chat: phone_mod.Phone(
