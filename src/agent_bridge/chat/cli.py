@@ -691,6 +691,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from agent_bridge.chat.trace import migrate_main
 
         return migrate_main(argv[1:])
+    if argv[:1] == ["link-skills"]:
+        from agent_bridge.chat.skill_links import main as link_skills
+
+        return link_skills(argv[1:])
     if argv[:1] and (argv[0] in RECORD_COMMANDS or argv[0] in WINDOW_COMMANDS):
         # As doctor: before the parser. `recall`, `agent` (abc's own sub-agents,
         # `agents/client.py`) and `page` (`pages/command.py`) are run by a model in its own shell: written in UTF-8, as

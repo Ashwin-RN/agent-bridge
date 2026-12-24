@@ -1012,6 +1012,13 @@ def run(
     except Exception as exc:  # noqa: BLE001 - doctor never raises
         ctx["mechanisms"] = [f"abc's own additions: could not be read: {type(exc).__name__}"]
 
+    try:
+        from agent_bridge.chat.skill_links import doctor_line
+
+        ctx["skills"] = [line] if (line := doctor_line(ctx["env"], home)) else []
+    except Exception as exc:  # noqa: BLE001 - doctor never raises
+        ctx["skills"] = [f"Skills: could not be read: {type(exc).__name__}"]
+
     failed = any(c.status == "fail" for c in checks)
     if args.json:
         out(json.dumps({"ok": not failed, "checks": [c.__dict__ for c in checks]}, indent=2))
@@ -1024,7 +1031,7 @@ def run(
         out("\nTo fix:")
         for c in fixes:
             out(f"  {c.name}: {c.fix}")
-    for key in ("mechanisms", "record", "tracing"):  # tracing last
+    for key in ("skills", "mechanisms", "record", "tracing"):  # tracing last
         if ctx.get(key):
             out("")
             for line in ctx[key]:

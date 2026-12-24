@@ -266,6 +266,8 @@ Your own Claude Code settings win: what you set in `skillOverrides` stays, and i
 
 **When you add a skill.** A conversation keeps the list it started with, also after you reopen it, so a new skill shows up in the next new conversation. The one exception is `abc -c` on Claude Code, which takes the current list.
 
+**One folder for every agent.** Put a new skill in `~/.agents/skills`. Codex reads that folder by itself, and abc gives its other agents what is in it. Claude Code reads only its own folder, also in abc's window, and agy outside abc reads only its own. `abc link-skills` shows which skills those two miss and, after you say yes, adds a link to each in their folders (a junction on Windows). It replaces, moves and deletes nothing: when something else has that name there, it stays, and the command says so. `--yes` does not ask. `abc doctor` tells you when links are missing. An agent cannot run this command without asking you, unless you let it act without asking.
+
 ### Web pages and documents: `abc page`
 
 The agent in abc's window reads a web page, a PDF, a Word file or a long text with `abc page SOURCE "what you want to know"`. It gets the passages that answer, each with its place, in place of the whole text. `--outline` gives the headings and `--lines START-END` any lines. abc fetches the page itself, finds the passages without a model, and keeps the text in its state folder for 7 days. A page that refuses a plain fetch is asked of Firecrawl only when `FIRECRAWL_API_KEY` is set. A job started with `abc agent` can run it only when it edits, on Claude Code or agy; any other job whose brief names `abc page` is told to use its own web tools.
