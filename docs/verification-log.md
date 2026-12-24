@@ -1,6 +1,14 @@
 # Verification log
 
-Dated runs and test observations moved out of the main documentation. Each entry records what was checked, when (where a date was recorded), and what happened.
+Dated runs and test observations moved out of the main documentation. Each entry records what was checked, when (where a date was recorded), and what happened. An entry says what was true on its day; for how things are now, read the other pages.
+
+Names used in the entries:
+
+- **Phases A to F** were the stages of building abc, all finished by 18 December 2026: A the NVIDIA route, B Antigravity (`agy`), C reviews, D installing, `abc doctor` and print mode, E `/usage`, settings, images and vim keys, then the efficiency phase, and F the final review.
+- **The efficiency phase** (12 to 18 December 2026, in numbered steps) was the work on sending fewer tokens. Its measuring harness is in `scripts/efficiency/`.
+- **Branches** such as `look`, `window` and `limits` were working branches. What they held is on `main`, except where the entry says otherwise.
+- **Part, step and round** number the pieces of a stage and the measuring runs. A short code such as `a764e27` is a Git commit.
+- **Hand check** means that someone ran the program itself and looked, rather than a test. **Stand-in** means a script that plays an agent's program in a test.
 
 ## Usage dashboard skill headless checks (2026-11-26 and 2026-11-27)
 
@@ -55,7 +63,7 @@ In one test, seven Opus reading jobs through `agy` took 45% of the `agy_claude_g
 
 `scripts/live-checks/chat_codex_session.py --nvidia --plan` was run against NVIDIA's hosted models on 2026-12-09, in a temp state folder, a temp NVIDIA home and a temp work folder, with the real `bridge.db` and Codex session files checked before and after (unchanged every time). On the default model, `nvidia/nemotron-3-ultra-550b-a55b`, the plan was approved and carried out, but the free tier refused a request inside the carry-out turn with "429 Too Many Requests", so that turn ended failed after its work was done (35 of 36 checks). On `nvidia/nemotron-3.5-lightning-30b-a3b` the same check passed whole, 36 of 36, with no 429. `--nvidia --review` on the lighter model then passed every review step: `/review` was one turn that opened with the line saying what is reviewed, its text came once, a branch that does not exist gave the plain line and wrote nothing, and the turn after the review completed, so NVIDIA's server takes the review's items in the history. Its guard on the real Codex sessions failed because five Codex review jobs were started through the real bridge during the run: the five new session files were those jobs (`codex_exec`, in the repository's folders). Its guard on the real `bridge.db` failed for the same reason, and since that guard compares only the file's time, the run shows nothing about that file either way; the plan run before it, with nothing else running, left both unchanged. The real NVIDIA home did not change. Run nothing through the real bridge while a guarded live check runs.
 
-While abc is being set up and tested, the owner's machine has `AGENT_BRIDGE_NVIDIA_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b` set as a user environment variable, so abc, its live checks and the bridge's NVIDIA jobs use the lighter model, which passed the checks the default model was refused in. The coded default is still `nvidia/nemotron-3-ultra-550b-a55b`. Once the setup is done, switch back: remove that user variable (or set it to the 550b model) and restart the hosts so their bridges read it again.
+*(Out of date since 20 December 2026: the coded default is now Nemotron 3.5 Super, NVIDIA has switched the 550b model off, and the variable on the owner's machine was changed.)* While abc is being set up and tested, the owner's machine has `AGENT_BRIDGE_NVIDIA_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b` set as a user environment variable, so abc, its live checks and the bridge's NVIDIA jobs use the lighter model, which passed the checks the default model was refused in. The coded default is still `nvidia/nemotron-3-ultra-550b-a55b`. Once the setup is done, switch back: remove that user variable (or set it to the 550b model) and restart the hosts so their bridges read it again.
 
 ## abc on Codex and NVIDIA after the end reviews' fixes (2026-12-09)
 
@@ -321,3 +329,43 @@ Real Claude Code (Opus 5.5 at high) in abc's window, connectors off on both side
 - **Two versions.** The first put every window on Discord by itself and kept its threads; the owner wanted neither, so a chat is there from `/rc` to `/rc off`, and its thread is deleted. The first version was reviewed by GPT-6.3 Astra at high (11 faults), Neon at high (10) and Fable 5.2 at xhigh (12): 26 different ones, all repaired. The ones that mattered most: keys could stand in a button or a menu; a diff pasted in the window went out; the thread's new name went to the agent as a message; `abc discord on` could save another person's account when the bot was in more than one server.
 - **Reviews of the version with `/rc`.** GPT-6.3 Astra at high found 10 faults and Neon at high 9, none of them the same. 17 were repaired; two are as meant: a chat moved to another agent stays on Discord, and Stop does what Esc does. The ones that mattered most: a thread deleted while a message was going in broke off what the session was doing; `/clear` right after `/rc` put the next chat on Discord; a message written before a question was there could answer it; with the bot in a second server a chat could go to that one; a diff as the first message became the thread's name; and a long first message held the window for 16 seconds.
 - **Tests.** Each behaviour, the repairs included, was seen failing with its part broken on purpose (100 breaks), but for the lock two windows share on the file of threads. The full suite: 4,315 passed, 2 skipped, 2 failed (four files at a time, those that time things alone). `test_run_cancelled_during_its_last_lookup_cancels_the_job` and `test_a_host_that_declares_tasks_gets_a_task_row_and_its_last_get_carries_the_reply` fail now and then under load on main before this work too: 5 of 15 and 2 of 39 runs there, 7 of 15 and 3 of 39 here. By themselves both passed three times of three.
+
+## Skills on every agent, `abc skill` (2026-12-24, Windows 11, branch `lookup`)
+
+The aim: every agent in abc can use the user's skills, not only Claude Code, and Claude Code carries a shorter list of them. "Right" means that the agent opened the skill the task called for. Claude Code, Codex and agy ran at low effort, NVIDIA's models at their default.
+
+**The trial before anything was built** (a stand-in for `abc skill`; up to three runs of each task)
+
+- For the skills an agent cannot see by itself, Codex opened the right one in 21 of 21 runs, agy in 14 of 14, and Nemotron 3.5 Super in 0 of 14.
+- Codex opened the Excel skill 3 times for a question about a CSV file that needed none. The line for that skill was reworded afterwards; the new line has not been tried on Codex.
+- Claude Code, right out of 42, with four forms of its list:
+
+| List | Opus | Haiku | First call |
+|---|---|---|---|
+| As it is today | 39 | 26 | 25,393 tokens |
+| 14 skills left out | 39 | 25 | 22,521 |
+| Descriptions cut to 110 characters | 38 | 14 | 20,093 |
+| Both | 36 | not run | 19,377 |
+
+The 14 are the 13 that make no sense in abc's window, and `bridge-routing`. This table is why abc cuts the descriptions on Opus only, and leaves skills out on the other models.
+
+**The finished version, in real sessions of abc's window** (one run of each task)
+
+- agy (Gemini 4 Neon): right in 9 of 9 tasks that called for a skill. It opened none in 7 tasks that needed none, and the user was never asked.
+- Claude Code: right in 12 of 14 on Opus and 8 of 14 on Haiku.
+- A whole task on Opus took 52,475 tokens before and 41,642 after (21% less), and a second one 80,182 and 63,730. That is about 5,400 fewer a call.
+- Nemotron 3.5 Lightning, at first: it opened no skill in 7 tasks. Asked which skills it had, it named only those of Codex's own list. That list is now turned off there, and Lightning names all of abc's.
+- Lightning after that repair: still none in 7 tasks. It did each its own way; four were finished, one ran into the time limit and two ended when Codex stopped.
+- Lightning with a skill the user names, whose text abc now sends along: it followed the short skill `grilling` to the end, in 97 seconds. It began the Word and PowerPoint skills and had made no file after 500 seconds. Without the skill it made the Word file in 30.
+
+**Sub-agents, started by `abc agent`'s manager in one real session**
+
+- Claude Code (Haiku) and agy (Neon) used the right skill, both when they only read and when they could edit.
+- Lightning followed `grilling` when it only read. Its edit job had not finished after 80 seconds.
+- Found on the way, and repaired: an agy job that only reads ended with no answer when abc refused it a command.
+
+**Not met:** the finished version on the real Codex; OpenRouter, whose free model refused every request that day; Nemotron 3.5 Super, where none of five tries ended in the 70 to 85 seconds they had.
+
+**Reviews.** Neon at high and Fable 5.2 read the part for the window, and both found its three main faults: a sub-agent got the list of the agent that started it, a reopened chat could change its list, and a user's own limit on descriptions was joined with the hidden skills. Neon read the part for sub-agents and found seven more. The faults were repaired; what was left as it is, and why: a user's own list of blocked servers needs nothing, as Claude Code keeps it beside abc's (tried); an option typed before the skill's name fails, with a line that says so.
+
+**Tests.** Each new behaviour was broken on purpose and seen caught. Of the 1,180 tests around the change 1,179 passed. The other one, of a chat leaving Discord, failed on a busy PC, on main too: it gave the played Discord 0.3 seconds to answer. It has 4.5 now and passed 16 of 16 runs on a busy PC. The full suite was not run.

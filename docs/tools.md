@@ -2,22 +2,6 @@
 
 Your host fills these in for you. The tables are here so you know what you can ask for.
 
-## Updating from the nine-tool surface
-
-The server now exposes five tools with no aliases.
-
-| Old call | New |
-|---|---|
-| `run_agent(...)` | `run(..., wait_seconds=N)` |
-| `start_agent(...)` | `run(...)` |
-| `run_parallel` with 3 tasks | 3 `run` calls made in parallel |
-| `review_code(backends=[a, b], focus=f)` | one `run` per backend, each with `review={"focus": f}` |
-| `check_jobs(...)` | `jobs(...)` |
-| `cancel_job(id)` | `cancel(id)` |
-| `get_usage(compact=True, include_quota=True)` | `usage(quota=True)` |
-| `usage_dashboard(period)` | `usage(view="dashboard", period=...)` |
-| `list_backends(include_quota=True)` | `backends()` plus `usage(quota=True)` |
-
 ## run
 
 Starts one subagent job and answers at once with a small receipt whose `next` field is the `jobs` call that collects it. To fan out, call `run` once per job in parallel.
@@ -171,7 +155,7 @@ Reports what the bridge ran in a period. It can also show the remaining quota fo
 | `view` | `"summary"` | `"summary"` returns compact period totals and `by_quota_pool`; `"dashboard"` returns `text` ready to show unchanged (reads without writing to the database or quota cache) |
 | `verbose` | `False` | On `"summary"`, adds per-pool `tokens`, `usage_coverage`, `attempts` (when different from `runs`) and `partial_total_tokens`. On `"dashboard"`, adds the dashboard's structured figures (without duplicating `quota`) |
 
-Example excerpt for `usage(period="today", quota=True)`, with 2 of the 5 pool entries shown:
+Example excerpt for `usage(period="today", quota=True)`, with 2 of the 6 pool entries shown:
 
 ```json
 {
@@ -272,9 +256,9 @@ The model fields of `nvidia` and `openrouter`:
 | `key_refused` | `openrouter` with `refresh_models`: the key could not be read, or its credit limit is not 0 |
 | `models_check_error` | The check could not run, for example because the model list could not be read |
 
-# Reading a job reply
+## Reading a job reply
 
-## Status
+### Status
 
 | `status` | Meaning |
 |---|---|
@@ -287,7 +271,7 @@ The model fields of `nvidia` and `openrouter`:
 
 `completed` only means the process ended cleanly, not that the job did what you asked. A job that completes with an empty reply carries a `warning`. Always read `response`.
 
-## Job detail fields
+### Job detail fields
 
 Null fields are omitted.
 
@@ -308,13 +292,13 @@ Null fields are omitted.
 | `failure_reason`, `provider_state`, `retry_guidance`, `error`, `exit_code`, `cleanup_seconds`, `stderr_tail` | Present on non-completed terminal jobs |
 | `provider_metrics`, `attempts` | Included only with `verbose=True` (`attempts` when more than one attempt ran) |
 
-## Paging and reply files
+### Paging and reply files
 
 Replies are stored up to 200,000 characters in `bridge.db` and returned in pages of `response_chars` (default 20,000, max 100,000) starting at `response_offset`. When more text remains, the reply sets `response_truncated: true`, `response_total_chars`, `next_offset`, and a `response_note` with the next `jobs` call. If the CLI produced more than 200,000 characters, the final page notes that only the first 200,000 were kept.
 
 Pass `response_file=True` on `run` or `jobs` to keep a long reply out of the conversation. On a finished job with a non-empty reply, the bridge writes the full stored reply atomically to `<state_dir>/replies/<job_id>.md` and returns `response_file`, `response_head` (first 400 characters) and `response_total_chars`. If the file cannot be written, it falls back to the normal paged reply with a single-line `warning`. Running jobs and empty replies write no file.
 
-## Failure reasons
+### Failure reasons
 
 | `failure_reason` | Meaning | What to do |
 |---|---|---|
@@ -346,8 +330,24 @@ A stream that exits 0 without its final event fails with `failure_reason: "cli_e
 | `possibly_running` | Termination could not be verified, or `agy` reported the server-side turn may still be running |
 | `unknown` | The owning window exited mid-run |
 
-## What the bridge retries by itself
+### What the bridge retries by itself
 
 - A rejected model is retried once with another model in the same pool on `neon`, or with the CLI's default on `codex`. On `nvidia` and `openrouter`, a job that named no model runs once more on a model known to work when the provider refuses the default, a 429 included unless OpenRouter says the day's free requests are used up, and `model_notice` says so; a model you named is not swapped. The `claude` backend returns the rejection.
 - A `transient_service` error: once, only for a new `read_only` job that made no progress.
 - Nothing else: no auto-retry on timeouts, quota, auth, cut-short streams, resumed sessions, or any `edit` job.
+
+## The old nine tools
+
+The server now exposes five tools with no aliases.
+
+| Old call | New |
+|---|---|
+| `run_agent(...)` | `run(..., wait_seconds=N)` |
+| `start_agent(...)` | `run(...)` |
+| `run_parallel` with 3 tasks | 3 `run` calls made in parallel |
+| `review_code(backends=[a, b], focus=f)` | one `run` per backend, each with `review={"focus": f}` |
+| `check_jobs(...)` | `jobs(...)` |
+| `cancel_job(id)` | `cancel(id)` |
+| `get_usage(compact=True, include_quota=True)` | `usage(quota=True)` |
+| `usage_dashboard(period)` | `usage(view="dashboard", period=...)` |
+| `list_backends(include_quota=True)` | `backends()` plus `usage(quota=True)` |

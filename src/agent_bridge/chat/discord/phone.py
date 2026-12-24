@@ -53,7 +53,7 @@ FILES_MOST = 20  # files of an edit that are named
 PAGE = 100  # messages Discord gives at once
 MENUS = 4  # of the five rows a message can hold: the last is for the buttons
 
-NO_SERVER = "the bot is in no server of yours yet. Invite it (docs/install.md, \"From your phone\"), then type /rc again."
+NO_SERVER = "the bot is in no server of yours yet. Invite it (docs/abc.md, \"From your phone\"), then type /rc again."
 MANY = "the bot is in {n} servers. Remove it from all but your own, then type /rc again."
 NO_ANSWER = "it cannot be reached. Type /rc again when you are online."
 ON = "This chat is on Discord now, in the thread \"{name}\". /rc off takes it off again."

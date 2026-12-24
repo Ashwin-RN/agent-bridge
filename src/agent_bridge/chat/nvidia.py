@@ -594,7 +594,7 @@ class NvidiaOrchestrator(CodexOrchestrator):
 
     def _launch(self, base: list[str], options: SessionOptions) -> tuple[list[str], dict[str, str]]:
         """The Codex route's launch less abc's tool server and big-results hook, which this route runs without
-        (`docs/install.md`), and with `NO_TOOL_SUGGEST` first among the `-c` values, as there. The environment holds
+        (`docs/abc.md`), and with `NO_TOOL_SUGGEST` first among the `-c` values, as there. The environment holds
         the provider's own key and no other the sessions are not handed (`child_env`)."""
         assert self._keyed_settings is not None
         settings, provider = self._keyed_settings, self._provider

@@ -4,13 +4,30 @@
     abc skill pptx                  that skill's text, and the folder its files are in
     abc skill grill-me --asked      one that only the owner starts, when they asked for it
 
-A skill is a folder with a `SKILL.md`. The list (`found`) has the owner's own, those of the plugins they turned on in
-Claude Code, and the four of their claude.ai account that make documents (`DOCUMENTS`). Each knows which agents list it
-by themselves (`Skill.seen_by`): the others are told of it in a line of abc's standing instructions (`Shown`), cut by
-rule from its own description, and read the rest with the command. A skill whose header has settings that only Claude
-Code can carry out (`CLAUDE_HEADERS`) is left to Claude Code.
+Words used here. A skill is a folder with a `SKILL.md`: instructions for one kind of work. The owner is the person who
+uses abc. A lead is the agent they talk to. A helper is a job that a lead started with `abc agent`. NVIDIA's and
+OpenRouter's models run on the Codex program.
 
-Claude Code lists and starts its skills itself. abc only makes that list smaller (`claude_settings`).
+The list (`found`) has, in this order: the project's own skills (`.agents/skills`, from the working folder up to its
+repository's root), the owner's own, those of the plugins they turned on in Claude Code, and the four of their
+claude.ai account that make documents (`DOCUMENTS`). Of two with one name the first keeps it, and a later one from a
+plugin or the account goes by its full name (`plugin:skill`). A skill whose header has settings that only Claude Code
+can carry out (`CLAUDE_HEADERS`) is not in the list, and neither is `bridge-routing` (`REPLACED`), as `abc agent` does
+that work in the window.
+
+What each session gets is made by `reach`, for a lead and for a helper alike, and stays the same for its whole life,
+but for Claude Code's `--continue` (see `Shown`):
+
+- Codex and agy list some skills by themselves (`Skill.seen_by`). For each of the others abc adds a line to their
+  standing instructions (`lines`), cut by rule from the skill's own description. The agent reads the rest with the
+  command.
+- NVIDIA and OpenRouter get a line for every skill, as Codex's own list is turned off there (`nvidia.NO_OWN_SKILLS`):
+  given Codex's list and abc's, the models named only Codex's. They rarely open one by themselves, so one that a
+  message or a brief names goes along as whole text (`with_named`).
+- Claude Code lists and starts its skills itself. abc only makes that list smaller (`claude_settings`).
+
+In print mode (`abc -p`) only Claude Code gets its share: the others cannot reach the command there, so they are told
+of nothing (`cli.skill_reach`).
 
 The owner's own Claude Code settings win: a skill they turned off is in no list, and one they kept for themselves is
 started by them alone. The command reads files and nothing else, so it works in a shell without network. Exit codes: 0

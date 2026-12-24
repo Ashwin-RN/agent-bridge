@@ -32,7 +32,7 @@ DEFAULT_AGENT = "claude"  # the agent with no --orchestrator and no default agen
 DOCTOR_FLAGS = {"--json", "-h", "--help"}  # `abc doctor` takes only these
 MIGRATE_FLAGS = {"--apply", "-h", "--help"}  # `abc migrate` takes only these
 DISCORD_WORDS = ([], ["on"], ["off"], ["name"], ["-h"], ["--help"])  # what `abc discord` takes; `name` one word more too
-DISCORD_NOT_SET_UP = ("abc is not set up for Discord yet: the steps are in docs/install.md, \"From your phone\". They end with "
+DISCORD_NOT_SET_UP = ("abc is not set up for Discord yet: the steps are in docs/abc.md, \"From your phone\". They end with "
                       "abc discord on.")
 DISCORD_NO_TOKEN = "{name} is not set in this window's terminal. If you have just set it, open abc in a new terminal."
 # The work record's two commands (`record_cli.py`): the word first is always the command, whatever follows it (a

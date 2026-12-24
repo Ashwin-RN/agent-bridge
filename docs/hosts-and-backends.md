@@ -34,7 +34,7 @@ A bridge job is one MCP tool call. A host shows a tool call as a line in the cha
 
 ### Claude Code
 
-What exists today is the wrapper in the README: one Haiku agent per job, named `<model>: <task>`, which makes the call and polls.
+What existed when this was written was a wrapper described in the README of that day: one Haiku agent per job, named `<model>: <task>`, which makes the call and polls.
 
 Two things in Claude Code could replace the wrapper:
 
@@ -141,7 +141,7 @@ None of the five has a documented command that prints the remaining quota. Each 
 
 ### What a new backend costs in this codebase
 
-A backend is one adapter: a subclass of `BackendAdapter` (`src/agent_bridge/backends/base.py`) in its own module under `src/agent_bridge/backends/`, plus one `registry.register(...)` line in `build_default_registry` (`backends/registry.py`). Core code (`jobs.py`, `server.py`, `storage.py`, `quota.py`, `dashboard.py`) asks the registry instead of branching on a backend's name.
+A backend is one adapter: a subclass of `BackendAdapter` (`src/agent_bridge/backends/base.py`) in its own module under `src/agent_bridge/backends/` (a provider reached with an API key needs only an entry in `keyed.py` there), plus one `registry.register(...)` line in `build_default_registry` (`backends/registry.py`). Core code (`jobs.py`, `server.py`, `storage.py`, `quota.py`, `dashboard.py`) asks the registry instead of branching on a backend's name.
 
 | The adapter states | With |
 |---|---|
@@ -154,7 +154,7 @@ A backend is one adapter: a subclass of `BackendAdapter` (`src/agent_bridge/back
 | How its token fields map onto the bridge's five | `normalize_usage` |
 | A quota reading, if it has one | `read_quota`; without it the pool shows "no quota read-out" |
 
-`tests/test_fake_backend.py` defines a test adapter. It runs through `run` and `jobs`, appears in `backends`, and is counted in `usage`, the quota view and the dashboard. The built-in [API-key backend](backends-and-models.md#api-key-backend) is an example of a backend that shares another adapter's CLI and turn runner.
+`tests/test_fake_backend.py` defines a test adapter. It runs through `run` and `jobs`, appears in `backends`, and is counted in `usage`, the quota view and the dashboard. The built-in [API-key backends](backends-and-models.md#api-key-backends) are an example of a backend that shares another adapter's CLI and turn runner.
 
 The server's tool descriptions name the built-in backends. Their environment settings live in `config.py`. Tests can pass runner stand-ins to `JobManager`. The database stores backend and pool names as text, so adding a name needs no schema change.
 

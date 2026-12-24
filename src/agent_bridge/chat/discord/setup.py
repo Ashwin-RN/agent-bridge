@@ -21,7 +21,7 @@ No chat is on Discord by itself: /rc in abc's window puts that chat there, in a 
 or closing the window takes it off and deletes the thread.
 
 It needs a Discord bot of your own, its key in the Windows variable {DISCORD_TOKEN_ENV}, and the bot invited to a
-server that only you are in. The steps are in docs/install.md, "From your phone"."""
+server that only you are in. The steps are in docs/abc.md, "From your phone"."""
 NO_TOKEN = (f"{DISCORD_TOKEN_ENV} is not set in this terminal. Set it under \"Edit environment variables for your account\", "
             "then open a new terminal.")
 NO_SERVER = "The bot is in no server yet: open its invite link and pick your server."

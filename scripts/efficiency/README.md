@@ -12,9 +12,10 @@ row a run (counts only, no content). It spends real quota: read `bench.py`'s hea
 | `calibrate.py` | Loads of one kind of token with the limit read around each; `calibrate.py fit` |
 | `startup.py` | The size of the first call in each set-up |
 
-The tasks, their hidden answers and every result live outside the repo, in a notes folder (`~/abc-notes` by default,
+The tasks, their hidden answers and every result are not in Git. They live in a notes folder (`notes` in the main checkout by default, which Git ignores,
 `ABC_NOTES` to name another): `baseline/tasks.py` (core tasks), `efficiency/suite/` (ability tasks),
-`efficiency/heldout/` (held-out tasks), `efficiency/<round>/ledger.jsonl` (results). Without that folder the harness
+`efficiency/heldout/` (held-out tasks), `efficiency/<round>/ledger.jsonl` (results). Where a script's notes still say
+`abc-notes`, the folder's old name, they mean this one. Without that folder the harness
 does not run. The hidden answers stay out of the repo so that an agent under test cannot read them.
 
 Each run works in a fresh copy under the temp folder and gives any bridge it starts a throwaway state folder.

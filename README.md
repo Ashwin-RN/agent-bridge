@@ -10,9 +10,9 @@ On Windows, in PowerShell:
 irm https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.ps1 | iex
 ```
 
-It needs Git on your PATH. If Git is missing, run `winget install Git.Git` first and open a new terminal. On macOS, Linux or Git Bash the line is `curl -LsSf https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.sh | sh` (written, but not yet run on a real machine: see [known limits](docs/known-limits.md)).
+It needs Git on your PATH. If Git is missing, run `winget install Git.Git` first and open a new terminal. In Git Bash on Windows the line is `curl -LsSf https://raw.githubusercontent.com/Ashwin-RN/agent-bridge/main/install.sh | sh`. The same line is meant for macOS and Linux, but nothing has been run on a real machine there yet, and abc's window does not come with that install: only `abc -p` (one message, no window) and the bridge do. See [known limits](docs/known-limits.md).
 
-The script installs `uv` if it is missing, installs abc with no admin rights, asks once whether to connect the bridge to your agent CLIs, and ends with `abc doctor`, which checks your setup and writes nothing. Its options are in [Install abc with one line](docs/install.md#install-abc-with-one-line).
+The script installs `uv` if it is missing, installs abc with no admin rights, asks whether to connect the bridge to your agent CLIs and whether to turn on abc's work record and usage counts, and ends with `abc doctor`, which checks your setup and writes nothing. Its options are in [Install abc with one line](docs/install.md#install-abc-with-one-line).
 
 ## Sign in to your agents
 
@@ -32,7 +32,7 @@ To let the agent act without asking before each step:
 abc --dangerously-skip-permissions
 ```
 
-`abc --orchestrator codex` (or `agy`, `claude`, `nvidia`, `openrouter`) picks the agent, `abc -c` reopens the last session, `abc -p "message"` runs one message with no window, and `abc --demo` shows the window on a scripted session that spends no quota. Everything else is in [Chat app](docs/install.md#chat-app).
+`abc --orchestrator codex` (or `agy`, `claude`, `nvidia`, `openrouter`) picks the agent, `abc -c` reopens the last session, `abc -p "message"` runs one message with no window, and `abc --demo` shows the window on a scripted session that spends no quota. Everything else is in [Chat app](docs/abc.md).
 
 ## Update
 
@@ -40,16 +40,19 @@ Close abc and every agent window that runs the bridge (Claude Code, Codex, agy),
 
 ## What abc adds
 
-abc tries to spend less of your plan than the agent's own CLI does on the same work. What it adds, all of it on your PC and each with its own switch:
+abc tries to spend less of your plan than the agent's own CLI does on the same work. What it adds, all of it on your PC and, unless the line says otherwise, each with its own switch:
 
 - **A smaller start on Claude Code**: the account connectors and three rarely used tool groups are left out until you put them back.
+- **Your skills on every agent**: Codex, agy, NVIDIA and OpenRouter can open most of the skills you have for Claude Code, and so can sub-agents (no switch, and not yet tried on the real Codex). Claude Code carries a shorter list of them, which `--claude-with skills` makes whole again. See [Skills](docs/abc.md#skills-abc-skill).
 - **Big command results kept outside the conversation** on Claude Code and Codex: the model gets the start and the end, and the whole text stays in a file.
 - **A work record of each conversation** (`record.db`), which a later session, a sub-agent or another model looks up with `abc recall "question"` instead of working it out again. Claude Code, Codex and agy sessions are recorded, and each can look it up.
 - **Carrying a conversation on** in a new session, on Claude Code, Codex or agy, from that record (`abc --carry-on`).
 - **A fresh start** for a long Claude Code conversation after an hour's gap, from a short handover abc writes itself.
 - **Counts of what each session used** (`/usage`, `abc doctor`): numbers only, never content.
 
-How far this goes today: on the tasks it is measured on, abc sent about a fifth fewer tokens than Claude Code by itself and 3% fewer than Codex by itself, at 17% to 18% less list price on both, and is level with agy by itself. The dated runs are in the [verification log](docs/verification-log.md), and what is missing in [known limits](docs/known-limits.md).
+The work record, carrying on, the fresh start and the counts are off until you turn them on: answer yes when the install script asks, or run `abc migrate --apply` later.
+
+How far this goes today, measured with one run a task on 13 and 14 December 2026: abc sent 25% fewer tokens than Claude Code by itself, and 3% fewer than Codex by itself, which is 22% and 17% less at list prices. It was level with agy by itself. The dated runs are in the [verification log](docs/verification-log.md), and what is missing in [known limits](docs/known-limits.md).
 
 ## agent-bridge, abc's lite version
 
@@ -147,7 +150,7 @@ Registering by hand, exactly what the installer writes and other MCP clients are
 
 You can use the bridge from chats and Projects in the Claude desktop app, on the same machine. Chats in a browser or on mobile can't start it, because it's a program running on your computer. The installer doesn't cover the app yet. It takes a few lines in the app's config file, and the steps are in [Claude desktop app](docs/install.md#claude-desktop-app-chats-and-projects).
 
-### Updating
+### Updating a clone
 
 ```
 git pull
@@ -179,172 +182,11 @@ Follow Setup on the new machine. Here's what's shared and what stays local:
 Each backend uses a key to run the CLI against an API compatible with the OpenAI
 Responses API. Pass a model ID the endpoint serves as `model` to override the default,
 or a short name such as `super` or `qwen`: the bridge finds the model it names among
-those it knows (see [Which models work](#which-models-work)).
-To chat with one in abc, see `abc --orchestrator nvidia` and `abc --orchestrator openrouter` under [Chat app](docs/install.md#chat-app);
-to chat with NVIDIA with no host set up, follow [Chat with NVIDIA only](docs/install.md#chat-with-nvidia-only).
+those it knows (see [Which models work](docs/backends-and-models.md#which-models-work)).
+To chat with one in abc, see `abc --orchestrator nvidia` and `abc --orchestrator openrouter` in [abc's manual](docs/abc.md#nvidia);
+to chat with NVIDIA with no host set up, follow [Chat with NVIDIA only](docs/abc.md#chat-with-nvidia-only).
 
-### Set up the key
-
-1. Get a key from your endpoint operator. For the default endpoint, get one at [build.nvidia.com](https://build.nvidia.com/).
-2. Save the key in a user environment variable. Replace the placeholder with your key.
-
-   | OS | Set `NVIDIA_API_KEY` |
-   |---|---|
-   | Windows | In PowerShell, run `[Environment]::SetEnvironmentVariable("NVIDIA_API_KEY", "<your-api-key>", "User")` |
-   | macOS | Add `export NVIDIA_API_KEY='<your-api-key>'` to your shell profile (for example, `~/.zprofile` with Zsh) |
-   | Linux | Add `export NVIDIA_API_KEY='<your-api-key>'` to the profile your shell loads (for example, `~/.bashrc` for interactive Bash) |
-
-3. If you chose a different variable name, set `AGENT_BRIDGE_NVIDIA_KEY_ENV` to
-   that name using the same method. The default is `NVIDIA_API_KEY`.
-4. Fully restart every host window from an environment that has the new variables.
-   A host started earlier keeps its old environment. The host starts the bridge
-   over stdio and must pass the variables to it. If a desktop launcher skips
-   your shell profile, start the app from a terminal that has the variables or
-   set them in the app's launch environment.
-
-   | Host | Where the variables must be visible |
-   |---|---|
-   | Claude Code | In the environment that starts the host and its stdio server. The server entry is in `~/.claude.json` or the project's `.mcp.json` |
-   | Codex | In the host's environment. If agent-bridge runs on this computer, also add the names to `env_vars` under `[mcp_servers.agent-bridge]` in your user-level `config.toml`, keeping any names already there. For example: `env_vars = ["NVIDIA_API_KEY", "OPENROUTER_API_KEY_FREE"]`. If you chose your own key name, list that name and `AGENT_BRIDGE_NVIDIA_KEY_ENV` instead. Add any other `AGENT_BRIDGE_NVIDIA_*` settings you use. A list in a project's config replaces this one, and this one replaces a list in Codex's system config, so keep the names you need from it. Put names here, never the key itself |
-   | Antigravity | In the environment that starts the CLI, app or IDE and its stdio server. The server entry is in `~/.gemini/config/mcp_config.json` or the project's `.agents/mcp_config.json` |
-   | Claude desktop app | In the app's launch environment. Quit the app fully before reopening. See [desktop setup](docs/install.md#claude-desktop-app-chats-and-projects) |
-   | Other stdio MCP client | In the environment passed to the server command. If the client filters variables, use its MCP environment settings to forward them |
-
-5. In each restarted host, call `backends` and look for `key_present: true` on
-   `nvidia`. This checks that the bridge sees a non-empty key. To check that the
-   endpoint accepts it, and which models answer, call `backends(refresh_models=True)`
-   (see [Which models work](#which-models-work)).
-
-### Set up OpenRouter's free models
-
-The `openrouter` backend runs OpenRouter's free models only. It needs a key made
-for that alone.
-
-1. At [openrouter.ai](https://openrouter.ai/), make a new API key and set its
-   credit limit to 0. A key with any other limit, or none, is refused, and no
-   job starts on it.
-2. Save it in the user environment variable `OPENROUTER_API_KEY_FREE`, the same
-   way as in step 2 above. The name is fixed. `OPENROUTER_API_KEY`, the usual
-   name for a key with credits, is never read and never reaches a job.
-3. Restart every host window, as in step 4 above. For a Codex host, add
-   `OPENROUTER_API_KEY_FREE` to `env_vars`.
-4. Call `backends(refresh_models=True)` and look for `key_present: true` on
-   `openrouter`, today's free requests (`free_requests_today`) and the models
-   that work.
-
-Three locks stand between a job and a paid call. Each one stops it by itself:
-
-- The key's credit limit at OpenRouter is 0, so OpenRouter itself refuses to bill it.
-- Before every job the bridge reads the key (`GET /key`). Its limit must read exactly 0,
-  or the job does not start.
-- The model's id must end in `:free`, and OpenRouter's price list, read at most
-  5 minutes before, must say 0 for every price of it. A paid model is refused
-  before anything is sent.
-
-Paid OpenRouter models are not supported: `"paid": ["openrouter"]` in abc's
-settings file changes nothing. `usage(quota=True)`, `backends(refresh_models=True)`
-and abc's `/usage` show how many free requests are used and left today.
-
-### Which models work
-
-A provider lists more models than it serves. NVIDIA lists some it has switched
-off, and some that answer only on its chat API, which jobs cannot use. The
-bridge keeps a small record of which models answered and when
-(`chat/model_health.json` in the state folder), so it does not rely on a fixed
-list.
-
-- **The check.** One tiny free request to each listed chat model. It runs on
-  `backends(refresh_models=True)`, when a job's default model is refused and no
-  working model is known, and once a day while an abc window is open. It never
-  runs before each job.
-- **Jobs teach it.** A completed job marks its model as working. One the provider
-  refuses marks it as down.
-- **A job that names no model** runs on the default. If the provider refuses the
-  default, the job runs once more on the next model known to work, and
-  `model_notice` says so. A 429 on the default counts as a refusal too, unless
-  OpenRouter's count of today's free requests says none are left; NVIDIA gives
-  no such count, so there the job always moves once. A 429 never marks a model
-  as down. A model you named is never swapped.
-- **A refused model** comes back as `model_unavailable`, with a line that names
-  the models known to work.
-- **Short names.** `super`, `qwen`, `lightning` or `nemotron super` find the
-  matching model, a working one first. This works in `run`, `abc agent --model`
-  and `/jobs`.
-- **Where to see it.** `backends` lists `models_work`, `models_not_working` and
-  `models_checked_at` for each of the two backends. `abc doctor` shows the same in
-  one row each. abc's model picker shows working models first and marks the rest
-  with the reason.
-
-### Settings
-
-| Environment variable | Default | What it sets |
-|---|---|---|
-| `AGENT_BRIDGE_NVIDIA_MODEL` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Model used when the job omits `model` |
-| `AGENT_BRIDGE_NVIDIA_EFFORT` | `high` | Default reasoning effort |
-| `AGENT_BRIDGE_NVIDIA_KEY_ENV` | `NVIDIA_API_KEY` | Name of the variable holding the key. An invalid name stops the whole bridge from starting. Use letters, digits and underscores, starting with a letter or underscore |
-| `AGENT_BRIDGE_NVIDIA_BASE_URL` | `https://integrate.api.nvidia.com/v1` | Base URL for the Responses API |
-| `AGENT_BRIDGE_NVIDIA_CODEX_HOME` | `~/.codex-nvidia` | Separate home folder for this backend's CLI config, profiles and sessions. Keep it separate from your usual `CODEX_HOME` |
-| `AGENT_BRIDGE_OPENROUTER_MODEL` | `z-ai/glm-5.3:free` | OpenRouter model used when the job omits `model`. It must be a free one, ending in `:free` |
-| `AGENT_BRIDGE_OPENROUTER_EFFORT` | unset | Default reasoning effort on `openrouter`. Unset, none is sent |
-| `AGENT_BRIDGE_OPENROUTER_CODEX_HOME` | `~/.codex-openrouter` | Separate home folder for the `openrouter` backend's CLI config and sessions |
-| `AGENT_BRIDGE_HOST_LIMIT_SECONDS` | unset | The host's tool-call limit in seconds, used instead of the one read from the host's config. A value that is not a positive number is ignored. `abc --orchestrator nvidia` sets it to 600 for the bridge it starts, since that bridge cannot see the NVIDIA home's config |
-
-OpenRouter's address and key variable are fixed: `https://openrouter.ai/api/v1` and
-`OPENROUTER_API_KEY_FREE`. They are not settings, so the key goes nowhere else.
-
-The bridge server sends the key only to `nvidia` job CLI processes, and
-OpenRouter's free key only to `openrouter` ones. It leaves
-each out of other jobs and health probes. The CLI leaves it out of the
-environment of the model's shell commands, but a command may still be able to
-read it from where you saved it. On Windows, commands in both sandboxes below
-could read a saved user variable in testing. Use a key you can revoke. You can
-resume only sessions started by the same backend. The `nvidia` quota pool has no
-quota read-out; the `openrouter` pool shows today's free requests. `fast` is
-unavailable on both.
-
-On Windows, `nvidia` and `openrouter` jobs ask for Codex's MXC sandbox when it is available and
-allowed, and the `unelevated` sandbox when it isn't. A managed Codex policy can
-choose a different one. MXC and `unelevated` don't use the Windows accounts that
-Codex's `elevated` sandbox sets up. Both blocked file writes in testing. MXC also
-blocked a direct internet connection, but `unelevated` let one out. MXC stops
-any background process a command leaves running when the command ends. Both were
-tested with read-only `nvidia` jobs on one Windows 11 PC with Codex 0.172.0. The
-`unelevated` test ran with MXC turned off.
-
-Prompts and every file a job reads go to the endpoint operator, and on
-`openrouter` also to the model's own provider. Keep private material and secrets
-off hosted endpoints. Both free tiers have rate limits: OpenRouter's allows 20
-requests a minute and a daily count, and one job makes several requests. Use them
-for reviews, scoping and second opinions. Use another backend for long builds.
-
-### Other endpoints
-
-Use the same setup with the key variable below. Set
-`AGENT_BRIDGE_NVIDIA_BASE_URL` to the matching URL. Set `AGENT_BRIDGE_NVIDIA_MODEL`
-to a model the endpoint serves, or pass the ID as `model` on each job. Restart
-the hosts and check `backends` again. Use `backend="nvidia"` in `run`.
-
-| Endpoint | `AGENT_BRIDGE_NVIDIA_BASE_URL` | Key variable | Model example | Tested |
-|---|---|---|---|---|
-| NVIDIA hosted (default) | `https://integrate.api.nvidia.com/v1` | Your choice, such as `NVIDIA_API_KEY` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Yes, read-only on Windows 11 with Codex 0.172.0, and on this model on 2026-12-20 |
-| [Hugging Face Inference Providers](https://huggingface.co/docs/inference-providers/integrations/codex) | `https://router.huggingface.co/v1` | `HF_TOKEN`, an access token with Inference Providers permission | `<org>/<repo>`, optionally with a suffix such as `:cheapest`, for example `deepseek-ai/DeepSeek-V4.1-Flash:cheapest` | Not yet run |
-| [Local `transformers serve`](https://huggingface.co/docs/transformers/main/serve-cli/serving.md) | `http://localhost:8000/v1` | Any variable with a non-empty value, such as `LOCAL_MODEL_KEY` set to `local`. The bridge requires one | The model the local server loads | Not yet run |
-
-- Each bridge process uses 1 set of settings and 1 endpoint at a time. Jobs
-  and quota still say `nvidia`, the dashboard still says "NVIDIA free tier",
-  and the backend's error guidance still says NVIDIA.
-- An endpoint that bills by use is refused unless you allow it (see
-  [Safety](docs/safety.md)), and its models are not checked: only NVIDIA's own
-  endpoint, this PC and a private network are.
-- The endpoint and model must support streamed Responses API requests with
-  function tools. Codex has dropped Chat Completions support for custom
-  providers. The bridge turns off Codex's web search tool for this backend.
-- The Hugging Face router bills Responses API calls against Inference Providers
-  credits. Buy credits or use credits included in a paid plan. Free accounts have
-  no free monthly credits for this API. [Responses API guide](https://huggingface.co/docs/inference-providers/guides/responses-api)
-- To run a model locally, run `pip install "transformers[serving]"`, then start
-  `transformers serve`. Your machine needs enough memory to hold the model.
-  [Serve CLI guide](https://huggingface.co/docs/transformers/main/serve-cli/serving.md)
+The key, OpenRouter's three locks against a paid call, the settings, which models work and other endpoints are in [API-key backends](docs/backends-and-models.md#api-key-backends).
 
 ## Check that it works
 
@@ -352,7 +194,7 @@ Open a fresh CLI window and ask:
 
 > Ask agent-bridge which backends are ready to use.
 
-A backend that's ready shows as both healthy and available, with its version. One that's installed but too old, or whose model list can't be read, shows as healthy but not available, with an error saying why. Where a backend offers a changing set of models, the reply lists today's. For key-based jobs, also check [key presence](#set-up-the-key).
+A backend that's ready shows as both healthy and available, with its version. One that's installed but too old, or whose model list can't be read, shows as healthy but not available, with an error saying why. Where a backend offers a changing set of models, the reply lists today's. For key-based jobs, also check [key presence](docs/backends-and-models.md#set-up-the-key).
 
 ## Using it
 
@@ -369,13 +211,13 @@ Talk to your CLI in plain words and it picks the right call. Mentioning agent-br
 ## Seeing what's running
 
 - **In your CLI.** Where your CLI supports MCP background tasks, each job appears as its own task row and the reply is delivered when it finishes. Elsewhere, your CLI collects the reply itself.
-- **Status line.** `uv run agent-bridge status --line` prints one line for your CLI's status bar while a job runs, and nothing when idle. `--lines` prints one line per running job:
+- **Status line.** `agent-bridge status --line` (in a clone, `uv run agent-bridge status --line`; the same goes for the commands below) prints one line for your CLI's status bar while a job runs, and nothing when idle. `--lines` prints one line per running job:
 
   ```
   bridge: <backend> · <model> · <effort> · running 2m10s · reading jobs.py
   ```
 
-- **Live view.** `uv run agent-bridge status --watch` shows running and recent jobs from every window until you press Ctrl+C. Run `uv run agent-bridge status` for a one-off snapshot, or add `--json` to get it as JSON.
+- **Live view.** `agent-bridge status --watch` shows running and recent jobs from every window until you press Ctrl+C. Run `agent-bridge status` for a one-off snapshot, or add `--json` to get it as JSON.
 
 ## What to know about safety
 
@@ -392,9 +234,9 @@ Modes, worktrees, environment filtering and nesting limits are covered in [docs/
 
 | Page | What's in it |
 |---|---|
-| [Install](docs/install.md) | The installer, registering by hand, other MCP clients, skills, updating and uninstalling |
-| [Chat app](docs/install.md#chat-app) | abc, the Agent Base Console: the terminal chat app, its one-line install, options, commands, settings, vim mode, themes and `abc doctor`; the small start, big results, the work record and `abc recall`, carrying a conversation on and the fresh start |
-| [Backends and models](docs/backends-and-models.md) | Backend names, model shortcuts, defaults, plan rules and API-key jobs |
+| [abc's manual](docs/abc.md) | Using abc: options, keys, commands, settings, skills, sub-agents, your phone, themes, the parts that save tokens, the work record, what differs by agent, print mode and `abc doctor` |
+| [Install](docs/install.md) | The one-line install; the bridge alone, from a clone or by hand; other MCP clients; updating and uninstalling |
+| [Backends and models](docs/backends-and-models.md) | Backend names, model shortcuts, defaults and plan rules; NVIDIA's and OpenRouter's hosted models, their keys and settings |
 | [Tools](docs/tools.md) | The five MCP tools: arguments, replies, paging, failures and retries |
 | [Safety](docs/safety.md) | What a job can touch, environment filtering, worktree edits and nesting; what abc stores and what reaches a provider |
 | [Quota and usage](docs/quota-and-usage.md) | The quota pools, reading quota and usage history |

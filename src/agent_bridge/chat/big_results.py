@@ -3,7 +3,7 @@ run it; on the Claude Code route the answer abc gives its own hook (`claude_answ
 
 Each call to the model sends the whole conversation again, so a big command result is paid for on every later call.
 abc gives the Codex sessions it starts a `PostToolUse` hook (`hook_override`, passed as `-c` at launch when the
-switch is on; see `docs/install.md`). Codex runs it after each shell command, as `<abc's python> -I -m
+switch is on; see `docs/abc.md`). Codex runs it after each shell command, as `<abc's python> -I -m
 agent_bridge.chat.big_results`, with one JSON object on stdin (`tool_name`, `tool_input.command`, `tool_response`,
 `session_id`, `tool_use_id`, ...). A result of more than `LIMIT` characters is saved whole under abc's state folder
 (`results/<session id>/<tool use id>.txt`, UTF-8), and the model is given a short version in its place: the first and
