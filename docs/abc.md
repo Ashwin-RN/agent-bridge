@@ -186,10 +186,12 @@ Turn it on with `/config`, row `Vim keys`. It is off until you do. With it on, t
 
 ### Themes
 
-abc does not paint a background of its own: it draws on your terminal's background. So pick the theme that reads on it:
+Each theme has a page colour of its own, which abc paints over your terminal's background, so both read in any terminal:
 
-- **Dark**, the default, for a dark terminal.
-- **Light**, for a white or pale terminal: dark text, and colours dark enough to read on white.
+- **Dark**, the default: light text on a dark page.
+- **Light**: dark text on a white page.
+
+The narrow edge some terminals keep around the window stays in the terminal's own colour, and a see-through terminal is not see-through where abc draws.
 
 Pick one with `/config`, row `Theme`. Enter on a theme saves it and puts it on at once, over everything already in the window. `No saved default` goes back to dark. If the settings file names a theme abc does not have, abc says so in one line and uses dark.
 

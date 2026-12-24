@@ -45,6 +45,8 @@ impl App {
         }
         let buf = frame.buffer_mut();
         let width = area.width as usize;
+        // The theme's page under everything: on the terminal's own, light's text would be black on black.
+        buf.set_style(area, self.skin.palette.fg("TEXT").bg(self.skin.palette.get("PAGE")));
 
         let lit = self.pointer.map(|at| (at, self.skin.palette.get("USER_BG")));
         let mut under = Stack { buf, area, hits: Vec::new(), lit };

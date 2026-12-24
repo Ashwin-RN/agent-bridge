@@ -251,6 +251,20 @@ mod tests {
     }
 
     #[test]
+    fn text_reads_on_the_page_its_theme_paints() {
+        let themes = Themes::read();
+        for theme in &themes.themes {
+            for look in std::iter::once(NO_SCENE).chain(themes.looks.iter().map(|l| l.id.as_str())) {
+                let palette = themes.skin(Some(&theme.id), Some(look), 12).palette;
+                for text in ["TEXT", "DIM", "ACCENT", "ERROR", "WARNING", "SUCCESS", "CODE", "LINK"] {
+                    let far = contrast(palette.get(text), palette.get("PAGE"));
+                    assert!(far >= 4.5, "{text} on the page of {}, {look}: {far:.2}", theme.id);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_text_colour_reads_in_every_look() {
         let themes = Themes::read();
         let mut faint = Vec::new();

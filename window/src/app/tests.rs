@@ -960,3 +960,31 @@ fn usage_asks_for_every_plan_and_each_line_fills_in_as_it_comes() {
     let shown = rows(&mut window);
     assert!(shown.contains("43% used") && !shown.contains("40% used") && !shown.contains("reading… "), "{shown}");
 }
+
+/// Whatever the terminal's own colours: nothing on the screen is left to them, in either theme, with a scene, a dialog
+/// and an answer open, and after a change of theme.
+#[test]
+fn every_cell_has_the_themes_own_colours_and_the_empty_ones_its_page() {
+    use ratatui::style::Color;
+    let mut w = Window::new();
+    let cells = |w: &mut Window| {
+        let mut terminal = Terminal::new(TestBackend::new(w.size.0, w.size.1)).unwrap();
+        terminal.draw(|frame| w.app.draw(frame)).unwrap();
+        terminal.backend().buffer().content().to_vec()
+    };
+    let mut pages = Vec::new();
+    for (theme, scene) in [("dark", "off"), ("light", "off"), ("light", "cabin-day"), ("dark", "cabin-day")] {
+        w.say("Hello", json!({"version": "1", "cwd": "C:\\work", "home": "C:\\", "agents": [], "history": [],
+            "settings": {"scene": scene, "theme": theme}}));
+        w.write("/");
+        for _ in 0..2 {
+            let cells = cells(&mut w);
+            let bare: Vec<_> = cells.iter().filter(|c| c.bg == Color::Reset || c.fg == Color::Reset).collect();
+            assert!(bare.is_empty(), "{theme}, {scene}: {} cells in the terminal's own colours", bare.len());
+            pages.push((theme, w.app.skin.palette.get("PAGE"), cells.iter().filter(|c| c.symbol() == " ").last().unwrap().bg));
+            w.press(KeyCode::Esc);
+        }
+    }
+    assert!(pages.iter().all(|(_, page, drawn)| page == drawn), "{pages:?}");
+    assert!(pages.iter().any(|p| p.1 != pages[0].1));
+}

@@ -3,8 +3,9 @@
   {
    "id": "dark",
    "label": "Dark",
-   "about": "For a dark terminal background",
+   "about": "Light text on a dark page",
    "colours": {
+    "PAGE": "#0C0C0C",
     "BRAND": "#D77757",
     "BRAND_SHIMMER": "#EB9F7F",
     "TEXT": "#FFFFFF",
@@ -46,8 +47,9 @@
   {
    "id": "light",
    "label": "Light",
-   "about": "For a white or pale terminal background",
+   "about": "Dark text on a white page",
    "colours": {
+    "PAGE": "#FFFFFF",
     "BRAND": "#A44A2B",
     "BRAND_SHIMMER": "#C9633F",
     "TEXT": "#1F1F1F",
