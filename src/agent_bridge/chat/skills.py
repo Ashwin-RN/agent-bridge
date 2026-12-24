@@ -20,6 +20,7 @@ done, 1 no such skill or not the agent's to start, 2 a mistyped command.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import re
@@ -27,10 +28,14 @@ import sys
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_bridge.chat import tools_policy
+from agent_bridge.chat.settings import CLAUDE_SKILLS
 from agent_bridge.hosts import SERVER_NAME
+
+if TYPE_CHECKING:
+    from agent_bridge.chat.contract import SessionOptions
 
 FILE = "SKILL.md"
 ACCOUNT = "synced"  # the folder among the skills where Claude Code keeps those of the claude.ai account
@@ -43,8 +48,9 @@ DOCUMENTS = {"docx": "", "pdf": "", "pptx": "",
 REPLACED = frozenset({"bridge-routing"})  # teaches the bridge's `run`, which `abc agent` stands in for in a window
 CLAUDE_HEADERS = ("allowed-tools", "context", "agent", "hooks")
 LINE_CHARS = 110
-HEAD = ("More skills, kept by abc. When a task fits one, run `abc skill NAME` in the shell before other work, and "
-        "follow what it prints:")
+HEAD = ("More skills, kept by abc. When a task fits one, run `abc skill NAME` in the shell, alone on its line, before "
+        "other work, and follow what it prints:")
+NAMED = "The skill asked for is below. Follow it for this task:"
 KEPT = "skills"  # in the state folder: what each session was told, by its id
 
 # Claude Code's skills for what abc's window has not, or does its own way: phone widgets, the desktop app's browser and
@@ -127,7 +133,17 @@ def own_settings(cwd: str | os.PathLike[str], env: Mapping[str, str]) -> dict[st
     return merged
 
 
-def _folders(config: Path, home: Path, settings: Mapping[str, Any]) -> Iterator[tuple[str, Path]]:
+def _project(cwd: Path, home: Path) -> list[Path]:
+    """The project's own folders of skills that Codex and agy read by themselves: from `cwd` up to its repository's
+    root, or `cwd`'s alone outside one. The owner's home is no project."""
+    cwd, home = cwd.resolve(), home.resolve()
+    above = [cwd, *cwd.parents]
+    root = next((number for number, folder in enumerate(above) if (folder / ".git").exists()), 0)
+    return [folder / ".agents" / "skills" for folder in above[:root + 1] if folder != home]
+
+
+def _folders(config: Path, home: Path, settings: Mapping[str, Any], project: Sequence[Path]
+             ) -> Iterator[tuple[str, Path]]:
     """Each skill's name as Claude Code has it, and its folder. The first of a name counts."""
     def inside(folder: Path) -> list[Path]:
         try:
@@ -135,7 +151,7 @@ def _folders(config: Path, home: Path, settings: Mapping[str, Any]) -> Iterator[
         except OSError:
             return []
 
-    for folder in (config / "skills", home / ".agents" / "skills"):
+    for folder in (*project, config / "skills", home / ".agents" / "skills"):
         yield from ((path.name, path) for path in inside(folder))
     enabled = settings.get("enabledPlugins")
     try:
@@ -157,12 +173,12 @@ def _folders(config: Path, home: Path, settings: Mapping[str, Any]) -> Iterator[
         yield from ((f"{ACCOUNT_NAME}:{path.name}", path) for path in inside(account) if path.name in DOCUMENTS)
 
 
-def _own_folders(home: Path, env: Mapping[str, str]) -> dict[str, tuple[Path, ...]]:
-    """Where each agent other than Claude Code looks for skills by itself."""
-    shared = home / ".agents" / "skills"  # Codex's, whichever provider it runs on
+def _own_folders(home: Path, env: Mapping[str, str], project: Sequence[Path]) -> dict[str, tuple[Path, ...]]:
+    """Where Codex and agy look for skills by themselves. NVIDIA and OpenRouter run on Codex with that turned off
+    (`nvidia.NO_OWN_SKILLS`), so abc's list is all they have."""
     codex = Path((env.get("CODEX_HOME") or "").strip() or home / ".codex") / "skills"
-    return {"codex": (shared, codex), "nvidia": (shared,), "openrouter": (shared,),
-            "agy": (home / ".gemini" / "config" / "skills",)}
+    return {"codex": (home / ".agents" / "skills", codex, *project),
+            "agy": (home / ".gemini" / "config" / "skills", *project)}
 
 
 def found(cwd: str | os.PathLike[str], env: Mapping[str, str]) -> list[Skill]:
@@ -171,9 +187,10 @@ def found(cwd: str | os.PathLike[str], env: Mapping[str, str]) -> list[Skill]:
     settings = own_settings(cwd, env)
     overrides = settings.get(OVERRIDES)
     overrides = overrides if isinstance(overrides, dict) else {}
-    own = _own_folders(places.home, env)
+    project = _project(Path(cwd), places.home)
+    own = _own_folders(places.home, env, project)
     skills: dict[str, Skill] = {}
-    for full, folder in _folders(places.config_dir, places.home, settings):
+    for full, folder in _folders(places.config_dir, places.home, settings, project):
         name = full if folder.name in skills else folder.name
         if name in skills or name in REPLACED:
             continue
@@ -190,6 +207,13 @@ def found(cwd: str | os.PathLike[str], env: Mapping[str, str]) -> list[Skill]:
                             if any((there / folder.name / FILE).is_file() for there in folders))
         skills[name] = Skill(name, full, folder, line or short(fields.get("description", "")), owner_only, seen_by)
     return [skills[name] for name in sorted(skills)]
+
+
+def whole(skill: Skill) -> str:
+    """The skill's text without its header, after a line that says where its files are."""
+    _, text = header((skill.folder / FILE).read_text(encoding="utf-8", errors="replace"))
+    other = " Where it says to use the Skill tool, run `abc skill NAME`." if "Skill tool" in text else ""
+    return f"[The skill {skill.name}. Its files are in {skill.folder}.{other}]\n{text.strip()}"
 
 
 # --- what a lead is told --------------------------------------------------------------------------------------------
@@ -256,6 +280,51 @@ def claude_settings(model: str | None, settings: Mapping[str, Any], *, shorter: 
     return {**given, **({OVERRIDES: hidden} if hidden else {})}
 
 
+def reach(options: SessionOptions, agent: str, state_dir: Path) -> SessionOptions:
+    """A session's options with the owner's skills in reach, a lead's or a helper's: on Claude Code its own list made
+    smaller, unless `claude_start` puts it back, and in a window the bridge's server not started, as its tools are
+    refused there; on the others a line for each skill they do not list by themselves. As they were when it fails."""
+    env = {**os.environ, **{key: value for key, value in (options.env or {}).items() if value is not None}}
+    try:
+        if agent == "claude":
+            given = claude_settings(options.model or env.get("ANTHROPIC_MODEL"), own_settings(options.cwd, env),
+                                    shorter=CLAUDE_SKILLS in options.left_out, lead=not options.bridge_server)
+            text = json.dumps(given) if given else ""
+        else:
+            text = lines(agent, found(options.cwd, env))
+        return dataclasses.replace(options, skills=Shown(text, state_dir / KEPT))
+    except Exception:  # noqa: BLE001 - never a reason not to start
+        return options
+
+
+# --- a skill named in a message -------------------------------------------------------------------------------------
+
+def named(text: str, skills: Sequence[Skill], *, owner: bool) -> list[Skill]:
+    """The skills `text` asks for by name: `/pptx`, "the pptx skill", "skill pptx". One only the owner starts counts
+    in the owner's own words alone."""
+    def asked(skill: Skill) -> bool:
+        name = "(?:" + "|".join(re.escape(name) for name in {skill.full, skill.name}) + ")"
+        quote = "[`'\"]?"
+        end = r"(?![\w:/-]|\.\w)"  # a full stop may follow, a path or a file's name may not
+        return re.search(rf"(?<![\w:/.~\\-])/{name}{end}|(?<![\w:/.\\-]){name}{quote}\s+skill\b|"
+                         rf"\bskill:?\s+{quote}{name}{end}", text, re.I) is not None
+
+    return [skill for skill in skills if (owner or not skill.owner_only) and asked(skill)]
+
+
+def with_named(text: str, cwd: str | os.PathLike[str], env: Mapping[str, str], *, owner: bool) -> tuple[str, list[str]]:
+    """`text` with the whole text of each skill it names after it, and their names: for the models that know of a skill
+    and still do not open it (`routes.BY_FILES`)."""
+    given, names = [text], []
+    try:
+        for skill in named(text, found(cwd, env), owner=owner):
+            given.append(f"{NAMED}\n{whole(skill)}")
+            names.append(skill.name)
+    except Exception:  # noqa: BLE001 - the message goes as it is
+        return text, []
+    return "\n\n".join(given), names
+
+
 # --- the command ----------------------------------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -266,12 +335,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def parse(argv: Sequence[str]) -> argparse.Namespace:
+    """The arguments. What is given beyond them is left aside, as is --help after a name: small models take a skill for
+    a program and add options of their own."""
+    words = [word for word in argv if word not in ("-h", "--help")]
+    if any(not word.startswith("-") for word in words):
+        return build_parser().parse_known_args(words)[0]
+    return build_parser().parse_args(argv)
+
+
 def main(argv: Sequence[str] | None = None, *, environ: Any = None, stdout: Any = None, stderr: Any = None) -> int:
     environ = os.environ if environ is None else environ
     stdout = sys.stdout if stdout is None else stdout
     stderr = sys.stderr if stderr is None else stderr
     try:
-        args = build_parser().parse_args(list(sys.argv[1:] if argv is None else argv))
+        args = parse(list(sys.argv[1:] if argv is None else argv))
     except SystemExit as exc:
         return int(exc.code or 0) if isinstance(exc.code, int) else 2
     skills = found(os.getcwd(), environ)
@@ -289,10 +367,8 @@ def main(argv: Sequence[str] | None = None, *, environ: Any = None, stdout: Any 
               f"{skill.name} --asked`.", file=stderr)
         return 1
     try:
-        _, text = header((skill.folder / FILE).read_text(encoding="utf-8", errors="replace"))
+        print(whole(skill), file=stdout)
     except OSError as exc:
         print(f"abc skill: {skill.name} cannot be read: {exc.strerror or exc}", file=stderr)
         return 1
-    other = " Where it says to use the Skill tool, run `abc skill NAME`." if "Skill tool" in text else ""
-    print(f"[The skill {skill.name}. Its files are in {skill.folder}.{other}]\n{text.strip()}", file=stdout)
     return 0

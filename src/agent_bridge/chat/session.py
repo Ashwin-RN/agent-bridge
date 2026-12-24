@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import dataclasses
+import os
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -30,11 +31,11 @@ import agent_bridge
 from agent_bridge.backends import model_health
 from agent_bridge.chat import carry as carrying
 from agent_bridge.chat import clipboard, handing, handover, images, job_commands, launches, mcp_edit, models_seen
-from agent_bridge.chat import kept, owner_shell
+from agent_bridge.chat import kept, owner_shell, skills
 from agent_bridge.chat import trace as tracing
 from agent_bridge.chat.agents import replies as job_replies
 from agent_bridge.chat.agents.plain import unasked as job_commands_unasked
-from agent_bridge.chat.agents.routes import parent_job
+from agent_bridge.chat.agents.routes import BY_FILES, parent_job
 from agent_bridge.chat.agents.job import Job
 from agent_bridge.chat.agents.manager import AgentManager
 from agent_bridge.chat.contract import (
@@ -63,6 +64,7 @@ STARTING = "The session is starting: send it once it is ready."
 PICK_FIRST = "Pick a session to reopen, or press Esc for a new one."
 ENDED = "The session has ended."
 NOT_SENT_YET = "Stopped before it was sent."
+SKILLS_GIVEN = "Sent with your skill: {names}."
 SWITCHING = "Switching sessions. Send it again once the new one is ready."
 NO_SWITCH = "A turn is running: wait for it, or stop it, then switch sessions."
 ALREADY_HERE = "This window is in session {id} already."
@@ -177,6 +179,7 @@ class Session:
         self._steered = 0
         self.notes: list[str] = []  # what `!` commands gave: they go with the next message
         self._steer_notes: dict[str, list[str]] = {}
+        self._steer_skills: dict[str, list[str]] = {}  # those that went with it, told of once it is delivered
         self._steer_errors: set[str] = set()
         self.switching: str | None = None
         self.fresh: handover.Clearing | None = None
@@ -467,6 +470,7 @@ class Session:
                 self._steer_notes.pop(event.message_id, None)
                 self._waiting()
                 self.tell(UserMessage(entry[1]))
+                self._tell_skills(self._steer_skills.pop(event.message_id, []))
         elif isinstance(event, SteerReturned):
             self._steer_returned(event)
         elif isinstance(event, MessageGuess):
@@ -611,6 +615,7 @@ class Session:
         if entry is None:
             return
         number, text = entry
+        self._steer_skills.pop(event.message_id, None)
         self.notes[:0] = self._steer_notes.pop(event.message_id, [])  # they go with the message when it goes
         if event.reason == "no_turn" and self.agent is not None and not self.agent.ended:
             at = bisect.bisect(self._front, number)  # among those that came back, in sending order
@@ -842,6 +847,18 @@ class Session:
         self._waiting()
         return True
 
+    def _with_skills(self, agent: Agent, text: str, sent: str) -> tuple[str, list[str]]:
+        """`sent` with the skills the owner's `text` names after it, on the agents that do not open one by themselves
+        (`skills.with_named`), and their names."""
+        if agent.name not in BY_FILES:
+            return sent, []
+        whole, names = skills.with_named(text, self._cwd(), os.environ, owner=True)
+        return sent + whole.removeprefix(text), names
+
+    def _tell_skills(self, names: Sequence[str]) -> None:
+        if names:
+            self.tell(Notice(SKILLS_GIVEN.format(names=", ".join(names))))
+
     async def _send(self, text: str, *, shown: bool = True, ended: Sequence[str] = (), fresh: bool = True) -> None:
         """`text` as the next turn: the owner's message, or, with `ended`, abc's line for the lead that those jobs ended
         (shown as a `Notice`, never kept as the owner's words, and nothing of the owner's goes with it)."""
@@ -862,6 +879,7 @@ class Session:
                 sent = await handing.fresh_start(agent, text, self.tell, self._hold_clear)
             elif own:
                 sent = await handing.with_earlier(agent, text)
+            sent, given = self._with_skills(agent, text, sent) if own else (sent, [])
             sent, notes = self._with_notes(sent) if own else (sent, 0)
             await handing.lines_before_send(agent, self.tell)
             self._preparing = False
@@ -903,6 +921,7 @@ class Session:
             self.tell(Notice(text))
         elif shown:
             self.tell(UserMessage(text))
+        self._tell_skills(given)
         if carried.line:
             self.tell(Notice(carried.line))
 
@@ -919,13 +938,15 @@ class Session:
             agent.record.steer(message_id, text)  # kept once the agent has it
         if self.guesser is not None:
             self.guesser.steer(message_id, text)
-        sent, notes = self._with_notes(text)
+        sent, self._steer_skills[message_id] = self._with_skills(agent, text, text)
+        sent, notes = self._with_notes(sent)
         self._steer_notes[message_id], self.notes[:notes] = self.notes[:notes], []
         send = agent.orchestrator.send_now if now else agent.orchestrator.steer
         try:
             await send(message_id, sent, carried.attachments)
         except OrchestratorError:
             self.notes[:0] = self._steer_notes.pop(message_id, [])
+            self._steer_skills.pop(message_id, None)
             if agent.record is not None:
                 agent.record.steer_dropped(message_id)
             if self.guesser is not None:

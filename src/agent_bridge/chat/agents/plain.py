@@ -83,9 +83,7 @@ def plain(line: object, folder: str, pages: Path) -> bool:
 
         parse = build_parser().parse_args
     elif given[1] == "skill":
-        from agent_bridge.chat.skills import build_parser
-
-        parse = build_parser().parse_args
+        from agent_bridge.chat.skills import parse
     else:
         from agent_bridge.chat.pages.command import parse
     try:
@@ -106,6 +104,15 @@ def plain(line: object, folder: str, pages: Path) -> bool:
     given_files = [*args.files, *([args.brief_file] if args.brief_file else [])]
     return args.mode == "read" and not any(map(glob.has_magic, given_files)) and all(
         inside(path, folder) for path in given_files)  # what a pattern names is not told by its text
+
+
+def only_a_skill(request: Any) -> str | None:
+    """The answer that lets a helper's command run when it is one `abc skill` and nothing more; None for any other."""
+    given = request.input if isinstance(request.input, dict) else {}
+    line = given.get("command") or given.get("CommandLine")
+    if request.kind != "command" or not isinstance(line, str) or (words(unwrapped(line)) or [])[:2] != ["abc", "skill"]:
+        return None
+    return next((option.id for option in request.options if option.kind == "allow_once"), None)
 
 
 def unasked(request: Any, folder: str, pages: Path) -> str | None:

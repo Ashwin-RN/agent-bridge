@@ -3,6 +3,7 @@ list Claude Code starts with. Each test has a home folder of its own with skills
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import re
@@ -10,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_abc_agent_manager import ALLOW, DENY, Routes, make_manager, request, settle, turn
+from test_abc_agent_manager import ready as job_ready
 from test_abc_agent_session import make  # noqa: F401 - a fixture
 from test_chat_claude_small_start import Claude, _abc, child  # noqa: F401 - a fixture
 from test_session import READY, Starter
@@ -19,7 +22,8 @@ from agent_bridge.chat import cli, skills
 from agent_bridge.chat.agents.plain import plain
 from agent_bridge.chat.agents.routes import job_options
 from agent_bridge.chat.claude import build_args
-from agent_bridge.chat.contract import SessionOptions, SessionReady
+from agent_bridge.chat.contract import (ApprovalRequested, Notice, SessionOptions, SessionReady, SteerDelivered, TurnEnded,
+                                          TurnStarted)
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 
 
@@ -95,6 +99,10 @@ def test_the_command_gives_a_skills_text_and_its_folder_and_not_its_header(home,
     first, text = capsys.readouterr().out.split("\n", 1)
     assert str(home / ".claude" / "skills" / "plans") in first and text == "Ask one at a time.\n"
     assert cli.main(["skill", "looks:looks"]) == 0  # as Claude Code names a plugin's
+    for added in (["--brief", "the plan"], ["--help"], ["out.docx", "--heading", "Minutes"]):  # seen from small models
+        capsys.readouterr()
+        assert cli.main(["skill", "plans", *added]) == 0 and "Ask one at a time." in capsys.readouterr().out
+    assert cli.main(["skill", "--askd"]) == 2 and "--askd" in capsys.readouterr().err
 
 
 def test_a_skill_only_the_owner_starts_is_given_when_they_asked_for_it(home, capsys):
@@ -148,7 +156,7 @@ def test_the_command_alone_needs_no_question(tmp_path, line, unasked):
 
 def test_each_agent_is_told_of_the_skills_it_does_not_list_by_itself(home):
     assert told("codex", home) == ["looks", "plans", "pptx"]
-    assert told("nvidia", home) == told("openrouter", home) == told("codex", home)
+    assert told("nvidia", home) == told("openrouter", home) == ["looks", "plans", "pptx", "shared"]  # all of them
     assert told("agy", home) == ["looks", "pptx", "shared"]
 
 
@@ -240,6 +248,149 @@ async def test_what_a_session_was_told_is_kept_by_its_id_once(make, tmp_path):  
     later = skills.Shown("the list now", tmp_path / "kept")
     later.keep(session)
     assert later.of(session) == "the list then" and later.of("another") == later.of(None) == "the list now"
+
+
+def test_a_projects_own_skills_are_told_where_codexs_own_list_is_off(home, tmp_path):
+    inner = tmp_path / "repo" / "src"
+    inner.mkdir(parents=True)
+    (tmp_path / "repo" / ".git").mkdir()
+    skill(tmp_path / "repo" / ".agents" / "skills" / "ours", "How this repository is released.")
+    skill(inner / ".agents" / "skills" / "deeper", "Of this folder of the repository.")
+    skill(tmp_path / ".agents" / "skills" / "outside", "Above the repository.")
+    skill(tmp_path / "repo" / ".agents" / "skills" / "shared", "The repository's own of this name.")
+    given = {agent: skills.lines(agent, skills.found(inner, {"CLAUDE_CONFIG_DIR": str(home / ".claude")}))
+             for agent in ("nvidia", "codex", "agy")}
+    assert "- ours: How this" in given["nvidia"] and "- deeper:" in given["nvidia"] and "outside" not in given["nvidia"]
+    assert "- shared: The repository's own" in given["nvidia"] and given["nvidia"].count("shared") == 1
+    assert not any(name in given[agent] for name in ("ours", "deeper", "outside") for agent in ("codex", "agy"))
+    at_home = skills.found(home / "x" / "..", {"CLAUDE_CONFIG_DIR": str(home / ".claude")})
+    assert "- shared: Kept where" in skills.lines("agy", at_home)  # the home folder is no project, however it is named
+
+
+async def test_nvidias_codex_is_started_without_its_own_list_where_abc_gives_one(tmp_path):
+    from test_chat_nvidia import NvSession, _steps
+    from test_chat_step4_round2 import config, with_config_read
+
+    for given, off in ((skills.Shown("the list", tmp_path / "kept"), True), (None, False)):
+        steps = _steps("turns") if given is None else with_config_read(_steps("turns"), result=config(None))
+        s = NvSession(tmp_path / str(off), steps)
+        await s.ready(skills=given)
+        assert ("skills.include_instructions=false" in s.records("start")[0]["argv"]) is off
+        await s.close()
+
+
+# --- a skill named in a message ---
+
+
+@pytest.mark.parametrize("text, names", [
+    ("/plans for next week", ["plans"]), ("Use the pptx skill for it.", ["pptx"]), ("Use my `plans` skill", ["plans"]),
+    ("With skill: looks:looks, build a page", ["looks"]), ("run my private skill", ["private"]),
+    ("Run /plans.", ["plans"]), ("Use `/plans` (or /pptx)", ["plans", "pptx"]), ("Now the plans skill.", ["plans"]),
+    ("edit skill plans.py", []), ("see ./plans and ~/plans and C:/plans", []),
+    ("Our plans are in /plans/next.md, a pptx is there too", []), ("the plans-old skill", []), ("a new skill", [])])
+def test_a_skill_counts_as_named_only_when_it_is_asked_for(home, text, names):
+    found = skills.found(home, {"CLAUDE_CONFIG_DIR": str(home / ".claude")})
+    assert [skill.name for skill in skills.named(text, found, owner=True)] == names
+    assert [skill.name for skill in skills.named(text, found, owner=False)] == [n for n in names if n != "private"]
+
+
+async def test_a_skill_the_owner_names_goes_with_their_message_on_nvidia_and_they_are_told(home, make, tmp_path):  # noqa: F811
+    for route, given in (("nvidia", True), ("codex", False)):
+        lead = ScriptedOrchestrator(READY, [turn("t1", "Done.")])
+        one, window = await make(Starter(tmp_path, **{route: [lead]}), route)
+        await window.until(SessionReady)
+        await one.submit("Use the plans skill on this.")
+        await window.until(TurnEnded)
+        [message] = [call.args[0] for call in lead.calls if call.name == "send"]
+        assert message.startswith("Use the plans skill on this.") and ("Ask one at a time." in message) is given
+        assert any(isinstance(e, Notice) and "plans" in e.text for e in window.told) is given
+
+
+async def test_a_skill_named_while_the_agent_works_goes_with_that_message_too(home, make, tmp_path):  # noqa: F811
+    lead = ScriptedOrchestrator(job_ready("ask", steer=True), [turn("t1", "Done.")], delay=0.2)
+    one, window = await make(Starter(tmp_path, nvidia=[lead]), "nvidia")
+    await window.until(SessionReady)
+    await one.submit("Begin.")
+    await window.until(TurnStarted)
+    await one.submit("Now use the plans skill.")
+    [steered] = lead.called("steer")
+    assert "Ask one at a time." in steered.args[1]
+    said = [e for e in window.told if isinstance(e, Notice) and "plans" in e.text]
+    assert said == []  # not before the agent has it
+    lead.push(SteerDelivered(steered.args[0]))
+    await window.until(lambda e: isinstance(e, Notice) and "plans" in e.text)
+
+
+async def test_a_named_skill_whose_message_came_back_is_told_of_once_when_it_goes(home, make, tmp_path):  # noqa: F811
+    lead = ScriptedOrchestrator(job_ready("ask", steer=True), [turn("t1", "Done."), turn("t2", "Done.")], delay=0.1)
+    one, window = await make(Starter(tmp_path, nvidia=[lead]), "nvidia")
+    await window.until(SessionReady)
+    await one.submit("Begin.")
+    await window.until(TurnStarted)
+    await one.submit("Now use the plans skill.")  # the turn ends without taking it, and it goes as the next
+    await window.until(TurnEnded, count=2)
+    assert "Ask one at a time." in lead.called("send")[1].args[0]
+    assert len([e for e in window.told if isinstance(e, Notice) and "plans" in e.text]) == 1
+
+
+# --- helpers ---
+
+
+async def test_a_helper_is_told_of_what_its_own_agent_lacks_and_a_claude_one_by_its_own_model(home, tmp_path):
+    lead = cli.skill_reach(cli.lead_options(SessionOptions(cwd=str(home), model="opus",
+                                                           left_out=frozenset({"skills"}))), "claude")
+    scripts = {"claude": job_ready("dontAsk"), "agy": job_ready("default")}
+    routes = Routes(**{name: [ScriptedOrchestrator(ready, [turn("t1", "Done.")])] for name, ready in scripts.items()})
+    manager = make_manager(tmp_path, routes, [], base_options=lead)
+    for model in ("claude:haiku", "agy:gemini-4-neon"):
+        await settle(manager, (await manager.start(request(tmp_path, model=model))).id)
+    given = {route: made.called("start")[0].args[0].skills for route, made in routes.made}
+    assert "skillListingMaxDescChars" in lead.skills.text and "skillListingMaxDescChars" not in given["claude"].text
+    assert "anthropic-skills:computer-use" in given["claude"].text
+    assert given["agy"].text == skills.lines("agy", skills.found(tmp_path, {"CLAUDE_CONFIG_DIR": str(home / ".claude")}))
+    assert given["agy"].folder == tmp_path / "state" / "skills"  # the manager's own state folder
+    assert given["agy"].of("s-1") == given["claude"].text  # kept by its session's id, which both stand-ins share
+
+
+@pytest.mark.parametrize("line, answer", [("abc skill plans", "yes"), ("abc skill plans; rm x", "no"),
+                                          ("abc skill plans > x", "no"), ("abc skill plans | tee x", "no"),
+                                          ("abc skill plans\nrm x", "no"), ("abc skill $(rm x)", "no"),
+                                          ("abc skill `rm x`", "no"), ("abc skill plans & rm x", "no"),
+                                          ("abc skill @(rm x)", "no"), ("abc skill {rm x}", "no"),
+                                          ("abc page https://example.org x", "no"), ("cat x", "no")])
+async def test_a_helper_that_only_reads_may_run_the_command_and_nothing_else(home, tmp_path, line, answer):
+    ask = ApprovalRequested("q1", "command", line, (ALLOW, DENY), input={"command": line})
+    route = ScriptedOrchestrator(job_ready("dontAsk"), [[*turn("t1", "Done.")[:1], ask, *turn("t1", "Done.")[1:]]])
+    manager = make_manager(tmp_path, Routes(claude=[route]), [])
+    await settle(manager, (await manager.start(request(tmp_path))).id)
+    assert [call.args for call in route.called("answer")] == [("q1", answer)]
+    [note] = [call.kwargs.get("message") for call in route.called("answer")]
+    assert ("give your whole answer" in (note or "")) is (answer == "no")  # agy ends its turn at a bare refusal
+
+
+async def test_a_brief_that_names_a_skill_carries_it_to_a_helper_on_nvidia(home, tmp_path):
+    route = ScriptedOrchestrator(job_ready("read-only"), [turn("t1", "Done."), turn("t2", "Done.")])
+    manager = make_manager(tmp_path, Routes(nvidia=[route]), [])
+    job = await manager.start(request(tmp_path, model="nvidia:super", brief="Use the plans skill on a.py."))
+    await settle(manager, job.id)
+    await manager.tell(job.id, "Now the same skill plans on b.py.")
+    await settle(manager, job.id)
+    assert ["Ask one at a time." in call.args[0] for call in route.called("send")] == [True, True]
+
+
+async def test_a_skill_named_to_a_helper_on_nvidia_while_it_works_goes_too(home, tmp_path):
+    route = ScriptedOrchestrator(job_ready("read-only", steer=True), [turn("t1", "Done.")], delay=0.3)
+    manager = make_manager(tmp_path, Routes(nvidia=[route]), [])
+    job = await manager.start(request(tmp_path, model="nvidia:super"))
+    while not job.turn_open:
+        await asyncio.sleep(0.01)
+    told = asyncio.create_task(manager.tell(job.id, "Use the plans skill."))
+    while not route.called("steer"):
+        await asyncio.sleep(0.01)
+    [steered] = route.called("steer")
+    assert "Ask one at a time." in steered.args[1]
+    route.push(SteerDelivered(steered.args[0]))
+    await told
 
 
 # --- Claude Code's own list ---

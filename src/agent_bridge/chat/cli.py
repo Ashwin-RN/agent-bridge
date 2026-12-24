@@ -632,28 +632,12 @@ def lead_options(options: Any) -> Any:
 
 
 def skill_reach(options: Any, agent: str) -> Any:
-    """The options with the owner's skills in reach (`skills.py`): Claude Code, which has them, gets a smaller list,
-    unless `claude_start` puts it back, and in a window the bridge's server is not started, as its tools are refused
-    there; the other agents, as leads that reach `abc`, get a line for each skill they do not list by themselves. The
-    options as they were when anything fails."""
+    """The options with the owner's skills in reach (`skills.reach`). An agent other than Claude Code reads a skill with
+    `abc skill`, so one that does not reach `abc` (print mode, or no launchers) is told of none."""
     from agent_bridge.chat import skills
-    from agent_bridge.chat.settings import CLAUDE_SKILLS
     from agent_bridge.config import state_dir_from_env
 
-    env = {**os.environ, **{key: value for key, value in (options.env or {}).items() if value is not None}}
-    try:
-        if agent == "claude":
-            given = skills.claude_settings(
-                options.model or env.get("ANTHROPIC_MODEL"), skills.own_settings(options.cwd, env),
-                shorter=CLAUDE_SKILLS in options.left_out, lead=not options.bridge_server)
-            text = json.dumps(given) if given else ""
-        elif options.agents_note is None:
-            return options
-        else:
-            text = skills.lines(agent, skills.found(options.cwd, env))
-        return dataclasses.replace(options, skills=skills.Shown(text, state_dir_from_env() / skills.KEPT))
-    except Exception:  # noqa: BLE001 - never a reason not to start
-        return options
+    return options if agent != "claude" and options.agents_note is None else skills.reach(options, agent, state_dir_from_env())
 
 
 def trace_off_line(options: Any = None) -> str | None:

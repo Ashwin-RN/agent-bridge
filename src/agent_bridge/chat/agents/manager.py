@@ -32,6 +32,7 @@ lead's, `forget()` when its conversation is left, and `await close()`.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 import secrets
@@ -41,11 +42,12 @@ from pathlib import Path
 from typing import Any, cast
 
 from agent_bridge import pick
+from agent_bridge.chat import skills
 from agent_bridge.chat.agents import replies, routes, scope as scoping, wire
 from agent_bridge.chat.agents.choose import ChooseError, Chosen, choose
 from agent_bridge.chat.agents.job import (ENDED, QUEUED, RUNNING, STARTING, WAITING, AgentError, Job, StartRequest,
                                           one_line, step_line)
-from agent_bridge.chat.agents.plain import inside
+from agent_bridge.chat.agents.plain import inside, only_a_skill
 from agent_bridge.chat.agents.reads import ReadRecord
 from agent_bridge.chat.contract import (
     Activity,
@@ -79,6 +81,9 @@ CLOSE_SECONDS = 5.0  # for each session to close, and for its events to end afte
 TELL_WAIT = 3.0  # how long `tell` waits to say whether a message went into the running turn
 START_TRIES = 3  # models tried for a job whose picked model's route did not start
 FILES_TOLD_MOST = 200  # files listed under the brief
+# Goes with the refusal: agy ends its turn at a bare one, and the job would end with no answer.
+READS_ONLY = ("This job only reads, so that was refused. Of commands it may run only `abc skill NAME`, alone on its line. "
+              "Go on with your tools for reading files, and give your whole answer.")
 NAME_MOST = 60
 IDLE_SECONDS = 600.0  # an ended job's session is closed after sitting idle this long
 MAX_IDLE = 3  # ended jobs whose sessions stay open; past it the one idle longest is closed
@@ -318,6 +323,7 @@ class AgentManager:
         options = routes.job_options(self.base_options, route=job.chosen.route, mode=job.mode, cwd=job.cwd,
                                      model=job.chosen.model, effort=job.chosen.effort, job_id=self.job_key(job),
                                      settings=self.settings, resume=job.session_id if job.reopen else None)
+        options = skills.reach(options, job.chosen.route, self.state_dir)
         trace = SessionTrace.open(self.state_dir, route=job.chosen.route, options=options,
                                   parent=job.lead_session) if options.tracing else None
         if trace is not None:
@@ -346,6 +352,8 @@ class AgentManager:
                     if not job.stopping:
                         self._end_run(job, "failed", event.error or f"the session ended ({event.reason})")
                     break
+                if isinstance(event, SessionReady) and options.skills is not None:
+                    options.skills.keep(event.session_id)
                 await self._handle(job, event)
                 self._touch(job)
         except asyncio.CancelledError:
@@ -461,6 +469,10 @@ class AgentManager:
             self._emit_task(job, "progress")
 
     async def _approval(self, job: Job, event: ApprovalRequested) -> None:
+        if (yes := only_a_skill(event)) is not None and not job.stopping:
+            with contextlib.suppress(OrchestratorError):  # closed meanwhile: it asks nothing any more
+                await job.orchestrator.answer(event.request_id, yes)
+            return
         if job.mode == routes.EDIT and self.on_approval is not None and not job.stopping:
             job.approvals[event.request_id] = event
             job.state, job.detail = WAITING, one_line(f"waiting for an answer: {event.title or event.kind}")
@@ -480,7 +492,8 @@ class AgentManager:
             if deny is None:
                 await job.orchestrator.interrupt()
             else:
-                await job.orchestrator.answer(event.request_id, deny.id)
+                await job.orchestrator.answer(event.request_id, deny.id,
+                                              message=READS_ONLY if job.mode == routes.READ else None)
         except OrchestratorError:
             pass  # the question closed before the refusal reached it: it asks nothing any more
 
@@ -502,9 +515,15 @@ class AgentManager:
         except Exception as exc:  # noqa: BLE001 - abc's own fault, which `_run` does not see here
             await self._fault(job, exc)
 
+    def _with_skills(self, job: Job, text: str) -> str:
+        """`text` with the skills it names, on the routes that do not open one by themselves (`skills.with_named`)."""
+        if job.chosen.route not in routes.BY_FILES:
+            return text
+        return skills.with_named(text, job.cwd, os.environ, owner=False)[0]
+
     async def _send(self, job: Job, text: str, shown: str | None = None) -> None:
         try:
-            await job.orchestrator.send(text)
+            await job.orchestrator.send(self._with_skills(job, text))
         except Busy:
             job.next_messages.insert(0, text)  # a turn of the agent's own is running: it goes when that ends
         except OrchestratorError as exc:
@@ -684,10 +703,10 @@ class AgentManager:
         try:
             if caps.steer:
                 job.steering[message_id] = text
-                await job.orchestrator.steer(message_id, text)
+                await job.orchestrator.steer(message_id, self._with_skills(job, text))
             elif caps.send_now:
                 job.steering[message_id] = text
-                await cast(SendsNow, job.orchestrator).send_now(message_id, text)
+                await cast(SendsNow, job.orchestrator).send_now(message_id, self._with_skills(job, text))
         except OrchestratorError:
             job.steering.pop(message_id, None)
         if message_id not in job.steering and message_id not in job.steer_outcome:

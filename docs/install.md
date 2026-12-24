@@ -511,11 +511,13 @@ The agent in abc's window reads a web page, a PDF, a Word file or a long text wi
 Your skills work on every agent in abc's window, wherever they are kept: in `~/.claude/skills` or `~/.agents/skills`, in a plugin you turned on in Claude Code, and the four of your claude.ai account that make documents (`docx`, `pdf`, `pptx`, `xlsx`).
 
 - **Codex, agy, NVIDIA and OpenRouter** are told, in one line each, of the skills they do not list by themselves. When a task fits one, the agent runs `abc skill NAME`, which prints the whole skill and the folder its files are in. It does not ask you first, as it only reads. `abc skill` alone lists them.
+- **A skill you name on NVIDIA or OpenRouter** ("use the pptx skill", `/pptx`) goes along with your message as whole text, and a line says so, as the free models rarely open one by themselves. There abc's list takes the place of Codex's own.
+- **Sub-agents** started with `abc agent` have your skills in the same way, those that only read too: `abc skill` is the one command such a job may run. On Claude Code a sub-agent uses Claude Code's own skills.
 - **A skill only you start** (`disable-model-invocation`, or `user-invocable-only` in Claude Code's settings) is not shown to the agent. Ask for it by name. One you turned off in Claude Code (`skillOverrides`) is off here too.
 - **Left to Claude Code**: skills whose header has `allowed-tools`, `context`, `agent` or `hooks`, which only it can carry out, and a project's own skills, which each agent reads from where it looks by itself.
 - **Claude Code** starts its skills as it always does. abc makes the list it carries smaller: on Opus each description is cut to 110 characters, about 5,300 tokens less in the first call; on other models 14 skills that do not fit abc's window (phone widgets, screen control, `loop` and the like) leave the list, about 2,900 less, and you can still type their names. The model the chat starts on decides; when neither abc nor your Claude Code settings name one, it is taken as not Opus. What you set yourself in `skillOverrides` stays, and with a `skillListingMaxDescChars` of your own abc leaves the list as you have it. In the window `bridge-routing` is hidden on every model, as `abc agent` stands in for what it teaches. `"skills": true` in `claude_start`, or `--claude-with skills`, puts the whole list back.
 
-A conversation keeps the list it started with, also when you reopen it: a new skill shows in the next new one. (`abc -c` on Claude Code takes the list as it is now.) Sub-agents started with `abc agent` are not told of your skills yet.
+A conversation keeps the list it started with, also when you reopen it: a new skill shows in the next new one. (`abc -c` on Claude Code takes the list as it is now.)
 
 ### MCP servers: /mcp add and /mcp remove
 

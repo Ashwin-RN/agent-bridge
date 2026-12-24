@@ -319,6 +319,8 @@ NO_OFFER = "No other {provider} model is known to work yet."
 SOURCE_KINDS: tuple[str, ...] = ("cli", "vscode", "exec", "appServer")
 
 # Codex warns of its features still being built at every `thread/start` unless told not to.
+# Codex's own list of skills, off where abc gives its own (`skills.py`): shown both, these models saw only Codex's
+NO_OWN_SKILLS = "skills.include_instructions=false"
 SUPPRESS_UNSTABLE = "suppress_unstable_features_warning=true"
 # The bridge's own efforts, the same for any model of a provider reached with a key.
 EFFORTS: tuple[str, ...] = get_args(EffortLevel)
@@ -599,7 +601,8 @@ class NvidiaOrchestrator(CodexOrchestrator):
         environ = tools_launch.clean_env(tools_launch.absolute_state(
             child_env(self._base_env, options.env, own_key=provider.key_env_in(settings))))
         return launch(settings, base, environ=environ, provider=provider, model=options.model or self._configured,
-                      config_overrides=(NO_TOOL_SUGGEST, *self._config_overrides, *self._own_agents(options)),
+                      config_overrides=(NO_TOOL_SUGGEST, *self._config_overrides, *self._own_agents(options),
+                                        *((NO_OWN_SKILLS,) if options.skills is not None else ())),
                       extra_args=options.extra_args)
 
     def _own_agents(self, options: SessionOptions) -> tuple[str, ...]:
