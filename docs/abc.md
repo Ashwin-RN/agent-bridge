@@ -281,13 +281,13 @@ An MCP server is a program or an online service that gives an agent tools, such 
 **Setting one up.** You do this in a terminal:
 
 ```text
-abc mcp add spotter https://spottermcp.com/mcp           an online service; abc offers the sign-in in your browser
+abc mcp add fitness https://example.com/mcp              an online service; abc offers the sign-in in your browser
 abc mcp add --env TOKEN files npx -y some-mcp-server     a program; abc asks for TOKEN, and it does not show
 abc mcp import                                           take over servers Claude Code, Codex or agy have, one by one
 abc mcp                                                  the list, and the tools you always allow
-abc mcp login spotter                                    sign in again
-abc mcp ask spotter                                      ask again before each tool of it
-abc mcp remove spotter                                   take it and its keys out
+abc mcp login fitness                                    sign in again
+abc mcp ask fitness                                      ask again before each tool of it
+abc mcp remove fitness                                   take it and its keys out
 ```
 
 `--about "my fitness log"` before the name tells the agents what a server is for. `--header NAME` is for a service that gives you a key instead of a sign-in. Import leaves the agents' own settings as they are, and a service you signed in to there needs that once for abc too.

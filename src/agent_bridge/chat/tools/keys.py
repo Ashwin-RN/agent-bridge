@@ -2,7 +2,7 @@
 headers, and what a sign-in gave. A server's keys are one file, `<state dir>/chat/keys/<name>.json`, that only the
 owner's Windows account can decrypt. Elsewhere abc keeps no keys yet (`NoStore`).
 
-A sign-in gives a key that ends (Spotter's after 5 minutes) and a second one to renew it with, which a service may let
+A sign-in gives a key that ends (one service's after 5 minutes) and a second one to renew it with, which a service may let
 be used only once. So it is renewed under a file lock, and a window that waited for the lock takes what the other one
 got (`token`). When the renewal is refused, the owner has to sign in again (`SignIn`).
 """

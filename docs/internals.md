@@ -534,6 +534,8 @@ The test suite uses stand-ins for the CLIs, a throwaway state folder, and spends
 | `stop_requests.py` | Stop requests left as files in `stops/` for the bridge process that runs a job |
 | `chat/carry.py`, `chat/handover.py` | Carrying a conversation on, and the fresh start on Claude Code |
 | `chat/big_results.py` | Big command results kept outside the conversation, on Codex and Claude Code |
+| `chat/skills.py`, `chat/skill_links.py` | The user's skills on every agent (`abc skill`), and links that put one folder of skills in reach of Claude Code and agy (`abc link-skills`) |
+| `chat/tools/` | MCP servers for every agent: the list (`servers.py`), the keys (`keys.py`), the sign-in (`signin.py`), one connection for each server (`links.py`), the calls and the question before each (`calls.py`), `abc tool` (`command.py`) and `abc mcp` (`owner.py`) |
 | `chat/tools_policy.py`, `toolsvc/` | abc's own tool server (a trial, off by default) and what decides whether a session gets it |
 | `server.py` | The five MCP tools |
 | `dashboard.py` | The usage dashboard: its figures and its text view |

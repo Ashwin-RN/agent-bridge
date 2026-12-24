@@ -1,8 +1,8 @@
 """abc's own list of MCP servers, in `<state dir>/chat/mcp.json`:
 
-    {"servers": {"spotter": {"url": "https://...", "headers": ["X-Key"], "about": "my fitness log"},
+    {"servers": {"fitness": {"url": "https://...", "headers": ["X-Key"], "about": "my fitness log"},
                  "files": {"command": "npx", "args": ["-y", "..."], "env": ["TOKEN"]}},
-     "always": {"spotter": {"get_log": "<mark>"}}}
+     "always": {"fitness": {"get_log": "<mark>"}}}
 
 Of environment variables and headers it holds the names only; their values are keys and are kept in `keys.py`. `always`
 holds the tools that need no question. Each has a mark (`mark`) made of the server's entry and of the tool as the server

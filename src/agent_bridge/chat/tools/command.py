@@ -1,9 +1,9 @@
 """`abc tool`: the command an agent of abc's window runs in its shell to use the owner's MCP servers.
 
     abc tool find "body weight"                      the tools that fit, a line each; with no words, all of them
-    abc tool show spotter log                        what that tool does and takes
-    abc tool call spotter log item="squat 100 kg"    use it; the owner may be asked first
-    abc tool call spotter log --file entry.json      the same, with all it takes in a JSON file
+    abc tool show fitness log                        what that tool does and takes
+    abc tool call fitness log item="squat 100 kg"    use it; the owner may be asked first
+    abc tool call fitness log --file entry.json      the same, with all it takes in a JSON file
     abc tool result t3 --lines 40-120                a call's result again, or a part of it
 
 The window does the work (`calls.py`), asked over the same address and token as `abc agent` (`agents/wire.py`), so an
