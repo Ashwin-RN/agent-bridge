@@ -347,8 +347,12 @@ class Tools:
             parts.append(json.dumps(result.structured_content, indent=1, ensure_ascii=False))
         return "\n".join(parts) or "(It sent nothing back.)"
 
+    def drop_old(self) -> None:
+        """Every window's results that are too old, so also those of one that is gone."""
+        drop_old(self.state_dir / "chat" / FOLDER, RESULT_DAYS, FILE_NAME)
+
     def _keep(self, file: Path, data: bytes) -> None:
-        drop_old(self.folder.parent, RESULT_DAYS, FILE_NAME)
+        self.drop_old()
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(data)
 

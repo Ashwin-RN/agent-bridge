@@ -51,7 +51,6 @@ from agent_bridge.chat.guess import Asked, Guesser
 from agent_bridge.chat.history import History
 from agent_bridge.chat.limit_wait import CONTINUE, LimitWait
 from agent_bridge.chat.plans import Plans
-from agent_bridge.chat.tools import calls
 from agent_bridge.chat.tools.calls import Tools
 from agent_bridge.chat.remote import Remote
 from agent_bridge.stream_events import StreamEvent
@@ -260,7 +259,7 @@ class Session:
 
     def _drop_old_results(self) -> None:
         kept.drop_old(self.state_dir / "results", kept.RESULT_DAYS, kept.RESULT_NAME)
-        kept.drop_old(self.state_dir / "chat" / calls.FOLDER, kept.RESULT_DAYS, calls.FILE_NAME)
+        self.tools.drop_old()
 
     async def start(self) -> None:
         await self.jobs.open()

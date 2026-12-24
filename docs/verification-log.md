@@ -412,3 +412,5 @@ The counts are for the ten tasks whose skill is a folder of files, the only kind
 - What a call gave could still be read after `/clear`, and a program server ran in the project's folder.
 
 Each repair has a test, and each was broken on purpose and seen caught, 15 of 15. 49 tests of `abc tool` and 390 around the change passed.
+
+**The full suite**, four files at a time and those that time things alone, 13 minutes: 4,437 passed, 2 skipped, 1 failed. The one is a test of the clean-up beside a window's start, which a second clean-up in the same function had upset; the code was changed, not the test, and the files concerned pass.
