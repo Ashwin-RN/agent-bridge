@@ -413,6 +413,7 @@ def _takes(server: str, tool: Any) -> list[str]:
     if nested:
         lines.append("Lists and objects are easier in a file: write all it takes to a JSON file in the project folder, and give "
                      "--file PATH in place of the names.")
+    lines.append("Run it alone, without a pipe or a second command. A long result is cut, and the rest can be asked for.")
     return lines
 
 
