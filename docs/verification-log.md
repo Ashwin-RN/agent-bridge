@@ -383,12 +383,13 @@ Three things: `abc mcp` and `abc tool`, with which every agent in abc's window c
 
 **Before building: can abc stay signed in to an online service?** Tried on a real one, with a small script and the user's yes. The first sign-in worked. A new start without a browser took 1.7 seconds. The key was renewed after it had run out, once its end and the address for renewing it were saved beside it: the `mcp` package (2.3.0) keeps neither.
 
-**On real agents, with a made-up server** (Claude Code in real sessions of abc's window, low effort)
+**On real agents, with a made-up server** (real sessions of abc's window, low effort)
 
 - Haiku: 6 of 6 tasks as meant. Two of them need no tool, and it used none.
 - Opus: 3 of 4. In the first it joined the call to other commands, which abc refuses as a tool's call. `abc tool show` now says to run a call alone, and the next 3 went well. In a result of 1,600 lines it read only the few it needed.
+- Codex (GPT-6.3 Astra): 3 of 3 with a server of a kind it had no other for, one of them a task that needs no tool; of 1,600 lines it read one. agy (Gemini 4 Neon): 1 of 1.
 - The question came before each call, also with `--dangerously-skip-permissions`. In the real window the second call in the same chat, after "do not ask again in this chat", was not asked about.
-- With a similar service in Claude Code's own settings, Haiku once used that one. `docs/known-limits.md` has it.
+- With a similar service in Claude Code's own settings, Haiku once used that one, and Codex once tried one it had from the user's ChatGPT account. `docs/known-limits.md` has it.
 
 **Should Claude Code read its skills through `abc skill` too?** No. 264 runs, each of 22 tasks three times a side:
 
