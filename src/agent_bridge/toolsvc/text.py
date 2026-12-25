@@ -333,7 +333,6 @@ DEFINITIONS.update({ext: [
     re.compile(r"^(?P<i>[ \t]+)(?:(?:public|private|protected|static|readonly|async|get|set|override)[ \t]+)*"
                r"\*?(?P<n>[\w$]+)[ \t]*(?:<[^>()]*>)?\([^;]*$"),
 ] for ext in _JS})
-LANGUAGES = frozenset(DEFINITIONS)
 
 
 def language(name: str) -> str | None:

@@ -41,7 +41,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from agent_bridge.backends.claude import CLAUDE_NO_READING, CLAUDE_SHARED_NOTE
 from agent_bridge.backends.registry import get_adapter_optional, get_default_registry
 from agent_bridge.quota import build_quota_view
 

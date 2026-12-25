@@ -192,7 +192,6 @@ class _Printer:
         self.raw = raw
         self.full_prompt = full_prompt
         self.parser: StreamParser | None = None
-        self.saw_header = False
         self.ended = False
 
     def _say(self, lines: list[str], *, info: bool = False) -> None:
@@ -205,7 +204,6 @@ class _Printer:
     def record(self, rec: dict[str, Any]) -> None:
         k = rec.get("k")
         if k == "header":
-            self.saw_header = True
             self.parser = StreamParser(_str(rec.get("cli")))
             lines = format_header(rec, full_prompt=self.full_prompt)
             if not self.raw and not self.parser.known:

@@ -166,7 +166,6 @@ class Host:
 # Server entries. "{command}" is the executable, "{args}" its argument list, "{argv}" both as one list.
 _STDIO = {"command": "{command}", "args": "{args}"}
 
-CLAUDE_DOCS = "https://code.claude.com/docs/en/mcp.md"
 CODEX_DOCS = "https://learn.chatgpt.com/docs/config-file/config-reference"
 CODEX_MCP_DOCS = "https://learn.chatgpt.com/docs/extend/mcp?surface=cli"
 AGY_DOCS = "https://antigravity.google/docs/mcp"
@@ -832,22 +831,6 @@ def _ruled_out_by_client_name(host: Host, client_name: str | None) -> bool:
     """
     has_names = bool(host.client_names or host.client_prefixes)
     return bool(client_name and client_name.strip()) and has_names and host.detect_source.kind == "run"
-
-
-def provenance_rows() -> list[tuple[str, str, str, str, str]]:
-    """host, user config path, format, timeout key, provenance of the config facts. For docs and review."""
-    rows = []
-    for host in HOSTS:
-        rows.append(
-            (
-                host.name,
-                host.user_config or "-",
-                host.format,
-                host.timeout.key or "(none)",
-                host.config_path_source("user").describe(),
-            )
-        )
-    return rows
 
 
 def environ() -> dict[str, str]:

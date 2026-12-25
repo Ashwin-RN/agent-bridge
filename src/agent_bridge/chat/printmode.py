@@ -155,7 +155,6 @@ class CtrlC:
     back at the end."""
 
     def __init__(self) -> None:
-        self.presses = 0
         self._on_press: Any = None
         self._over = False
         self._previous: Any = None
@@ -190,7 +189,6 @@ class CtrlC:
         self._over = True
 
     def _handler(self, _signum: int, _frame: Any) -> None:
-        self.presses += 1
         if self._on_press is not None:
             self._on_press()
         elif not self._over:

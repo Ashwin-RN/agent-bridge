@@ -12,10 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from agent_bridge.backends.codex import (
-    is_newer_codex_model_in_same_family,
-    parse_codex_model_family_version,
-)
+from agent_bridge.backends.codex import is_newer_codex_model_in_same_family  # noqa: F401 - also taken from here
 from agent_bridge.config import classify_quota_pool
 
 logger = logging.getLogger("agent_bridge.model_resolver")

@@ -30,7 +30,6 @@ from agent_bridge.config import (
     normalize_backend,
     normalize_effort,
     normalize_mode,
-    resolve_backend_and_model_hint,
 )
 from agent_bridge.dashboard import build_dashboard, resolve_window
 from agent_bridge.model_homes import misplaced

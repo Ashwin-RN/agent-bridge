@@ -111,16 +111,6 @@ class BackendRegistry:
             return adapter.classify_quota_pool(model)
         return backend
 
-    def aliases_map(self) -> dict[str, str]:
-        return dict(self._aliases)
-
-    def alias_model_hints_map(self) -> dict[str, str]:
-        hints: dict[str, str] = {}
-        for adapter in self._adapters.values():
-            for alias, hint in adapter.alias_model_hints.items():
-                hints[alias] = hint
-        return hints
-
     def is_job_id(self, token: str) -> bool:
         match = _SAFE_JOB_ID_RE.fullmatch(token)
         if match is None:

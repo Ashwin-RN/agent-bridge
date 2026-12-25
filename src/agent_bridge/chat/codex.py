@@ -1615,7 +1615,7 @@ class CodexOrchestrator:
             gate.confirming = True
             try:
                 self._switch("set_mode", {"mode": gate.mode}, then=lambda error: self._gate_confirmed(gate, error))
-            except OrchestratorError as exc:
+            except OrchestratorError:
                 gate.confirming = False
                 if self._peer is not None and self._peer.running:
                     # Codex's input is closed while it runs: no reply will come, so the turn ends here.
@@ -3381,7 +3381,7 @@ class CodexOrchestrator:
             queued = self._mode_queue.pop(0)
             try:
                 self._write_switch(queued.call, queued.changes, queued.then, queued.number)
-            except OrchestratorError as exc:
+            except OrchestratorError:
                 if self._peer is None or not self._peer.running:
                     break  # the process is gone: `on_exit` ends the session, and each call owed its outcome
                 # Codex's input is closed while it runs: the switch never reached it, so it ends as refused.

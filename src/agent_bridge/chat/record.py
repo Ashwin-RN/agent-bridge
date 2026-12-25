@@ -897,15 +897,11 @@ def _insert(conn: sqlite3.Connection, conv: str, project: str | None, batch: Bat
     return int(cur.lastrowid or 0)
 
 
-def session_conversation(conn: sqlite3.Connection, batch: Batch, now: float) -> str:
-    """The conversation of the batch's session: the one it belongs to already; else, for a session that goes on from
-    another (`joins`: Claude Code's `/clear`, a session reopened under a new id), that one's; else a new one."""
-    return _filed_session(conn, batch, now)[0]  # type: ignore[return-value]
-
-
 def _filed_session(conn: sqlite3.Connection, batch: Batch, now: float, *,
                    write: bool = True) -> tuple[str | None, frozenset[str]]:
-    """`session_conversation`, and what filing the session put the conversation on first (`_row`)."""
+    """The conversation of the batch's session: the one it belongs to already; else, for a session that goes on from
+    another (`joins`: Claude Code's `/clear`, a session reopened under a new id), that one's; else a new one. And what
+    filing the session put the conversation on first (`_row`)."""
     batch.project = scrub(batch.project) if batch.project else None  # stored as any other text is
     if _conversation_of(conn, batch.session_id) is None and batch.joins:
         before = _conversation_of(conn, batch.joins)
@@ -1024,7 +1020,7 @@ class Writer:
     # the batch's or the call's `Tell`: after the write, on this thread.
 
     def session(self, batch: Batch) -> None:
-        """Files the batch's session (`session_conversation`)."""
+        """Files the batch's session (`_filed_session`)."""
         self._put(("session", batch))
 
     def batch(self, batch: Batch) -> None:

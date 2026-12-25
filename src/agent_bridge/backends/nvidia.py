@@ -9,11 +9,9 @@ from typing import TYPE_CHECKING
 
 from agent_bridge.backends import keyed
 from agent_bridge.backends.keyed import (
-    FALLBACK_MIN_REMAINING_SECONDS,
     NVIDIA,
     KeyedAdapter,
     KeyedRunner,
-    env_name_matches,
     strip_env_var,
 )
 
@@ -25,16 +23,11 @@ DEFAULT_NVIDIA_MODEL = NVIDIA.default_model
 DEFAULT_NVIDIA_EFFORT: EffortLevel = "high"
 DEFAULT_NVIDIA_KEY_ENV = NVIDIA.key_env
 DEFAULT_NVIDIA_BASE_URL = NVIDIA.base_url
-NVIDIA_KEY_ENV_RE = keyed.KEY_ENV_RE
-NVIDIA_NO_READING_REASON = NVIDIA.no_reading_reason
 
 __all__ = [
     "DEFAULT_NVIDIA_BASE_URL", "DEFAULT_NVIDIA_EFFORT", "DEFAULT_NVIDIA_KEY_ENV", "DEFAULT_NVIDIA_MODEL",
-    "FALLBACK_MIN_REMAINING_SECONDS", "NVIDIA_KEY_ENV_RE", "NVIDIA_NO_READING_REASON", "NvidiaAdapter",
-    "NvidiaRunner", "build_nvidia_args", "build_nvidia_env", "default_nvidia_codex_home", "env_name_matches",
-    "has_nvidia_key", "lookup_nvidia_key", "named_nvidia_model", "names_a_model", "nvidia_auth_guidance",
-    "nvidia_config_flags", "nvidia_missing_key_error", "resolve_nvidia_effort", "resolve_nvidia_model",
-    "strip_env_var", "validate_nvidia_key_env",
+    "NvidiaAdapter", "NvidiaRunner", "build_nvidia_args", "build_nvidia_env", "default_nvidia_codex_home",
+    "lookup_nvidia_key", "nvidia_config_flags", "resolve_nvidia_model", "strip_env_var", "validate_nvidia_key_env",
 ]
 
 
@@ -53,38 +46,10 @@ def lookup_nvidia_key(settings: Settings, *, environ: Mapping[str, str] | None =
     return keyed.lookup_key(NVIDIA, settings, environ=environ)
 
 
-def has_nvidia_key(settings: Settings, *, environ: Mapping[str, str] | None = None) -> bool:
-    """Return True if the configured NVIDIA key variable is present and non-empty."""
-    return lookup_nvidia_key(settings, environ=environ) is not None
-
-
-def nvidia_missing_key_error(key_env: str) -> str:
-    return keyed.missing_key_error(NVIDIA, key_env)
-
-
-def nvidia_auth_guidance(key_env: str) -> str:
-    return keyed.auth_guidance(NVIDIA, key_env)
-
-
-def names_a_model(requested: str | None) -> bool:
-    """False for no model, a word for the default (default/auto/latest/inherit/cli) and the family's name alone."""
-    return NVIDIA.names_a_model(requested)
-
-
 def resolve_nvidia_model(settings: Settings | None, requested: str | None) -> str:
     """Always return a concrete NVIDIA model id; default/auto/latest/inherit/cli map to the NVIDIA default,
     and so does the family's name alone."""
     return NVIDIA.model(settings, requested)
-
-
-def named_nvidia_model(state_dir: Path, asked: str) -> str:
-    """The id a job's model name finds (`keyed.named_model`). Raises ValueError when the record says, not long ago,
-    that the model cannot run."""
-    return keyed.named_model(NVIDIA, state_dir, asked)
-
-
-def resolve_nvidia_effort(settings: Settings | None, requested: str | None) -> str | None:
-    return NVIDIA.effort(settings, requested)
 
 
 def nvidia_config_flags(

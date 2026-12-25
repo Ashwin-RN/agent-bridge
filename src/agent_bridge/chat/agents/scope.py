@@ -38,7 +38,6 @@ class Given:
     path: str  # absolute
     shown: str  # as it is shown: relative to the job's folder where it is under it
     lines: int  # the lines given (of the part, for a part)
-    file_lines: int  # the lines of the whole file
     start: int | None = None
     end: int | None = None
 
@@ -185,9 +184,9 @@ def count(entries: list[str], cwd: str) -> Scope:
                 continue
             if start is not None and end is not None:
                 part = max(0, min(end, lines) - start + 1)
-                scope.files.append(Given(one, shown_path(one, cwd), part, lines, start, end))
+                scope.files.append(Given(one, shown_path(one, cwd), part, start, end))
             else:
-                scope.files.append(Given(one, shown_path(one, cwd), lines, lines))
+                scope.files.append(Given(one, shown_path(one, cwd), lines))
     return scope
 
 

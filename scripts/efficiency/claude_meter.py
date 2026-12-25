@@ -2,7 +2,7 @@
 
 Starts Claude Code on its stream-json route with no settings and no MCP server, sends `initialize` and `get_usage`,
 prints the `rate_limits` rows as Claude Code gives them (kind, percent, percent_precise, resets_at), and closes."""
-import json, os, re, shutil, subprocess, sys, threading, time
+import json, os, re, shutil, subprocess, threading, time
 
 
 def read(timeout=40):
