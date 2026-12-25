@@ -433,6 +433,18 @@ async def test_a_codex_job_does_not_start_when_its_servers_cannot_be_turned_off(
 
 # --- the owner's ticks ---
 
+def test_abc_takes_every_word_of_abc_mcp_for_that_command(tmp_path, monkeypatch, capsys):
+    from agent_bridge.chat import cli
+
+    monkeypatch.setenv("AGENT_BRIDGE_STATE_DIR", str(tmp_path / "state"))
+    words = next(action for action in owner.build_parser()._actions if action.dest == "do").choices
+    assert "helpers" in words
+    for word in words:  # any other word would make the line a message to an agent
+        cli.main(["mcp", word])
+        said = capsys.readouterr()
+        assert "abc mcp" in said.out + said.err and "[--orchestrator" not in said.err, word
+
+
 def test_the_owner_ticks_tools_by_number_and_sees_which_changed(home, tmp_path):  # noqa: F811
     state = tmp_path / "state"
     add(state, tmp_path, CHANGED="")

@@ -609,7 +609,7 @@ def record_reach(options: Any, agent: str) -> Any:
         return options
 
 
-MCP_WORDS = ("list", "add", "import", "login", "ask", "remove", "-h", "--help")  # `tools/owner.py`
+MCP_WORDS = ("list", "add", "import", "login", "helpers", "ask", "remove", "-h", "--help")  # `tools/owner.py`
 # The commands a lead of abc's window runs in its shell, by their modules; all but `skill` ask the window
 # (`agents/server.py`)
 WINDOW_COMMANDS = {"agent": "agent_bridge.chat.agents.client", "page": "agent_bridge.chat.pages.command",

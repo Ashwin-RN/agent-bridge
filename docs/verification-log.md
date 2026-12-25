@@ -449,6 +449,8 @@ Terminal-Bench 2.1 is a public set of 89 tasks done in a terminal, each in a Lin
 
 **A review by Gemini 4 Neon (high)** found six faults, all repaired. The serious one: a call under way could still be made, or its question answered with a yes, in the seconds in which its sub-agent was being stopped or its conversation was left. The others: a question was closed twice when the conversation was left; `abc agent read --wait` did not return when a sub-agent waited for the owner's answer about a tool; a sub-agent on agy was not told of a server that agy has too; a single comma at `abc mcp helpers` took all ticks away; and a line in the documents.
 
-**Tests.** 41 new ones, with a real server program and scripted agents; 31 behaviours were broken on purpose, one at a time, and each was noticed (an unbroken copy passed).
+**Tests.** 42 new ones, with a real server program and scripted agents; 31 behaviours were broken on purpose, one at a time, and each was noticed (an unbroken copy passed).
 
 **The full suite** on 48a79f8, four files at a time and those that time things alone, 21 minutes on battery: 4,500 passed, 2 skipped, 1 failed. The one (`test_the_guard_on_a_long_paste_takes_time_in_step_with_its_length`) allows 5 seconds and took 6: the laptop was on battery, at about 41% of its usual speed. It passed when its file was run again alone, and failed at other times that hour, in the same way on `main` (938e817), whose code for it is the same. The test was left as it is.
+
+**Found after the merge:** `abc mcp helpers` was taken for a message to an agent, as abc's start has a list of its own of the words of `abc mcp`, and the tests had called the command's code directly. Repaired the same hour, with a test that goes through abc's start for every word, and the command was used once in a real terminal.
