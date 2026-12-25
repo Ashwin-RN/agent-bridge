@@ -15,7 +15,6 @@ module imports only the standard library and the wire, so it starts fast. Exit c
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import os
 import sys
@@ -86,6 +85,8 @@ def main(argv: Sequence[str] | None = None, *, environ: Any = None, stdout: Any 
 
 def _here(sent: dict[str, Any]) -> dict[str, Any]:
     """The reply the window would give, worked out in this process."""
+    import asyncio
+
     from agent_bridge.chat.agents.job import AgentError
     from agent_bridge.chat.pages.answer import answer
     from agent_bridge.config import state_dir_from_env

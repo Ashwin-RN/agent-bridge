@@ -1,9 +1,11 @@
-"""`abc`: the Agent Base Console, the bridge's chat app."""
+"""`abc`: the Agent Base Console, the bridge's chat app.
+
+`abc agent`, `abc tool` and `abc page` are run by a model in its shell, again and again, and start here too. So
+`asyncio`, which is slow to load and which they do not use, is imported where it is needed and not at the top."""
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import dataclasses
 import importlib
 import json
@@ -478,8 +480,6 @@ def other_agents_line(agent: str) -> str | None:
 def plan_pools(state_dir: Any) -> dict[str, Any]:
     """The plans' last quota readings the bridge kept (`quota_cache` in `bridge.db`), as the quota view's entries by
     pool. Read only, with no side file made (`trace._open_ro`); empty when there are none or they cannot be read."""
-    import json
-
     from agent_bridge.chat import trace
     from agent_bridge.quota import build_quota_view
 
@@ -986,6 +986,8 @@ def held_session(orchestrator: Any, session_id: str) -> bool:
     refusal = getattr(orchestrator, "refusal_to_reopen", None)
     if refusal is None:
         return False
+    import asyncio
+
     try:
         return asyncio.run(refusal(session_id)) is not None
     except Exception:  # noqa: BLE001 - not known: as held, so the route decides at its start
@@ -1045,6 +1047,8 @@ def _print_agent(args: argparse.Namespace, saved: Any, agent: str, message: str,
     """One print-mode run on `agent`: its exit code; when the user did not choose the agent (`chosen` False) and its
     session did not start, why ("" with no reason given; else None), and the output it held back meanwhile (abc may
     start another agent instead). A chosen agent that does not start names the other agents abc has."""
+    import asyncio
+
     from agent_bridge.chat import printmode
 
     used = saved_start(args, saved, agent, mode=False)

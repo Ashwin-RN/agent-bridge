@@ -158,6 +158,17 @@ def test_the_command_imports_nothing_heavy() -> None:
                          "agent_bridge.chat.agents.client", "agent_bridge.chat.agents.wire"])
 
 
+@pytest.mark.parametrize("line", [["agent", "list"], ["tool", "find", "x"], ["page", "--help"]])
+def test_a_command_a_model_runs_does_not_load_asyncio(line: list[str]) -> None:
+    """The whole command, from abc's own start: asyncio took a quarter of its time, and it does not use it."""
+    probe = ("import sys\n"
+             "from agent_bridge.chat.cli import main\n"
+             f"main({line!r})\n"
+             "print('asyncio' in sys.modules, file=sys.stderr)\n")
+    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=60, env=shell_env(None))
+    assert result.returncode == 0 and result.stderr.splitlines()[-1] == "False", result.stderr
+
+
 def test_an_address_abc_does_not_give_is_refused_as_such() -> None:
     for address in ("tcp:127.0.0.1:\u00b2", "tcp:127.0.0.1:", "tcp:127.0.0.1:99999", "tcp:10.0.0.1:80", "unix:/x"):
         with pytest.raises(wire.WireError, match="not one abc gives"):
