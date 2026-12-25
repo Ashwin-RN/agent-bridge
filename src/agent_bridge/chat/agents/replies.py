@@ -33,15 +33,22 @@ CACHED_KEYS = ("cachedInputTokens", "cachedReadTokens", "cache_read_input_tokens
 CLAUDE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
 
 
-def token_count(tokens: dict[str, int]) -> str:
-    """One figure for the tokens of a job, and how many of them came from the cache when the route says so."""
+def token_sums(tokens: dict[str, int]) -> tuple[int, int] | None:
+    """All the tokens of a job, and those of them that came from the cache; None for a shape abc does not know."""
     if "totalTokens" in tokens:
         total = tokens["totalTokens"]
     elif "input_tokens" in tokens or "output_tokens" in tokens:
         total = sum(tokens.get(key, 0) for key in CLAUDE_KEYS)
-    else:  # a shape abc does not know: as the route gave it
-        return token_words(tokens)
-    cached = next((tokens[key] for key in CACHED_KEYS if key in tokens), 0)
+    else:
+        return None
+    return total, next((tokens[key] for key in CACHED_KEYS if key in tokens), 0)
+
+
+def token_count(tokens: dict[str, int]) -> str:
+    """One figure for the tokens of a job, and how many of them came from the cache when the route says so."""
+    if (sums := token_sums(tokens)) is None:
+        return token_words(tokens)  # as the route gave it
+    total, cached = sums
     return f"{total:,}" + (f", {cached:,} of them from the cache" if 0 < cached <= total else "")
 
 

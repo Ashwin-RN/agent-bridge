@@ -1,7 +1,9 @@
-"""Which model takes a job: the one the owner named, the one the owner gave this kind of job (`/jobs`), else the
-picker's (`pick.py`: the cheapest good enough for the kind and size, weighed by what is left of each plan, from the
-plans' last readings kept in the bridge's database, read only). Nothing that bills by use is ever chosen unasked:
-`paid.refusal` stands in front of every choice, a named model included, as it does for the bridge's jobs.
+"""Which model takes a job: the one the owner named, the one the owner gave this kind of job (`/jobs`), the lead's own
+choice when it gives a reason, else the picker's (`pick.py`: the cheapest good enough for the kind and size, weighed by
+what is left of each plan, from the plans' last readings kept in the bridge's database, read only). Nothing that bills
+by use is ever chosen unasked: `paid.refusal` stands in front of every choice, a named model included, as it does for
+the bridge's jobs. A lead's choice is held to more: no model the owner avoids, and none on a plan that is all but used
+up or has just refused a job for its limits. What the lead chooses from is `catalog.py`'s list.
 
 A provider whose models are checked (`model_health`) has its names found by its one matcher ("super", "qwen"), and a
 model of it named that its record says, not long ago, is down or not on the API is refused with the line that says
@@ -18,9 +20,10 @@ from __future__ import annotations
 from collections.abc import Collection
 import dataclasses
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
-from agent_bridge import paid, pick
+from agent_bridge import paid, pick, scores
 from agent_bridge.backends import keyed, model_health
 from agent_bridge.config import Settings
 
@@ -32,6 +35,12 @@ NO_PICK = ("abc agent: no model to pick for a {job}: no agent this window runs j
 NOT_LISTED = ("abc agent: no plan lists a model called {model!r}. Give it as the model picker names it (\"terra\", "
               "\"Astra 6.3 high\"), or as ROUTE:MODEL ({routes}).")
 NOT_HERE = "abc agent: {model} runs on {route}, which this window does not run jobs on."
+LEADS = "the lead's choice: {reason}"
+AVOIDED = ("abc agent: the owner wants no job on {model} unless they name it. If they did, leave --why out. Else leave "
+           "--model out, or take another from `abc agent models`.")
+SPENT = ("abc agent: the plan {model} is on {why}, so it is kept for jobs the owner names. Leave --model out, or take "
+         "another from `abc agent models`.")
+USED_UP, REFUSED = "is all but used up", "refused a job for its limits within the last hour"
 
 
 class ChooseError(Exception):
@@ -46,6 +55,7 @@ class Chosen:
     effort: str | None
     why: str
     named: bool = False
+    reason: str = ""  # the lead's own, when the model is its choice
 
 
 def _paid(route: str, settings: Settings) -> str | None:
@@ -73,13 +83,13 @@ def _named(model: str, state_dir: Path, settings: Settings, routes: Collection[s
 
 
 def choose(kind: str, size: str, *, model: str | None, state_dir: Path, settings: Settings, routes: Collection[str],
-           exclude: Collection[str] = (), resting: Collection[str] = ()) -> Chosen:
-    """The model for a job. Raises `ChooseError` with a line fit to show. `resting` are the pools that just refused a job
-    for their limits: none is picked while another can take it. Codex on a ChatGPT plan takes no family's
-    bare name ("luna", as the picker has it before the plans' lists are read): it gets the id Codex lists for it, as
+           reason: str | None = None, exclude: Collection[str] = (), resting: Collection[str] = ()) -> Chosen:
+    """The model for a job. Raises `ChooseError` with a line fit to show. A `reason` makes `model` the lead's choice, not
+    one the owner named. `resting` are the pools that just refused a job for their limits: none is picked while another
+    can take it. Codex on a ChatGPT plan takes no family's bare name ("luna", as the picker has it before the plans' lists are read): it gets the id Codex lists for it, as
     the bridge's Codex jobs do (`codex_family_model`)."""
-    chosen = _choose(kind, size, model=model, state_dir=state_dir, settings=settings, routes=routes, exclude=exclude,
-                     resting=resting)
+    chosen = _choose(kind, size, model=model, reason=reason, state_dir=state_dir, settings=settings, routes=routes,
+                     exclude=exclude, resting=resting)
     if chosen.route != "codex" or not chosen.model:
         return chosen
     from agent_bridge.backends.codex import codex_family_model
@@ -87,19 +97,41 @@ def choose(kind: str, size: str, *, model: str | None, state_dir: Path, settings
     return dataclasses.replace(chosen, model=codex_family_model(chosen.model))
 
 
-def _choose(kind: str, size: str, *, model: str | None, state_dir: Path, settings: Settings, routes: Collection[str],
-            exclude: Collection[str], resting: Collection[str]) -> Chosen:
+def _leads(chosen: Chosen, kind: str, size: str, reason: str, *, state_dir: Path, resting: Collection[str]) -> Chosen:
+    """The lead's choice, held to the owner's limits; at the level it named, else the one that fits the job."""
+    from agent_bridge.chat.cli import plan_pools
+    from agent_bridge.config import classify_quota_pool
+
+    if pick.family(chosen.label) in pick.avoided(state_dir):
+        raise ChooseError(AVOIDED.format(model=chosen.label))
+    pool = classify_quota_pool(pick.AGENTS[chosen.route], chosen.model)
+    if pool in resting or pick.weight(pool, plan_pools(state_dir).get(pool), datetime.now(timezone.utc)) is None:
+        raise ChooseError(SPENT.format(model=chosen.label, why=REFUSED if pool in resting else USED_UP))
+    effort = chosen.effort
+    if effort is None:
+        one = next((one for one in pick.listed(state_dir) if (one.agent, one.model) == (chosen.route, chosen.model)), None)
+        found = pick.rated(one, scores.table(state_dir)[1]) if one is not None else []
+        picked = pick.pick(found, kind, size, {}, pool_of=classify_quota_pool)
+        effort = picked.effort if picked is not None else None
+    return dataclasses.replace(chosen, effort=effort, why=LEADS.format(reason=reason), named=False, reason=reason)
+
+
+def _choose(kind: str, size: str, *, model: str | None, reason: str | None, state_dir: Path, settings: Settings,
+            routes: Collection[str], exclude: Collection[str], resting: Collection[str]) -> Chosen:
     if kind not in pick.KINDS:
         raise ChooseError(f"abc agent: --kind is one of {', '.join(pick.KINDS)}, not {kind!r}.")
     if size not in pick.SIZES:
         raise ChooseError(f"abc agent: --size is one of {', '.join(pick.SIZES)}, not {size!r}.")
-    if model and model.strip():
-        return _named(model.strip(), state_dir, settings, routes)
+    named = _named(model.strip(), state_dir, settings, routes) if model and model.strip() else None
+    if named is not None and not reason:
+        return named
     usable = {route for route in routes if route not in exclude and route in pick.AGENTS and not _paid(route, settings)}
     own = pick.fixed(state_dir, kind)
     if own is not None and ROUTE_OF.get(own[0]) in usable:
         backend, model_id, level = own
         return Chosen(ROUTE_OF[backend], model_id, model_id, level, OWN_CHOICE.format(kind=kind))
+    if named is not None and reason:
+        return _leads(named, kind, size, reason, state_dir=state_dir, resting=resting)
     from agent_bridge.chat.cli import plan_pools
     from agent_bridge.config import classify_quota_pool
 

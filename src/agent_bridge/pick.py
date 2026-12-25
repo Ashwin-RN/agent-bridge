@@ -1,11 +1,13 @@
-"""Which model takes a job whose caller named none: the cheapest one good enough, its cost weighed by how much of its
-plan is left. Code only: no model is asked, nothing is fetched, and a missing reading never holds a job up.
+"""Which model takes a job whose caller named none: the cheapest one good enough, or a better one about as cheap, the
+cost weighed by how much of its plan is left. Code only: no model is asked, nothing is fetched, and a missing reading never holds a job up.
 
 The caller says the kind of job and its size (`KINDS`, `SIZES`). What there is to pick from is what each plan listed
 last (`model_names`); how good and how dear each is comes from a public table (`scores.py`: LMArena, CC BY 4.0), by
-family, so a new version starts in the place of the one before it. A model the table does not know is not picked by
-itself. A kind of job the owner gave a model of their own choice (`/jobs`, `jobs` in abc's settings file) goes there. The plans' state is the last quota reading kept, whatever its age:
-a window whose reset has passed counts for nothing.
+family, so a new version starts in the place of the one before it, and for the levels the table has not measured is
+worked out from those it has (`rated`). A model the table does not know is not picked by itself, nor is a family the
+owner avoids (`/jobs avoid luna`, `avoid` in abc's settings file). A kind of job the owner gave a model of their own
+choice (`/jobs edit terra`, `jobs` there) goes to it. The plans' state is the last quota reading kept, whatever its
+age: a window whose reset has passed counts for nothing.
 
 A model the caller named always wins and never comes here. Nothing here can reach a paid service: the candidates are
 the agents' own plans, and `paid.py` stands in front of every job."""
@@ -19,20 +21,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from agent_bridge import model_names, scores
+from agent_bridge import model_names, model_notes, scores
 
 # The least score a job of normal size asks for, on the table's scale (2026-12-12: 0.33 the best, 0 the middle).
 KINDS = {"look-up": -0.10, "read": -0.05, "edit": 0.05, "writing": 0.09, "build": 0.12, "review": 0.16, "hard": 0.20}
 CODE_KINDS = frozenset({"edit", "build", "review"})  # judged by the score for code, where there is one
 SIZES = {"small": -0.04, "normal": 0.0, "large": 0.05}
+EFFORTS = ("low", "medium", "high", "xhigh")
+LIGHT = frozenset({"look-up", "read"})  # what a model at `low` is good enough for, whatever its score
+# A level under the lowest one measured: its score and cost are the measured level's, less this for each step between.
+# Models the table has at two levels lose about 0.035 a step, and cost 0.43 times as much (2026-12-17); the score is
+# taken twice as far down, so that a guess has to clear a bar by what it may be off.
+STEP_SCORE, STEP_COST = 0.07, 0.43
 AGENTS = {"codex": "codex", "agy": "neon", "claude": "claude", "nvidia": "nvidia",  # the lists' names, and backends
           "openrouter": "openrouter"}
-WEEK_HOURS = 168.0
+WINDOWS = {"five_hour": 5.0, "weekly": 168.0}  # a plan's windows, in hours
 CHEAPER_MOST, DEARER_MOST = 0.5, 4.0  # how far a plan's pace can move a cost
+CLOSE = 1.5  # costs are rough: of those within this much of the least, the best model has the job
 # A plan drained fast by few jobs, and the owner's own one, which their sessions live on: dearer than they look.
 KEPT_BACK = {"agy_claude_gpt": 3.0, "claude": 1.5}
 NAMED_ONLY = frozenset({"fable"})  # the dearest, with a week of its own on the plan: only when it is asked for
-NEARLY_OUT = 10.0  # percent left under which a plan is kept for jobs that name it
+NEARLY_OUT = {"five_hour": 3.0, "weekly": 10.0}  # percent left under which a plan is kept for jobs that name it
 REST_SECONDS = 3600.0  # how long no job is given unasked to a plan that just refused one for its limits
 KNOWN_IDS = {"codex": ("Astra", "Sol", "Terra", "Luna"), "agy": ("Neon", "Carbon", "Hydrogen")}  # with no list kept
 
@@ -46,9 +55,23 @@ class Candidate:
     score: float
     cost: float
     code: float | None = None
+    measured: bool = True  # whether the table has this level, or its figures are worked out
 
     def good(self, kind: str) -> float:
         return self.code if self.code is not None and kind in CODE_KINDS else self.score
+
+    def fits(self, kind: str, bar: float) -> bool:
+        return self.good(kind) >= bar and (self.effort != "low" or kind in LIGHT)
+
+
+@dataclass(frozen=True)
+class Listed:
+    """A model a plan lists."""
+
+    agent: str  # abc's name of whose plan it is on (`AGENTS`)
+    model: str
+    label: str
+    levels: tuple[str, ...]  # none when the plan does not say
 
 
 @dataclass(frozen=True)
@@ -78,51 +101,84 @@ def scored(label: str, table: Iterable[scores.Row]) -> list[scores.Row]:
     return [row for row in own if not (exact and row.level == "max")]
 
 
-def candidates(state_dir: Path) -> list[Candidate]:
-    """Every scored model and level the plans list, the newest of each family only. Of a provider whose models are
-    checked (`model_health.PROVIDERS`), only those its record says work."""
+def family(label: str) -> str:
+    """The words a model shares with its other versions: "astra", "nemotron super vl"."""
+    return _key(label)[0]
+
+
+def listed(state_dir: Path) -> list[Listed]:
+    """The models the plans list, the newest of each family only. Of a provider whose models are checked
+    (`model_health.PROVIDERS`), only those its record says work."""
     from agent_bridge.backends import model_health
 
     saved, found = model_names.load(state_dir), []
-    table = scores.table(state_dir)[1]
-    for agent, backend in AGENTS.items():
+    for agent in AGENTS:
         entry = saved.get(agent)
         raw = entry.get("models") if isinstance(entry, dict) else None
-        listed = [(m["id"], m["label"], m.get("efforts") or ()) for m in raw or () if isinstance(m, dict)
-                  and isinstance(m.get("id"), str) and isinstance(m.get("label"), str)]
+        here = [Listed(agent, m["id"], m["label"], tuple(m.get("efforts") or ())) for m in raw or ()
+                if isinstance(m, dict) and isinstance(m.get("id"), str) and isinstance(m.get("label"), str)]
         if agent in model_health.PROVIDERS:
             works = set(model_health.working(state_dir, agent))
-            listed = [one for one in listed if one[0] in works]
-        if not listed:  # the CLI resolves a family's bare name to its newest model
-            listed = [(name.lower(), name, ()) for name in KNOWN_IDS.get(agent, ())]
-        newest = set(model_names.current(label for _, label, _ in listed))
-        for model, label, levels in listed:
-            if label not in newest or NAMED_ONLY & set(_key(label)[0].split()):
-                continue
-            for row in scored(label, table):
-                effort = "xhigh" if row.level == "max" else row.level
-                if levels and effort not in levels and row.level not in levels:
-                    continue
-                found.append(Candidate(backend, model, label, effort, row.score, row.cost, row.code))
+            here = [one for one in here if one.model in works]
+        if not here:  # the CLI resolves a family's bare name to its newest model
+            here = [Listed(agent, name.lower(), name, ()) for name in KNOWN_IDS.get(agent, ())]
+        newest = set(model_names.current(one.label for one in here))
+        found += [one for one in here if one.label in newest]
     return found
+
+
+def rated(one: Listed, table: Iterable[scores.Row]) -> list[Candidate]:
+    """A listed model at each level it is offered at, as good and as dear as the table says. A level between two
+    measured ones lies between them; one under the lowest is guessed low (`STEP_SCORE`); of one over the highest
+    nothing is known, and it is left out."""
+    rows = {EFFORTS.index("xhigh" if row.level == "max" else row.level): row for row in scored(one.label, table)}
+    note, out = model_notes.find(one.label), []
+    share = note.share if note is not None and note.version == _key(one.label)[1] else 1.0
+    for n, effort in enumerate(EFFORTS):
+        if not (effort in one.levels or (n in rows and (not one.levels or rows[n].level in one.levels))):
+            continue
+        under, over = max((m for m in rows if m <= n), default=None), min((m for m in rows if m >= n), default=None)
+        if over is None:
+            continue
+        high = rows[over]
+        if under is None:
+            steps = over - n
+            score, cost = high.score - steps * STEP_SCORE, high.cost * STEP_COST**steps
+            code = None if high.code is None else high.code - steps * STEP_SCORE
+        else:
+            low, part = rows[under], (n - under) / (over - under) if over > under else 0.0
+            score = low.score + part * (high.score - low.score)
+            cost = low.cost ** (1 - part) * high.cost**part
+            code = None
+            if low.code is not None or high.code is not None:
+                ends = [row.score if row.code is None else row.code for row in (low, high)]
+                code = ends[0] + part * (ends[1] - ends[0])
+        out.append(Candidate(AGENTS[one.agent], one.model, one.label, effort, score, cost / share, code, n in rows))
+    return out
+
+
+def candidates(state_dir: Path) -> list[Candidate]:
+    """What there is to pick from: every scored model the plans list, at each of its levels, but those kept for jobs
+    that name them and those the owner avoids."""
+    table, avoids = scores.table(state_dir)[1], avoided(state_dir)
+    return [found for one in listed(state_dir) if not NAMED_ONLY & set(family(one.label).split())
+            and family(one.label) not in avoids for found in rated(one, table)]
 
 
 def weight(pool: str, view: Mapping[str, Any] | None, now: datetime) -> float | None:
     """What a plan's state makes of a cost: under 1 with plenty left for the time to its reset, over 1 when it is
-    going fast; None when the plan is all but used up. 1 with no reading."""
-    kept_back = KEPT_BACK.get(pool, 1.0)
-    for name in ("five_hour", "weekly"):
-        window = (view or {}).get(name)
-        left, reset = _left(window, now)
+    going fast, by the tighter of its two windows; None when either is all but used up. 1 with no reading."""
+    paces = []
+    for name, whole in WINDOWS.items():
+        left, reset = _left((view or {}).get(name), now)
         if left is None:
             continue
-        if left < (NEARLY_OUT if name == "weekly" else 3.0):
+        if left < NEARLY_OUT[name]:
             return None
-        if name == "weekly" and reset is not None:
-            hours = min(WEEK_HOURS, max(1.0, (reset - now).total_seconds() / 3600))
-            pace = (left / 100) / (hours / WEEK_HOURS)
-            return kept_back * min(DEARER_MOST, max(CHEAPER_MOST, 1 / pace))
-    return kept_back
+        if reset is not None:
+            hours = min(whole, max(whole / WINDOWS["weekly"], (reset - now).total_seconds() / 3600))
+            paces.append(min(DEARER_MOST, max(CHEAPER_MOST, (hours / whole) / (left / 100))))
+    return KEPT_BACK.get(pool, 1.0) * max(paces, default=1.0)
 
 
 def _left(window: Any, now: datetime) -> tuple[float | None, datetime | None]:
@@ -151,9 +207,9 @@ def pick(found: Iterable[Candidate], kind: str, size: str, pools: Mapping[str, M
             weighed.append((one, pool, one.cost * by))
     if not weighed:
         return None
-    enough = [w for w in weighed if w[0].good(kind) >= bar]
-    best = min(enough, key=lambda w: (w[2], -w[0].good(kind))) if enough else max(
-        weighed, key=lambda w: (w[0].good(kind), -w[2]))
+    enough = [w for w in weighed if w[0].fits(kind, bar)]
+    most = min((w[2] for w in enough), default=0.0) * CLOSE
+    best = max([w for w in enough if w[2] <= most] or weighed, key=lambda w: (w[0].good(kind), -w[2]))
     one, pool, _ = best
     left, _ = _left((pools.get(pool) or {}).get("weekly"), now)
     job = " ".join([*([size] if size != "normal" else []), "hard job" if kind == "hard" else kind])
@@ -229,11 +285,25 @@ def find(state_dir: Path, words: str) -> tuple[str, str, str, str | None] | None
     return None
 
 
+def _config(state_dir: Path) -> dict[str, Any]:
+    """abc's settings file, read as a job starts."""
+    try:
+        raw = json.loads((Path(state_dir) / "chat" / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
 def fixed(state_dir: Path, kind: str) -> tuple[str, str, str | None] | None:
     """(backend, model, level) the owner gave this kind of job, from abc's settings file."""
     try:
-        raw = json.loads((Path(state_dir) / "chat" / "config.json").read_text(encoding="utf-8"))["jobs"][kind]
-        backend, model, *level = raw.split()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        backend, model, *level = _config(state_dir)["jobs"][kind].split()
+    except (ValueError, KeyError, TypeError, AttributeError):
         return None
     return (backend, model, level[0] if level else None) if backend in AGENTS.values() else None
+
+
+def avoided(state_dir: Path) -> frozenset[str]:
+    """The families (`family`) the owner wants no job given to unless they name it."""
+    raw = _config(state_dir).get("avoid")
+    return frozenset(one for one in raw if isinstance(one, str)) if isinstance(raw, list) else frozenset()

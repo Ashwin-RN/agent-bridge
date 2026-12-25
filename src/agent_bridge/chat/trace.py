@@ -23,6 +23,9 @@ The rows, by kind:
   files or the stored result read to answer (`whole`), `failed`, `recalled` (1 when a stored result was read), `ms`);
   `fresh_start` (one a Claude Code session abc started again from a handover, `handover.py`: the context set aside,
   in tokens (`context`), and the handover's size in characters (`handover`)).
+- `job`: a job of `abc agent`, by its kind of work and on the model it had (`chat/agents/tally.py`): one a run that
+  ended (`finished`, `failed` or `stopped`, `tokens` not from the cache, `wall_s`), one each time it was given more to
+  do after it had ended (`again`).
 - `fold`: how far `results/counts.jsonl` (`counts_jsonl`) and the tool server's `results/tools.jsonl`
   (`tools_jsonl`) have been folded in (`offset`, in bytes), each file on its own.
 
@@ -66,6 +69,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+from agent_bridge.pick import KINDS
 
 TABLE = "trace_events"
 DB_NAME = "bridge.db"  # config.STATE_DB_FILENAME
@@ -112,6 +117,7 @@ NAMES: dict[str, tuple[str, ...]] = {
     "limits": ("start", "end"),
     "mechanism": ("small_start", "subagent_adviser", "big_result", "big_result_fetch", "big_result_kept",
                   "tool_inspect", "tool_recall", "fresh_start"),
+    "job": tuple(KINDS),
     "fold": ("counts_jsonl", "tools_jsonl"),
 }
 TOKEN_KEYS = ("new_input", "cached_read", "cache_write", "cache_write_1h", "output", "reasoning")
@@ -125,6 +131,7 @@ KEYS = frozenset({
     "run", "launch", "hooked", "subagent_call_tokens",
     "requests", "returned", "asked", "failed", "recalled", "ms",
     "context", "handover",
+    "finished", "stopped", "again", "tokens",
 })
 
 # A model's id as a route reports it (`gpt-6.3-astra`, `claude-haiku-5-5`, `nvidia/nemotron-3-ultra-550b-a55b`,

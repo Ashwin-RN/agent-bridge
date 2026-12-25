@@ -1,6 +1,7 @@
 """`abc agent`: the command a lead agent runs in its shell to start and follow abc's own sub-agents.
 
     abc agent start --kind review --size normal --name check-auth --files src/auth.py < brief.txt
+    abc agent models
     abc agent list
     abc agent read a1 --wait 120
     abc agent tell a1 --text "Look at the token check too."
@@ -29,6 +30,7 @@ NOT_IN_WINDOW = ("abc agent: this shell was not started by an abc window ({name}
 IN_A_JOB = "abc agent: this shell belongs to a job abc started ({job}); a job cannot start or manage jobs."
 NO_BRIEF = "abc agent: give the brief on stdin, with --brief TEXT or with --brief-file PATH."
 NO_TEXT = "abc agent: give the message on stdin or with --text TEXT."
+NO_MODEL = "abc agent: --why says why you chose a model: name it with --model, or leave both out and abc picks."
 SLACK_SECONDS = 15.0  # beyond a read's own wait, for the window to answer
 
 
@@ -45,11 +47,15 @@ def build_parser() -> argparse.ArgumentParser:
                        help="the files or folders the job is to read; PATH:START-END for a part of a file")
     start.add_argument("--mode", choices=("read", "edit"), default="read",
                        help="read (the default): changes nothing; edit: may change files, asking the owner")
-    start.add_argument("--model", help="only when the owner named a model")
+    start.add_argument("--model", help="a model the owner named, or your own choice with --why")
+    start.add_argument("--why", default="", help="why you chose this model yourself; `abc agent models` lists them")
     start.add_argument("--whole", action="store_true", help="start even when the files are over the limit")
     start.add_argument("--brief", help="the brief, in place of stdin")
     start.add_argument("--brief-file", help="a file holding the brief, in place of stdin")
     start.add_argument("--json", action="store_true")
+
+    models = sub.add_parser("models", help="the models a job can run on: what each is good for, and what it takes")
+    models.add_argument("--json", action="store_true")
 
     listing = sub.add_parser("list", help="every job of this window")
     listing.add_argument("--json", action="store_true")
@@ -83,6 +89,8 @@ def _stdin_text(stdin: Any) -> str:
 def _request_args(args: argparse.Namespace, stdin: Any) -> tuple[dict[str, Any] | None, str | None]:
     """What the window is sent for the command, or None and a line saying what is missing."""
     if args.op == "start":
+        if args.why.strip() and not (args.model or "").strip():
+            return None, NO_MODEL
         if args.brief is not None:
             brief = args.brief
         elif args.brief_file is not None:
@@ -96,8 +104,8 @@ def _request_args(args: argparse.Namespace, stdin: Any) -> tuple[dict[str, Any] 
         if not brief.strip():
             return None, NO_BRIEF
         return {"kind": args.kind, "size": args.size, "name": args.name, "files": [path for entry in args.files for path in _paths(entry)],
-                "mode": args.mode, "model": args.model, "whole": args.whole, "brief": brief}, None
-    if args.op == "list":
+                "mode": args.mode, "model": args.model, "why": args.why, "whole": args.whole, "brief": brief}, None
+    if args.op in ("list", "models"):
         return {}, None
     if args.op == "read":
         wait = max(0.0, min(float(args.wait or 0.0), wire.MAX_WAIT))

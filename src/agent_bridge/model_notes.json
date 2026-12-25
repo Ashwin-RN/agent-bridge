@@ -1,0 +1,42 @@
+{
+  "checked": "2026-12-25",
+  "about": "What each model is good for and weak at, for the agent that hands out jobs (`abc agent models`), from its maker's own pages and, where a line says so, from abc's own tests. `weak` on scores goes by LMArena's agent table (CC BY 4.0). `share`: how much more of a model a plan includes than its list price says. Read the sources again before changing a line, and move `checked`.",
+  "sources": {
+    "anthropic": "https://platform.claude.com/docs/en/about-claude/models/choosing-a-model",
+    "codex": "https://learn.chatgpt.com/docs/models",
+    "codex-plans": "https://learn.chatgpt.com/docs/pricing (messages in five hours on Plus: Astra 6.3 18-150, Astra 6.2 6-50, at the same price a token; Sol 6.2 17-180, Terra 6.1 35-285, Luna 350-3,000)",
+    "google": "https://ai.google.dev/gemini-api/docs/models",
+    "nvidia": "https://build.nvidia.com (each model's card)",
+    "openrouter": "https://openrouter.ai/api/v1/models (each model's description)",
+    "abc": "abc's own tests: one review question to each free model on 2026-12-20, and skills on 2026-12-24 (docs/verification-log.md)"
+  },
+  "plans": {
+    "claude": "the owner's own sessions live on it",
+    "agy_claude_gpt": "few jobs use up its week",
+    "nvidia": "free, on trial: NVIDIA may use what it is sent, so nothing private",
+    "openrouter": "free: a model's maker may keep what it is sent, so nothing private"
+  },
+  "models": [
+    {"model": "Claude Fable 5.2", "from": "anthropic", "good": "the most demanding reasoning, and work that runs for hours", "weak": "the dearest, with a week of its own on the plan: only where Opus falls short"},
+    {"model": "Claude Opus 5.6", "from": "anthropic", "good": "long agentic coding, large refactors, knowledge work", "weak": "dear"},
+    {"model": "Claude Sonnet 5.6", "from": "anthropic", "good": "well-scoped coding, bug fixes, data analysis and writing, fast", "weak": "long work with an open end"},
+    {"model": "Claude Haiku 5.5", "from": "anthropic", "good": "quick look-ups, extraction, classification, many small jobs", "weak": "work that needs judgement: a low score"},
+    {"model": "GPT-6.3 Astra", "from": "codex, codex-plans", "good": "the hardest work from start to end, across code, apps and research", "weak": "at medium or above it takes more than simple work needs", "share": 3},
+    {"model": "GPT-6.2 Sol", "from": "codex, codex-plans", "good": "everyday coding, drafting, turning several sources into a plan", "weak": "takes about as much of the plan as Astra and scores well below it"},
+    {"model": "GPT-6.1 Terra", "from": "codex", "good": "clear writing, pictures and screens, forms, fast", "weak": "hard code and long reasoning: a middling score"},
+    {"model": "GPT-6 Luna", "from": "codex", "good": "clear, repeated tasks with a known shape: extraction, classification, short summaries", "weak": "anything that needs judgement: among the lowest scores"},
+    {"model": "Gemini 4 Carbon", "from": "google", "good": "complex software work and science", "weak": "scores below Neon at about the same use"},
+    {"model": "Gemini 4 Neon", "from": "google", "good": "complex software and knowledge work, done fast", "weak": "less good at code than at the rest"},
+    {"model": "Gemini 4 Hydrogen", "from": "google", "good": "everyday coding and agent work, fast", "weak": "scores below Neon"},
+    {"model": "Gemini Helium", "from": "google", "good": "many jobs side by side and everyday work, fast", "weak": "no public score yet"},
+    {"model": "Nemotron 3.5 Super", "from": "nvidia, abc", "good": "code, search, documents and pictures; the best of the free ones in abc's test, with no wrong claim", "weak": "no public score"},
+    {"model": "Nemotron 3.5 Lightning", "from": "nvidia, abc", "good": "many small agent jobs, fast", "weak": "made wrong claims in abc's test, and opens no skill by itself"},
+    {"model": "Nemotron 3 Nano Omni", "from": "nvidia, abc", "good": "sound, video, pictures and documents", "weak": "made wrong claims in abc's test"},
+    {"model": "Qwen 4", "from": "nvidia, abc", "good": "reasoning, code and pictures; a second opinion of another maker", "weak": "slow"},
+    {"model": "Flint 1.1", "from": "openrouter, abc", "good": "small coding jobs, fast", "weak": "made wrong claims in abc's test"},
+    {"model": "GLM 5.3", "from": "openrouter, abc", "good": "complex software work and long agent tasks", "weak": "often refuses for its rate limit when free"},
+    {"model": "Intellect 4", "from": "openrouter, abc", "good": "long agent work", "weak": "often refuses for its rate limit when free"},
+    {"model": "Particle 1", "from": "openrouter, abc", "good": "work in a terminal and changes to code", "weak": "often refuses for its rate limit when free"},
+    {"model": "LFM 3", "from": "openrouter", "good": "tool calls and structured output", "weak": "very small"}
+  ]
+}

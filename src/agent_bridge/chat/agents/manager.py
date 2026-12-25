@@ -44,7 +44,7 @@ from typing import Any, cast
 
 from agent_bridge import pick
 from agent_bridge.chat import skills
-from agent_bridge.chat.agents import replies, routes, scope as scoping, wire
+from agent_bridge.chat.agents import catalog, replies, routes, scope as scoping, tally, wire
 from agent_bridge.chat.agents.choose import ChooseError, Chosen, choose
 from agent_bridge.chat.agents.job import (ENDED, QUEUED, RUNNING, STARTING, WAITING, AgentError, Job, StartRequest,
                                           one_line, step_line)
@@ -87,6 +87,8 @@ FILES_TOLD_MOST = 200  # files listed under the brief
 READS_ONLY = ("This job only reads, so that was refused. Of commands it may run only `abc skill` and `abc tool`, alone on their line. "
               "Go on with your tools for reading files, and give your whole answer.")
 NAME_MOST = 60
+FRESHEN_WAIT = 12.0  # seconds `abc agent models` waits for the plans to be read again
+REASON_MOST = 80  # characters of why the lead chose a model: it stands on the job's row
 IDLE_SECONDS = 600.0  # an ended job's session is closed after sitting idle this long
 MAX_IDLE = 3  # ended jobs whose sessions stay open; past it the one idle longest is closed
 KEEP_DAYS = 7  # saved answers older than this are deleted when a window opens
@@ -121,6 +123,7 @@ class AgentManager:
         on_approval: Callable[[str, ApprovalRequested | ApprovalClosed], None] | None = None,
         on_ended: Callable[[Job], None] | None = None,
         lead_session: Callable[[], str | None] = lambda: None,
+        freshen: Callable[[], Coroutine[Any, Any, None]] | None = None,
         line_limit: int = scoping.LINE_LIMIT,
         max_running: int = MAX_RUNNING,
     ) -> None:
@@ -140,6 +143,8 @@ class AgentManager:
         self.state_dir = Path(state_dir)
         self._settings = settings
         self.on_approval, self.on_ended, self.lead_session = on_approval, on_ended, lead_session
+        self.freshen = freshen  # reads the plans again when their readings are old (`plans.Plans.freshen`)
+        self._fresh: asyncio.Task[None] | None = None
         self.line_limit = line_limit
         self.max_running = max_running
         self.window_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
@@ -158,6 +163,11 @@ class AgentManager:
         if self._settings is None:
             self._settings = Settings.from_env()
         return self._settings
+
+    @property
+    def _counted(self) -> bool:
+        """Whether abc keeps its counts (the `tracing` setting)."""
+        return self.base_options is None or self.base_options.tracing
 
     def job_key(self, job: Job) -> str:
         """The job's id among every window's: what its environment carries (`routes.job_env`)."""
@@ -185,12 +195,25 @@ class AgentManager:
 
     # --- starting ---
 
-    def _choose(self, kind: str, size: str, model: str | None, exclude: Sequence[str] = ()) -> Chosen:
+    def _rests(self) -> list[str]:
         now = time.monotonic()
+        return [pool for pool, until in dict(self._resting).items() if until > now]
+
+    def _freshen(self) -> asyncio.Task[None] | None:
+        if self.freshen is not None and not self._closed and (self._fresh is None or self._fresh.done()):
+            self._fresh = asyncio.get_running_loop().create_task(self.freshen())
+        return self._fresh
+
+    async def models(self) -> tuple[str, dict[str, Any]]:
+        """The models a job can run on now (`abc agent models`), by the plans as they are, when they say so in time."""
+        if (reading := self._freshen()) is not None:
+            await asyncio.wait({reading}, timeout=FRESHEN_WAIT)
+        return await asyncio.to_thread(catalog.models, self.state_dir, self.settings, self.routes, self._rests())
+
+    def _choose(self, kind: str, size: str, model: str | None, reason: str = "", exclude: Sequence[str] = ()) -> Chosen:
         try:
-            return choose(kind, size, model=model, state_dir=self.state_dir, settings=self.settings,
-                          routes=self.routes, exclude=exclude,
-                          resting=[pool for pool, until in dict(self._resting).items() if until > now])
+            return choose(kind, size, model=model, reason=reason, state_dir=self.state_dir, settings=self.settings,
+                          routes=self.routes, exclude=exclude, resting=self._rests())
         except ChooseError as exc:
             raise AgentError(str(exc)) from exc
 
@@ -216,11 +239,16 @@ class AgentManager:
             refusal = None if request.whole else scoping.over_limit(given, self.line_limit)
             if refusal:
                 raise AgentError(refusal)
-        chosen = await asyncio.to_thread(self._choose, request.kind, request.size, request.model)
+        reason = one_line(request.why, REASON_MOST)
+        chosen = await asyncio.to_thread(self._choose, request.kind, request.size, request.model, reason)
+        self._freshen()  # for the next pick: no job waits for it
         reads = await asyncio.to_thread(ReadRecord, given, cwd)
         self._count += 1
         job = Job(f"a{self._count}", name, request.kind, request.size, request.mode, request.brief, cwd, given,
                   chosen, reads, self.lead_session())
+        before = [one for one in self.jobs.values() if (one.name, one.kind, one.state) == (name, job.kind, ENDED)]
+        if before and self._counted:
+            tally.again(self.state_dir, before[-1])
         self.jobs[job.id] = job
         job.detail = QUEUED
         self._emit_task(job, "started")
@@ -288,7 +316,7 @@ class AgentManager:
                     why = f"{job.route_name()} did not start: {failure}"
                     break
                 try:
-                    job.chosen = await asyncio.to_thread(self._choose, job.kind, job.size, None, job.tried)
+                    job.chosen = await asyncio.to_thread(self._choose, job.kind, job.size, None, "", job.tried)
                 except AgentError as exc:
                     why = f"{job.route_name()} did not start ({failure}), and no other model could be picked: {exc}"
                     break
@@ -544,6 +572,8 @@ class AgentManager:
             self._queue_run(job)
 
     def _queue_run(self, job: Job) -> None:
+        if self._counted:
+            tally.again(self.state_dir, job)
         self._open_run(job, QUEUED)
         job.state = QUEUED
         self._launch_waiting()
@@ -592,6 +622,8 @@ class AgentManager:
         job.run_open = False
         answer = "\n\n".join(part.strip() for part in job.texts.values() if part.strip()) or job.last_text.strip()
         job.state, job.outcome, job.error, job.ended_at = ENDED, outcome, error, time.monotonic()
+        if self._counted:
+            tally.ended(self.state_dir, job, job.run_tokens)
         for key, value in job.run_tokens.items():
             job.past_tokens[key] = job.past_tokens.get(key, 0) + value
         job.run_tokens = {}
@@ -656,7 +688,8 @@ class AgentManager:
         return f"{job.kind}, edits files" if job.mode == routes.EDIT else job.kind
 
     def _emit_task(self, job: Job, state: Any) -> None:
-        self.emit(TaskUpdated(task_id=job.id, state=state, kind="agent", label=self._label(job),
+        label = self._label(job) + (f", {job.chosen.why}" if job.chosen.reason else "")
+        self.emit(TaskUpdated(task_id=job.id, state=state, kind="agent", label=label,
                               detail=job.detail or None, backend=job.chosen.route, usage=job.tokens() or None,
                               name=job.name, model=job.chosen.label, activity=True, messages=job.takes_messages()))
 
@@ -844,6 +877,9 @@ class AgentManager:
         if self._closed:
             return
         self._closed = True
+        if self._fresh is not None:
+            self._fresh.cancel()
+            await asyncio.wait({self._fresh}, timeout=CLOSE_SECONDS)
         if self._server is not None:
             await self._server.close()
         stopped = await self._stop_all([*self.jobs.values(), *self._left])

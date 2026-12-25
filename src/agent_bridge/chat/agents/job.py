@@ -36,6 +36,7 @@ class StartRequest:
     files: tuple[str, ...] = ()
     mode: str = routes.READ
     model: str | None = None
+    why: str = ""  # the lead's reason, when the model is its own choice
     whole: bool = False
     cwd: str = ""
 

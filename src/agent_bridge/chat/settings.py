@@ -8,6 +8,7 @@
      "codex_results": "short", "claude_results": "short", "claude_tools": "off", "codex_tools": "off",
      "tracing": "on", "record": "on", "fresh_start": "on", "record_share": "on", "guess": "on", "strip": "on",
      "guess_nvidia": "off", "updates": "ask", "jobs": {"edit": "codex gpt-6.1-terra medium"},
+     "avoid": ["luna"],
      "discord_user": "123456789012345678", "discord_name": "study"}
 
 Every key is optional. Reading never stops abc: a missing file is no settings, said by nobody; a file that cannot be
@@ -74,7 +75,8 @@ for `/update`; `always` installs them when a window closes; `off` does not look,
 (`scores.py`). `/update` saves it.
 
 `jobs` is the model the owner gave a kind of job themselves, over the bridge's own pick (`pick.py`): the bridge reads it
-as a job starts. `/jobs` saves it.
+as a job starts. `/jobs` saves it. `avoid` names the families of models no job goes to unless the owner names one:
+`/jobs avoid` and `/jobs allow` save it.
 
 `record_share` is the work record shared with sub-agents (`record.py`, `record_cli.py`): `on`, the default, lets a
 sub-agent of the conversation look it up with `abc recall` and tells Claude Code's own sub-agents how; `off` tells no
@@ -211,6 +213,7 @@ class Settings:
     discord_user: str | None = None  # the owner's Discord user ID, when Discord is on
     discord_name: str | None = None  # what they call this PC there
     jobs: dict[str, str] = field(default_factory=dict)  # kind of job: backend, model and level, in one line
+    avoid: list[str] = field(default_factory=list)  # families of models (`pick.family`) no job goes to unasked
     problem: str | None = None
     # The file could not be read, or its `record` was left out: whether the owner turned the work record off cannot
     # be known, so it is off for the start (`cli.record_on`).
@@ -222,7 +225,7 @@ class Settings:
         """The saved model, effort and mode of one agent, those that are saved."""
         return dict(self.agents.get(name, {}))
 
-    def save(self, key: tuple[str, ...], value: str | bool | None) -> str | None:
+    def save(self, key: tuple[str, ...], value: str | bool | list[str] | None) -> str | None:
         """Saves one setting, or removes it when `value` is None: `("default_agent",)`, `("theme",)`, `("scene",)`, `("vim",)` or
         `("agents", NAME, "model" | "effort" | "mode")`. Only that key of the file changes. None when it was written;
         else the line saying the setting holds for this window only (it holds here all the same). Raises ValueError
@@ -264,9 +267,10 @@ class Settings:
         self.discord_user = values.discord_user
         self.discord_name = values.discord_name
         self.jobs = values.jobs
+        self.avoid = values.avoid
         return None
 
-    def _set_memory(self, key: tuple[str, ...], value: str | bool | None) -> None:
+    def _set_memory(self, key: tuple[str, ...], value: str | bool | list[str] | None) -> None:
         if key[0] == "jobs":
             self.jobs = {**{k: v for k, v in self.jobs.items() if k != key[1]}, **({key[1]: str(value)} if value else {})}
         elif key[0] == "agents":
@@ -278,7 +282,7 @@ class Settings:
             else:
                 entry[key[2]] = value  # type: ignore[assignment]
         else:
-            setattr(self, key[0], value)
+            setattr(self, key[0], value if key[0] != "avoid" or value is not None else [])
 
 
 def load_settings(path: Path | None) -> Settings:
@@ -393,6 +397,11 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
             settings.jobs[kind] = value
         else:
             bad.append(f"jobs.{kind}")
+    if "avoid" in raw:
+        if _names(raw["avoid"]):
+            settings.avoid = list(raw["avoid"])
+        else:
+            bad.append("avoid")
     agents = raw.get("agents")
     if "agents" in raw and not isinstance(agents, dict):
         bad.append("agents")
@@ -422,7 +431,11 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
     return settings, problems + dropped
 
 
-def _check(key: tuple[str, ...], value: str | bool | None) -> None:
+def _names(value: object) -> bool:
+    return isinstance(value, list) and all(_text(one) for one in value)
+
+
+def _check(key: tuple[str, ...], value: str | bool | list[str] | None) -> None:
     if key in (("default_agent",), ("theme",), ("scene",)):
         ok = value is None or (_text(value) if key[0] == "default_agent" else isinstance(value, str))
     elif key == ("vim",):
@@ -439,6 +452,8 @@ def _check(key: tuple[str, ...], value: str | bool | None) -> None:
         ok = value is None or _pc_name(value)
     elif key == ("guess_nvidia",):
         ok = value is None or value in GUESS_NVIDIA
+    elif key == ("avoid",):
+        ok = value is None or _names(value)
     elif len(key) == 2 and key[0] == "jobs" and _text(key[1]):
         ok = value is None or _text(value)
     elif len(key) == 3 and key[0] == "agents" and _text(key[1]) and key[2] in AGENT_KEYS:
@@ -455,7 +470,7 @@ def _check(key: tuple[str, ...], value: str | bool | None) -> None:
         raise ValueError(f"{'.'.join(key)} cannot be {value!r}")
 
 
-def _patch(raw: dict[str, Any], key: tuple[str, ...], value: str | bool | None) -> None:
+def _patch(raw: dict[str, Any], key: tuple[str, ...], value: str | bool | list[str] | None) -> None:
     """Sets or removes one key of the file's object, leaving every other key as it is. An agent's entry left empty
     goes, and so does `agents` left empty."""
     if key[0] == "jobs":

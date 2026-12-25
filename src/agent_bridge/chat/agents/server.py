@@ -44,7 +44,7 @@ from agent_bridge.process_control import is_pid_alive
 HOST = "127.0.0.1"
 DROP_POLL = 0.1
 IGNORED = ".gitignore"
-OPS = frozenset({"start", "list", "read", "tell", "stop", "page", "tool"})  # `page`: `abc page` (`chat/pages`); `tool`: `abc tool` (`chat/tools`)
+OPS = frozenset({"start", "list", "models", "read", "tell", "stop", "page", "tool"})  # `page`: `abc page` (`chat/pages`); `tool`: `abc tool` (`chat/tools`)
 JOB_ONLY = "abc agent: a job cannot do that: its pass is for `abc tool` alone."
 NO_TOKEN = "abc agent: refused: the request did not carry this window's token."
 
@@ -207,10 +207,13 @@ class AgentServer:
                 raise _malformed("files is a list of paths")
             request = StartRequest(kind=_text(args, "kind"), size=_text(args, "size"), name=_text(args, "name"),
                                    brief=_text(args, "brief"), files=tuple(files), mode=_text(args, "mode") or "read",
-                                   model=_text(args, "model") or None, whole=bool(args.get("whole")), cwd=cwd)
+                                   model=_text(args, "model") or None, why=_text(args, "why"),
+                                   whole=bool(args.get("whole")), cwd=cwd)
             return replies.started(await manager.start(request), manager.max_running)
         if op == "list":
             return replies.listing(manager.jobs.values())
+        if op == "models":
+            return await manager.models()
         job_id = _text(args, "id")
         if op == "read":
             offset = args.get("offset")

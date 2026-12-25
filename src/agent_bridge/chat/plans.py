@@ -1,6 +1,7 @@
 """What is left of each plan, for abc's window, from the bridge's own reader (`quota.read_plans`) and the readings it
 keeps: every plan for `/usage` (`show`), and for a conversation its plan has just refused, which allowance ran out and
-when it resets (`out`). Read only when one of the two asks, so a start and a turn cost nothing more."""
+when it resets (`out`); and for the choice of a job's model (`freshen`). Read only when one of them asks, so a start and
+a turn cost nothing more."""
 
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ UNREAD = "not read now: {why}"
 SIGNED_OUT = "not signed in"
 NO_LIMITS = "reports no limits"
 NOTHING_NEWER = "no newer figure"
+PICKED_BY = 600.0  # seconds: how old a reading a job's model may be picked by
 FRESH = 120.0  # seconds: an older reading is what was kept, given in place of one that failed (Claude's reader does)
 
 
@@ -76,6 +78,12 @@ class Plans:
                 self._store = await asyncio.to_thread(BridgeStore, self.state_dir,
                                                       max_stored_jobs=self._settings().max_stored_jobs)
         return self._store
+
+    async def freshen(self) -> None:
+        """Reads again the plans whose kept reading is older than `PICKED_BY`. One that does not answer keeps its old
+        reading."""
+        names = [adapter.name for adapter in self._registry().adapters() if adapter.quota_pools]
+        await asyncio.gather(*(self._read([name], PICKED_BY) for name in names), return_exceptions=True)
 
     async def out(self, route: str, model: str | None, waited: str | None = None) -> Out | None:
         """The allowance that keeps `model` on `route` from going on, by what the plan says now; None when none does.

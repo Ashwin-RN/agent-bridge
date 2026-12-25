@@ -147,7 +147,7 @@ def _mcp_kind(text: str) -> str | None:
 def settings_dict(settings: Any) -> dict[str, Any]:
     """abc's saved settings by their names in the file, what is not saved left out."""
     return {f.name: getattr(settings, f.name) for f in dataclasses.fields(settings)
-            if f.name not in _NOT_SETTINGS and getattr(settings, f.name) not in (None, {})}
+            if f.name not in _NOT_SETTINGS and getattr(settings, f.name) not in (None, {}, [])}
 
 
 class Session:
@@ -201,7 +201,8 @@ class Session:
         self.update_wanted: tuple[Any, ...] = ()
         self.images = images.ImageStore(first=images.first_number(history.entries), recalled=lambda: history.entries)
         self.jobs = AgentManager(self._job_event, cwd=starter.cwd, state_dir=self.state_dir, on_approval=self._job_asks,
-                                 on_ended=self._job_ended, lead_session=self._lead_session)
+                                 on_ended=self._job_ended, lead_session=self._lead_session,
+                                 freshen=(lambda: self.plans.freshen()) if refresher is not None else None)
         self.tools = Tools(self.tell, state_dir=self.state_dir, cwd=starter.cwd, window=lambda: self.jobs.window_id)
         self.jobs.tools = self.tools
         self._asks: dict[str, tuple[str, str]] = {}  # an edit job's question, as the window has it: (job, its id)
