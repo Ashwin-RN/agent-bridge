@@ -547,3 +547,12 @@ The three gaps Opus missed, Haiku found, and the other way round. The free model
 **The full suite.** On all of it together (363ca76), six files at a time and those that time things alone, 12 minutes: 4,746 passed, 2 skipped, 1 failed. The failure was a real fault, in `/private` since it landed: abc read the names of the keys anew only when their file carried another time, and Windows gives two writes in quick succession the same one (13 of 150 removals), so a key just taken out was still named to the agent. The key itself was gone. abc now also looks at the file's number and size, and a new test holds it to that (none of 150). After this repair the six test files that go through the changed code ran again, 343 passed; the whole suite was not run a second time. The two skipped ones need the right to make symlinks. One test, `test_429_is_quota_error_and_auth_error_names_key_var`, asks NVIDIA's real address; it passes, and is still to be put right.
 
 **Not tested:** macOS and Linux in real use, a run of stages over hours, and a run started by Windows' Task Scheduler.
+
+## PDF and Word files are read once (2026-12-25, Windows 11, branch `page-files`)
+
+In the comparison of job types on this day, one job spent 128 of its 201 seconds in 14 looks into the same report, a PDF of 5.7 MB: abc took the text out of the file again at each look, and looks that came at the same time waited for one another. abc now keeps that text while the window is open.
+
+- **Measured** on that report: the first look 9.6 s, as before; each later one 0.55 s.
+- **A changed file never gives its old text.** The text is kept under the path and a mark of the content. This holds too when two quick writes get the same time from Windows.
+- **The owner's rules still hold.** The file is opened through the same check at every look, so one that was denied in between is refused although its text is kept.
+- **Tests:** 4 new ones, each seen failing with its part broken.

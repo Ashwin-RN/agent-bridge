@@ -336,7 +336,7 @@ Your own Claude Code settings win: what you set in `skillOverrides` stays, and i
 
 ### Web pages and documents: `abc page`
 
-The agent in abc's window reads a web page, a PDF, a Word file or a long text with `abc page SOURCE "what you want to know"`. It gets the passages that answer, each with its place, in place of the whole text. `--outline` gives the headings and `--lines START-END` any lines. abc fetches the page itself, finds the passages without a model, and keeps the text in its state folder for 7 days. A page that refuses a plain fetch is asked of Firecrawl only when `FIRECRAWL_API_KEY` is set. A job started with `abc agent` can run it only when it edits, on Claude Code or agy; any other job whose brief names `abc page` is told to use its own web tools.
+The agent in abc's window reads a web page, a PDF, a Word file or a long text with `abc page SOURCE "what you want to know"`. It gets the passages that answer, each with its place, in place of the whole text. `--outline` gives the headings and `--lines START-END` any lines. abc fetches the page itself, finds the passages without a model, and keeps the text in its state folder for 7 days. It keeps the text of a PDF or a Word file in your folder the same way, as finding it takes seconds; at every look it still checks that the file may be read and uses the kept text only when the content is the same. Other files are read afresh and not kept. A page that refuses a plain fetch is asked of Firecrawl only when `FIRECRAWL_API_KEY` is set. A job started with `abc agent` can run it only when it edits, on Claude Code or agy; any other job whose brief names `abc page` is told to use its own web tools.
 
 ### MCP servers for every agent: `abc mcp` and `abc tool`
 

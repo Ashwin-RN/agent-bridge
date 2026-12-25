@@ -2,8 +2,9 @@
 
 Each page is one SQLite file, `<state>/chat/pages/<window>/<hash of its address>.db`: the whole text with its
 headings and pages, and, from the first question about it, the text cut into passages in an FTS5 table (Porter
-stems, so `limits` finds `limit`). A file of the project is read again at every ask, so it is not kept: its passages
-are put in a table in memory. A question is ranked by BM25 over a passage's heading path (weighted up) and its
+stems, so `limits` finds `limit`). A PDF or a Word file of the project is kept under its path and a mark of its
+content, as finding its text takes seconds; any other file is quick to read, so it is not kept and its passages are put
+in a table in memory. A question is ranked by BM25 over a passage's heading path (weighted up) and its
 text; no model is asked. Files not kept again for `KEEP_DAYS` are deleted (`kept.drop_old`) before a page is kept.
 
 A page of up to `WHOLE` answers' length is given whole; of a longer one an answer stays under `big_results.LIMIT` and
@@ -54,14 +55,19 @@ class Kept:
     why: str  # why Firecrawl was asked, when it was
     read_at: float
     doc: Doc
+    mark: str = ""  # of a file that is kept: `mark_of` its content
 
 
-def place_file(folder: Path, source: str) -> Path:
-    return folder / (hashlib.sha256(source.encode("utf-8")).hexdigest()[:24] + ".db")
+def mark_of(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
-def find(folder: Path, source: str) -> Kept | None:
-    path = place_file(folder, source)
+def place_file(folder: Path, source: str, mark: str = "") -> Path:
+    return folder / (hashlib.sha256((source + mark).encode("utf-8")).hexdigest()[:24] + ".db")
+
+
+def find(folder: Path, source: str, mark: str = "") -> Kept | None:
+    path = place_file(folder, source, mark)
     if not path.is_file():
         return None
     with _open(path) as db:
@@ -71,12 +77,12 @@ def find(folder: Path, source: str) -> Kept | None:
     source, url, via, why, read_at, title, kind, text, heads, pages = row
     doc = Doc(title, kind, text.split("\n"), [tuple(h) for h in json.loads(heads)],  # type: ignore[misc]
               [tuple(p) for p in json.loads(pages)])  # type: ignore[misc]
-    return Kept(source, url, via, why, read_at, doc)
+    return Kept(source, url, via, why, read_at, doc, mark)
 
 
 def keep(folder: Path, kept: Kept) -> None:
     folder.mkdir(parents=True, exist_ok=True)
-    path = place_file(folder, kept.source)
+    path = place_file(folder, kept.source, kept.mark)
     temp = path.with_suffix(f".{secrets.token_hex(4)}.tmp")
     doc = kept.doc
     with _open(temp) as db:
@@ -187,7 +193,8 @@ def passages(folder: Path, kept: Kept, terms: list[str], room: int) -> tuple[lis
     """The passages that answer best, best first, within `room` characters, each with its text as shown; and the
     question's words found nowhere. Notes, references and the like are left out: they name a page's words without
     saying anything about them."""
-    with _open(":memory:" if kept.via == "file" else place_file(folder, kept.source)) as db:
+    on_disk = kept.via != "file" or kept.mark
+    with _open(place_file(folder, kept.source, kept.mark) if on_disk else ":memory:") as db:
         _indexed(db, kept.doc)
         ranked = db.execute("SELECT first, last, bm25(passages, 3.0, 1.0) FROM passages WHERE passages MATCH ? "
                             "ORDER BY 3 LIMIT 60", (" OR ".join(f'"{t}"' for t in terms),)).fetchall()
