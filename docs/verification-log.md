@@ -492,4 +492,6 @@ Whenever an agent used the key, abc asked once, the program had it, and the agen
 
 **Tests.** 43 new ones in Python, which make 95 cases, and 12 in the window's program. No older test was changed. 95 behaviours in Python and 16 in the window were broken on purpose, one at a time or several apart from each other in one build, and each was noticed. Blanking 5 MB of output takes 2.4 seconds with one ordinary key and 7.3 with a key of 30 lines.
 
+**The full suite** on this change, on top of the repairs to the tools of sub-agents (`helper-tools-2`, b9ff892), four files at a time and those that time things alone, 20 minutes: 4,621 passed, 2 skipped, none failed. The two skipped ones need the right to make symlinks. After it only this page changed.
+
 **Not tested:** OpenRouter's models, macOS and Linux (abc keeps no such keys there yet), and an agent that sets out to decrypt the store: it runs as the user, so it could.
