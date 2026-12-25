@@ -7,6 +7,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import re
 import sys
 import time
@@ -28,7 +29,7 @@ from agent_bridge.chat.agents.plain import let_through, plain
 from agent_bridge.chat.contract import (
     ApprovalClosed, ApprovalRequested, Cleared, KeysKept, OrchestratorError, SessionEnded, SessionReady, TurnEnded, TurnStarted, UserMessage)
 from agent_bridge.chat.scripted import ScriptedOrchestrator
-from agent_bridge.chat.tools import key_command, private
+from agent_bridge.chat.tools import calls, key_command, private
 from agent_bridge.chat.tools.command import window as window_of
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="abc keeps keys on Windows only so far")
@@ -429,6 +430,18 @@ async def test_a_message_that_names_a_key_goes_with_how_to_use_it_and_others_go_
     assert "--with LATER_ONE --" in session._key_hint("now LATER_ONE")
     await session.remove_key("TOKEN")
     assert session._key_hint("use TOKEN") == ""
+
+
+async def test_a_key_taken_out_is_named_no_more_though_the_file_carries_the_same_time(window, tmp_path):
+    session, _, _ = window
+    await session.keep_keys(VALUE, "TOKEN")
+    await session.keep_keys(VALUE, "LATER_ONE")
+    assert session._key_hint("use TOKEN")
+    file = session.tools.state_dir / calls.KEYS_FILE
+    before = file.stat()
+    await session.remove_key("TOKEN")
+    os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))  # as two writes in one tick of Windows' clock
+    assert session._key_hint("use TOKEN") == "" and session._key_hint("use LATER_ONE")
 
 
 async def test_a_message_to_a_sub_agent_says_it_too_when_the_sub_agent_may_run_one(jobs, work):  # noqa: F811

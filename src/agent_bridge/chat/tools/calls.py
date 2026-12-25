@@ -186,7 +186,7 @@ class Tools:
         self._count, self._mark = 0, secrets.token_hex(2)  # of all its calls; another window's `t3` is not this one's
         self._going: set[asyncio.Task[None]] = set()
         self._asks: dict[str, tuple[Call | Run | Poll, tuple[str, str], asyncio.Future[tuple[str, str]]]] = {}  # by their ids: for what, what an "always" counts for, and the answer
-        self._key_names: tuple[int, list[str]] = (0, [])  # when their file was written, and the names in it
+        self._key_names: tuple[tuple[int, ...], list[str]] = ((), [])  # which writing of their file was read, and the names in it
         self._closing: set[asyncio.Task[Any]] = set()
         self._closed = False
 
@@ -222,9 +222,10 @@ class Tools:
         """What goes to an agent after a text that names a key of the owner's: how to use it. Small models know of `abc key`
         and still ask for the key itself."""
         try:
-            written = (self.state_dir / KEYS_FILE).stat().st_mtime_ns
+            file = (self.state_dir / KEYS_FILE).stat()
         except OSError:
             return ""
+        written = (file.st_mtime_ns, file.st_ino, file.st_size)  # two writes in one tick of the clock carry the same time
         if self._key_names[0] != written:
             from agent_bridge.chat.tools import private
 
