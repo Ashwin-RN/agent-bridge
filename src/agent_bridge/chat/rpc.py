@@ -224,21 +224,9 @@ class RpcPeer:
         proc = self._proc
         if proc is None:
             return
-        try:
-            if proc.stdin is not None and not proc.stdin.is_closing():
-                proc.stdin.close()
-        except Exception:
-            pass
-        from agent_bridge.process_control import _wait_for_leader_exit, close_transport
+        from agent_bridge.process_control import close_process, close_transport
 
-        try:
-            await asyncio.wait_for(_wait_for_leader_exit(proc), timeout=self._close_grace)
-        except (TimeoutError, asyncio.TimeoutError):
-            pass
-        try:
-            await self._managed.terminate()
-        except Exception:
-            self._managed.terminate_sync()
+        await close_process(proc, self._managed, self._close_grace)
         current = asyncio.current_task()
         tasks = [t for t in [*self._tasks, *self._drains] if t is not current]
         for task in tasks:
@@ -348,24 +336,10 @@ class RpcPeer:
     # --- reading ------------------------------------------------------------------------------
 
     async def _read_stdout(self) -> None:
+        from agent_bridge.process_control import each_line
+
         assert self._proc is not None and self._proc.stdout is not None
-        stream = self._proc.stdout
-        buf = b""
-        while True:
-            chunk = await stream.read(_READ_CHUNK)
-            if not chunk:
-                break
-            buf += chunk
-            start = 0
-            while True:
-                cut = buf.find(b"\n", start)
-                if cut < 0:
-                    break
-                await self._line(buf[start:cut])
-                start = cut + 1
-            buf = buf[start:]
-        if buf.strip():
-            await self._line(buf)
+        await each_line(self._proc.stdout, self._line)
 
     async def _read_stderr(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None

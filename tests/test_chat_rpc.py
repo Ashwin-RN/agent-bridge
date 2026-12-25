@@ -276,6 +276,27 @@ async def test_a_reply_line_of_two_megabytes_is_read_whole(tmp_path: Path) -> No
     await play.peer.close()
 
 
+async def test_lines_that_come_in_pieces_are_read_whole_and_so_is_a_last_one_without_its_newline(tmp_path: Path) -> None:
+    lines = [json.dumps({"method": f"m{n}", "params": "é" * 60_000}, ensure_ascii=False).encode("utf-8") for n in range(4)]
+    wire = tmp_path / "wire"
+    wire.write_bytes(b"\n".join([lines[0], b"", lines[1], b"  ", *lines[2:]]))
+    sends = ("import sys, time\n"
+             "text = open(sys.argv[1], 'rb').read()\n"
+             "for start in range(0, len(text), 33_333):\n"  # through characters, and newlines anywhere in a piece
+             "    sys.stdout.buffer.write(text[start:start + 33_333]); sys.stdout.flush(); time.sleep(0.005)\n")
+    notes: list[tuple[str, Any]] = []
+
+    async def note(method: str, params: Any) -> None:
+        notes.append((method, params))
+
+    left = asyncio.Event()
+    peer = RpcPeer(name="pieces", on_notification=note, on_exit=lambda code, tail: left.set())
+    await peer.start([sys.executable, "-c", sends, str(wire)], cwd=str(tmp_path), env=dict(os.environ))
+    await asyncio.wait_for(left.wait(), WAIT)
+    await peer.close()
+    assert notes == [(f"m{n}", "é" * 60_000) for n in range(4)]
+
+
 async def test_non_ascii_text_round_trips_unchanged(tmp_path: Path) -> None:
     text = "I’ll café 日本"
     play = Play(tmp_path, [

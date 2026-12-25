@@ -12,7 +12,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from ctypes import wintypes
 from typing import Any
 
@@ -1039,6 +1039,42 @@ async def spawn_managed_process(
     if result is None:
         raise asyncio.CancelledError()
     return result
+
+
+async def each_line(stream: asyncio.StreamReader, handle: Callable[[bytes], Awaitable[None]]) -> None:
+    """Awaits `handle` with each line of `stream` as it comes, without its newline, and at the end with what stands
+    after the last newline, unless that is blank. Each chunk is split once and a line is joined once, so a long line (a
+    session's history, a picture) takes time by its length and not by its square."""
+    held: list[bytes] = []
+    while chunk := await stream.read(1 << 16):
+        first, *rest = chunk.split(b"\n")
+        held.append(first)
+        if rest:
+            lines = [b"".join(held), *rest]
+            held = [lines.pop()]
+            for line in lines:
+                await handle(line)
+    last = b"".join(held)
+    if last.strip():
+        await handle(last)
+
+
+async def close_process(proc: asyncio.subprocess.Process, managed: ManagedProcess, grace: float) -> None:
+    """Ends a program that is talked to over its stdin: closes that, gives the program up to `grace` seconds to leave
+    by itself, then ends what is left of its process tree."""
+    try:
+        if proc.stdin is not None and not proc.stdin.is_closing():
+            proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(_wait_for_leader_exit(proc), timeout=grace)
+    except asyncio.TimeoutError:
+        pass
+    try:
+        await managed.terminate()
+    except Exception:
+        managed.terminate_sync()
 
 
 def close_transport(proc: asyncio.subprocess.Process) -> None:
