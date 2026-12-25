@@ -179,6 +179,16 @@ def not_trusted_line(hooks_list: Any, command: str, override: str) -> str | None
 
 # --- the hook -------------------------------------------------------------------------------------
 
+def shell_tokens(command: str) -> list[str]:
+    """The words of a command line and the marks between its commands, each with its quotes, and a `;` at the end.
+    Raises `ValueError` for quotes that do not close."""
+    lexer = shlex.shlex(command, posix=False, punctuation_chars=PUNCTUATION)
+    lexer.whitespace = " \t\r"
+    lexer.commenters = ""
+    lexer.whitespace_split = True
+    return [*lexer, ";"]
+
+
 def reads_a_file(command: Any, depth: int = 0) -> bool:
     """Whether the command prints a file, so its result is left whole. True when unsure: a command that is not text,
     or that cannot be split into words. The command is split into commands at every `;`, `&&`, `|`, `&`, line end,
@@ -196,15 +206,10 @@ def reads_a_file(command: Any, depth: int = 0) -> bool:
     if not isinstance(command, str) or depth > 2:
         return True
     try:
-        lexer = shlex.shlex(command, posix=False, punctuation_chars=PUNCTUATION)
-        lexer.whitespace = " \t\r"
-        lexer.commenters = ""
-        lexer.whitespace_split = True
-        tokens = list(lexer)
+        tokens = shell_tokens(command)
     except ValueError:  # quotes that do not close
         return True
     words: list[str] = []
-    tokens = [*tokens, ";"]
     for i, token in enumerate(tokens):
         if token == "<" and i + 1 < len(tokens) and not all(char in PUNCTUATION for char in tokens[i + 1]):
             return True  # `cat < big.txt`: a file given as the command's input
@@ -241,19 +246,7 @@ def _command_reads(words: list[str], depth: int) -> bool:
                 return reads_a_file(inner, depth + 1)
         return False
     if verb in READERS:
-        valued = VALUED.get(verb, set())
-        operands: list[str] = []
-        scripted = verb in SCRIPTED
-        skip = False
-        for word in rest:
-            if skip:
-                skip = False
-            elif word in valued:
-                skip = True
-                scripted = scripted and word not in ("-e", "-f", "--expression", "--file")
-            elif not word.startswith("-"):
-                operands.append(word)
-        return len(operands) > (1 if scripted else 0)
+        return bool(_reader_files(verb, rest))
     if verb == "git":
         while rest and rest[0].startswith("-"):  # `git -C dir`, `git --no-pager`, `git -c k=v`
             rest = rest[2:] if rest[0] in ("-C", "-c") else rest[1:]
@@ -452,16 +445,11 @@ def reads_saved(command: str, stems: list[str], depth: int = 0) -> set[str]:
     if depth > 2:
         return set()
     try:
-        lexer = shlex.shlex(command, posix=False, punctuation_chars=PUNCTUATION)
-        lexer.whitespace = " \t\r"
-        lexer.commenters = ""
-        lexer.whitespace_split = True
-        tokens = list(lexer)
+        tokens = shell_tokens(command)
     except ValueError:  # quotes that do not close: nothing is claimed
         return set()
     found: set[str] = set()
     words: list[str] = []
-    tokens = [*tokens, ";"]
     given = False  # the word after `<`: a file given as the command's input
     for token in tokens:
         punctuation = bool(token) and all(char in PUNCTUATION for char in token)

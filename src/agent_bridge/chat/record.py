@@ -2030,18 +2030,12 @@ def command_files(command: str) -> tuple[list[str], bool]:
     """The files a command line reads (`cat x`, `Get-Content x`, `sed -n 1,9p x`), and whether it searches (`rg`,
     `grep`, `findstr`, `Select-String`): read with the words the big-results hook reads (`big_results.READERS`,
     `SEARCHERS`). A search's files are not taken as read."""
-    import shlex
-
     from agent_bridge.chat import big_results as big
     from agent_bridge.stream_events import unwrap_shell_command
 
     command = unwrap_shell_command(command[:COMMAND_FILES_LOOK])  # `bash -lc '...'`, `powershell -Command '...'`
     try:
-        lexer = shlex.shlex(command, posix=False, punctuation_chars=big.PUNCTUATION)
-        lexer.whitespace = " \t\r"
-        lexer.commenters = ""
-        lexer.whitespace_split = True
-        tokens = [*lexer, ";"]
+        tokens = big.shell_tokens(command)
     except ValueError:
         return [], False
     read: list[str] = []

@@ -1274,6 +1274,22 @@ WIDTH = 70  # a view's line is wrapped to this, so it fits a narrow /usage panel
 HOOK_TIME_STEP = 1.0  # an older count line's time is whole seconds: a call is after its result from its next second on
 
 
+_ROW_COLUMNS = "ts, session_id, route, model, effort, kind, name, counts_json"
+
+
+def _rows_of(stored: Iterable[tuple[Any, ...]]) -> list[Row]:
+    """The rows read as `_ROW_COLUMNS`; one whose counts cannot be read is left out."""
+    rows = []
+    for ts, session, route, model, effort, kind, name, counts in stored:
+        try:
+            loaded = json.loads(counts)
+        except ValueError:
+            continue
+        rows.append(Row(kind, name, loaded if isinstance(loaded, dict) else {}, session_id=session, route=route,
+                        model=model, effort=effort, ts=ts))
+    return rows
+
+
 def read_rows(state_dir: Path, *, session_ids: Iterable[str] | None = None,
               names: Iterable[tuple[str, str]] | None = None) -> list[Row] | None:
     """The table's rows (all, or those of the sessions given, of the kinds and names given), with the hook's count
@@ -1287,21 +1303,14 @@ def read_rows(state_dir: Path, *, session_ids: Iterable[str] | None = None,
                 return None
             ids = list(session_ids) if session_ids is not None else None
             where = f" WHERE session_id IN ({', '.join('?' * len(ids))})" if ids else (" WHERE 0" if ids == [] else "")
-            got = conn.execute(f"SELECT ts, session_id, route, model, effort, kind, name, counts_json FROM {TABLE}"
+            got = conn.execute(f"SELECT {_ROW_COLUMNS} FROM {TABLE}"
                                f"{where} ORDER BY id", ids or ()).fetchall()
             offsets = {fold_name: _last_offset(conn, fold_name) for _, fold_name, _ in FOLDED}
         finally:
             conn.close()
     except (sqlite3.Error, OSError, ValueError):
         return None
-    rows = []
-    for ts, session, route, model, effort, kind, name, counts in got:
-        try:
-            loaded = json.loads(counts)
-        except ValueError:
-            continue
-        rows.append(Row(kind, name, loaded if isinstance(loaded, dict) else {}, session_id=session, route=route,
-                        model=model, effort=effort, ts=ts))
+    rows = _rows_of(got)
     for name, fold_name, reader in FOLDED:
         try:
             _, entries = _read_lines(_counts_file(state_dir, name), offsets[fold_name])
@@ -1329,7 +1338,7 @@ def session_rows(state_dir: Path, session_ids: Sequence[str], kinds: Sequence[st
                 return None
             if not ids or not kinds:
                 return []
-            got = conn.execute(f"SELECT ts, session_id, route, model, effort, kind, name, counts_json FROM {TABLE} "
+            got = conn.execute(f"SELECT {_ROW_COLUMNS} FROM {TABLE} "
                                f"WHERE session_id IN ({', '.join('?' * len(ids))}) "
                                f"AND kind IN ({', '.join('?' * len(kinds))}) ORDER BY ts, id",
                                (*ids, *kinds)).fetchall()
@@ -1337,15 +1346,7 @@ def session_rows(state_dir: Path, session_ids: Sequence[str], kinds: Sequence[st
             conn.close()
     except (sqlite3.Error, OSError, ValueError):
         return None
-    rows = []
-    for ts, session, route, model, effort, kind, name, counts in got:
-        try:
-            loaded = json.loads(counts)
-        except ValueError:
-            continue
-        rows.append(Row(kind, name, loaded if isinstance(loaded, dict) else {}, session_id=session, route=route,
-                        model=model, effort=effort, ts=ts))
-    return rows
+    return _rows_of(got)
 
 
 BIG_RESULT_NAMES = {("mechanism", "big_result"), ("mechanism", "big_result_fetch"), ("mechanism", "big_result_kept")}
