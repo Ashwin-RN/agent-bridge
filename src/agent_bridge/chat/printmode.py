@@ -92,8 +92,10 @@ SCREEN_COMMANDS: dict[str, str | None] = {
     "jobs": None,
     "rc": None,
     "fast": None,
+    "private": None,
 }
 
+PRIVATE_REFUSED = "/private is a command of the chat screen: in a terminal, give abc key add NAME instead. Nothing was sent."
 # `/mcp add` and `/mcp remove` change the agent's own config only once the user has confirmed on the screen (contract
 # rule 16). Print mode has none: such a line is refused whatever its case or spacing, and never sent to the agent.
 MCP_EDIT_REFUSED = ("/mcp add and /mcp remove need the chat screen, to show the change and ask before it is made. "
@@ -433,6 +435,8 @@ class _PrintRun:
         if (code := await self._take_before_send()) is not None:
             return code
         caps = self.ready.capabilities
+        if mcp_edit.private_line(text):
+            return self._fail(PRIVATE_REFUSED)
         kind = mcp_edit.mcp_kind(text)  # before any other look at the text: a BOM may stand before the slash
         if kind == mcp_edit.EDIT:
             return self._fail(MCP_EDIT_REFUSED)

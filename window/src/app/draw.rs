@@ -62,12 +62,17 @@ impl App {
         }
         let most = under.area.height.saturating_sub(KEPT_LINES) as usize;
         let palette = &self.skin.palette;
-        if let Some(ask) = self.asks.front_mut() {
+        let private = self.private_open();
+        if let Some(ask) = self.asks.front_mut().filter(|_| !private) {
             let sheet = ask.draw(width.saturating_sub(4).max(1), most, palette);
             under.sheet(&sheet, Some(&mut ask.editor), palette);
         } else if let Some(dialog) = &mut self.dialog {
             let sheet = dialog.draw(width.saturating_sub(4).max(1), most, palette, &self.facts);
-            under.sheet(&sheet, None, palette);
+            under.sheet(&sheet, dialog.editor(), palette);
+            if private && !self.asks.is_empty() {
+                let waits = Ln::of(palette.fg("WARNING"), "  Your agent asks something: Esc closes this and shows it");
+                under.line(&waits, None);
+            }
         } else {
             let strip = self.working.is_some() && settings::saved(&self.facts, &["strip"]).as_deref() != Some("off");
             let edge = if strip && !self.skin.strip.is_empty() {
@@ -221,7 +226,8 @@ impl Stack<'_> {
     /// A dialog under its rule, two cells in from both edges.
     fn sheet(&mut self, sheet: &Sheet, editor: Option<&mut Editor>, palette: &Palette) {
         let place = self.take(sheet.lines.len() as u16 + 1);
-        Ln::of(palette.fg("ACCENT"), "─".repeat(place.width as usize)).draw(self.buf, place.x, place.y, place.width);
+        let rule = Ln::of(palette.fg(sheet.colour.unwrap_or("ACCENT")), "─".repeat(place.width as usize));
+        rule.draw(self.buf, place.x, place.y, place.width);
         let inner = Rect::new(place.x + 2, place.y + 1, place.width.saturating_sub(4), place.height.saturating_sub(1));
         for (n, line) in sheet.lines.iter().enumerate().take(inner.height as usize) {
             line.draw(self.buf, inner.x, inner.y + n as u16, inner.width);

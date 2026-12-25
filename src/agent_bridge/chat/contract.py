@@ -971,6 +971,14 @@ class AgentColumn:
 WindowEvent = (ChatEvent | Hello | UserMessage | Working | Waiting | GivenBack | Resuming | PlanLimits | Cleared)
 
 
+@dataclass(frozen=True)
+class KeysKept:
+    """The names of the owner's keys there are now, and what there is to say of the last change."""
+
+    names: tuple[str, ...] = ()
+    note: str = ""
+
+
 class WindowCalls(Protocol):
     """What the window may ask. Each is answered with its result, or with an `OrchestratorError` whose line the window
     shows. What a call brings about comes as events."""
@@ -1022,6 +1030,15 @@ class WindowCalls(Protocol):
     async def apply_mcp_change(self, change_id: str) -> None: ...
 
     async def drop_mcp_change(self, change_id: str) -> None: ...
+
+    async def keys(self) -> KeysKept:
+        """The owner's own keys (`tools/private.py`), for `/private`."""
+
+    async def keep_keys(self, text: str, name: str = "") -> KeysKept:
+        """Keeps the keys in `text`, the one of `name` or an `.env` file's. `text` goes to Windows' encrypted store and
+        nowhere else: into no message, history, record or log."""
+
+    async def remove_key(self, name: str) -> KeysKept: ...
 
     async def files(self) -> tuple[str, ...]:
         """The project's files, for `@`."""

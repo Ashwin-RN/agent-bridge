@@ -315,7 +315,7 @@ class RpcPeer:
             raise RpcClosed(f"{self.name} is not running.")
         if self._jsonrpc_field:
             msg = {"jsonrpc": "2.0", **msg}
-        data = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+        data = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8", "replace")  # half a pair of UTF-16 is no text
         try:
             proc.stdin.write(data)
         except (OSError, RuntimeError) as exc:

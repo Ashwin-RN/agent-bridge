@@ -947,8 +947,11 @@ fn usage_asks_for_every_plan_and_each_line_fills_in_as_it_comes() {
     assert!(asked.contains(&"read_limits".into()) && asked.contains(&"read_plans".into()), "{asked:?}");
     let old = (Local::now() - TimeDelta::minutes(200)).to_rfc3339();
     let week = |used: f64| json!([{"name": "weekly", "label": "Week", "used_percent": used}]);
-    window.say("PlanLimits", json!({"plan": "claude", "title": "Claude plan", "limits": week(40.0), "read_at": old,
-        "reading": true}));
+    window.say(
+        "PlanLimits",
+        json!({"plan": "claude", "title": "Claude plan", "limits": week(40.0), "read_at": old,
+        "reading": true}),
+    );
     window.say("PlanLimits", json!({"plan": "nvidia", "title": "NVIDIA free tier", "note": "reports no limits"}));
     window.say("PlanLimits", json!({"plan": "agy_claude_gpt", "title": "Told of in another line"}));
     let rows = |window: &mut Window| window.screen().join("\n");
@@ -974,17 +977,220 @@ fn every_cell_has_the_themes_own_colours_and_the_empty_ones_its_page() {
     };
     let mut pages = Vec::new();
     for (theme, scene) in [("dark", "off"), ("light", "off"), ("light", "cabin-day"), ("dark", "cabin-day")] {
-        w.say("Hello", json!({"version": "1", "cwd": "C:\\work", "home": "C:\\", "agents": [], "history": [],
-            "settings": {"scene": scene, "theme": theme}}));
+        w.say(
+            "Hello",
+            json!({"version": "1", "cwd": "C:\\work", "home": "C:\\", "agents": [], "history": [],
+            "settings": {"scene": scene, "theme": theme}}),
+        );
         w.write("/");
         for _ in 0..2 {
             let cells = cells(&mut w);
             let bare: Vec<_> = cells.iter().filter(|c| c.bg == Color::Reset || c.fg == Color::Reset).collect();
             assert!(bare.is_empty(), "{theme}, {scene}: {} cells in the terminal's own colours", bare.len());
-            pages.push((theme, w.app.skin.palette.get("PAGE"), cells.iter().filter(|c| c.symbol() == " ").last().unwrap().bg));
+            pages.push((
+                theme,
+                w.app.skin.palette.get("PAGE"),
+                cells.iter().filter(|c| c.symbol() == " ").last().unwrap().bg,
+            ));
             w.press(KeyCode::Esc);
         }
     }
     assert!(pages.iter().all(|(_, page, drawn)| page == drawn), "{pages:?}");
     assert!(pages.iter().any(|p| p.1 != pages[0].1));
+}
+
+// --- `/private` ---
+
+/// The screen, open and with these keys kept.
+fn private(names: &[&str]) -> Window {
+    let mut w = Window::new();
+    w.write("/private");
+    w.press(KeyCode::Enter);
+    let (id, method, _) = w.only_call();
+    assert_eq!(method, "keys");
+    w.answer(json!({"id": id, "result": {"names": names}}));
+    w
+}
+
+#[test]
+fn a_pasted_key_shows_as_dots_and_goes_to_abc_by_a_call_of_its_own() {
+    let mut w = private(&["OLD_ONE"]);
+    assert!(w.shows("OLD_ONE"));
+    w.app.paste("# mine\nGH_TOKEN=sk-made-up\nexport B = two==\n", false);
+    assert!(w.shows("GH_TOKEN=•••••") && w.shows("export B =•••••") && !w.shows("made") && !w.shows("mine"));
+    assert!(!w.shows("two"));
+    w.press(KeyCode::Enter);
+    let (id, method, params) = w.only_call();
+    let text = "# mine\nGH_TOKEN=sk-made-up\nexport B = two==\n";
+    assert_eq!((method.as_str(), params), ("keep_keys", json!({"text": text, "name": ""})));
+    w.answer(json!({"id": id, "result": {"names": ["B", "GH_TOKEN"], "note": "Kept GH_TOKEN, B."}}));
+    assert!(w.shows("Kept GH_TOKEN, B.") && !w.shows("•"));
+    w.press(KeyCode::Esc);
+    assert!(!w.shows("Private:") && w.app.prompt.editor.text.is_empty());
+    w.press(KeyCode::Up); // the history has the command and nothing of the key
+    assert_eq!(w.app.prompt.editor.text, "/private");
+}
+
+#[test]
+fn a_key_pasted_alone_is_asked_its_name_and_comes_back_when_it_is_refused() {
+    let mut w = private(&[]);
+    w.app.paste("c2stbWFkZQ==", false); // ends as `NAME=` does, and is none
+    assert!(w.shows("••••••••••••") && !w.shows("c2st"));
+    w.press(KeyCode::Enter);
+    assert!(w.calls().is_empty() && w.shows("What is this key called?"));
+    w.write("MY KEY");
+    assert!(w.shows("MY KEY"));
+    w.press(KeyCode::Enter);
+    let (id, _, params) = w.only_call();
+    assert_eq!(params, json!({"text": "c2stbWFkZQ==", "name": "MY KEY"}));
+    w.answer(json!({"id": id, "error": {"code": 1, "message": "Letters only."}}));
+    assert!(w.shows("Letters only.") && w.shows("MY KEY"));
+    w.press(KeyCode::Esc);
+    assert!(w.shows("••••••••••••"));
+}
+
+#[test]
+fn a_key_is_taken_out_with_delete_pressed_twice() {
+    let mut w = private(&["A", "B"]);
+    w.press(KeyCode::Delete); // on none
+    w.press(KeyCode::Down);
+    w.press(KeyCode::Down);
+    w.press(KeyCode::Delete);
+    assert!(w.calls().is_empty() && w.shows("❯ B  Delete again"));
+    w.press(KeyCode::Up);
+    w.press(KeyCode::Delete);
+    assert!(w.calls().is_empty());
+    w.press(KeyCode::Delete);
+    let (_, method, params) = w.only_call();
+    assert_eq!((method.as_str(), params), ("remove_key", json!({"name": "A"})));
+}
+
+#[test]
+fn a_question_waits_while_a_key_is_typed_and_none_of_it_is_taken_for_an_answer() {
+    let mut w = private(&[]);
+    w.approval("rm");
+    assert!(w.shows("Your agent asks something") && !w.shows("Run rm?"));
+    w.look();
+    w.write("1");
+    w.app.paste("1\n", false);
+    assert!(w.calls().is_empty());
+    w.press(KeyCode::Esc);
+    assert!(w.shows("Run rm?"));
+}
+
+#[test]
+fn a_key_typed_after_the_command_opens_the_screen_with_it_and_is_sent_to_nobody() {
+    let mut w = Window::new();
+    w.write("/private A=made-up");
+    w.press(KeyCode::Enter);
+    assert_eq!(w.only_call().1, "keys");
+    assert!(w.shows("A=•••••••") && !w.shows("made-up"));
+    w.press(KeyCode::Esc);
+    w.press(KeyCode::Up);
+    assert!(!w.app.prompt.editor.text.contains("made-up"));
+}
+
+#[test]
+fn a_key_after_the_command_is_sent_to_nobody_however_it_is_written_and_whatever_is_open() {
+    for open in [false, true] {
+        let mut w = Window::new();
+        if open {
+            w.say("TaskUpdated", json!({"task_id": "t1", "state": "started", "kind": "agent", "name": "a", "activity": true, "messages": true}));
+            w.app.open_task(Some(0));
+            w.calls();
+        }
+        w.app.act(Act::SendNow(" /private A=made-up".into()));
+        assert_eq!(w.only_call().1, "keys");
+        w.press(KeyCode::Esc);
+        w.app.act(Act::Submit("  /Private\nA=made-up".into()));
+        assert_eq!(w.only_call().1, "keys");
+        assert!(w.shows("A=•••••••") && !w.shows("made-up"));
+    }
+}
+
+#[test]
+fn what_opens_while_a_key_is_typed_waits_until_the_screen_is_closed() {
+    let mut w = private(&[]);
+    w.app.paste("made-up", false);
+    w.say("McpChangeReady", json!({"change_id": "m1", "lines": ["add probe"], "loads": ""}));
+    assert!(w.shows("•••••••") && !w.shows("add probe"));
+    w.write("1");
+    w.press(KeyCode::Enter);
+    assert!(w.calls().is_empty() && w.shows("What is this key called?"));
+    w.press(KeyCode::Esc); // to the key
+    w.press(KeyCode::Esc);
+    assert!(w.shows("add probe") && !w.shows("•"));
+}
+
+#[test]
+fn only_names_of_an_env_file_show_and_a_key_of_several_lines_is_one_key() {
+    let mut w = private(&[]);
+    w.app.paste("D=\"-----BEGIN\nab=cd\\\"\nef=gh\" # x\nMY_KEY==abc\nE='it' \nF=1", false);
+    for name in ["D=•", "MY_KEY=•", "E=•", "F=•"] {
+        assert!(w.shows(name), "{name}");
+    }
+    assert!(!w.shows("ab=") && !w.shows("ef="));
+    w.press(KeyCode::Enter);
+    assert_eq!(w.only_call().2["name"], "");
+    let mut w = private(&[]);
+    w.app.paste("-----BEGIN\nab=cd\nEND", false);
+    assert!(!w.shows("ab="));
+    w.press(KeyCode::Enter);
+    assert!(w.calls().is_empty() && w.shows("What is this key called?"));
+}
+
+#[test]
+fn a_late_list_of_names_takes_neither_a_key_that_was_sent_nor_what_was_said_of_it() {
+    let mut w = Window::new();
+    w.write("/private BAD");
+    w.press(KeyCode::Enter);
+    let list = w.only_call().0;
+    w.press(KeyCode::Enter);
+    w.write("NO NAME");
+    w.press(KeyCode::Enter);
+    let kept = w.only_call().0;
+    w.answer(json!({"id": list, "result": {"names": ["OLD"], "note": ""}}));
+    w.answer(json!({"id": kept, "error": {"code": 1, "message": "Letters only."}}));
+    assert!(w.shows("Letters only.") && w.shows("NO NAME") && w.shows("OLD"));
+}
+
+#[test]
+fn more_of_a_key_pasted_where_its_name_goes_is_hidden_and_joins_the_key() {
+    let mut w = private(&[]);
+    w.app.paste("made-up-one", false);
+    w.press(KeyCode::Enter); // as Windows may give the first line's end of a paste
+    w.app.paste("made-up-two", false);
+    assert!(!w.shows("made") && w.shows("•••••••••••"));
+    w.press(KeyCode::Enter);
+    w.app.paste("MY_KEY", false);
+    assert!(w.shows("MY_KEY"));
+    w.press(KeyCode::Enter);
+    assert_eq!(w.only_call().2, json!({"text": "made-up-one\nmade-up-two", "name": "MY_KEY"}));
+}
+
+#[test]
+fn a_connection_string_is_a_key_and_not_a_name_with_one() {
+    let mut w = private(&[]);
+    w.app.paste("DefaultEndpoints=https;AccountKey=made", false);
+    assert!(!w.shows("Default"));
+    w.press(KeyCode::Enter);
+    assert!(w.calls().is_empty() && w.shows("What is this key called?") && w.shows("what stands before the ="));
+    let mut w = private(&[]);
+    w.app.paste("api_key=made", false);
+    assert!(w.shows("api_key=••••"));
+}
+
+#[test]
+fn a_line_with_a_key_is_not_brought_back_and_a_quick_esc_answers_no_question() {
+    let mut w = Window::new();
+    w.write(" /private made-up");
+    w.press(KeyCode::Esc);
+    w.press(KeyCode::Esc);
+    w.press(KeyCode::Up);
+    assert!(w.app.prompt.editor.text.is_empty());
+    let mut w = private(&[]);
+    w.approval("rm");
+    w.press(KeyCode::Esc);
+    w.press(KeyCode::Esc);
+    assert!(w.calls().is_empty() && w.shows("Run rm?"));
 }

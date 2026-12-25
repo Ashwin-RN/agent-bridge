@@ -15,7 +15,7 @@ Rules kept here:
 - a random token per window (`secrets.token_urlsafe`), compared in constant time; a request without it gets nothing
   but a refusal, and nothing of the request is acted on;
 - one request line of at most `wire.MAX_REQUEST` bytes, read within `wire.READ_SECONDS`; one reply;
-- a job's own pass (`job_env`), good for `abc tool` alone and while the job is at work: what it asks is answered as that
+- a job's own pass (`job_env`), good for `abc tool` and `abc key` alone and while the job is at work: what it asks is answered as that
   job's (`AgentManager.use_tool`), so it can neither start nor read jobs, nor use what the owner allowed the lead;
 - the same requests as files in the drop folder (`wire.DROP_ENV`): `.abc-agent/<the window's process id>` in the
   window's folder, ignored by Git, only for a lead whose sandbox keeps it off the loopback (`routes.BY_FILES`); looked
@@ -45,8 +45,8 @@ HOST = "127.0.0.1"
 DROP_POLL = 0.1
 DROP_KEPT = 10.0  # a reply its command has not taken by then: the command has ended
 IGNORED = ".gitignore"
-OPS = frozenset({"start", "list", "models", "read", "tell", "stop", "page", "tool"})  # `page`: `abc page` (`chat/pages`); `tool`: `abc tool` (`chat/tools`)
-JOB_ONLY = "abc agent: a job cannot do that: its pass is for `abc tool` alone."
+OPS = frozenset({"start", "list", "models", "read", "tell", "stop", "page", "tool", "key"})  # `page`: `abc page` (`chat/pages`); `tool`, `key`: `abc tool`, `abc key` (`chat/tools`)
+JOB_ONLY = "abc agent: a job cannot do that: its pass is for `abc tool` and `abc key` alone."
 NO_TOKEN = "abc agent: refused: the request did not carry this window's token."
 
 
@@ -190,10 +190,11 @@ class AgentServer:
         if op not in OPS or not isinstance(args, dict):
             return _error("abc agent: the window does not know that request.", 2)
         try:
-            if job is not None and op != "tool":
+            if job is not None and op not in ("tool", "key"):
                 raise AgentError(JOB_ONLY)
-            text, data = await (self.manager.use_tool(job, args) if op == "tool"
-                                else self._do(op, args, cwd if isinstance(cwd, str) else ""))
+            cwd = cwd if isinstance(cwd, str) else ""
+            text, data = await (self.manager.use_tool(job, args) if op == "tool" else self.manager.use_key(job, args, cwd)
+                                if op == "key" else self._do(op, args, cwd))
         except AgentError as exc:
             return _error(str(exc), exc.code)
         return {"ok": True, "text": text, "data": data}

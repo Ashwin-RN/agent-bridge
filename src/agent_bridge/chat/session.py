@@ -40,7 +40,7 @@ from agent_bridge.chat.agents.job import Job
 from agent_bridge.chat.agents.manager import AgentManager
 from agent_bridge.chat.contract import (
     Activity, AgentColumn, ApprovalClosed, ApprovalRequested, Busy, CallFailed, Choice, Cleared, GivenBack, Hello,
-    ImageAttachment, McpChanged, McpChangeReady, MessageGuess, Notice, OrchestratorError, RateLimit,
+    ImageAttachment, KeysKept, McpChanged, McpChangeReady, MessageGuess, Notice, OrchestratorError, RateLimit,
     SessionEnded, SessionHistory, SessionInfo, SessionList, SessionOptions, SessionReady, StateChanged,
     SteerDelivered, SteerReturned, TaskActivity, TaskUpdated, TurnEnded, TurnStarted, Unsupported, UsageUpdated,
     UserMessage, Waiting, WindowEvent, Working)
@@ -72,6 +72,8 @@ ALREADY_HERE = "This window is in session {id} already."
 NO_SESSION_LIST = ("This agent keeps no list of saved sessions abc can show: this is a new session. "
                    "Give an id with -r ID, or reopen the last one with -c.")
 NO_SESSIONS_START = "There is no saved session in this folder yet, so this is a new session."
+PRIVATE = ("Nothing was sent. A key goes in on a screen of its own: type /private alone in abc's window, or run abc key add NAME in "
+           "a terminal.")
 CLEAR_LATER = "A turn is running: /clear once it ends."
 SHELL_RUNNING = "A shell command is running: Esc stops it."
 NO_MOVE_STARTING = "The session is starting"
@@ -144,6 +146,12 @@ def _mcp_kind(text: str) -> str | None:
     return mcp_edit.mcp_kind(text) or mcp_edit.mcp_kind(images.without_marks(text))
 
 
+def _no_key(text: str) -> None:
+    """Refuses a text with a `/private` line, wherever it is for: the window opens the screen for keys by itself."""
+    if mcp_edit.private_line(text) or mcp_edit.private_line(images.without_marks(text)):
+        raise OrchestratorError(PRIVATE)
+
+
 def settings_dict(settings: Any) -> dict[str, Any]:
     """abc's saved settings by their names in the file, what is not saved left out."""
     return {f.name: getattr(settings, f.name) for f in dataclasses.fields(settings)
@@ -205,6 +213,7 @@ class Session:
                                  freshen=(lambda: self.plans.freshen()) if refresher is not None else None)
         self.tools = Tools(self.tell, state_dir=self.state_dir, cwd=starter.cwd, window=lambda: self.jobs.window_id)
         self.jobs.tools = self.tools
+        self._keys_lock = asyncio.Lock()
         self._asks: dict[str, tuple[str, str]] = {}  # an edit job's question, as the window has it: (job, its id)
         self._runs_ended: list[str] = []  # jobs whose runs ended, to tell the lead of
         self._telling: asyncio.TimerHandle | None = None
@@ -515,6 +524,7 @@ class Session:
                 self._cleared()
             self.mcp.gone(ended=False)
         self.tell(ready)
+        self.tools.look_ahead()
         if agent.name in self._names():
             models_seen.remember(self.state_dir, agent.name, ready.capabilities.models, ready.capabilities.efforts,
                                  ready.model, ready.effort, plan_words(tuple(self.limits.values())))
@@ -573,6 +583,8 @@ class Session:
     def _turn_ended(self, agent: Agent, event: TurnEnded) -> None:
         self.turn = None
         self.tools.let_go()
+        if event.status == "interrupted":
+            self.tools.end_runs()
         if not event.taken:
             self.reopenable = self._reopenable_before  # the agent never took it: no conversation came of it
         if event.limited:
@@ -648,6 +660,7 @@ class Session:
     def _ended(self, agent: Agent, event: SessionEnded) -> None:
         agent.ended = True
         self.tools.let_go()
+        self.tools.end_runs()
         if self.fresh is not None:
             self.fresh.lost = True
             self.fresh.ended.set()
@@ -787,6 +800,7 @@ class Session:
         if (kind := _mcp_kind(text)) is not None:
             await self._mcp_line(text, kind)  # never kept, queued, steered or sent: it may hold secret values
             return False
+        _no_key(text)
         self.history.add(text)
         if text.startswith("/") and await self._command(text):
             return True
@@ -822,6 +836,7 @@ class Session:
     async def send_now(self, text: str) -> bool:
         """`text` (if any) and what is queued, into the running turn now; where the route takes nothing into a turn, the
         turn is stopped and they go when it has ended. Outside a turn it is a message as `submit` takes it."""
+        _no_key(text)
         if (not self.busy or self.turn is None or self.fresh is not None or text.startswith(("/", "!"))
                 or _mcp_kind(text) is not None):
             if text.strip():
@@ -869,6 +884,9 @@ class Session:
         whole, names = skills.with_named(text, self._cwd(), os.environ, owner=True)
         return sent + whole.removeprefix(text), names
 
+    def _key_hint(self, text: str) -> str:
+        return "" if text.lstrip().startswith("/") else self.tools.key_hint(text)
+
     def _tell_skills(self, names: Sequence[str]) -> None:
         if names:
             self.tell(Notice(SKILLS_GIVEN.format(names=", ".join(names))))
@@ -894,6 +912,7 @@ class Session:
             elif own:
                 sent = await handing.with_earlier(agent, text)
             sent, given = self._with_skills(agent, text, sent) if own else (sent, [])
+            sent += self._key_hint(text) if own else ""
             sent, notes = self._with_notes(sent) if own else (sent, 0)
             await handing.lines_before_send(agent, self.tell)
             self._preparing = False
@@ -953,6 +972,7 @@ class Session:
         if self.guesser is not None:
             self.guesser.steer(message_id, text)
         sent, self._steer_skills[message_id] = self._with_skills(agent, text, text)
+        sent += self._key_hint(text)
         sent, notes = self._with_notes(sent)
         self._steer_notes[message_id], self.notes[:notes] = self.notes[:notes], []
         send = agent.orchestrator.send_now if now else agent.orchestrator.steer
@@ -1134,6 +1154,39 @@ class Session:
 
     async def drop_mcp_change(self, change_id: str) -> None:
         self.mcp.drop(change_id)
+
+    # --- the owner's keys (`/private`) ---
+
+    async def keys(self) -> KeysKept:
+        return await self._keys(lambda _: "")
+
+    async def keep_keys(self, text: str, name: str = "") -> KeysKept:
+        def keep(private: Any) -> str:
+            given = private.parsed(text, name)
+            short = private.too_short(private.keep(self.state_dir, given))
+            return " ".join(filter(None, (f"Kept {', '.join(given)}.", short)))
+
+        return await self._keys(keep)
+
+    async def remove_key(self, name: str) -> KeysKept:
+        def remove(private: Any) -> str:
+            private.remove(self.state_dir, name)
+            return f"{name} is out of abc. At the service it is from, it works until you end it there."
+
+        return await self._keys(remove)
+
+    async def _keys(self, change: Callable[[Any], str]) -> KeysKept:
+        from agent_bridge.chat.tools import private  # here, as what it needs takes a while to load
+
+        def done() -> KeysKept:
+            note = change(private)
+            return KeysKept(tuple(private.names(self.state_dir)), note)
+
+        try:
+            async with self._keys_lock:  # one after the other, so that the last answer has the last names
+                return await asyncio.to_thread(done)
+        except private.KeysError as exc:
+            raise OrchestratorError(str(exc)) from exc
 
     # --- settings of the session ---
 
@@ -1398,6 +1451,7 @@ class Session:
         await self._live().orchestrator.stop_task(task_id)
 
     async def tell_task(self, task_id: str, text: str) -> None:
+        _no_key(text)
         self.history.add(text)
         line, went = await self.jobs.tell(task_id, text)
         if not went:

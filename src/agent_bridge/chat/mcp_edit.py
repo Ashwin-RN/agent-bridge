@@ -185,6 +185,12 @@ def mcp_kind(text: str) -> str | None:
     return EDIT if _EDIT.match(shown[0]) else OTHER
 
 
+def private_line(text: str) -> bool:
+    """Whether a line of `text` starts with `/private`, in any case: what stands with it may be a key, so such a text is
+    never saved in the history, queued, steered or sent."""
+    return "/private" in text.lower() and any(re.match(r"/private(?!\S)", _lead(line), re.IGNORECASE) for line in text.splitlines())
+
+
 def _unquote(value: str) -> str:
     """A value wrapped in one pair of single quotes, without them: Windows' splitting keeps single quotes."""
     return value[1:-1] if len(value) >= 2 and value[0] == value[-1] == "'" else value

@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 
-from agent_bridge.chat.mcp_edit import mcp_kind
+from agent_bridge.chat.mcp_edit import mcp_kind, private_line
 from agent_bridge.chat.settings import locked
 from agent_bridge.config import state_dir_from_env
 
@@ -16,6 +16,11 @@ KEEP = 1000
 
 def default_history_path() -> Path:
     return state_dir_from_env() / "chat" / "history.jsonl"
+
+
+def _secret(text: str) -> bool:
+    """Whether it may hold a secret value: it has an `/mcp` or a `/private` line."""
+    return mcp_kind(text) is not None or private_line(text)
 
 
 class History:
@@ -45,7 +50,7 @@ class History:
                 record = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(record, dict) and isinstance(record.get("text"), str) and mcp_kind(record["text"]) is None:
+            if isinstance(record, dict) and isinstance(record.get("text"), str) and not _secret(record["text"]):
                 entries.append(record["text"])  # a text with an /mcp line is never recalled (it may hold secrets)
         return entries, len(lines)
 
@@ -67,8 +72,8 @@ class History:
         return entries
 
     def add(self, text: str) -> None:
-        if not text.strip() or (self.entries and self.entries[-1] == text) or mcp_kind(text) is not None:
-            return  # a text with an /mcp line is never kept, in memory or on disk: it may hold secret values
+        if not text.strip() or (self.entries and self.entries[-1] == text) or _secret(text):
+            return  # never kept, in memory or on disk
         self.entries.append(text)
         if self.path is None:
             return

@@ -45,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     result.add_argument("id")
     result.add_argument("--lines", default="", metavar="START-END")
     for one in (call, result):
-        one.add_argument("--wait", type=float, default=WAIT, metavar="SECONDS", help=f"at most {wire.MAX_WAIT:.0f}")
+        one.add_argument("--wait", type=seconds, default=WAIT, metavar="SECONDS", help=f"at most {wire.MAX_WAIT:.0f}")
     return parser
 
 
@@ -70,24 +70,41 @@ def main(argv: Sequence[str] | None = None, *, environ: Any = None, stdout: Any 
         args = parse(list(sys.argv[1:] if argv is None else argv))
     except SystemExit as exc:
         return int(exc.code or 0) if isinstance(exc.code, int) else 2
-    given = [[(environ.get(name) or "").strip() for name in names] for names in (wire.WINDOW_ENV, wire.PASS_ENV)]
-    address, token, drop = next((one for one in given if one[0] and one[1]), given[0])
-    if not address or not token:
-        print(NO_WINDOW, file=stderr)
-        return 1
     sent = dict(vars(args))
     if args.do == "find":
         sent["words"] = " ".join(args.words)
     if getattr(args, "file", None):
         sent["file"] = os.path.abspath(args.file)  # the window checks where it is, and reads it
+    return ask("tool", sent, getattr(args, "wait", 0.0) + LINK_SECONDS, NO_WINDOW, environ, stdout, stderr)
+
+
+def seconds(text: str) -> float:
+    value = float(text)
+    if not value >= 0:  # also what is no number
+        raise ValueError(text)
+    return value
+
+
+def window(environ: Any) -> tuple[str, str, str]:
+    """The address, the token and the drop folder an agent of the window was given; empty where there is no window."""
+    given = [[(environ.get(name) or "").strip() for name in names] for names in (wire.WINDOW_ENV, wire.PASS_ENV)]
+    address, token, drop = next((one for one in given if one[0] and one[1]), ("", "", ""))
+    return address, token, drop
+
+
+def ask(op: str, sent: dict[str, Any], seconds: float, no_window: str, environ: Any, stdout: Any, stderr: Any) -> int:
+    """Asks the window for `abc OP`, says what it answers, and gives the exit code."""
+    address, token, drop = window(environ)
+    if not address:
+        print(no_window, file=stderr)
+        return 1
     try:
-        reply = wire.request(address, token, "tool", sent, cwd=os.getcwd(), drop=drop,
-                             timeout=min(getattr(args, "wait", 0.0), wire.MAX_WAIT) + LINK_SECONDS)
+        reply = wire.request(address, token, op, sent, cwd=os.getcwd(), drop=drop, timeout=min(seconds, wire.MAX_WAIT + LINK_SECONDS))
     except wire.WireError as exc:
-        print(str(exc).replace("abc agent", "abc tool"), file=stderr)
+        print(str(exc).replace("abc agent", f"abc {op}"), file=stderr)
         return 1
     if not reply.get("ok"):
-        print(str(reply.get("error") or "abc tool: the window refused the request."), file=stderr)
+        print(str(reply.get("error") or f"abc {op}: the window refused the request."), file=stderr)
         code = reply.get("code")
         return code if isinstance(code, int) and code > 0 else 1
     print(str(reply.get("text") or ""), file=stdout)

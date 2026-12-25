@@ -7,6 +7,7 @@ use crate::contract::{AgentColumn, ApprovalOption, ApprovalRequested, ModelChoic
 use crate::diff;
 use crate::editor::Editor;
 use crate::facts::{Facts, Panel};
+use crate::keys::{Keys, Wish};
 use crate::prompt;
 use crate::style::{Ln, Palette, Run};
 use crate::transcript::{Part, Row};
@@ -17,7 +18,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
-const POINTER: &str = "❯ ";
+pub const POINTER: &str = "❯ ";
 /// Rows of a list in view.
 const LIST_ROWS: usize = 10;
 const EDITOR_ROWS: usize = 10;
@@ -35,20 +36,22 @@ pub struct Sheet {
     pub lines: Vec<Ln>,
     pub spots: Vec<(usize, Range<usize>, usize)>,
     pub editor: Option<(usize, usize)>,
+    /// Of the rule over it, when that is not the accent.
+    pub colour: Option<&'static str>,
 }
 
 impl Sheet {
-    fn say(&mut self, palette: &Palette, runs: &[Run]) {
+    pub fn say(&mut self, palette: &Palette, runs: &[Run]) {
         self.lines.push(Ln { runs: palette.runs(runs), ..Default::default() });
     }
     /// A line a click on which picks `pick`.
-    fn row(&mut self, palette: &Palette, runs: &[Run], pick: usize) {
+    pub fn row(&mut self, palette: &Palette, runs: &[Run], pick: usize) {
         let wide = runs.iter().map(|(text, _)| text.width()).sum();
         self.spots.push((self.lines.len(), 0..wide, pick));
         self.say(palette, runs);
     }
     /// Text over as many lines as it takes.
-    fn words(&mut self, palette: &Palette, text: &str, style: &'static str, indent: usize, width: usize) {
+    pub fn words(&mut self, palette: &Palette, text: &str, style: &'static str, indent: usize, width: usize) {
         let lines: Vec<Vec<Run>> =
             text.lines().map(|l| vec![(" ".repeat(indent), ""), (l.to_string(), style)]).collect();
         self.lines.append(&mut crate::transcript::text_lines(&lines, width, indent, true, palette));
@@ -62,7 +65,7 @@ pub fn in_view(at: usize, all: usize, most: usize) -> Range<usize> {
 }
 
 /// One row down or up, round from the last to the first; nowhere in a list of none.
-fn step(at: &mut usize, all: usize, down: bool) {
+pub fn step(at: &mut usize, all: usize, down: bool) {
     if all > 0 {
         *at = (*at + if down { 1 } else { all - 1 }) % all;
     }
@@ -898,18 +901,26 @@ pub enum Dialog {
     Models(&'static str, Models),
     /// Something to read, and how far it is scrolled.
     Panel(Panel, usize),
+    /// `/private`
+    Keys(Keys),
 }
 
 pub enum Done {
     Item(What, Item),
     Model(Picked),
+    Keys(Wish),
 }
 
 impl Dialog {
+    /// The text being typed in it.
+    pub fn editor(&mut self) -> Option<&mut Editor> {
+        if let Dialog::Keys(keys) = self { Some(&mut keys.editor) } else { None }
+    }
     pub fn key(&mut self, key: &KeyEvent) -> Option<Done> {
         match self {
             Dialog::List(list) => list.key(key).map(|n| list.done(n)),
             Dialog::Models(_, models) => models.key(key).map(Done::Model),
+            Dialog::Keys(keys) => keys.key(key).map(Done::Keys),
             Dialog::Panel(_, scroll) => {
                 match key.code {
                     KeyCode::Up => *scroll = scroll.saturating_sub(1),
@@ -926,6 +937,10 @@ impl Dialog {
         match self {
             Dialog::List(list) => Some(list.done(spot)),
             Dialog::Models(_, models) => models.click(spot).map(Done::Model),
+            Dialog::Keys(keys) => {
+                keys.click(spot);
+                None
+            }
             Dialog::Panel(..) => None,
         }
     }
@@ -933,6 +948,7 @@ impl Dialog {
         match self {
             Dialog::List(list) => list.draw(width, most, palette),
             Dialog::Models(title, models) => models.draw(title, width, palette),
+            Dialog::Keys(keys) => keys.draw(width, palette),
             Dialog::Panel(panel, scroll) => {
                 let lines = crate::transcript::text_lines(&facts.panel(*panel), width, 4, true, palette);
                 let room = most.saturating_sub(2).max(1);

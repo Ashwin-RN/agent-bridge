@@ -11,6 +11,10 @@ owner is asked when the sub-agent edits; one that only reads is refused it, and 
 
 What a server writes, in a result or about its tools, is marked as its words and not the owner's. A long result is kept
 in a file under `<state dir>/chat/tools`, deleted after 30 days as other big results are, and read in parts.
+
+The window's side of `abc key` is here too: a command with keys of the owner's (`private.py`) is asked about, waited for and
+read as a call is. "Always" and "for this chat" count for that same command alone (`Command.mark`), a sub-agent that only
+reads gets no key, and a command ends when the conversation or the job it is for does.
 """
 
 from __future__ import annotations
@@ -22,10 +26,10 @@ import mimetypes
 import os
 import re
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from agent_bridge.chat.agents import wire
 from agent_bridge.chat.agents.job import AgentError
@@ -37,6 +41,7 @@ from agent_bridge.chat.tools.servers import LinkError, plain
 
 if TYPE_CHECKING:
     from agent_bridge.chat.tools.links import Link
+    from agent_bridge.chat.tools.private import Command
 
 SHOWN = 4000  # characters of a result or a tool's description the agent gets at once
 FOUND = 8  # tools named for one search
@@ -61,6 +66,18 @@ OPTIONS = (ApprovalOption(ONCE, "Yes, this once", "allow_once"),
            ApprovalOption(NO, "No", "deny"))
 HELPER_OPTIONS = (OPTIONS[0], ApprovalOption(CHAT, "Yes, and do not ask about this tool again for this sub-agent", "allow_always"),
                   ApprovalOption(ALWAYS, "Yes, always allow this tool for every sub-agent", "allow_always"), OPTIONS[3])
+KEY_OPTIONS = (OPTIONS[0], ApprovalOption(CHAT, "Yes, and do not ask about this same command again in this chat", "allow_always"),
+               ApprovalOption(ALWAYS, "Yes, always allow this same command, until a file it names changes", "allow_always"), OPTIONS[3])
+KEY_ABOUT = ("abc runs it itself, outside the agent's sandbox. The program gets the key in its environment, and the agent gets what "
+             "it prints with the key blanked out.")
+NAMED = 12  # files of a command that its question lists
+KEY = "\0key"  # stands with a command's mark where a server's name stands with a tool's
+KEY_HOW = ("[Send `abc key run --with {name} -- PROGRAM ARGS` as a command of its own, with nothing joined to it. It runs in the folder you "
+           "send it from, and what the program prints comes back with the key blanked out.]")
+KEY_NAMED = "\n\n[{names}: kept by the owner, and never shown to you. Do not ask for it.]\n"
+KEYS_FILE = Path("chat", "keys", ".private.json")  # the store of `private.py`, whose import takes a while: known here for who keeps no keys
+KEY_READS = "abc key: a sub-agent that only reads gets no key. Go on without it, and say in your answer what you needed it for."
+KEY_LEFT = "abc key: the conversation this was asked in is over, so nothing was run."
 
 
 def _sentence(text: str | None, most: int = 160) -> str:
@@ -76,7 +93,7 @@ class Asker:
     tell: Callable[[Any], None]  # where its questions go
     helper: bool = False
     asks: bool = True  # whether the owner is asked for it: not for a sub-agent that only reads
-    calls: dict[str, Call] = field(default_factory=dict)  # the lead's: of this conversation
+    calls: dict[str, Call | Run] = field(default_factory=dict)  # the lead's: of this conversation
     allowed: set[tuple[str, str]] = field(default_factory=set)  # the marks the owner allowed it, a lead for this chat
     chats: int = 0  # how many of its conversations were left, and how many turns ended
     turns: int = 0
@@ -102,6 +119,33 @@ class Call:
     text: str = ""
     failed: bool = False
     files: list[Path] = field(default_factory=list)
+    by: ClassVar[str] = "abc tool"
+    gone: ClassVar[str] = f"abc tool: {GONE}"
+
+    @property
+    def who(self) -> str:
+        return self.server.name
+
+
+@dataclass
+class Run:
+    """A command with keys of the owner's, waited for as a call is."""
+
+    id: str
+    command: Command
+    asker: Asker
+    chat: int
+    turn: int
+    task: asyncio.Task[None] | None = None
+    asking: bool = False
+    text: str = ""
+    failed: bool = False
+    by: ClassVar[str] = "abc key"
+    gone: ClassVar[str] = "abc key: the owner had not answered when your turn ended, so nothing was run."
+
+    @property
+    def who(self) -> str:
+        return self.command.words[0]
 
 
 class Tools:
@@ -110,7 +154,8 @@ class Tools:
         self._links: dict[str, Link] = {}
         self._count, self._mark = 0, secrets.token_hex(2)  # of all its calls; another window's `t3` is not this one's
         self._going: set[asyncio.Task[None]] = set()
-        self._asks: dict[str, tuple[Call, asyncio.Future[tuple[str, str]]]] = {}
+        self._asks: dict[str, tuple[Call | Run, tuple[str, str], asyncio.Future[tuple[str, str]]]] = {}  # by their ids: for what, what an "always" counts for, and the answer
+        self._key_names: tuple[int, list[str]] = (0, [])  # when their file was written, and the names in it
         self._closing: set[asyncio.Task[Any]] = set()
         self._closed = False
 
@@ -134,6 +179,55 @@ class Tools:
         except (LinkError, servers.ListError) as exc:
             raise AgentError(f"abc tool: {plain(str(exc))}") from exc
         return text, {}
+
+    def look_ahead(self) -> None:
+        """Reads the names of the owner's keys, if there are any, so that no message waits for it."""
+        if (self.state_dir / KEYS_FILE).exists():
+            reading = asyncio.create_task(asyncio.to_thread(self.key_hint, ""))
+            self._going.add(reading)
+            reading.add_done_callback(self._going.discard)
+
+    def key_hint(self, text: str) -> str:
+        """What goes to an agent after a text that names a key of the owner's: how to use it. Small models know of `abc key`
+        and still ask for the key itself."""
+        try:
+            written = (self.state_dir / KEYS_FILE).stat().st_mtime_ns
+        except OSError:
+            return ""
+        if self._key_names[0] != written:
+            from agent_bridge.chat.tools import private
+
+            try:
+                self._key_names = (written, private.names(self.state_dir))
+            except private.KeysError:
+                return ""
+        named = [name for name in self._key_names[1] if re.search(rf"(?<!\w){name}(?!\w)", text)]
+        return KEY_NAMED.format(names=", ".join(named)) + KEY_HOW.format(name=named[0]) if named else ""
+
+    async def key(self, args: Mapping[str, Any], cwd: str, asker: Asker | None = None) -> tuple[str, dict[str, Any]]:
+        """The reply to one `abc key` request, as `answer`."""
+        from agent_bridge.chat.tools import private  # here, as what it needs takes a while to load
+
+        do, asker = args.get("do"), asker or self.lead
+        names, words = ([one for one in held if isinstance(one, str)] if isinstance(held := args.get(part), list) else [] for part in ("names", "words"))
+        try:
+            if do == "list":
+                there = await asyncio.to_thread(private.names, self.state_dir)
+                return "\n".join([*there, KEY_HOW.format(name=there[0])]) if there else private.NONE, {}
+            if do == "result":
+                call_id, lines = (value if isinstance(value := args.get(part), str) else "" for part in ("id", "lines"))
+                return await self._result(asker, call_id, lines, _wait(args), Run.by), {}
+            if do != "run" or not names:
+                raise AgentError("abc key: the window does not know that request.", 2)
+            if not asker.asks:
+                raise AgentError(KEY_READS)
+            chat, turn = asker.chats, asker.turns
+            given = await asyncio.to_thread(private.values, self.state_dir, names)
+            command = await asyncio.to_thread(private.command, words, cwd, list(given))
+        except private.KeysError as exc:
+            raise AgentError(f"abc key: {plain(str(exc))}") from exc
+        run = Run(self._id(), command, asker, chat, turn)
+        return await self._start(run, self._run(run), _wait(args)), {}
 
     def _from_file(self, file: Any) -> Any:
         """What `--file` holds. An agent picks the folder its command runs in, so the file is checked and read here."""
@@ -202,30 +296,33 @@ class Tools:
         tool = await self._tool(asker, server, tool_name)
         arguments = _arguments(server.name, tool, given if isinstance(given, list) else [], whole)
         call = Call(self._id(), server, tool, arguments, asker, chat, turn)
-        asker.calls[call.id] = call
-        call.task = asyncio.create_task(self._go(call))
+        return await self._start(call, self._go(call), wait)
+
+    async def _start(self, call: Call | Run, work: Coroutine[Any, Any, None], wait: float) -> str:
+        call.asker.calls[call.id] = call
+        call.task = asyncio.create_task(work)
         self._going.add(call.task)
         call.task.add_done_callback(self._going.discard)
         return await self._reply(call, wait)
 
-    async def _result(self, asker: Asker, call_id: str, lines: str, wait: float) -> str:
+    async def _result(self, asker: Asker, call_id: str, lines: str, wait: float, by: str = Call.by) -> str:
         call = asker.calls.get(call_id)
         if call is None:
-            raise AgentError(f"abc tool: this {'job' if asker.helper else 'window'} has no call {call_id or '(none given)'}.")
+            raise AgentError(f"{by}: this {'job' if asker.helper else 'window'} has no call {call_id or '(none given)'}.")
         if not lines:
             return await self._reply(call, wait)
         match = re.fullmatch(r"(\d+)-(\d+)", lines)
         if match is None or not 0 < int(match[1]) <= int(match[2]):
-            raise AgentError("abc tool: --lines is START-END, as in 40-120.", 2)
+            raise AgentError(f"{by}: --lines is START-END, as in 40-120.", 2)
         text = "\n".join(call.text.split("\n")[int(match[1]) - 1:int(match[2])])
         return text if len(text) <= 2 * SHOWN else text[:2 * SHOWN] + "\n[abc cut this here: ask for fewer lines]"
 
-    async def _reply(self, call: Call, wait: float) -> str:
+    async def _reply(self, call: Call | Run, wait: float) -> str:
         assert call.task is not None
         await asyncio.wait({call.task}, timeout=wait)
         if not call.task.done():
-            what = "The owner has not answered yet" if call.asking else f"{call.server.name} is still at work"
-            return (f"[{what}. Do not call it again: `abc tool result {call.id} --wait 600` waits for it, with your shell's "
+            what = "The owner has not answered yet" if call.asking else f"{call.who} is still at work"
+            return (f"[{what}. Do not {'run' if isinstance(call, Run) else 'call'} it again: `{call.by} result {call.id} --wait 600` waits for it, with your shell's "
                     "longest time limit.]")
         text = self._cut(call.text, call.asker, call)
         if call.failed:
@@ -263,6 +360,51 @@ class Tools:
         except Exception as exc:  # noqa: BLE001 - the agent is told, and the window goes on
             call.failed, call.text = True, f"abc tool: the call failed: {type(exc).__name__}: {plain(str(exc))}"
 
+    async def _run(self, run: Run) -> None:
+        from agent_bridge.chat.tools import private
+
+        try:
+            await self._agreed_to_run(run)
+            given = await asyncio.to_thread(private.values, self.state_dir, run.command.names)
+            if run.chat != run.asker.chats or run.asker.helper and run.turn != run.asker.turns:
+                raise AgentError(KEY_LEFT)
+            run.text, run.failed = await private.run(run.command, given, helper=run.asker.helper)
+        except AgentError as exc:
+            run.failed, run.text = True, str(exc)
+        except private.KeysError as exc:
+            run.failed, run.text = True, f"abc key: {plain(str(exc))}"
+        except asyncio.CancelledError:
+            run.failed, run.text = True, "abc key: it was stopped, with the turn, the conversation or the job it was for."
+            raise
+        except Exception as exc:  # noqa: BLE001 - the agent is told, and the window goes on
+            run.failed, run.text = True, f"abc key: the command could not be run: {type(exc).__name__}"
+
+    async def _agreed_to_run(self, run: Run) -> None:
+        """Waits until the owner agreed to the command, with the files it names as they are now."""
+        from agent_bridge.chat.tools import private
+
+        while True:
+            mark = await asyncio.to_thread(run.command.mark)
+            always, since = await asyncio.to_thread(private.standing, self.state_dir, mark)
+            if always or (KEY, mark + since) in run.asker.allowed:
+                return
+            if await self._ask_to_run(run, mark, since) and await asyncio.to_thread(run.command.mark) == mark:
+                return
+
+    async def _ask_to_run(self, run: Run, mark: str, since: str) -> bool:
+        from agent_bridge.chat.tools import private
+
+        command, names = run.command, " and ".join(run.command.names)
+        files = await asyncio.to_thread(lambda: command.files)
+        shown = command.shown.replace("\n", "\n    ")  # what abc says stands first and further left: the command cannot pass for it
+        listed = ", ".join(files[:NAMED]) + (f" and {len(files) - NAMED} more" if len(files) > NAMED else "") if files else "none"
+        question = ApprovalRequested(
+            f"tool:{run.id}:{secrets.token_hex(3)}", "command", f"Run a command with {names}", KEY_OPTIONS, tool="abc key",
+            input={"command": plain(command.shown)}, detail=plain(f"in {command.folder}\nstarts {command.program}\nfiles it names: {listed}\n\n{shown}"),
+            heading=f"Run a command with your key{'s' if len(command.names) > 1 else ''} {names}", about=KEY_ABOUT, can_add_message=True,
+            question=f"Let the {'sub-agent' if run.asker.helper else 'agent'} run it?")
+        return await self._put(run, question, (KEY, mark + since), lambda: private.allow(self.state_dir, mark, command))
+
     def _allowed(self, asker: Asker, server: servers.Server, *tools: Any) -> list[Any]:
         """Those of `tools` that the owner allowed `asker`, as they are, for this chat or always."""
         always = servers.always(self.state_dir, server.name, asker.kept)
@@ -286,21 +428,26 @@ class Tools:
         """Waits for the owner's yes: whether it was to this call, and not to its tool while another was asked about. Raises
         `AgentError` for a no."""
         asker, name, tool = call.asker, call.server.name, call.tool.name
-        if call.turn != asker.turns:
-            raise AgentError(f"abc tool: {GONE}")
         if not asker.asks:  # the tick was taken back meanwhile
             raise AgentError("abc tool: " + UNTICKED.format(tool=tool, server=name))
         mark = servers.mark(call.server, call.tool)
-        answered: asyncio.Future[tuple[str, str]] = asyncio.get_running_loop().create_future()
-        request_id = f"tool:{call.id}:{secrets.token_hex(3)}"
-        self._asks[request_id], call.asking = (call, answered), True
         sent = json.dumps(call.arguments, indent=2, ensure_ascii=False) if call.arguments else "Nothing but the call itself."
         about = _sentence(call.tool.description or call.tool.title)
         question = ApprovalRequested(
-            request_id, "mcp", f"Use {tool} of {name}", HELPER_OPTIONS if asker.helper else OPTIONS, tool=f"{name} {tool}",
+            f"tool:{call.id}:{secrets.token_hex(3)}", "mcp", f"Use {tool} of {name}", HELPER_OPTIONS if asker.helper else OPTIONS, tool=f"{name} {tool}",
             input=call.arguments, detail=plain(sent),
             heading=plain(f"{name}: {tool}"), about=f"{name} says of it: {about}" if about else "", can_add_message=True,
             question=f"Let the {'sub-agent' if asker.helper else 'agent'} use this tool, with what is shown?")
+        return await self._put(call, question, (name, mark), lambda: servers.allow(self.state_dir, name, tool, mark, asker.kept))
+
+    async def _put(self, call: Call | Run, question: ApprovalRequested, bound: tuple[str, str], keep: Callable[[], None]) -> bool:
+        """Asks the owner: whether they said yes to this one, and not to its like while another was asked about. Raises
+        `AgentError` for a no. `bound` is what a yes for more than once counts for, and `keep` writes one for always."""
+        asker, request_id = call.asker, question.request_id
+        if call.turn != asker.turns:
+            raise AgentError(call.gone)
+        answered: asyncio.Future[tuple[str, str]] = asyncio.get_running_loop().create_future()
+        self._asks[request_id], call.asking = (call, bound, answered), True
         try:
             asker.tell(question)
             option, note = await answered
@@ -312,24 +459,24 @@ class Tools:
             call.asking = False
         asker.tell(ApprovalClosed(request_id, "answered" if option else "cancelled"))
         if option == ALWAYS:
-            await asyncio.to_thread(servers.allow, self.state_dir, name, tool, mark, asker.kept)
+            await asyncio.to_thread(keep)
         if option in (CHAT, ALWAYS) and call.chat == asker.chats:
-            asker.allowed.add((name, mark))
-            for other, future in list(self._asks.values()):  # the same tool, asked for beside it
+            asker.allowed.add(bound)
+            for other, its, future in list(self._asks.values()):  # the same tool or command, asked for beside it
                 same = other.asker is asker or option == ALWAYS and other.asker.helper and asker.helper
-                if same and other.server.name == name and servers.mark(other.server, other.tool) == mark and not future.done():
+                if same and its == bound and not future.done():
                     future.set_result((ANOTHER, ""))
         if option in (ONCE, CHAT, ALWAYS, ANOTHER):
             return option != ANOTHER  # what they add to a yes, the window sends as their next message
-        raise AgentError(f"abc tool: {GONE}" if not option else "abc tool: the owner said no."
+        raise AgentError(call.gone if not option else f"{call.by}: the owner said no."
                          + (f" They said: {note}" if note else " Do not try it another way; ask them if you need it."))
 
     def answered(self, request_id: str, option_id: str, message: str | None) -> bool:
         """The owner's answer, when the question was one of these."""
         if (asked := self._asks.get(request_id)) is None:
             return request_id.startswith("tool:")  # over already
-        if not asked[1].done():
-            asked[1].set_result((option_id if option_id in (ONCE, CHAT, ALWAYS) else NO, (message or "").strip()))
+        if not asked[2].done():
+            asked[2].set_result((option_id if option_id in (ONCE, CHAT, ALWAYS) else NO, (message or "").strip()))
         return True
 
     def let_go(self, asker: Asker | None = None) -> None:
@@ -337,13 +484,22 @@ class Tools:
         about to be."""
         asker = asker or self.lead
         asker.turns += 1
-        for call, future in list(self._asks.values()):
+        for call, _, future in list(self._asks.values()):
             if call.asker is asker and not future.done():
                 future.set_result(("", ""))
+        if asker.helper:
+            self.end_runs(asker)
+
+    def end_runs(self, asker: Asker | None = None) -> None:
+        """Stops the commands with a key that are still at work for `asker`, the lead by default."""
+        for call in (asker or self.lead).calls.values():
+            if isinstance(call, Run) and call.task is not None:
+                call.task.cancel()
 
     def left(self) -> None:
         """The lead's conversation is left, with what was allowed for it and what its calls gave."""
         self.let_go()
+        self.end_runs()
         self.lead.chats += 1
         self.lead.allowed.clear()
         self.lead.calls.clear()
@@ -439,7 +595,7 @@ class Tools:
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(data)
 
-    def _cut(self, text: str, asker: Asker, call: Call | None = None) -> str:
+    def _cut(self, text: str, asker: Asker, call: Call | Run | None = None) -> str:
         """The start of a long text, and how to read the rest."""
         if len(text) <= SHOWN:
             return text
@@ -454,7 +610,7 @@ class Tools:
         head = head[:head.rfind("\n")] if "\n" in head[SHOWN // 2:] else head
         lines = text.count("\n") + 1
         return (f"{head}\n[abc left out {len(text) - len(head):,} characters: this is up to line {head.count(chr(10)) + 1:,} of "
-                f"{lines:,}. `abc tool result {call.id} --lines START-END` gives others; the whole is in {file}]")
+                f"{lines:,}. `{call.by} result {call.id} --lines START-END` gives others; the whole is in {file}]")
 
 
 def _ending(kind: str) -> str:

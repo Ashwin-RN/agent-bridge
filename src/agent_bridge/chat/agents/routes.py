@@ -54,11 +54,13 @@ WINDOW_ENV = (*wire.WINDOW_ENV, *wire.PASS_ENV)  # how a lead, or another job, r
 # A lead's standing line (`SessionOptions.agents_note`): sent with every session, so as short as it can be.
 PAGE_NOTE = ('Web pages, PDFs and long documents: `abc page URL-or-FILE "question"` gives the passages that answer; '
              "ask again in the page's own words when they do not. Never fetch them whole.")
+KEY_NOTE = "Never ask for a secret key in the chat: `abc key list` names those the owner keeps for you, and says how to use one."
 LEAD_NOTE = ("Sub-agents: in the shell, `abc agent start --kind " + "|".join(KINDS) + " --size " + "|".join(SIZES)
              + ' --name NAME --brief "TEXT" --files PATH... (all it is to read) [--mode edit] [--model MODEL]`. '
              "abc picks the model; use `--model` for one the owner named, or with `--why REASON` for your own choice from "
              "`abc agent models`. Here it stands in for agent-bridge's `run` tool and its skill. Send one such command a call: joined "
-             "ones ask the owner. It returns at once; you are told when the job ends, then `abc agent read ID`. Also `list`, `tell ID --text`, `stop ID`. " + PAGE_NOTE)
+             "ones ask the owner. It returns at once; you are told when the job ends, then `abc agent read ID`. Also `list`, `tell ID --text`, `stop ID`. " + PAGE_NOTE
+             + " " + KEY_NOTE)
 # The routes whose jobs can run `abc page`: a job is kept off the window, so the command reads the page in the job's
 # own shell. A job that edits asks the user before it runs a command, and on Claude Code and agy that shell reaches
 # the network; Codex's and NVIDIA's sandboxes keep it off, and a job that only reads runs no command it is not let.

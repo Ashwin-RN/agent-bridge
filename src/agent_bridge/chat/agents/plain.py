@@ -76,11 +76,11 @@ def plain(line: object, folder: str, pages: Path) -> bool:
     """Whether `line` is one command of the window's that needs no question: a `--help`; `abc agent` list, read,
     tell, stop, or start of a job that only reads, given only files in `folder`; `abc page` of a page kept in
     `pages`; `abc skill`, which only prints a skill of the owner's; `abc tool`, as the window itself asks before a call
-    (`tools/calls.py`), given only a file in `folder`."""
+    (`tools/calls.py`), given only a file in `folder`; an agent's `abc key`, as the window asks before a run too."""
     if not isinstance(line, str):
         return False
     given = words(unwrapped(line))
-    if not given or given[0] != "abc" or given[1:2] not in (["agent"], ["page"], ["skill"], ["tool"]):
+    if not given or given[0] != "abc" or given[1:2] not in (["agent"], ["page"], ["skill"], ["tool"], ["key"]):
         return False
     if given[1] == "agent":
         from agent_bridge.chat.agents.client import build_parser
@@ -90,6 +90,8 @@ def plain(line: object, folder: str, pages: Path) -> bool:
         from agent_bridge.chat.skills import parse
     elif given[1] == "tool":
         from agent_bridge.chat.tools.command import parse
+    elif given[1] == "key":
+        from agent_bridge.chat.tools.key_command import parse
     else:
         from agent_bridge.chat.pages.command import parse
     try:
@@ -99,6 +101,8 @@ def plain(line: object, folder: str, pages: Path) -> bool:
         return exc.code == 0  # argparse ends with 0 only after printing a help
     if given[1] == "skill":
         return True
+    if given[1] == "key":
+        return args.do in ("list", "run", "result")
     if given[1] == "tool":
         file = getattr(args, "file", None)
         return file is None or not glob.has_magic(file) and inside(file, folder)
@@ -116,14 +120,14 @@ def plain(line: object, folder: str, pages: Path) -> bool:
 
 
 def let_through(request: Any, folder: str) -> str | None:
-    """The answer that lets a helper's command run when it is one `abc skill`, or one `abc tool` that is `plain` for its
-    `folder`, and nothing more; None for any other."""
+    """The answer that lets a helper's command run when it is one `abc skill`, or one `abc tool` or `abc key` that is
+    `plain` for its `folder`, and nothing more; None for any other."""
     given = request.input if isinstance(request.input, dict) else {}
     line = given.get("command") or given.get("CommandLine")
     if request.kind != "command" or not isinstance(line, str):
         return None
     start = (words(unwrapped(line)) or [])[:2]
-    if start != ["abc", "skill"] and (start != ["abc", "tool"] or not plain(line, folder, Path(folder))):
+    if start != ["abc", "skill"] and (start not in (["abc", "tool"], ["abc", "key"]) or not plain(line, folder, Path(folder))):
         return None
     return next((option.id for option in request.options if option.kind == "allow_once"), None)
 

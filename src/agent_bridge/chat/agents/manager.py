@@ -422,6 +422,14 @@ class AgentManager:
             raise AgentError("abc tool: this job is not at work any more, so nothing was called.")
         return await self.tools.answer(args, job.asker if job is not None else None)
 
+    async def use_key(self, job: Job | None, args: dict[str, Any], cwd: str) -> tuple[str, dict[str, Any]]:
+        """One `abc key` request, of the lead or of a job at work."""
+        if self.tools is None:
+            raise AgentError("abc key: this window keeps no keys.")
+        if job is not None and (job.stopping or not job.run_open):
+            raise AgentError("abc key: this job is not at work any more, so nothing was run.")
+        return await self.tools.key(args, cwd, job.asker if job is not None else None)
+
     def _tool_asks(self, job: Job, event: ApprovalRequested | ApprovalClosed) -> None:
         if isinstance(event, ApprovalRequested):
             self._ask_owner(job, event)
@@ -586,15 +594,15 @@ class AgentManager:
         except Exception as exc:  # noqa: BLE001 - abc's own fault, which `_run` does not see here
             await self._fault(job, exc)
 
-    def _with_skills(self, job: Job, text: str) -> str:
-        """`text` with the skills it names, on the routes that do not open one by themselves (`skills.with_named`)."""
-        if job.chosen.route not in routes.BY_FILES:
-            return text
-        return skills.with_named(text, job.cwd, os.environ, owner=False)[0]
+    def _with_named(self, job: Job, text: str) -> str:
+        """`text` with the skills it names, on the routes that do not open one by themselves (`skills.with_named`), and how to
+        use a key it names, for a job that may (`Tools.key_hint`)."""
+        whole = skills.with_named(text, job.cwd, os.environ, owner=False)[0] if job.chosen.route in routes.BY_FILES else text
+        return whole + self.tools.key_hint(text) if self.tools is not None and job.mode == routes.EDIT else whole
 
     async def _send(self, job: Job, text: str, shown: str | None = None) -> None:
         try:
-            await job.orchestrator.send(self._with_skills(job, text))
+            await job.orchestrator.send(self._with_named(job, text))
         except Busy:
             job.next_messages.insert(0, text)  # a turn of the agent's own is running: it goes when that ends
         except OrchestratorError as exc:
@@ -781,10 +789,10 @@ class AgentManager:
         try:
             if caps.steer:
                 job.steering[message_id] = text
-                await job.orchestrator.steer(message_id, self._with_skills(job, text))
+                await job.orchestrator.steer(message_id, self._with_named(job, text))
             elif caps.send_now:
                 job.steering[message_id] = text
-                await cast(SendsNow, job.orchestrator).send_now(message_id, self._with_skills(job, text))
+                await cast(SendsNow, job.orchestrator).send_now(message_id, self._with_named(job, text))
         except OrchestratorError:
             job.steering.pop(message_id, None)
         if message_id not in job.steering and message_id not in job.steer_outcome:

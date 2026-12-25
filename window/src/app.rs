@@ -10,6 +10,7 @@ mod tests;
 use crate::contract::{self, Event, Hello, Incoming, SessionInfo, SessionList, SessionReady, TaskUpdated};
 use crate::dialog::{Answer, Ask, Dialog, Done, Item, List, Models, Picked, What};
 use crate::facts::{Facts, Panel, clock, span};
+use crate::keys::{self, Keys, Wish};
 use crate::prompt::{Act, Prompt};
 use crate::rows::{Painter, short_path};
 use crate::scene::Scene;
@@ -39,7 +40,7 @@ const PICK: &str = "Select model";
 const PICK_ANOTHER: &str = "Select another agent and model";
 
 /// The commands the window runs itself, when nothing is typed after them.
-const OWN: [(&str, &str); 10] = [
+const OWN: [(&str, &str); 11] = [
     ("model", "Choose the agent, its model and effort"),
     ("effort", "Choose the reasoning effort"),
     ("mode", "Choose the permission mode"),
@@ -50,6 +51,7 @@ const OWN: [(&str, &str); 10] = [
     ("usage", "Context, limits and the last turn's tokens, with the limits read now"),
     ("mcp", "The session's MCP servers and their states"),
     ("config", "abc's settings"),
+    ("private", "Keep keys that your agents' commands can use and your agents never see"),
 ];
 /// The commands abc (Python) runs.
 const ABCS: [(&str, &str); 6] = [
@@ -80,6 +82,8 @@ enum Asked {
     Note(String),
     /// The settings, once this one is saved.
     Saved(String),
+    /// The names of the keys, and whether a key was sent with it.
+    Keys(bool),
 }
 
 pub struct App {
@@ -93,6 +97,8 @@ pub struct App {
     prompt: Prompt,
     asks: VecDeque<Ask>,
     dialog: Option<Dialog>,
+    later: VecDeque<Dialog>,    // those that came while the screen for keys was open
+    left_keys: bool,            // the last Esc closed that screen
     sessions: Vec<SessionInfo>, // those in the list, and where the next page starts
     more_sessions: Option<String>,
     working: Option<Instant>,
@@ -129,6 +135,8 @@ impl App {
             prompt: Prompt::default(),
             asks: VecDeque::new(),
             dialog: None,
+            later: VecDeque::new(),
+            left_keys: false,
             sessions: Vec::new(),
             more_sessions: None,
             working: None,
@@ -184,7 +192,9 @@ impl App {
             Some(Asked::Message(text)) if value != json!(false) => self.prompt.remember(text),
             Some(Asked::ToTask(_, text)) => self.prompt.remember(text),
             Some(Asked::Agents(title)) => {
-                self.dialog = Models::new(contract::shaped(value)).map(|models| Dialog::Models(title, models));
+                if let Some(models) = Models::new(contract::shaped(value)) {
+                    self.open(Dialog::Models(title, models));
+                }
             }
             Some(Asked::Files) => self.prompt.have_files(contract::shaped(value)),
             Some(Asked::Counts) => self.facts.counts = contract::shaped(value),
@@ -209,6 +219,11 @@ impl App {
                     self.settings(&id);
                 }
             }
+            Some(Asked::Keys(sent)) => {
+                if let Some(Dialog::Keys(keys)) = &mut self.dialog {
+                    keys.have(contract::shaped(value), sent);
+                }
+            }
             Some(Asked::Message(_) | Asked::Limits | Asked::Stop(_)) | None => {}
         }
     }
@@ -218,6 +233,9 @@ impl App {
             && let Some(task) = self.tasks.find(id).map(|n| &self.tasks.list[n]).filter(|t| !t.running())
         {
             return self.say(&format!("{} has already ended", task.name()));
+        }
+        if let (Some(Asked::Keys(sent)), Some(Dialog::Keys(keys))) = (&why, &mut self.dialog) {
+            return keys.refuse(line, *sent);
         }
         self.painter.error(line);
         match why {
@@ -548,7 +566,8 @@ impl App {
             KeyCode::End if ctrl => return self.view().follow(),
             _ => {}
         }
-        match self.asks.front_mut() {
+        let private = self.private_open();
+        match self.asks.front_mut().filter(|_| !private) {
             Some(ask) if ask.seen() => {
                 let answer = ask.key(&key);
                 return self.answered(answer);
@@ -578,7 +597,9 @@ impl App {
     /// Text that came faster than a hand types.
     pub fn paste(&mut self, text: &str, follows: bool) {
         self.still();
-        if let Some(ask) = self.asks.front_mut().filter(|ask| ask.follows || ask.seen()) {
+        if let Some(Dialog::Keys(keys)) = &mut self.dialog {
+            keys.paste(text);
+        } else if let Some(ask) = self.asks.front_mut().filter(|ask| ask.follows || ask.seen()) {
             if ask.typing() {
                 ask.editor.insert(text);
             }
@@ -590,6 +611,14 @@ impl App {
     }
 
     fn act(&mut self, act: Act) {
+        if let Act::Submit(text) | Act::SendNow(text) = &act
+            && let Some(typed) = keys::after_private(text)
+        {
+            if typed.is_empty() {
+                self.prompt.remember("/private".into());
+            }
+            return self.private(typed); // it may be a key: neither sent nor remembered
+        }
         match act {
             Act::Done | Act::Unused => {}
             Act::Files => self.ask("files", json!({}), Asked::Files),
@@ -658,6 +687,7 @@ impl App {
                 }
             }
             "config" => self.settings(""),
+            "private" => self.private(""),
             "resume" => _ = self.call("list_sessions", json!({"cursor": null})),
             "tasks" if self.tasks.list.is_empty() => self.say("No background tasks"),
             "tasks" => {
@@ -667,7 +697,18 @@ impl App {
             _ => self.quit = true,
         }
     }
+    /// The screen for keys. While it is open a question waits: what is typed there is never taken for an answer.
+    fn private(&mut self, typed: &str) {
+        self.open(Dialog::Keys(Keys::new(typed)));
+        self.ask("keys", json!({}), Asked::Keys(false));
+    }
+    fn private_open(&self) -> bool {
+        matches!(self.dialog, Some(Dialog::Keys(_)))
+    }
     fn open(&mut self, dialog: Dialog) {
+        if self.private_open() {
+            return self.later.push_back(dialog);
+        }
         self.dialog = Some(dialog);
         self.hits.clear(); // a click made before it is drawn is not for it
     }
@@ -735,7 +776,18 @@ impl App {
 
     fn escape(&mut self) {
         let again = self.last_esc.replace(Instant::now()).is_some_and(|t| t.elapsed() < TWICE);
+        let left_keys = std::mem::take(&mut self.left_keys);
+        if let Some(Dialog::Keys(keys)) = &mut self.dialog {
+            if !keys.back() {
+                self.dialog = self.later.pop_front();
+                self.left_keys = true;
+            }
+            return;
+        }
         if let Some(ask) = self.asks.front_mut() {
+            if again && left_keys && !ask.seen() {
+                return; // a second Esc for the screen for keys, which it was waiting behind
+            }
             let back = ask.typing();
             let of_turn = ask.request.task_id.is_none() && self.working.is_some();
             let offers = !ask.request.options.is_empty();
@@ -824,6 +876,10 @@ impl App {
     fn done(&mut self, done: Option<Done>) {
         match done {
             None => {}
+            Some(Done::Keys(Wish::Keep(text, name))) => {
+                self.ask("keep_keys", json!({"text": text, "name": name}), Asked::Keys(true));
+            }
+            Some(Done::Keys(Wish::Remove(name))) => self.ask("remove_key", json!({"name": name}), Asked::Keys(false)),
             Some(Done::Model(picked)) => {
                 self.dialog = None;
                 self.model(picked);
@@ -938,7 +994,8 @@ impl App {
             }
             Hit::Task(n) => self.open_task(Some(n)),
             Hit::Spot(spot) => {
-                if let Some(ask) = self.asks.front_mut() {
+                let private = self.private_open();
+                if let Some(ask) = self.asks.front_mut().filter(|_| !private) {
                     let answer = if ask.seen() { ask.click(spot) } else { None };
                     self.answered(answer);
                 } else if let Some(dialog) = &mut self.dialog {

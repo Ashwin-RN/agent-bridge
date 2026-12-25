@@ -3,6 +3,7 @@
 
 use crate::dialog::{Item, in_view};
 use crate::editor::Editor;
+use crate::keys;
 use crate::style::{Ln, Palette, Run, cut};
 use crate::vim::Vim;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -98,7 +99,8 @@ impl Prompt {
         self.returned = returned;
     }
     pub fn remember(&mut self, text: String) {
-        if self.history.last() != Some(&text) {
+        let key = |line| keys::after_private(line).is_some_and(|typed| !typed.is_empty());
+        if self.history.last() != Some(&text) && !text.lines().any(key) {
             self.history.push(text);
         }
     }

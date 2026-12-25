@@ -13,6 +13,7 @@ mod dialog;
 mod diff;
 mod editor;
 mod facts;
+mod keys;
 mod md;
 mod prompt;
 mod rows;

@@ -17,8 +17,9 @@ struct Past {
 pub struct Editor {
     pub text: String,
     pub at: usize,
-    pub from: Option<usize>,          // where a selection started
-    pub held: Option<(usize, usize)>, // a span drawn as selected wherever the cursor is: vim's visual modes
+    pub from: Option<usize>,                 // where a selection started
+    pub hidden: Vec<std::ops::Range<usize>>, // spans drawn as dots: a key's value
+    pub held: Option<(usize, usize)>,        // a span drawn as selected wherever the cursor is: vim's visual modes
     undo: Vec<Past>,
     redo: Vec<Past>,
     typing: bool,          // the last change was typing: the next letter joins its undo step
@@ -269,7 +270,9 @@ impl Editor {
                 if at == self.at {
                     cursor = (x, row);
                 }
-                buf.set_string(x, row, if g == "\t" { "    " } else { g }, style);
+                let hidden = self.hidden.iter().any(|span| span.contains(&at));
+                let seen = if g == "\t" { "    " } else { g };
+                buf.set_string(x, row, if hidden { "•" } else { seen }, style);
                 x += w;
             }
             if y == here && self.at == seg.end {

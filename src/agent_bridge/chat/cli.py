@@ -613,7 +613,9 @@ MCP_WORDS = ("list", "add", "import", "login", "helpers", "ask", "remove", "-h",
 # The commands a lead of abc's window runs in its shell, by their modules; all but `skill` ask the window
 # (`agents/server.py`)
 WINDOW_COMMANDS = {"agent": "agent_bridge.chat.agents.client", "page": "agent_bridge.chat.pages.command",
-                   "skill": "agent_bridge.chat.skills", "tool": "agent_bridge.chat.tools.command"}
+                   "skill": "agent_bridge.chat.skills", "tool": "agent_bridge.chat.tools.command",
+                   "key": "agent_bridge.chat.tools.key_command"}
+KEY_WORDS = ("list", "run", "result", "add", "remove", "ask", "-h", "--help")  # `tools/key_command.py`; `abc key to the plan` is a message
 
 
 def lead_options(options: Any) -> Any:
@@ -708,7 +710,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from agent_bridge.chat.skill_links import main as link_skills
 
         return link_skills(argv[1:])
-    if argv[:1] and (argv[0] in RECORD_COMMANDS or argv[0] in WINDOW_COMMANDS):
+    if argv[:1] and (argv[0] in RECORD_COMMANDS or argv[0] in WINDOW_COMMANDS) and (argv[0] != "key" or argv[1:2] and argv[1] in KEY_WORDS):
         # As doctor: before the parser. `recall`, `agent` (abc's own sub-agents,
         # `agents/client.py`) and `page` (`pages/command.py`) are run by a model in its own shell: written in UTF-8, as
         # `abc -p` writes, so no character can fail the command.

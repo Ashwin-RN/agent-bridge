@@ -90,6 +90,7 @@ Commands that work with every agent:
 | `/fast` | The agent's own faster tier, on or off for this session, where the agent offers one (see below). |
 | `/rc [name]` | Puts this chat on your phone, through Discord; `/rc off` takes it off and deletes its thread there ([From your phone](#from-your-phone-discord)). |
 | `/update` or `/install` | Installs the newer Claude Code or Codex abc found, once this window has closed. `/update always` does it unasked from then on, `/update ask` goes back to saying so first, `/update off` stops looking. Antigravity updates itself. |
+| `/private` | Keeps your keys and passwords for your agents' commands, without the agent seeing them ([Keys](#keys-for-your-agents-commands-private-and-abc-key)). |
 | `/jobs` | Which model each kind of sub-agent job goes to. `/jobs KIND MODEL` gives a kind of job a model of your choice, with a level if you like: `/jobs edit terra medium` puts jobs of the kind `edit` on Terra at medium. `/jobs edit auto` gives the choice back to abc. `/jobs avoid luna` keeps every job off Luna unless you name it, and `/jobs allow luna` ends that. Under the list, once jobs have run: how each model did so far. |
 | `/model`, `/effort`, `/mode` | A picker, or the value given after the command. |
 | `/tasks` | Puts the keyboard on the sub-agent rows (see below). |
@@ -319,6 +320,27 @@ abc mcp remove fitness                                   take it and its keys ou
 - An agent that has a server in its own settings goes on using it there, with its own questions.
 - An agent that may run any command on your PC runs as you. The question protects you from mistakes, not from a program that sets out to get round it.
 - abc's work record leaves out turns that used mail, a calendar, Drive or a browser. For a server in this list it goes by the names of the server and the tool, so name a mail server so that it shows (`gmail`).
+
+### Keys for your agents' commands: `/private` and `abc key`
+
+Some commands need a secret: a token for an online service, or a password. If you paste one into the chat, it goes to the agent's provider and stays in the agent's own session files. `/private` keeps it out of both. The agent learns only the name of the key, and abc runs the command that needs it.
+
+**Keeping one.** Type `/private` and paste `NAME=VALUE`, the lines of an `.env` file, or only the key, for which abc then asks a name. It shows as dots. The arrow keys and Delete take one out. In a terminal, `abc key add` does the same without a window.
+
+**How an agent uses it.** Ask for the work and name the key: "check my open orders with SHOP_TOKEN". The agent sees the names with `abc key list` and runs a command with `abc key run --with SHOP_TOKEN -- python orders.py`. The program finds the key in its environment, as a variable of that name. The agent gets what the program prints, with `[SHOP_TOKEN]` wherever the key stood. When your message names a key you keep, abc adds a line for the agent that says how to use it: small models otherwise ask you for the key itself.
+
+**What you are asked.** Before a command gets a key you see the whole command, its folder, the program that starts and the files the command names. You say yes once, for this chat, or always. The last two hold for that same command only. They end when the program or a file it names changes, and when you take the key out. abc asks this also when the agent acts without asking. Esc on a running turn ends a command that is still going. `abc key list` in a terminal shows what you always allow, and `abc key ask NAME` ends it for a key.
+
+**Sub-agents.** One that edits can ask you for a command with a key, under its own name. One that only reads gets none.
+
+**What it does not do:**
+
+- It cannot vouch for the program. One that gets a key can send it somewhere or write it to a file. Read the command before you say yes, and look at a script the agent has just written.
+- "Always" watches the program and the files the command names, not what the program loads by itself. `npm run deploy` names no file, so a change to `package.json` goes unseen: say yes once to such a command.
+- The key is blanked in what the program prints, also as hex, base64, JSON or in a web address. A program that prints only a part of it, or changes it in another way, gets past that. A value shorter than 6 characters is not blanked.
+- A key you type into the ordinary prompt has gone to the agent. abc cannot take it back: make a new one at the service.
+- abc runs the program without a shell, so `|`, `>` and `$NAME` do nothing. Where a command needs them, the agent has to name the shell: `bash -c '...'`.
+- It works in abc's window on Windows. `abc -p`, macOS and Linux do not have it yet.
 
 ### The agent's own MCP servers: /mcp add and /mcp remove
 

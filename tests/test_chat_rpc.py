@@ -104,6 +104,13 @@ async def test_request_gets_its_result_and_writes_the_jsonrpc_field_only_when_as
         await play.peer.close()
 
 
+async def test_half_a_character_goes_out_as_a_question_mark_and_the_peer_goes_on(tmp_path: Path) -> None:
+    play = Play(tmp_path, [_out({"id": 1, "method": "say", "params": {"text": "a?b"}}), _in({"id": 1, "result": "ok"})])
+    await play.start()
+    assert await result(play.peer.request("say", {"text": "a\ud800b"})) == "ok"
+    await play.peer.close()
+
+
 async def test_an_error_reply_fails_the_future_with_rpc_error(tmp_path: Path) -> None:
     play = Play(tmp_path, [
         _out({"id": 1, "method": "ping"}),

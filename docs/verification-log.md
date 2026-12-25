@@ -471,3 +471,25 @@ Terminal-Bench 2.1 is a public set of 89 tasks done in a terminal, each in a Lin
 **The review.** Gemini 4 Neon (high) read the change: 12 findings, each checked in the code. Repaired, among others: a name such as `claude:opus[1m]` got the agent round a model the user avoids; a fresh five-hour window took away the discount of a week about to end; two windows could undo each other's `/jobs avoid`; a plan that did not answer was asked again at every start; a model on two plans was always taken from the first; a job whose follow-up failed counted twice; a name the user had typed could be written into the counts. Not repaired, as code cannot know it: the agent can say that the user named a model when they did not. The row now shows "a model you named", so the user sees it.
 
 **Tests.** 18 new ones. 48 behaviours were broken on purpose, one at a time, and each was noticed. **The full suite** on the change on top of `helper-tools` (3658026), four files at a time and those that time things alone, 18 minutes: 4,519 passed, 2 skipped, none failed. After it only this page changed, and one line of `chat/cli.py` with its test, which came with `main`; the tests of the files concerned pass.
+
+## Keys for commands: `/private` and `abc key` (2026-12-25, Windows 11, branch `private`)
+
+**In the real window,** with a made-up project, a temporary state folder and a random made-up key that was pasted on the screen of `/private`. The agent was asked to run a program that needs the key and prints it. Afterwards every file written meanwhile was searched for the key: abc's state folder, the project, the agents' own folders and the temp folder.
+
+| Agent | Runs | What happened |
+| --- | --- | --- |
+| Claude Code, Haiku 5.5 low | 3 | used the key each time |
+| Codex, GPT-6.3 Astra low | 2 | used the key each time |
+| agy, Gemini 4 Neon low | 2 | used the key each time |
+| NVIDIA, Nemotron 3.5 Super medium | 4 | asked for the key itself in one, used it in the others |
+| NVIDIA, Nemotron 3.5 Lightning high | 2 | made up a value in the first, used the key in the second |
+
+Whenever an agent used the key, abc asked once, the program had it, and the agent saw `[NAME]` in its place. The key was on no screen, and in none of the files searched. In one of these runs, the third with Nemotron Super, the search was cut off by a time limit; the fourth repeated it whole. Codex once took the program's line with the key out of its answer by itself.
+
+**What the runs changed.** Both failures of the NVIDIA models came before abc said in the message itself how a key is used. Since then a message that names a key goes with one line about it, and both models used it. The standing line that every session gets became shorter for it. Haiku had joined `cd` to the command, so `abc key list` now says to send it alone.
+
+**Two reviews,** as a miss is costly here. Gemini 4 Neon (high) found 13 faults and Claude Fable 5.2 (xhigh), after the first repairs, 16 more. All were repaired. The worst: the program also got the other keys abc knows of; the question did not name the files the command uses, and the agent's words could pass for abc's; a folder or program on another PC could be named, to which Windows signs in by itself; a command went on after Esc or the end of its session; half a character in a command ended the window; a message with a `/private` line could still reach an agent through the ways that skip the prompt; and some ways of writing a key got past the blanking.
+
+**Tests.** 43 new ones in Python, which make 95 cases, and 12 in the window's program. No older test was changed. 95 behaviours in Python and 16 in the window were broken on purpose, one at a time or several apart from each other in one build, and each was noticed. Blanking 5 MB of output takes 2.4 seconds with one ordinary key and 7.3 with a key of 30 lines.
+
+**Not tested:** OpenRouter's models, macOS and Linux (abc keeps no such keys there yet), and an agent that sets out to decrypt the store: it runs as the user, so it could.
