@@ -48,6 +48,8 @@ class InWindow:
                 raise OrchestratorError("No run is at work.")
             self.stop()
             return
+        if text.strip() and not split(text):
+            raise OrchestratorError("A quote is not closed.")
         wish = wished(split(text))
         if self.going and not wish.look:
             raise OrchestratorError(GOING)
@@ -111,6 +113,7 @@ class InTerminal:
         self.manager = AgentManager(self._event, cwd=cwd, state_dir=state_dir, on_approval=self._job_asks, **({"make_orchestrator": make} if make else {}))
         self.manager.tools = self.tools = Tools(lambda event: None, state_dir=state_dir, cwd=cwd, window=lambda: self.manager.window_id)
         self._cwd, self._one, self._tasks = cwd, asyncio.Lock(), set()
+        self._shown, self._gone = "", set()  # the question on the screen, and those of agents that no longer wait
         self._began: dict[str, float] = {}
         self._state: dict[str, str] = {}
 
@@ -147,9 +150,15 @@ class InTerminal:
             task = asyncio.get_running_loop().create_task(self._answer_job(job_id, event))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
+        else:
+            self._gone.add(f"{job_id} {event.request_id}")
+            if self._shown == f"{job_id} {event.request_id}":
+                self.tell("\n(Its agent no longer waits for this answer. Press Enter to go on.)")
 
     async def _answer_job(self, job_id: str, event: ApprovalRequested) -> None:
-        chosen, message = await self.ask(event)
+        chosen, message = await self.ask(dataclasses.replace(event, request_id=(mine := f"{job_id} {event.request_id}")))
+        if mine in self._gone:
+            return
         refuse = next((option.id for option in event.options if option.kind == "deny"), "")
         with contextlib.suppress(OrchestratorError):  # closed meanwhile
             if chosen or refuse:
@@ -159,6 +168,8 @@ class InTerminal:
 
     async def ask(self, question: ApprovalRequested) -> tuple[str, str]:
         async with self._one:  # one question on the screen at a time
+            if question.request_id in self._gone:
+                return "", ""
             lines = ["", question.heading or question.title, *([question.about] if question.about else []), "", question.diff or question.detail or ""]
             self.tell("\n".join(lines).rstrip() + "\n")
             if self._read is None or question.questions:
@@ -166,7 +177,11 @@ class InTerminal:
             for number, option in enumerate(question.options, 1):
                 self.tell(f"  {number}  {option.wording or option.label}")
             while self._read is not None:
+                self._shown = question.request_id
                 typed = (await self._typed(f"{question.question or 'Your answer'} ")).strip()
+                self._shown = ""
+                if question.request_id in self._gone:
+                    break
                 if typed.isdigit() and 0 < int(typed) <= len(question.options):
                     option = question.options[int(typed) - 1]
                     message = (await self._typed("What should be different (Enter for nothing)? ")).strip() if option.id == AGAIN and question.can_add_message else ""

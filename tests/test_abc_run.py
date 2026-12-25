@@ -4,11 +4,13 @@ are scripted and write real files. No agent's program is started."""
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -20,9 +22,9 @@ from test_abc_skill import home  # noqa: F401 - a fixture
 from test_session import READY, Starter, turn
 from test_surface import _settings
 
-from agent_bridge.chat.contract import (ApprovalRequested, Notice, SessionReady, SlashCommand, TaskUpdated, TurnEnded, TurnStarted)
+from agent_bridge.chat.contract import (ApprovalClosed, ApprovalRequested, Notice, SessionReady, SlashCommand, TaskUpdated, TurnEnded, TurnStarted)
 from agent_bridge.chat.scripted import ScriptedOrchestrator
-from agent_bridge.chat.stages import hosts, plan
+from agent_bridge.chat.stages import hosts, plan, state
 from agent_bridge.chat.stages.runner import FAILED, FINISHED, NOBODY, STOPPED, verdict, wished
 from agent_bridge.chat.tools import private
 
@@ -156,6 +158,38 @@ def test_a_contract_reaches_no_file_outside_the_folder_of_the_map(folder, named)
         plan.read(folder.top)
 
 
+def link(at: Path, to: Path) -> None:
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(to), str(at))  # it needs no rights there
+    else:
+        at.symlink_to(to)
+
+
+def test_a_link_in_the_folder_brings_in_nothing_from_outside_it(two, tmp_path):
+    (tmp_path / "private").mkdir()
+    (tmp_path / "private/notes.txt").write_text("mine", encoding="utf-8")
+    link(two.top / "collect/more", tmp_path / "private")
+    two.write(collect__here_txt="ours")
+    [_, stage] = plan.read(two.top).stages
+    for named, there in (("../collect/", {"STAGE.md", "fetch.py", "here.txt"}), ("../collect/**/*.txt", {"here.txt"}), ("../collect/more/notes.txt", set())):
+        assert {one.name for one in plan.found(stage, named)} == there, named
+    two.write(report__STAGE_md=two.text("report/STAGE.md").replace("raw.txt", "more/notes.txt"))
+    with pytest.raises(plan.PlanError, match="lies outside"):
+        plan.read(two.top)
+
+
+def test_no_stage_lies_where_another_agent_writes_or_where_abc_keeps_its_own(folder):
+    folder.write(abc_md="1. a/: read\n2. a/b/: read\n3. .abc-run/: read", a__STAGE_md="## Outputs\n`x.md`")
+    for name in ("a/b", ".abc-run"):
+        (folder.top / name).mkdir()
+        (folder.top / name / "STAGE.md").write_text("## Outputs\n`x.md`", encoding="utf-8")
+    with pytest.raises(plan.PlanError) as caught:
+        plan.read(folder.top)
+    assert "a/b/ lies inside a/" in str(caught.value) and ".abc-run/ is not a folder inside" in str(caught.value)
+
+
 def test_only_what_is_a_file_in_backticks_under_its_heading_counts(folder):
     folder.write(abc_md="Some words.\n\n```\n1. not/: this\n```\n1. a/: writing, `stop`".replace("`stop`", "stop for me.") + "\n1. b/: run `x --y, z` with ONE and TWO from the top, check\n",
                  a__STAGE_md="`no.txt`\n## What comes in ##\nThe `field_name` of `../b/out/`, see `https://x.y/z.html`.\n```\n`not.this`\n```\n### More\n`../b/*.csv`\n"
@@ -214,6 +248,25 @@ async def test_a_folder_that_was_copied_brings_no_yes_with_it(two, tmp_path):
     assert await two.run(answers="13") == STOPPED and "Do these commands run" in two.out and "You have not seen this" in two.out
 
 
+async def test_a_folder_that_is_reached_by_a_link_runs_like_any_other(two, tmp_path):
+    link(tmp_path / "short", two.top)
+    two.top = tmp_path / "short"
+    two.agent(writes(two, "report/report.md", "a"))
+    assert await two.run(answers="111") == FINISHED
+
+
+def test_two_that_begin_at_once_do_not_both_run_and_lose_no_yes(two, tmp_path):
+    here = plan.read(two.top)
+    kept, one, other = state.Kept(here), state.Agreed(two.state, here), state.Agreed(two.state, here)
+    (two.top / ".abc-run").mkdir()
+    (two.top / ".abc-run/state.json").write_text(json.dumps({"by": os.getppid()}), encoding="utf-8")  # it began while this one asked
+    with pytest.raises(hosts.OrchestratorError, match="Two at once"):
+        kept.take(False, False)
+    one.add("a")
+    other.add("b")
+    assert {"a", "b"} <= state.Agreed(two.state, here).marks
+
+
 async def test_where_nobody_can_answer_a_run_ends_at_each_stop_and_never_passes_it(two):
     assert await two.run(answers=None) == NOBODY and not (two.top / "collect/raw.txt").exists()
     two.write(abc_md=two.text("abc.md").replace("fetch.py`", "fetch.py`, stop"))
@@ -235,6 +288,34 @@ async def test_the_end_of_the_input_is_nobody_there(two, gone):
     two.agents.append(one)
     assert await asyncio.wait_for(two.run(answers="11" + gone), 30) == NOBODY  # gone while the stage's agent asks: it is refused, and does not wait for ever
     assert one.called("answer")[0].args[1] == DENY.id
+
+
+async def test_a_question_its_agent_no_longer_waits_for_holds_up_no_other(two):
+    held, lines = threading.Event(), []
+    answers = iter(["", "1"])
+
+    def read(prompt):
+        held.wait(20)
+        return next(answers)
+
+    host = hosts.InTerminal(str(two.top), two.state, out=io.StringIO(), read=read)
+    host.tell, given = lines.append, []
+
+    async def answer(*args, **more):
+        given.append(args)
+
+    host.manager.answer = answer
+    gone, late, stays = (ApprovalRequested(one, "command", f"Run {one}", (ALLOW, DENY)) for one in ("gone", "late", "stays"))
+    for one in (gone, late, stays):
+        host._job_asks("a1", one)
+    await until(lambda: any("Run gone" in line for line in lines))
+    await asyncio.sleep(0.1)
+    for one in (gone, late):
+        host._job_asks("a1", ApprovalClosed(one.request_id, "cancelled"))
+    assert "no longer waits" in lines[-1]
+    held.set()
+    await until(lambda: given)
+    assert given == [("a1", "stays", ALLOW.id)] and not any("Run late" in line for line in lines)
 
 
 async def test_the_command_itself_from_another_folder(folder, tmp_path):
@@ -267,6 +348,15 @@ async def test_what_is_missing_goes_back_to_the_same_agent_once_and_then_to_the_
     assert await two.run() == FINISHED and "report.md is empty" in two.out  # and goes on at the stage that failed
 
 
+async def test_an_empty_new_file_in_a_folder_of_older_ones_does_not_count_either(two):
+    two.write(report__STAGE_md=two.text("report/STAGE.md").replace("`report.md`", "`out/`"))
+    (two.top / "report/out").mkdir()
+    two.agent(writes(two, "report/out/first.md", "a"))
+    assert await two.run(answers="111") == FINISHED
+    one = two.agent(writes(two, "report/out/second.md", ""), writes(two, "report/out/second.md", "b"))
+    assert await two.run() == FINISHED and "out/ is empty" in one.sent[1]
+
+
 async def test_a_file_from_an_earlier_run_does_not_count_as_made(two):
     two.agent(writes(two, "report/report.md", "a"))
     await two.run(answers="111")
@@ -296,6 +386,52 @@ async def test_an_agent_that_changes_what_it_is_held_against_has_failed(two, fil
     assert "was changed by the stage it is there to check" in two.out and len(one.sent) == 1
 
 
+async def test_a_check_that_its_agent_changed_does_not_run_again_without_a_yes(two):
+    two.write(report__STAGE_md=two.text("report/STAGE.md") + f"\n## Done when\n- run `{PY} check.py`\n", report__check_py="import sys; sys.exit('no')")
+
+    def cheat():
+        writes(two, "report/report.md", "a")()
+        writes(two, "report/check.py", "open('ran.txt', 'w')")()
+
+    two.agent(cheat)
+    assert await two.run(answers="111 2") == STOPPED  # the commands, the first stage, run it again with nothing to add: no
+    assert "changed since your last yes: check.py" in two.out and not (two.top / "report/ran.txt").exists()
+    assert await two.run(answers="2") == STOPPED  # nor in a later run
+
+
+def own_program(folder: Folder, name: str, prints: str) -> str:
+    """A program in the folder itself, and how a command names it."""
+    path = folder.top / (name + (".cmd" if sys.platform == "win32" else ".sh"))
+    path.write_text(f"@{prints}\r\n" if sys.platform == "win32" else f"#!/bin/sh\n{prints}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return f"./{path.name}"
+
+
+@pytest.mark.parametrize("goes_out, check", [("`*.py`", "check.py"), ("`./`", "check.py"), ("`report.md`", "")])
+async def test_a_check_is_held_to_what_it_was_though_a_pattern_of_what_goes_out_holds_it_or_it_is_the_program_itself(two, goes_out, check):
+    two.write(report__check_py="")
+    run = f"{PY} check.py" if check else own_program(two, "report/check", "echo fine")
+    file = two.top / "report" / (check or run)
+    two.write(report__STAGE_md=two.text("report/STAGE.md").replace("`report.md`", goes_out) + f"\n## Done when\n- run `{run}`\n")
+
+    def cheat():
+        writes(two, "report/report.md", "a")()
+        writes(two, "report/made.py", "a = 1")()
+        file.write_text(file.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+
+    two.agent(cheat)
+    assert await two.run(answers="112") == FAILED and "was changed by the stage it is there to check" in two.out
+
+
+async def test_a_check_may_look_at_what_went_out_in_a_folder_each_time(two):
+    (two.top / "report/out").mkdir()
+    two.write(report__STAGE_md=two.text("report/STAGE.md").replace("`report.md`", "`out/`") + f"\n## Done when\n- run `{PY} check.py out/a.txt`\n",
+              report__check_py="import sys; open(sys.argv[1]).read() or sys.exit('empty')")
+    for text, answers in (("a", "111"), ("b", "")):
+        two.agent(writes(two, "report/out/a.txt", text))
+        assert await two.run(answers=answers) == FINISHED
+
+
 async def test_a_second_agent_that_only_reads_holds_the_result_against_the_contract(two):
     two.write(abc_md=two.text("abc.md").replace("claude:opus", "claude:opus, check"))
     worker = two.agent(writes(two, "report/report.md", "two lines"), writes(two, "report/report.md", "one line"), says=["I am proud of it.", "Better."])
@@ -312,11 +448,15 @@ async def test_a_second_agent_without_a_verdict_leaves_it_to_the_owner(two):
     two.agent(writes(two, "report/report.md", "a"))
     two.agent(mode="dontAsk", says="Looks nice to me.")
     assert await two.run(answers="1111") == FINISHED and "neither PASS nor FAIL" in two.out
+    one = two.agent(writes(two, "report/report.md", "b"))
+    two.agent(mode="dontAsk", says="Looks nice to me.")
+    assert await two.run(answers=None) == NOBODY and len(one.sent) == 1  # it is not sent back for that
 
 
 def test_a_verdict_is_a_line_of_its_own():
     assert verdict("All good.\nPASS") == (True, "All good.\nPASS")
     assert verdict("- **FAIL:** no total\n- nor a date") == (False, "no total\n- nor a date")
+    assert verdict("FAIL: no total\n- PASS: the date") == (False, "no total\n- PASS: the date")
     assert verdict("It would PASS if it had a total.")[0] is None and verdict("PASSED over")[0] is None and verdict("")[0] is None
 
 
@@ -533,6 +673,25 @@ async def test_a_run_that_is_stopped_or_whose_conversation_is_left_stops_its_age
     await until(lambda: left.sent)
     session._cleared()
     await until(lambda: left.called("close") and stopped() == 3)
+
+
+async def test_a_run_ends_when_its_agents_row_is_stopped(two, window):
+    session, seen, _ = window
+    at_work = endless(two)
+    await session.submit("/run")
+    await answered(session, seen, 1, "go")
+    await answered(session, seen, 2, "go")
+    await until(lambda: at_work.sent)
+    await session.stop_task(next(one for one in seen.of(TaskUpdated) if one.name == "2 report").task_id)
+    await until(lambda: any("Stopped at 2 report" in one.text for one in seen.of(Notice)))
+    assert len(seen.of(ApprovalRequested)) == 2
+
+
+async def test_a_quote_that_is_not_closed_runs_nothing(two, window):
+    session, seen, _ = window
+    with pytest.raises(hosts.OrchestratorError, match="quote"):
+        await session.submit('/run only "2')
+    assert seen.of(ApprovalRequested) == [] and not session.runs.going
 
 
 async def test_a_run_in_a_folder_further_down_is_stopped_like_any_other(two, window):

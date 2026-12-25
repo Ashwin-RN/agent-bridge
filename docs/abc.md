@@ -281,7 +281,7 @@ Each agent starts fresh. It gets its own contract and the files that come in, an
 
 **What abc checks.** It does not take the agent's word. It looks for the files, runs the commands and, with `check`, asks the second agent. What is wrong goes back to the same agent once. If it is still wrong, abc shows it to you and asks. An agent that changes its own contract, or a file its check runs, has failed.
 
-**When you are asked.** Before the first run abc shows every command and asks. After that it asks only about commands that are new or changed. The first time a stage is run it waits for you when the stage is done, and later only where the map says `stop`. You can edit what a stage made before you go on: the next stage reads what is there.
+**When you are asked.** Before the first run abc shows every command and asks. After that it asks only about commands that are new or changed, and when a file that an agent's check runs has changed. The first time a stage is run it waits for you when the stage is done, and later only where the map says `stop`. You can edit what a stage made before you go on: the next stage reads what is there.
 
 **Going on.** A run that ended early goes on where it was. Stages that are done are skipped as long as nothing they were made from has changed. If a stage was cut off while it ran, abc asks before it runs it again, as it cannot know what the stage had done by then. After a finished run, `/run` starts from the beginning.
 
@@ -411,7 +411,7 @@ One question goes to four free models of different makers at the same time. It i
 
 **In a terminal:** `abc ask "Which cases does this parser miss?" --files src/parser.py`. An agent can use the same command. You then see the question and the files first, and say yes or no each time.
 
-**Who is asked.** The free models on NVIDIA and OpenRouter for which you have a key, those that worked at the last check first. A model that is busy gives its place to the next maker. After two minutes abc goes on with the answers there are, and names the models that gave none.
+**Who is asked.** The free models on NVIDIA and OpenRouter for which you have a key. First those that answered a question of yours in the last week, then those that worked for a job. A model that is busy gives its place to the next maker; one that took a question and never answered goes to the end for a week. So the first question may bring only one or two answers, and later ones more. After two minutes abc goes on with the answers there are, and names the models that gave none.
 
 **What the models see:** the question and the files you name, and nothing else. They have no tools and no access to the folder. A file that may hold secrets stops the question, and so does one that is not text.
 

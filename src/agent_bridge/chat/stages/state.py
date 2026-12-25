@@ -17,12 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat.contract import OrchestratorError
-from agent_bridge.chat.settings import _write_atomic
-from agent_bridge.chat.stages.plan import Plan, Stage, found
+from agent_bridge.chat.settings import _write_atomic, locked
+from agent_bridge.chat.stages.plan import FOLDER, Plan, Stage, found
 from agent_bridge.nesting import process_identity
 from agent_bridge.process_control import is_pid_alive
 
-FOLDER = ".abc-run"
 RUNNING, WAITING, DONE, FAILED = "running", "waiting", "done", "failed"  # waiting: done, and the owner has not said go on yet
 
 
@@ -55,21 +54,30 @@ class Kept:
 
     def __init__(self, plan: Plan) -> None:
         self.plan, self.path = plan, plan.folder / FOLDER / "state.json"
+        self._load()
+
+    def _load(self) -> None:
         held = _read(self.path)
         stages = held.get("stages")
         self.over = held.get("over") is True
         self.stages: dict[str, dict[str, str]] = {name: one for name, one in stages.items() if isinstance(one, dict)} if isinstance(stages, dict) else {}
         self.by, self.process = held.get("by") if isinstance(held.get("by"), int) else 0, held.get("process")
 
-    def take(self, anew: bool) -> None:
-        """The run is this process's from now on; `anew` forgets how far the last one came."""
-        if self.by and self.by != os.getpid() and is_pid_alive(self.by) and self.process in (None, process_identity(self.by)):  # and not a later one of its number
-            raise OrchestratorError(f"Another abc is running {self.plan.path} now (process {self.by}). Two at once would write over each other.")
-        self.by, self.process = os.getpid(), process_identity(os.getpid())
-        if anew:
-            self.stages = {}
-        self.over = False
-        self._write()
+    def take(self, anew: bool, named: bool) -> None:
+        """The run is this process's from now on. `anew` forgets how far the last one came, and so does one that begins after a
+        finished one, but for `named` stages."""
+        if not self.path.parent.is_dir():
+            self.path.parent.mkdir(exist_ok=True)
+            (self.path.parent / ".gitignore").write_text("*\n", encoding="utf-8")
+        with locked(self.path):
+            self._load()  # another may have begun while the owner was asked
+            if self.by and self.by != os.getpid() and is_pid_alive(self.by) and self.process in (None, process_identity(self.by)):  # and not a later one of its number
+                raise OrchestratorError(f"Another abc is running {self.plan.path} now (process {self.by}). Two at once would write over each other.")
+            self.by, self.process = os.getpid(), process_identity(os.getpid())
+            if anew or self.over and not named:
+                self.stages = {}
+            self.over = False
+            self._write()
 
     def let_go(self, over: bool = False) -> None:
         self.by, self.process, self.over = 0, None, over
@@ -88,9 +96,6 @@ class Kept:
         return held.get("state") == as_it and held.get("mark") == mark and all(found(stage, one) for one in stage.gives)
 
     def _write(self) -> None:
-        if not self.path.parent.is_dir():
-            self.path.parent.mkdir()
-            (self.path.parent / ".gitignore").write_text("*\n", encoding="utf-8")
         _write_atomic(self.path, {"by": self.by, "process": self.process, "over": self.over, "stages": self.stages})
 
 
@@ -98,13 +103,18 @@ class Agreed:
     """What the owner said yes to in a folder: commands, and stages whose result they have seen."""
 
     def __init__(self, state_dir: Path, plan: Plan) -> None:
-        self.folder = os.path.normcase(plan.folder)
+        self.folder = os.path.normcase(os.path.realpath(plan.folder))
         self.path = Path(state_dir) / "chat" / "stages" / f"{of(self.folder)[:32]}.json"
-        self.marks = {mark for mark in _read(self.path).get("marks", []) if isinstance(mark, str)}
+        self.marks = self._marks()
+
+    def _marks(self) -> set[str]:
+        return {mark for mark in _read(self.path).get("marks", []) if isinstance(mark, str)}
 
     def __contains__(self, mark: str) -> bool:
         return mark in self.marks
 
     def add(self, *marks: str) -> None:
-        self.marks |= set(marks)
-        _write_atomic(self.path, {"folder": self.folder, "marks": sorted(self.marks)})  # the folder for who reads the file
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with locked(self.path):  # another window may have written meanwhile
+            self.marks |= self._marks() | set(marks)
+            _write_atomic(self.path, {"folder": self.folder, "marks": sorted(self.marks)})  # the folder for who reads the file

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -27,7 +28,9 @@ FIRST = "abc ask: nobody has said yes yet to what a free service may do with a q
 def ours(argv: Sequence[str]) -> bool:
     """Whether what follows `abc ask` is this command, and not a message that begins with ask, as in: abc ask the team."""
     first = argv[0] if argv else ""
-    return " " in first.strip() or first in ("-h", "--help") or first == "result" and len(argv) > 1 or "--files" in argv
+    if first == "result":
+        return len(argv) > 1
+    return len(argv) == 1 or " " in first.strip() or any(re.match(r"--(files|wait)\b", one) for one in argv)
 
 
 def parse(argv: Sequence[str]) -> argparse.Namespace:

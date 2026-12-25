@@ -173,9 +173,9 @@ abc keeps a record of what each conversation worked out (see [abc's work record 
 
 - **Free models only.** OpenRouter's stand behind the same locks as its jobs: the key's credit limit has to be 0, and the price list has to say 0 for the model. No other service than NVIDIA and OpenRouter is asked.
 - **What is sent** is the question and the files named with it, each by its name from the project folder and not by its whole path. No conversation, no other file. A file that usually holds secrets is refused, also when a link leads to it.
-- **You are asked.** An agent's question is shown to you with its files each time, in every mode, and can only name files inside the project folder. Before your own first question abc says once that a free service may keep and use what it gets.
+- **You are asked.** A question of the agent in abc's window is shown to you with its files each time, in every mode, and can only name files inside the project folder. Outside the window `abc ask` is a command like any other: whether an agent there may run it, its own rules say. Before your own first question abc says once that a free service may keep and use what it gets.
 - **A sub-agent cannot ask.**
-- **The answers are data.** They are given to the agent as such, not as orders.
+- **The answers are data.** They are given to the agent as such, not as orders, with a `>` before each line, so that no answer can pass for a message of yours.
 
 ## abc's own sub-agents and pages
 
@@ -191,6 +191,7 @@ abc keeps a record of what each conversation worked out (see [abc's work record 
 - **No command runs that you have not seen.** abc shows all commands of a folder's `abc.md` and contracts before the first run, and each that is new or changed after that. What you agreed to is kept in abc's own state folder, never in the project, so a folder from somebody else cannot bring your yes with it.
 - **The commands run as you,** outside any sandbox, as if you had typed them. Your yes is to the command's words. The program behind them can change without a new question, unless the command gets a key: then abc also asks when the program or a file it names has changed.
 - **An agent's stage writes in its own folder,** by the same rules as any sub-agent that edits. Beyond that it reads the files its contract says come in; whatever else it wants to do, it asks you. If a later command runs something an agent wrote, put `stop` after that agent's stage and look at it first.
+- **A check runs right after its agent,** as you and outside any sandbox, in the folder that agent has just written in. A test that starts the agent's code runs it, as when you test an agent's work by hand. An agent that changes the check itself, or the contract, has failed, and abc asks you again before that check runs another time. For a check that must not be touched by what the agent wrote, keep it outside the stage's folder.
 - **A `stop` holds.** When nobody is there to answer, the run ends at it, and the next one asks again before it goes on.
 
 ## abc on Discord

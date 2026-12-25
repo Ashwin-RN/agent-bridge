@@ -22,6 +22,7 @@ from agent_bridge.chat.contract import OrchestratorError
 from agent_bridge.pick import KINDS, SIZES
 
 MAP, CONTRACT = "abc.md", "STAGE.md"
+FOLDER = ".abc-run"  # beside the map: how far its runs came (`state.py`)
 MOST = 200_000  # characters of a map or a contract
 COMES_IN = ("what comes in", "inputs", "input")
 GOES_OUT = ("what goes out", "outputs", "output")
@@ -47,6 +48,7 @@ class Stage:
     name: str  # its folder, as the map names it
     folder: Path
     line: str  # its words in the map
+    top_folder: Path  # the map's
     command: str = ""  # of a stage that is plain code; else it is an agent's
     keys: tuple[str, ...] = ()
     top: bool = False  # the command runs in the map's folder, not in the stage's
@@ -86,7 +88,7 @@ class Plan:
 
 def read(folder: str | os.PathLike[str]) -> Plan:
     """The plan of a folder. Raises `PlanError` with every fault found."""
-    top = Path(os.path.realpath(folder))
+    top = Path(os.path.abspath(folder))  # by the name it was given: abc's jobs are held to the window's folder by that too
     text, faults, stages = _text(top / MAP), [], []
     title = next((heading[1] for line in _lines(text) if (heading := _HEADING.fullmatch(line))), top.name)
     items = [item for line in _lines(text) if (item := _ITEM.fullmatch(line))]
@@ -104,6 +106,8 @@ def read(folder: str | os.PathLike[str]) -> Plan:
     for one in stages:
         if (first := seen.setdefault(os.path.normcase(one.folder), one.number)) != one.number:
             faults.append(f"{MAP}, stages {first} and {one.number}: both are {one.name}/. Give each a folder of its own.")
+        faults += [f"{MAP}, stages {other.number} and {one.number}: {one.name}/ lies inside {other.name}/, where another agent writes. Give each a folder of its own."
+                   for other in stages if other.folder != one.folder and _within(one.folder, other.folder)]
     if faults:
         raise PlanError("\n".join(faults))
     return Plan(top, title, tuple(stages))
@@ -138,8 +142,8 @@ def _stage(top: Path, number: int, text: str) -> Stage:
     if (found := _STAGE.fullmatch(text)) is None:
         raise PlanError(f"{where}: {text[:80]!r} is not FOLDER/: WORDS, as in 2. sort/: read, small")
     name = found[1].strip("`").strip().replace("\\", "/").rstrip("/").removeprefix("./")
-    folder = Path(os.path.realpath(top / name))
-    if not name or not _within(folder, top) or folder == top:
+    folder = Path(os.path.abspath(top / name))
+    if not name or folder == top or not (_within(folder, top) and _real(folder, top)) or _within(folder, top / FOLDER):
         raise PlanError(f"{where}: {found[1]} is not a folder inside {top}.")
     if not folder.is_dir():
         raise PlanError(f"{where}: there is no folder {name}/ in {top}.")
@@ -158,15 +162,15 @@ def _stage(top: Path, number: int, text: str) -> Stage:
         faults.append(str(exc))
     parts = _parts(contract)
     takes, gives = (tuple(_files(parts[part])) for part in ("in", "out"))
-    stage = Stage(number, name, folder, found[2].strip(), contract=contract, takes=takes, gives=gives,
+    stage = Stage(number, name, folder, found[2].strip(), top, contract=contract, takes=takes, gives=gives,
                   tests=tuple(dict.fromkeys(_run[1].strip() for _run in re.finditer(r"\brun\s+`([^`]+)`", parts["done"], re.IGNORECASE))), **given)  # type: ignore[arg-type]
     if stage.check and not contract:
         faults.append(f"check needs {name}/{CONTRACT}, which says what the result is held against")
     if contract and not stage.command and not gives:
         faults.append(f"{name}/{CONTRACT} names no file in backticks under \"What goes out\", so abc could not tell when it is done")
-    faults += [f"{name}/{CONTRACT}: {one} lies outside {top}" for one in takes if not _within(Path(os.path.realpath(folder / _base(one))), top)]
+    faults += [f"{name}/{CONTRACT}: {one} lies outside {top}" for one in takes if not _real(folder / _base(one), top)]
     home, called = (top, str(top)) if stage.command else (folder, f"{name}/, the only folder its agent writes in")
-    faults += [f"{name}/{CONTRACT}: {one} goes out, but lies outside {called}" for one in gives if not _within(Path(os.path.realpath(folder / _base(one))), home)]
+    faults += [f"{name}/{CONTRACT}: {one} goes out, but lies outside {called}" for one in gives if not _real(folder / _base(one), home)]
     if faults:
         raise PlanError("\n".join(f"{where}: {fault}." for fault in faults))
     return stage
@@ -232,6 +236,11 @@ def _within(path: Path, top: Path) -> bool:
     return there == here or there.startswith(os.path.join(here, ""))
 
 
+def _real(path: Path, top: Path) -> bool:
+    """Whether `path` lies in `top` once links are followed."""
+    return _within(Path(os.path.realpath(path)), Path(os.path.realpath(top)))
+
+
 def split(line: str) -> list[str]:
     """The words of a command as they stand: parted by spaces, but inside quotes. No other sign means anything, so a Windows
     path stays whole. None at all when a quote is not closed."""
@@ -241,7 +250,8 @@ def split(line: str) -> list[str]:
 
 
 def found(stage: Stage, named: str) -> list[Path]:
-    """The files one line of a contract names, as they are now: a folder's are all in it."""
+    """The files one line of a contract names, as they are now: a folder's are all in it. One that a link leads to outside the
+    map's folder is none: what comes in is read without a question."""
     places = glob.glob(os.path.join(glob.escape(str(stage.folder)), named), recursive=True) if glob.has_magic(named) else [stage.folder / named]
     files: list[Path] = []
     for place in map(Path, places):
@@ -249,4 +259,4 @@ def found(stage: Stage, named: str) -> list[Path]:
             files += (one for one in place.rglob("*") if one.is_file())
         elif place.is_file():
             files.append(place)
-    return sorted(set(files))
+    return sorted(file for file in set(files) if _real(file, stage.top_folder))

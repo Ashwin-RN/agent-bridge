@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 import secrets
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ from agent_bridge.chat.agents.job import AgentError, Job, StartRequest
 from agent_bridge.chat.agents.routes import EDIT, READ
 from agent_bridge.chat.contract import ApprovalOption, ApprovalRequested, OrchestratorError, TaskUpdated
 from agent_bridge.chat.stages import state
-from agent_bridge.chat.stages.plan import CONTRACT, Plan, Stage, found, read, split
+from agent_bridge.chat.stages.plan import CONTRACT, Plan, Stage, _within, found, read, split
 
 DAY = 86_400.0  # seconds a command may run; the owner stops one sooner
 TAIL = 30  # lines of a command's output that are shown when it failed
@@ -55,7 +56,8 @@ WRONG = """abc looked at what you made, and it is not done yet:
 {faults}
 
 Put that right, in the same folder. Do not change {contract}, nor the files its "Done when" runs."""
-ABOUT = "abc runs its commands itself, as you would in a terminal. Its agents write in their own stage's folder and ask before anything else."
+ABOUT = ("abc runs its commands itself, as you would in a terminal. Its agents write in their own stage's folder and ask before anything else. "
+         "A check runs right after its agent, on what that wrote.")
 
 
 class Host(Protocol):
@@ -119,7 +121,7 @@ class Run:
         named = [plan.stage(self.wish.only)] if self.wish.only else list(plan.stages[plan.stage(self.wish.first).number - 1:]) if self.wish.first else []
         try:
             await self._agree(plan)
-            kept.take(anew=self.wish.anew or kept.over and not named)
+            await asyncio.to_thread(kept.take, self.wish.anew, bool(named))
         except Ended as end:
             return end.code, str(end)
         over = False
@@ -152,12 +154,21 @@ class Run:
     def _home(self, stage: Stage) -> Path:
         return self.folder if stage.top else stage.folder
 
-    def _marks(self, stage: Stage) -> list[str]:
-        """What a yes to the stage's commands is bound to. For one that gets a key, also what is in the files it names."""
-        marks = [state.of("test", stage.name, test) for test in stage.tests]
-        if stage.command:
-            marks.append(state.of("run", stage.name, stage.command, stage.top, stage.keys, self._command(stage).mark() if stage.keys else ""))
-        return marks
+    def _bound(self, stage: Stage) -> list[tuple[str, list[str]]]:
+        """The stage's lines as the owner is shown them, each with what a yes to it is bound to: its words; for a command that
+        gets a key also what is in the files it names; and for the check of an agent's stage what is in those it is held
+        against, as they lie where that agent writes."""
+        marks = [state.of("run", stage.name, stage.command, stage.top, stage.keys, self._command(stage).mark() if stage.keys else "")] if stage.command else []
+        lines = [(f"{_title(stage)}: {stage.line}", marks)]
+        for test in stage.tests:
+            words, judges = state.of("test", stage.name, test), [] if stage.command else [file for file in self._judges(stage, test) if _within(file, stage.folder)]
+            marks, line = [words], f"    then run {test}"
+            if judges:
+                marks.append(state.of("judge", stage.name, test, state.content(judges)))
+                if words in self.agreed and marks[1] not in self.agreed:
+                    line += f"  (changed since your last yes: {', '.join(file.name for file in judges)})"
+            lines.append((line, marks))
+        return lines
 
     def _command(self, stage: Stage, line: str = "") -> Any:
         from agent_bridge.chat.tools import private  # here, as what it needs takes a while to load
@@ -171,14 +182,11 @@ class Run:
             raise Ended(FAILED, f"{_title(stage)}: `{line or stage.command}` cannot be run: {exc}") from exc
 
     async def _agree(self, plan: Plan, only: Stage | None = None) -> None:
-        marks = await asyncio.to_thread(lambda: [mark for stage in ([only] if only else plan.stages) for mark in self._marks(stage)])
+        bound = await asyncio.to_thread(lambda: [one for stage in ([only] if only else plan.stages) for one in self._bound(stage)])
+        marks = [mark for _, its in bound for mark in its]
         if all(mark in self.agreed for mark in marks):
             return
-        lines = []
-        for stage in [only] if only else plan.stages:
-            lines.append(f"{_title(stage)}: {stage.line}")
-            lines += [f"    then run {test}" for test in stage.tests]
-        chosen, _ = await self._ask("command", f"Run {plan.path}?", "\n".join(lines), ApprovalOption(GO, "Yes, run it", "allow_once"),
+        chosen, _ = await self._ask("command", f"Run {plan.path}?", "\n".join(line for line, _ in bound), ApprovalOption(GO, "Yes, run it", "allow_once"),
                                     ApprovalOption(END, "No", "deny"), about=ABOUT, heading=f"Run {plan.title}", question="Do these commands run as they stand?")
         if chosen != GO:
             raise Ended(STOPPED if chosen else NOBODY, "Nothing was run." if chosen else f"Nothing was run: the commands of {plan.path} need your yes first. Start it once where you can answer.")
@@ -202,8 +210,22 @@ class Run:
         return state.of(stage.line, stage.contract, state.content(files))
 
     def _named(self, stage: Stage, line: str) -> list[Path]:
+        """The files a command names, its program too when it lies in the map's folder."""
         command = self._command(stage, "" if line == stage.command else line)
-        return [Path(command.folder, file) for file in command.files]
+        program = Path(command.program)
+        return [*([program] if _within(program, self.folder) else []), *(Path(command.folder, file) for file in command.files)]
+
+    def _judges(self, stage: Stage, test: str) -> list[Path]:
+        """The files that a check runs or compares with, and not those it looks at. A program, or the first file named, is one
+        although a pattern or a folder of what goes out holds it, but not when the contract names that very file as going out."""
+        try:
+            command, files = self._command(stage, test), self._named(stage, test)
+        except Ended:  # said when it is run
+            return []
+        out = {file for one in stage.gives for file in found(stage, one)}
+        itself = {Path(os.path.abspath(stage.folder / one)) for one in stage.gives}
+        first = next((file for word in command.words[1:] if (file := Path(os.path.abspath(stage.folder / word))) in files), None)
+        return [file for file in dict.fromkeys(files) if file not in out or file not in itself and file in (Path(command.program), first)]
 
     async def _stage(self, plan: Plan, stage: Stage, kept: state.Kept, named: bool) -> None:
         if kept.state(stage) == state.RUNNING:
@@ -319,6 +341,8 @@ class Run:
             with contextlib.suppress(AgentError):  # its conversation was left, and it is being stopped with that
                 await asyncio.shield(self.host.manager.stop(job.id))
             raise
+        if job.outcome == "stopped":
+            raise Ended(STOPPED, f"Stopped at {job.name}, whose agent was stopped. The next run starts that stage again.")
 
     # --- whether it is done ---
 
@@ -327,13 +351,8 @@ class Run:
         return {file: (held.st_mtime_ns, held.st_size) for one in stage.gives for file in found(stage, one) for held in (file.stat(),)}
 
     def _guard(self, stage: Stage) -> list[list[str]]:
-        """The contract and the files its commands name, as they are: its agent is not to change what it is held against."""
-        files = [stage.path]
-        for test in stage.tests:
-            with contextlib.suppress(Ended):  # said when it is run
-                files += self._named(stage, test)
-        given = {file for one in stage.gives for file in found(stage, one)}
-        return state.content(file for file in dict.fromkeys(files) if file not in given)
+        """The contract and what its checks run, as they are: its agent is not to change what it is held against."""
+        return state.content(dict.fromkeys([stage.path, *(file for test in stage.tests for file in self._judges(stage, test))]))
 
     async def _faults(self, stage: Stage, before: dict[Path, tuple[int, int]], guard: list[list[str]]) -> list[str]:
         faults, now = [], await asyncio.to_thread(self._stamps, stage)
@@ -341,9 +360,9 @@ class Run:
             files = await asyncio.to_thread(found, stage, one)
             if not files:
                 faults.append(f"{one} should be there and is not.")
-            elif all(now.get(file) == before.get(file) for file in files):
+            elif not (written := [file for file in files if now.get(file) != before.get(file)]):
                 faults.append(f"{one} is there from before, and was not written in this run.")
-            elif not any(now[file][1] for file in files if file in now):
+            elif not any(now[file][1] for file in written if file in now):
                 faults.append(f"{one} is empty.")
         if await asyncio.to_thread(state.content, [Path(file) for file, _ in guard]) != guard:
             return [f"{CONTRACT}, or a file its \"Done when\" runs, was changed by the stage it is there to check."]
@@ -362,6 +381,8 @@ class Run:
             chosen, _ = await self._ask("other", f"{_title(stage)}: the second look gave no verdict", job.answer or f"It said nothing ({job.outcome}{f': {job.error}' if job.error else ''}).",
                                         ApprovalOption(GO, "Take the result as it is", "allow_once"), ApprovalOption(END, "Count it as failed", "deny"),
                                         heading=f"{_title(stage)}: the second agent said neither PASS nor FAIL")
+            if not chosen:
+                raise Ended(NOBODY, f"{_title(stage)}: the second agent gave no verdict, and nobody was there to give one. The next run does the stage again.")
             return [] if chosen == GO else ["The second agent gave no verdict."]
         return [] if passed else [words]
 
@@ -386,12 +407,15 @@ class Run:
 
 
 def verdict(answer: str) -> tuple[bool | None, str]:
-    """The second agent's last line that is a verdict, and what it found wrong; None when there is none."""
+    """Whether the second agent passed it, and what it found wrong; None when no line of its is a verdict. One FAIL is enough: what
+    comes after it may list what did pass."""
     lines = answer.strip().splitlines()
-    for at in range(len(lines) - 1, -1, -1):
-        if (said := re.fullmatch(r"[\s>*_`#-]*(PASS|FAIL)\b[\s*_`.:-]*(.*)", lines[at])) is not None:
-            return said[1] == "PASS", "\n".join([said[2].strip("*_` "), *lines[at + 1:]]).strip() or answer.strip()
-    return None, ""
+    said = [(at, line) for at, one in enumerate(lines) if (line := re.fullmatch(r"[\s>*_`#-]*(PASS|FAIL)\b[\s*_`.:-]*(.*)", one)) is not None]
+    if not said:
+        return None, ""
+    failed = [one for one in said if one[1][1] == "FAIL"]
+    at, line = (failed or said)[-1]
+    return not failed, "\n".join([line[2].strip("*_` "), *lines[at + 1:]]).strip() or answer.strip()
 
 
 def _how(text: str) -> str:

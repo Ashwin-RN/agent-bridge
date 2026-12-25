@@ -270,22 +270,24 @@ class Tools:
         files = [one for one in held if isinstance(one, str)] if isinstance(held := args.get("files"), list) else []
         if not all(inside(os.path.join(cwd, one), self.cwd) for one in files):
             raise AgentError(f"abc ask: --files are files in the project's folder ({self.cwd}), and none that usually holds secrets.")
+        chat, turn = self.lead.chats, self.lead.turns
         try:
             asked = await asyncio.to_thread(asking.question, text, files, cwd)
         except asking.PanelError as exc:
             raise AgentError(f"abc ask: {exc}") from exc
-        poll = Poll(self._id(), asked, self.lead, self.lead.chats, self.lead.turns)
+        poll = Poll(self._id(), asked, self.lead, chat, turn)
         return await self._start(poll, self._poll(poll), _wait(args)), {}
 
     async def ask_for_owner(self, text: str, files: Sequence[str], cwd: str, ended: Callable[[Poll], None]) -> None:
         """`/ask`: begins it, and gives it to `ended` once it is over. The lead can read the answers as its own."""
         from agent_bridge.chat.panel import asking
 
+        chat, turn = self.owner.chats, self.owner.turns
         try:
             asked = await asyncio.to_thread(asking.question, text, files, cwd)
         except asking.PanelError as exc:
             raise AgentError(f"Nothing was asked: {exc}") from exc
-        poll = Poll(self._id(), asked, self.owner, self.owner.chats, self.owner.turns)
+        poll = Poll(self._id(), asked, self.owner, chat, turn)
         self.lead.calls[poll.id] = poll
         self._begin(poll, self._poll(poll)).add_done_callback(lambda task: None if task.cancelled() else ended(poll))
 
@@ -462,9 +464,12 @@ class Tools:
         except Exception as exc:  # noqa: BLE001 - the asker is told, and the window goes on
             poll.failed, poll.text = True, f"abc ask: the models could not be asked: {type(exc).__name__}"
         finally:
-            for row, model in poll.rows.items():
-                self.row(_model_row(row, model, "stopped"))
-            poll.rows.clear()
+            self._rows_over(poll)
+
+    def _rows_over(self, poll: Poll) -> None:
+        for row, model in poll.rows.items():
+            self.row(_model_row(row, model, "stopped"))
+        poll.rows.clear()
 
     def _asked_row(self, poll: Poll, model: Model, reply: Reply | None) -> None:
         """A row of its own for each model that is asked, with its answer."""
@@ -473,7 +478,8 @@ class Tools:
         if reply is None:
             poll.count += 1
             poll.rows[f"{ASK_ROW}{poll.id}-{poll.count}"] = model
-        row = next(row for row, its in poll.rows.items() if its is model)
+        if (row := next((row for row, its in poll.rows.items() if its is model), None)) is None:
+            return  # its conversation was left as the answer came
         if reply is None:
             self.row(_model_row(row, model, "started"))
             self.row(TaskActivity(row, UserMessage(poll.asked.text)))
@@ -491,13 +497,15 @@ class Tools:
         own, asked = poll.asker is self.owner, poll.asked
         if own and await asyncio.to_thread(asking.warned, self.state_dir):
             return
-        files = "".join(f"\nwith {name} ({len(held):,} characters)" for name, held in asked.files)
+        files = "".join(f"with {name} ({len(held):,} characters)\n" for name, held in asked.files)  # first, as a long question ends below the screen
+        words = asked.text.replace("\n", "\n    ") if files else asked.text  # further in than what abc says of the files
         question = ApprovalRequested(
             f"tool:{poll.id}:{secrets.token_hex(3)}", "other", "Ask several free models", OWN_ASK_OPTIONS if own else ASK_OPTIONS, tool="abc ask",
-            detail=plain(asked.text + files), heading=f"Ask {asking.AT_ONCE} free models of different makers", about=asking.WARNING, can_add_message=not own,
+            detail=plain(f"{files}\n    {words}" if files else words), heading=f"Ask {asking.AT_ONCE} free models of different makers", about=asking.WARNING, can_add_message=not own,
             question="Send it?" if own else "Let the agent ask them?")
         await self._put(poll, question, ("", poll.id), lambda: None)
-        await asyncio.to_thread(asking.keep_warned, self.state_dir)
+        if own:
+            await asyncio.to_thread(asking.keep_warned, self.state_dir)
 
     def answers(self, poll: Poll) -> str:
         """What a question of the owner's gave, for the lead."""
@@ -625,6 +633,8 @@ class Tools:
         asker = asker or self.lead
         for call in asker.calls.values():
             if isinstance(call, Run | Poll) and call.asker is asker and call.task is not None:
+                if isinstance(call, Poll):
+                    self._rows_over(call)  # now, as the rows of a conversation that is left are taken off next
                 call.task.cancel()
 
     def left(self) -> None:
@@ -634,6 +644,7 @@ class Tools:
             self.end_runs(asker)
         self.owner.calls.clear()
         self.lead.chats += 1
+        self.owner.chats += 1
         self.lead.allowed.clear()
         self.lead.calls.clear()
 
