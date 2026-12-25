@@ -53,7 +53,7 @@ abc tries to spend less of your plan than the agent's own CLI does on the same w
 
 The work record, carrying on, the fresh start and the counts are off until you turn them on: answer yes when the install script asks, or run `abc migrate --apply` later.
 
-How far this goes today, measured with one run a task on 13 and 14 December 2026: abc sent 25% fewer tokens than Claude Code by itself, and 3% fewer than Codex by itself, which is 22% and 17% less at list prices. It was level with agy by itself. The dated runs are in the [verification log](docs/verification-log.md), and what is missing in [known limits](docs/known-limits.md).
+How far this goes today, measured with one run a task on 13 and 14 December 2026: abc sent 25% fewer tokens than Claude Code by itself, and 3% fewer than Codex by itself, which is 22% and 17% less at list prices. It was level with agy by itself. On 15 tasks of the public Terminal-Bench, three times each on 25 December 2026, abc solved 41 of 45 and Claude Code by itself 39, and abc sent 10% fewer tokens at the same cost. The dated runs are in the [verification log](docs/verification-log.md), and what is missing in [known limits](docs/known-limits.md).
 
 ## agent-bridge, abc's lite version
 

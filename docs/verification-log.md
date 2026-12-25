@@ -415,4 +415,23 @@ Each repair has a test, and each was broken on purpose and seen caught, 15 of 15
 
 **The full suite**, four files at a time and those that time things alone, 13 minutes: 4,437 passed, 2 skipped, 1 failed. The one is a test of the clean-up beside a window's start, which a second clean-up in the same function had upset; the code was changed, not the test, and the files concerned pass.
 
-**A second review, by Gemini 4 Neon (high), before the merge** (25 December 2026): ten findings, each checked in the code. Repaired: a command line that put other commands into the path of a PowerShell wrapper ran without a question (since the wrapper is read at all, so also for `abc agent` in earlier versions); a sign-in or its renewal at an address without encryption; keys in a server's refusal or its address; a call that asked, or was made, after its turn or conversation had ended; "for this chat" that went on after a change of agent, after Claude Code's own `/resume ID`, and a question that stayed open on the phone after the session's end; tool names that draw; a `--file` opened before its place was checked; a changed tool let through by a yes to the call beside it; and small ones. Left as they are: a server that is a program can fill the disk with its error output, as any program can. 21 new test cases; each repair was broken on purpose and the break was noticed.
+**A second review, by Gemini 4 Neon (high), before the merge** (25 December 2026): ten findings, each checked in the code. Repaired: a command line that put other commands into the path of a PowerShell wrapper ran without a question (since the wrapper is read at all, so also for `abc agent` in earlier versions); a sign-in or its renewal at an address without encryption; keys in a server's refusal or its address; a call that asked, or was made, after its turn or conversation had ended; "for this chat" that went on after a change of agent, after Claude Code's own `/resume ID`, and a question that stayed open on the phone after the session's end; tool names that draw; a `--file` opened before its place was checked; a changed tool let through by a yes to the call beside it; and small ones. Left as they are: a server that is a program can fill the disk with its error output, as any program can. 21 new test cases; each repair was broken on purpose and the break was noticed. The full suite after it, on 46b0e0c: 4,459 passed, 2 skipped, none failed.
+
+## abc against Claude Code on Terminal-Bench (2026-12-25, Windows 11 with Docker)
+
+Terminal-Bench 2.1 is a public set of 89 tasks done in a terminal, each in a Linux container of its own and judged by hidden tests. It was used because nobody who works on abc wrote its tasks. 15 tasks were drawn at random before any run, and each was done three times a side: Claude Code 2.1.358 by itself, and the same Claude Code through `abc -p` (abc at acd21af). Both ran Claude Opus 5.6 at high effort, with everything allowed inside the container and no MCP servers.
+
+| | Claude Code by itself | Through abc | Difference |
+| --- | --- | --- | --- |
+| Solved | 39 of 45 | 41 of 45 | |
+| Tokens sent | | | 9.6% fewer |
+| Tokens written by the model | | | 5.9% more |
+| Calls to the model | | | 5.1% more |
+| Cost at list prices | | | 0.5% more |
+
+- **Solved.** The same tasks but one. `dna-insert` was solved 0 of 3 times by Claude Code and 2 of 3 through abc. Claude Code's safety check moved that task from Opus 5.6 to Opus 4.8 on both sides, and three tries are too few to call it a difference. `filter-js-from-html` failed 3 of 3 on both sides, each time because a clean page did not come through unchanged. All other tasks were solved each time.
+- **Fewer tokens, the same cost.** abc's first call is smaller, 13,598 tokens against 18,002 (medians). But text that is sent again from the cache makes up only about a tenth of the cost, and what the model writes about half. abc sent fewer tokens in 10 of the 15 tasks and was cheaper in 7.
+- **The one that stands out** is `headless-terminal`: 256% more tokens and 118% more cost through abc, as the model tested its own work for many more rounds in two of the three tries. Why is not known; three tries cannot tell chance from something abc does.
+- **How far this is from the aim** in `AGENTS.md` (75% fewer tokens and at least 60% less of a plan's limits): far. On tasks like these the saving has to come from what is written and from new text, not from a smaller start.
+- **Not tested here:** sub-agents and messages sent into a running turn, which `abc -p` does not have, and every agent but Claude Code.
+- The run was stopped twice, as the PC ran low on memory, and went on where it was; a try that was cut off was done again from the start. No try ended in an error.
