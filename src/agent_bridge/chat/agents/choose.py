@@ -36,6 +36,8 @@ NOT_LISTED = ("abc agent: no plan lists a model called {model!r}. Give it as the
               "\"Astra 6.3 high\"), or as ROUTE:MODEL ({routes}).")
 NOT_HERE = "abc agent: {model} runs on {route}, which this window does not run jobs on."
 LEADS = "the lead's choice: {reason}"
+NOT_OFFERED = ("abc agent: {model} is not one of the models to choose from. Take one from `abc agent models`, or leave "
+               "--model out.")
 AVOIDED = ("abc agent: the owner wants no job on {model} unless they name it. If they did, leave --why out. Else leave "
            "--model out, or take another from `abc agent models`.")
 SPENT = ("abc agent: the plan {model} is on {why}, so it is kept for jobs the owner names. Leave --model out, or take "
@@ -56,6 +58,7 @@ class Chosen:
     why: str
     named: bool = False
     reason: str = ""  # the lead's own, when the model is its choice
+    listed: str | None = None  # its name in its plan's list, for the counts (`tally.py`); None for one not listed
 
 
 def _paid(route: str, settings: Settings) -> str | None:
@@ -90,6 +93,8 @@ def choose(kind: str, size: str, *, model: str | None, state_dir: Path, settings
     the bridge's Codex jobs do (`codex_family_model`)."""
     chosen = _choose(kind, size, model=model, reason=reason, state_dir=state_dir, settings=settings, routes=routes,
                      exclude=exclude, resting=resting)
+    chosen = dataclasses.replace(chosen, listed=next((one.label for one in pick.listed(state_dir) if (
+        one.agent, one.model) == (chosen.route, chosen.model)), None))
     if chosen.route != "codex" or not chosen.model:
         return chosen
     from agent_bridge.backends.codex import codex_family_model
@@ -98,10 +103,15 @@ def choose(kind: str, size: str, *, model: str | None, state_dir: Path, settings
 
 
 def _leads(chosen: Chosen, kind: str, size: str, reason: str, *, state_dir: Path, resting: Collection[str]) -> Chosen:
-    """The lead's choice, held to the owner's limits; at the level it named, else the one that fits the job."""
+    """The lead's choice, one of those `abc agent models` lists, held to the owner's limits; at the level it named, else
+    the one that fits the job."""
     from agent_bridge.chat.cli import plan_pools
     from agent_bridge.config import classify_quota_pool
 
+    one = next((one for one in pick.listed(state_dir) if (one.agent, one.model) == (chosen.route, chosen.model)
+                and one.model != "default"), None)
+    if one is None:
+        raise ChooseError(NOT_OFFERED.format(model=chosen.label))
     if pick.family(chosen.label) in pick.avoided(state_dir):
         raise ChooseError(AVOIDED.format(model=chosen.label))
     pool = classify_quota_pool(pick.AGENTS[chosen.route], chosen.model)
@@ -109,9 +119,7 @@ def _leads(chosen: Chosen, kind: str, size: str, reason: str, *, state_dir: Path
         raise ChooseError(SPENT.format(model=chosen.label, why=REFUSED if pool in resting else USED_UP))
     effort = chosen.effort
     if effort is None:
-        one = next((one for one in pick.listed(state_dir) if (one.agent, one.model) == (chosen.route, chosen.model)), None)
-        found = pick.rated(one, scores.table(state_dir)[1]) if one is not None else []
-        picked = pick.pick(found, kind, size, {}, pool_of=classify_quota_pool)
+        picked = pick.pick(pick.rated(one, scores.table(state_dir)[1]), kind, size, {}, pool_of=classify_quota_pool)
         effort = picked.effort if picked is not None else None
     return dataclasses.replace(chosen, effort=effort, why=LEADS.format(reason=reason), named=False, reason=reason)
 
@@ -122,16 +130,16 @@ def _choose(kind: str, size: str, *, model: str | None, reason: str | None, stat
         raise ChooseError(f"abc agent: --kind is one of {', '.join(pick.KINDS)}, not {kind!r}.")
     if size not in pick.SIZES:
         raise ChooseError(f"abc agent: --size is one of {', '.join(pick.SIZES)}, not {size!r}.")
-    named = _named(model.strip(), state_dir, settings, routes) if model and model.strip() else None
-    if named is not None and not reason:
-        return named
+    model = model.strip() if model else None
+    if model and not reason:
+        return _named(model, state_dir, settings, routes)
     usable = {route for route in routes if route not in exclude and route in pick.AGENTS and not _paid(route, settings)}
     own = pick.fixed(state_dir, kind)
     if own is not None and ROUTE_OF.get(own[0]) in usable:
         backend, model_id, level = own
         return Chosen(ROUTE_OF[backend], model_id, model_id, level, OWN_CHOICE.format(kind=kind))
-    if named is not None and reason:
-        return _leads(named, kind, size, reason, state_dir=state_dir, resting=resting)
+    if model:
+        return _leads(_named(model, state_dir, settings, routes), kind, size, reason, state_dir=state_dir, resting=resting)
     from agent_bridge.chat.cli import plan_pools
     from agent_bridge.config import classify_quota_pool
 

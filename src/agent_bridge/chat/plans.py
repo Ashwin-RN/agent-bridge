@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -51,6 +52,7 @@ class Plans:
         self._store: Any = None
         self._runners: dict[str, Any] = {}
         self._opening = asyncio.Lock()
+        self._freshened: dict[str, float] = {}  # by backend, when `freshen` last asked its plan
 
     async def _read(self, backends: Iterable[str], ttl: float) -> dict[str, Any]:
         from agent_bridge.quota import read_plans
@@ -81,8 +83,14 @@ class Plans:
 
     async def freshen(self) -> None:
         """Reads again the plans whose kept reading is older than `PICKED_BY`. One that does not answer keeps its old
-        reading."""
-        names = [adapter.name for adapter in self._registry().adapters() if adapter.quota_pools]
+        reading and is left alone as long. A provider reached with a key has no plan to read."""
+        from agent_bridge.backends import keyed
+
+        now = time.monotonic()
+        names = [adapter.name for adapter in self._registry().adapters()
+                 if adapter.quota_pools and adapter.name not in keyed.PROVIDERS
+                 and now - self._freshened.get(adapter.name, float("-inf")) >= PICKED_BY]
+        self._freshened.update(dict.fromkeys(names, now))
         await asyncio.gather(*(self._read([name], PICKED_BY) for name in names), return_exceptions=True)
 
     async def out(self, route: str, model: str | None, waited: str | None = None) -> Out | None:

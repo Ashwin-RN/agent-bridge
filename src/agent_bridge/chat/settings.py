@@ -225,7 +225,7 @@ class Settings:
         """The saved model, effort and mode of one agent, those that are saved."""
         return dict(self.agents.get(name, {}))
 
-    def save(self, key: tuple[str, ...], value: str | bool | list[str] | None) -> str | None:
+    def save(self, key: tuple[str, ...], value: str | bool | None) -> str | None:
         """Saves one setting, or removes it when `value` is None: `("default_agent",)`, `("theme",)`, `("scene",)`, `("vim",)` or
         `("agents", NAME, "model" | "effort" | "mode")`. Only that key of the file changes. None when it was written;
         else the line saying the setting holds for this window only (it holds here all the same). Raises ValueError
@@ -270,9 +270,11 @@ class Settings:
         self.avoid = values.avoid
         return None
 
-    def _set_memory(self, key: tuple[str, ...], value: str | bool | list[str] | None) -> None:
+    def _set_memory(self, key: tuple[str, ...], value: str | bool | None) -> None:
         if key[0] == "jobs":
             self.jobs = {**{k: v for k, v in self.jobs.items() if k != key[1]}, **({key[1]: str(value)} if value else {})}
+        elif key[0] == "avoid":
+            self.avoid = _with(self.avoid, key[1], bool(value))
         elif key[0] == "agents":
             entry = self.agents.setdefault(key[1], {})
             if value is None:
@@ -282,7 +284,7 @@ class Settings:
             else:
                 entry[key[2]] = value  # type: ignore[assignment]
         else:
-            setattr(self, key[0], value if key[0] != "avoid" or value is not None else [])
+            setattr(self, key[0], value)
 
 
 def load_settings(path: Path | None) -> Settings:
@@ -431,11 +433,16 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
     return settings, problems + dropped
 
 
+def _with(names: object, name: str, there: bool) -> list[str]:
+    kept = [one for one in names if _text(one) and one != name] if isinstance(names, list) else []
+    return sorted([*kept, name] if there else kept)
+
+
 def _names(value: object) -> bool:
     return isinstance(value, list) and all(_text(one) for one in value)
 
 
-def _check(key: tuple[str, ...], value: str | bool | list[str] | None) -> None:
+def _check(key: tuple[str, ...], value: str | bool | None) -> None:
     if key in (("default_agent",), ("theme",), ("scene",)):
         ok = value is None or (_text(value) if key[0] == "default_agent" else isinstance(value, str))
     elif key == ("vim",):
@@ -452,8 +459,8 @@ def _check(key: tuple[str, ...], value: str | bool | list[str] | None) -> None:
         ok = value is None or _pc_name(value)
     elif key == ("guess_nvidia",):
         ok = value is None or value in GUESS_NVIDIA
-    elif key == ("avoid",):
-        ok = value is None or _names(value)
+    elif len(key) == 2 and key[0] == "avoid" and _text(key[1]):  # one family, there or not
+        ok = value in (None, True)
     elif len(key) == 2 and key[0] == "jobs" and _text(key[1]):
         ok = value is None or _text(value)
     elif len(key) == 3 and key[0] == "agents" and _text(key[1]) and key[2] in AGENT_KEYS:
@@ -470,7 +477,7 @@ def _check(key: tuple[str, ...], value: str | bool | list[str] | None) -> None:
         raise ValueError(f"{'.'.join(key)} cannot be {value!r}")
 
 
-def _patch(raw: dict[str, Any], key: tuple[str, ...], value: str | bool | list[str] | None) -> None:
+def _patch(raw: dict[str, Any], key: tuple[str, ...], value: str | bool | None) -> None:
     """Sets or removes one key of the file's object, leaving every other key as it is. An agent's entry left empty
     goes, and so does `agents` left empty."""
     if key[0] == "jobs":
@@ -481,6 +488,11 @@ def _patch(raw: dict[str, Any], key: tuple[str, ...], value: str | bool | list[s
         raw["jobs"] = jobs
         if not jobs:
             raw.pop("jobs")
+        return
+    if key[0] == "avoid":
+        raw["avoid"] = _with(raw.get("avoid"), key[1], bool(value))
+        if not raw["avoid"]:
+            raw.pop("avoid")
         return
     if key[0] != "agents":
         if value is None:

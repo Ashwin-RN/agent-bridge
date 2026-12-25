@@ -30,6 +30,7 @@ NOT_IN_WINDOW = ("abc agent: this shell was not started by an abc window ({name}
 IN_A_JOB = "abc agent: this shell belongs to a job abc started ({job}); a job cannot start or manage jobs."
 NO_BRIEF = "abc agent: give the brief on stdin, with --brief TEXT or with --brief-file PATH."
 NO_TEXT = "abc agent: give the message on stdin or with --text TEXT."
+NO_REASON = "abc agent: --why is empty. Say in a few words why you chose the model."
 NO_MODEL = "abc agent: --why says why you chose a model: name it with --model, or leave both out and abc picks."
 SLACK_SECONDS = 15.0  # beyond a read's own wait, for the window to answer
 
@@ -48,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--mode", choices=("read", "edit"), default="read",
                        help="read (the default): changes nothing; edit: may change files, asking the owner")
     start.add_argument("--model", help="a model the owner named, or your own choice with --why")
-    start.add_argument("--why", default="", help="why you chose this model yourself; `abc agent models` lists them")
+    start.add_argument("--why", help="why you chose this model yourself; `abc agent models` lists them")
     start.add_argument("--whole", action="store_true", help="start even when the files are over the limit")
     start.add_argument("--brief", help="the brief, in place of stdin")
     start.add_argument("--brief-file", help="a file holding the brief, in place of stdin")
@@ -89,7 +90,9 @@ def _stdin_text(stdin: Any) -> str:
 def _request_args(args: argparse.Namespace, stdin: Any) -> tuple[dict[str, Any] | None, str | None]:
     """What the window is sent for the command, or None and a line saying what is missing."""
     if args.op == "start":
-        if args.why.strip() and not (args.model or "").strip():
+        if args.why is not None and not args.why.strip():
+            return None, NO_REASON
+        if args.why and not (args.model or "").strip():
             return None, NO_MODEL
         if args.brief is not None:
             brief = args.brief
@@ -104,7 +107,7 @@ def _request_args(args: argparse.Namespace, stdin: Any) -> tuple[dict[str, Any] 
         if not brief.strip():
             return None, NO_BRIEF
         return {"kind": args.kind, "size": args.size, "name": args.name, "files": [path for entry in args.files for path in _paths(entry)],
-                "mode": args.mode, "model": args.model, "why": args.why, "whole": args.whole, "brief": brief}, None
+                "mode": args.mode, "model": args.model, "why": args.why or "", "whole": args.whole, "brief": brief}, None
     if args.op in ("list", "models"):
         return {}, None
     if args.op == "read":

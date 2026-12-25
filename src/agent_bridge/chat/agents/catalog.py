@@ -14,8 +14,8 @@ from agent_bridge import model_names, model_notes, paid, pick, scores
 from agent_bridge.backends import model_health
 from agent_bridge.config import Settings, classify_quota_pool
 
-HOW = ('Leave --model out and abc picks one. To choose yourself: --model "NAME LEVEL" --why "REASON"; with no level abc '
-       "sets it. Try a higher level before a dearer model.")
+HOW = ('Leave --model out and abc picks one. To choose yourself: --model "NAME LEVEL" --why "REASON", a few words with no '
+       "% or $ (they make abc ask the owner first); with no level abc sets it. Try a higher level before a dearer model.")
 FIGURES = ("After each level: how good (the public agent score, times 100) / what a usual task takes of the plan (list "
            "price in cents); ~ is a guess.")
 AVOIDED = "the owner wants no job on it unless they name it."
@@ -33,8 +33,11 @@ def _plan(pool: str, view: dict[str, Any], resting: bool, now: datetime) -> str:
     return NAMES.get(pool, pool) + (f" ({said})" if said else "")
 
 
-def _spoken(one: pick.Listed) -> str:
-    return model_health.spoken(one.model) if one.agent in model_health.PROVIDERS else model_names.short_name(one.label)
+def _spoken(state_dir: Path, one: pick.Listed) -> str:
+    """The name `--model` finds it by: with its route in front where another plan has one of that name."""
+    name = model_health.spoken(one.model) if one.agent in model_health.PROVIDERS else model_names.short_name(one.label)
+    found = pick.find(state_dir, name)
+    return name if found is not None and found[:2] == (pick.AGENTS[one.agent], one.model) else f"{one.agent}:{name}"
 
 
 def models(state_dir: Path, settings: Settings, routes: Collection[str], resting: Collection[str] = ()
@@ -44,14 +47,16 @@ def models(state_dir: Path, settings: Settings, routes: Collection[str], resting
 
     now, pools = datetime.now(timezone.utc), plan_pools(state_dir)
     table, avoids = scores.table(state_dir)[1], pick.avoided(state_dir)
-    free = [route for route in routes if route in pick.AGENTS and paid.refusal(pick.AGENTS[route], settings) is None]
+    known = model_names.load(state_dir)  # of a plan not read yet nothing can be chosen by name
+    free = [route for route in routes if route in pick.AGENTS and known.get(route)
+            and paid.refusal(pick.AGENTS[route], settings) is None]
     rows: dict[str, list[dict[str, Any]]] = {}
     for one in pick.listed(state_dir):
         if one.agent not in free or one.model == "default":  # Claude Code's `default` is one of the others
             continue
         note = model_notes.find(one.label)
         rows.setdefault(classify_quota_pool(pick.AGENTS[one.agent], one.model), []).append({
-            "name": _spoken(one), "route": one.agent, "model": one.model,
+            "name": _spoken(state_dir, one), "route": one.agent, "model": one.model,
             "avoid": pick.family(one.label) in avoids,
             "good": note.good if note is not None else None, "weak": note.weak if note is not None else None,
             "levels": [{"level": c.effort, "score": round(c.score * 100), "use": round(c.cost * 100),
@@ -68,7 +73,7 @@ def models(state_dir: Path, settings: Settings, routes: Collection[str], resting
     for kind in pick.KINDS:
         own = pick.fixed(state_dir, kind)
         picked = pick.pick(found, kind, "normal", pools, pool_of=classify_quota_pool, resting=resting)
-        if own is not None:
+        if own is not None and own[0] in {pick.AGENTS[route] for route in free}:
             by_model.setdefault(" ".join(part for part in own[1:] if part) + " (the owner's choice)", []).append(kind)
         elif picked is not None:
             label = next(c.label for c in found if (c.backend, c.model) == (picked.backend, picked.model))

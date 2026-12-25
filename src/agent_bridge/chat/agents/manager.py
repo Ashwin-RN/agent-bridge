@@ -88,7 +88,7 @@ READS_ONLY = ("This job only reads, so that was refused. Of commands it may run 
               "Go on with your tools for reading files, and give your whole answer.")
 NAME_MOST = 60
 FRESHEN_WAIT = 12.0  # seconds `abc agent models` waits for the plans to be read again
-REASON_MOST = 80  # characters of why the lead chose a model: it stands on the job's row
+REASON_MOST, ROW_REASON = 200, 40  # characters of why the lead chose a model: kept, and on the job's row
 IDLE_SECONDS = 600.0  # an ended job's session is closed after sitting idle this long
 MAX_IDLE = 3  # ended jobs whose sessions stay open; past it the one idle longest is closed
 KEEP_DAYS = 7  # saved answers older than this are deleted when a window opens
@@ -239,7 +239,7 @@ class AgentManager:
             refusal = None if request.whole else scoping.over_limit(given, self.line_limit)
             if refusal:
                 raise AgentError(refusal)
-        reason = one_line(request.why, REASON_MOST)
+        reason = one_line("".join(c if c.isprintable() else " " for c in request.why), REASON_MOST)
         chosen = await asyncio.to_thread(self._choose, request.kind, request.size, request.model, reason)
         self._freshen()  # for the next pick: no job waits for it
         reads = await asyncio.to_thread(ReadRecord, given, cwd)
@@ -688,7 +688,9 @@ class AgentManager:
         return f"{job.kind}, edits files" if job.mode == routes.EDIT else job.kind
 
     def _emit_task(self, job: Job, state: Any) -> None:
-        label = self._label(job) + (f", {job.chosen.why}" if job.chosen.reason else "")
+        chosen = job.chosen  # who chose the model, for the owner to see: also when a lead says they named it
+        label = self._label(job) + (f", lead's choice: {one_line(chosen.reason, ROW_REASON)}" if chosen.reason else
+                                    ", a model you named" if chosen.named else "")
         self.emit(TaskUpdated(task_id=job.id, state=state, kind="agent", label=label,
                               detail=job.detail or None, backend=job.chosen.route, usage=job.tokens() or None,
                               name=job.name, model=job.chosen.label, activity=True, messages=job.takes_messages()))

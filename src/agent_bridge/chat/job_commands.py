@@ -84,7 +84,7 @@ def jobs(refresher: Any, settings: Any, words: str) -> str:
             rows.append(f"{kind:<9} {' '.join(part for part in own[1:] if part)} · your choice")
         elif kind in leaders:
             rows.append(f"{kind:<9} {pick.spoken(leaders[kind].label, leaders[kind].effort)}")
-    if not rows:
+    if not rows and not pick.avoided(state_dir):
         return JOBS_NONE
     avoids = [JOBS_AVOIDS.format(names=" or ".join(name.title() for name in sorted(pick.avoided(state_dir))))
               ] if pick.avoided(state_dir) else []
@@ -96,11 +96,10 @@ def _avoid(state_dir: Any, settings: Any, model: str, avoid: bool) -> str:
     """Puts a model's family among those no job goes to unasked, or takes it out."""
     from agent_bridge import pick
 
-    kept, found = set(pick.avoided(state_dir)), pick.find(state_dir, model)
+    found = pick.find(state_dir, model)
     name = pick.family(found[2]) if found is not None else model.lower()
-    if found is None and (avoid or name not in kept):  # one gone from the lists can still be allowed again
-        return JOBS_UNKNOWN.format(model=model)
-    kept = kept | {name} if avoid else kept - {name}
-    problem = settings.save(("avoid",), sorted(kept) or None)
+    if not name or found is None and (avoid or name not in pick.avoided(state_dir)):  # one gone from the lists can
+        return JOBS_UNKNOWN.format(model=model)  # still be allowed again
+    problem = settings.save(("avoid", name), True if avoid else None)
     said = (JOBS_AVOIDED if avoid else JOBS_ALLOWED).format(name=name.title())
     return f"{said} {problem}" if problem else said

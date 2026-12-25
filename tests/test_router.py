@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,9 +15,9 @@ import pytest
 
 from agent_bridge import model_names, model_notes, pick, scores
 from agent_bridge.chat import job_commands, trace
-from agent_bridge.chat.agents import tally
+from agent_bridge.chat.agents import catalog, tally
 from agent_bridge.chat.agents.job import AgentError
-from agent_bridge.chat.contract import TaskUpdated
+from agent_bridge.chat.contract import TaskUpdated, TurnEnded, TurnStarted
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.chat.settings import load_settings
 from agent_bridge.storage import BridgeStore
@@ -77,6 +78,18 @@ def keep_reading(plans: Path, backend: str, **windows: tuple[float, float]) -> N
          "reset_time": window(left, hours)["reset_time"]} for name, (left, hours) in windows.items()]})
 
 
+def add_bridge_job(conn: sqlite3.Connection, name: str, backend: str, model: str, effort: str | None, status: str,
+                   usage: dict[str, int] | None, kind: str | None) -> None:
+    """A finished job of the bridge as it keeps one: the columns the counts read, the rest filled as the table asks."""
+    given = {"job_id": name, "backend": backend, "model": model, "effort": effort, "status": status,
+             "usage_json": json.dumps(usage) if usage else None,
+             "provider_metrics_json": json.dumps({"pick": {"kind": kind} if kind else None})}
+    for _, column, kind_of, required, default, _ in conn.execute("PRAGMA table_info(jobs)").fetchall():
+        if required and default is None and column not in given:
+            given[column] = 0 if kind_of.upper() in ("INTEGER", "REAL") else ""
+    conn.execute(f"INSERT INTO jobs ({', '.join(given)}) VALUES ({', '.join('?' * len(given))})", tuple(given.values()))
+
+
 def every_route(**more: Any) -> Routes:
     return Routes(**{"codex": [ScriptedOrchestrator(ready("read-only"), [turn("t1", "ok"), turn("t2", "more")])
                                for _ in range(4)],
@@ -117,12 +130,22 @@ def test_low_effort_gets_only_light_work_and_the_better_of_two_about_as_dear_win
     assert picked is not None and picked.model == "b"
 
 
+def test_the_better_model_of_the_picked_ones_plan_has_the_job_when_it_is_about_as_dear() -> None:
+    found = [pick.Candidate("one", "a", "a", "high", 0.1, 1.0), pick.Candidate("two", "b", "b", "high", 0.2, 1.4),
+             pick.Candidate("two", "c", "c", "high", 0.3, 2.0), pick.Candidate("two", "d", "d", "high", 0.4, 2.2),
+             pick.Candidate("one", "e", "e", "high", 0.5, 2.0)]
+    picked = pick.pick(found, "look-up", "normal", {}, pool_of=lambda backend, model: backend)
+    assert picked is not None and picked.model == "c"
+
+
 def test_the_five_hours_of_a_plan_count_beside_its_week() -> None:
     now = datetime.now(timezone.utc)
     even = pick.weight("codex", {"weekly": window(50, 84)}, now)
     tight = pick.weight("codex", {"weekly": window(50, 84), "five_hour": window(20, 4.5)}, now)
     assert even == pytest.approx(1, abs=0.01) and tight is not None and tight > 3
     assert pick.weight("codex", {"weekly": window(90, 84), "five_hour": window(1, 4)}, now) is None
+    ending = pick.weight("codex", {"weekly": window(80, 12), "five_hour": window(100, 4.99)}, now)
+    assert ending == pick.weight("codex", {"weekly": window(80, 12)}, now) < 1  # a week about to end stays cheap
 
 
 async def test_a_model_the_owner_avoids_is_picked_for_nothing_and_still_there_by_name(plans: Path) -> None:
@@ -141,6 +164,15 @@ async def test_a_model_the_owner_avoids_is_picked_for_nothing_and_still_there_by
     assert "Nothing is changed" in job_commands.jobs(refresher, settings, "avoid unheard-of")
     assert job_commands.jobs(refresher, settings, "allow luna").startswith("Saved")
     assert choice(plans, "look-up")[0] == "gpt-6-luna" and "avoid" not in json.loads(settings.path.read_text("utf-8"))
+    others = load_settings(settings.path)  # a second window, and a file written by an editor that puts a mark in front
+    settings.path.write_text(json.dumps({"avoid": ["terra"], "vim": True}), encoding="utf-8-sig")
+    assert pick.avoided(plans / "state") == {"terra"}
+    for name, window_of in (("luna", settings), ("astra", others)):
+        assert job_commands.jobs(refresher, window_of, f"avoid {name}").startswith("Saved")
+    assert json.loads(settings.path.read_text("utf-8")) == {"avoid": ["astra", "luna", "terra"], "vim": True}
+    assert job_commands.jobs(refresher, settings, "avoid neon").startswith("Saved")  # nothing scored is left to pick
+    assert job_commands.jobs(refresher, settings, "avoid opus").startswith("Saved")
+    assert "No job goes to Astra or Luna or Neon or Opus or Terra" in job_commands.jobs(refresher, settings, "")
 
 
 # --- the lead's own choice ---
@@ -152,7 +184,13 @@ async def test_the_lead_may_choose_a_model_with_a_reason_which_its_row_shows(pla
     job = await manager.start(request(plans, kind="review", model="neon", why="another maker's eye\non the locking"))
     assert (job.chosen.model, job.chosen.effort) == ("gemini-4-neon", "xhigh")  # no level named: the one that fits
     told = [event for event in events if isinstance(event, TaskUpdated)]
-    assert told and told[0].label == "review, the lead's choice: another maker's eye on the locking"
+    assert told and told[0].label == "review, lead's choice: another maker's eye on the locking"
+    long = await manager.start(request(plans, kind="review", name="long", model="neon", why="so \u202e\x1b[2J" + "very " * 80))
+    row = next(event.label for event in events if isinstance(event, TaskUpdated) and event.name == "long")
+    assert row.isprintable() and len(row) < 70 and long.chosen.reason.startswith("so [2Jvery very")  # model and state fit
+    owners = await manager.start(request(plans, kind="review", name="named", model="astra low"))
+    row = next(event.label for event in events if isinstance(event, TaskUpdated) and event.name == "named")
+    assert owners.chosen.named and row == "review, a model you named"
     level = await manager.start(request(plans, kind="review", name="two", model="astra low", why="a quick look"))
     assert (level.chosen.model, level.chosen.effort) == ("gpt-6.3-astra", "low")
     fable = await manager.start(request(plans, kind="hard", name="three", model="fable", why="Opus fell short twice"))
@@ -170,6 +208,17 @@ async def test_the_owners_choice_and_a_plan_that_is_used_up_come_before_the_lead
         await manager.start(request(plans, kind="build", model="astra", why="it is better"))
     named = await manager.start(request(plans, kind="build", name="named", model="astra medium"))
     assert named.chosen.named
+    await manager.close()
+
+
+async def test_the_lead_gets_no_way_round_what_the_owner_avoids(plans: Path) -> None:
+    config(plans, avoid=["luna", "opus"], jobs={"writing": "codex gpt-6.3-astra high"})
+    manager = make_manager(plans, every_route(), [])
+    for model in ("claude:opus[1m]", "claude:default", "default", "codex:gpt-6-luna-latest", "codex:luna", "claude:opus high"):
+        with pytest.raises(AgentError, match="not one of the models to choose from|wants no job on|no plan lists"):
+            await manager.start(request(plans, kind="review", model=model, why="it is better"))
+    job = await manager.start(request(plans, kind="writing", model="no such model", why="a typo"))
+    assert (job.chosen.model, job.chosen.effort) == ("gpt-6.3-astra", "high")  # the owner's choice stands before it
     await manager.close()
 
 
@@ -206,11 +255,54 @@ async def test_the_command_lists_the_models_and_takes_the_reason(plans: Path) ->
         code, out, err = await abc_agent(env, plans, "start", "--kind", "review", "--size", "small", "--name", "look",
                                          "--model", "neon high", "--why", "another maker", "--brief", "Look.")
         assert code == 0 and "Gemini Neon high (the lead's choice: another maker)" in out, err
-        code, _, err = await abc_agent(env, plans, "start", "--kind", "review", "--size", "small", "--name", "look",
-                                       "--why", "no model", "--brief", "Look.")
-        assert code == 2 and "name it with --model" in err
+        for given, said in ((("--why", "no model"), "name it with --model"),
+                            (("--model", "luna", "--why", " "), "--why is empty")):
+            code, _, err = await abc_agent(env, plans, "start", "--kind", "review", "--size", "small", "--name", "look",
+                                           *given, "--brief", "Look.")
+            assert code == 2 and said in err
     finally:
         await manager.close()
+
+
+def test_each_name_in_the_list_finds_the_model_it_stands_by(plans: Path) -> None:
+    from agent_bridge.config import Settings
+
+    path = model_names.models_path(plans / "state")
+    saved = json.loads(path.read_text("utf-8"))
+    saved["agy"]["models"].append({"id": "claude-opus-5-6", "label": "Claude Opus 5.6", "efforts": LEVELS})
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    routes = ("codex", "claude", "agy")
+    rows = [row for plan in catalog.models(plans / "state", Settings.from_env(), routes)[1]["plans"] for row in plan["models"]]
+    assert {row["name"] for row in rows} >= {"Opus 5.6", "claude:Opus 5.6"}
+    for row in rows:
+        found = pick.find(plans / "state", f"{row['name']} high")
+        assert found is not None and found[1:] == (row["model"], found[2], "high") and pick.AGENTS[row["route"]] == found[0]
+    path.write_text("{}", encoding="utf-8")  # before the plans are read there is nothing to choose
+    assert catalog.models(plans / "state", Settings.from_env(), routes)[1]["plans"] == []
+
+
+async def test_a_plan_that_does_not_answer_is_asked_again_only_later(plans: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bridge.chat.plans import Plans
+
+    asked: list[str] = []
+
+    async def silent(self: Plans, names: Any, ttl: float) -> dict[str, Any]:
+        asked.extend(names)
+        raise OSError("signed out")
+
+    monkeypatch.setattr(Plans, "_read", silent)
+    reader = Plans(plans / "state", lambda: None)
+    await reader.freshen()
+    await reader.freshen()
+    assert sorted(asked) == ["claude", "codex", "neon"]  # each once, and no provider that is reached with a key
+
+
+def test_the_list_names_the_owners_choice_only_where_a_job_can_run(plans: Path) -> None:
+    from agent_bridge.config import Settings
+
+    config(plans, jobs={"review": "claude opus high"})
+    for routes, wanted in ((("claude", "codex"), "opus high (the owner's choice)"), (("codex",), "Astra 6.3 medium")):
+        assert catalog.models(plans / "state", Settings.from_env(), routes)[1]["picks"]["review"] == wanted
 
 
 async def test_the_plans_are_read_again_for_the_list_and_a_close_does_not_wait_for_it(plans: Path) -> None:
@@ -262,6 +354,31 @@ async def test_how_each_model_did_is_counted_and_shown(plans: Path) -> None:
     refresher = SimpleNamespace(state_dir=state, agents=("codex", "claude", "agy"))
     said = job_commands.jobs(refresher, load_settings(None), "")
     assert "Astra 6.3 medium: 2 done, 2 given more to do after, 1,000 tokens each" in said
+
+
+async def test_a_job_counts_once_and_only_listed_names_are_written(plans: Path) -> None:
+    state = plans / "state"
+    BridgeStore(state, max_stored_jobs=50)
+    trace.apply_migrations(state)
+    refused = ScriptedOrchestrator(ready("dontAsk"), [turn("t1", "ok"), [TurnStarted("t2"), TurnEnded("t2", "failed", error="no")]])
+    manager = make_manager(plans, every_route(claude=[refused]), [])
+    job = await manager.start(request(plans, kind="review", model="claude:my-private-name"))
+    await settle(manager, job.id)
+    await manager.tell(job.id, "More.")
+    await settle(manager, job.id)
+    await manager.close()
+    assert trace.writer_for(state).flush(5)
+    with sqlite3.connect(state / "bridge.db") as conn:
+        assert "private" not in repr(conn.execute("SELECT * FROM trace_events").fetchall())
+        jobs = [("a", "x", None, "completed", None, None),  # one that cannot be read does not hide those after it
+                ("b", "gemini-4-neon-xhigh", None, "completed", {"total_tokens": 900, "cached_tokens": 700}, "review"),
+                ("c", "gpt-6.3-astra", "low", "timed_out", None, "review")]
+        for name, model, effort, status, usage, kind in jobs:
+            add_bridge_job(conn, name, "neon" if "neon" in model else "codex", model, effort, status, usage, kind)
+    found = tally.counts(state)["review"]
+    assert found["another model on claude"]["finished"] == 1 and found["another model on claude"]["failed"] == 0
+    assert (found["Neon xhigh"]["finished"], found["Neon xhigh"]["tokens"]) == (1, 200)
+    assert found["Astra 6.3 low"]["failed"] == 1
 
 
 async def test_with_tracing_off_nothing_is_counted(plans: Path) -> None:

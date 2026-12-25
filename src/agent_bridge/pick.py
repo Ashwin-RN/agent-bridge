@@ -133,7 +133,7 @@ def rated(one: Listed, table: Iterable[scores.Row]) -> list[Candidate]:
     nothing is known, and it is left out."""
     rows = {EFFORTS.index("xhigh" if row.level == "max" else row.level): row for row in scored(one.label, table)}
     note, out = model_notes.find(one.label), []
-    share = note.share if note is not None and note.version == _key(one.label)[1] else 1.0
+    share = note.share if note is not None and _key(one.label)[1] in (note.version, ()) else 1.0
     for n, effort in enumerate(EFFORTS):
         if not (effort in one.levels or (n in rows and (not one.levels or rows[n].level in one.levels))):
             continue
@@ -166,9 +166,10 @@ def candidates(state_dir: Path) -> list[Candidate]:
 
 
 def weight(pool: str, view: Mapping[str, Any] | None, now: datetime) -> float | None:
-    """What a plan's state makes of a cost: under 1 with plenty left for the time to its reset, over 1 when it is
-    going fast, by the tighter of its two windows; None when either is all but used up. 1 with no reading."""
-    paces = []
+    """What a plan's state makes of a cost: under 1 with plenty of its week left for the time to the reset, over 1 when
+    that is going fast; its five hours make it dearer when they go fast, and never cheaper. None when either is all but
+    used up. 1 with no reading."""
+    paces = {}
     for name, whole in WINDOWS.items():
         left, reset = _left((view or {}).get(name), now)
         if left is None:
@@ -177,8 +178,9 @@ def weight(pool: str, view: Mapping[str, Any] | None, now: datetime) -> float | 
             return None
         if reset is not None:
             hours = min(whole, max(whole / WINDOWS["weekly"], (reset - now).total_seconds() / 3600))
-            paces.append(min(DEARER_MOST, max(CHEAPER_MOST, (hours / whole) / (left / 100))))
-    return KEPT_BACK.get(pool, 1.0) * max(paces, default=1.0)
+            paces[name] = (hours / whole) / (left / 100)
+    pace = max(CHEAPER_MOST, paces.get("weekly", 1.0)) * max(1.0, paces.get("five_hour", 1.0))
+    return KEPT_BACK.get(pool, 1.0) * min(DEARER_MOST, pace)
 
 
 def _left(window: Any, now: datetime) -> tuple[float | None, datetime | None]:
@@ -208,8 +210,17 @@ def pick(found: Iterable[Candidate], kind: str, size: str, pools: Mapping[str, M
     if not weighed:
         return None
     enough = [w for w in weighed if w[0].fits(kind, bar)]
-    most = min((w[2] for w in enough), default=0.0) * CLOSE
-    best = max([w for w in enough if w[2] <= most] or weighed, key=lambda w: (w[0].good(kind), -w[2]))
+
+    def of(some: list[Any]) -> Any:
+        """The best of those that cost about as little as the cheapest of them."""
+        most = min(w[2] for w in some) * CLOSE
+        return max((w for w in some if w[2] <= most), key=lambda w: (w[0].good(kind), -w[2]))
+
+    if enough:  # first against every plan, then against the rest of the plan it is on
+        plan = of(enough)[1]
+        best = of([w for w in enough if w[1] == plan])
+    else:
+        best = max(weighed, key=lambda w: (w[0].good(kind), -w[2]))
     one, pool, _ = best
     left, _ = _left((pools.get(pool) or {}).get("weekly"), now)
     job = " ".join([*([size] if size != "normal" else []), "hard job" if kind == "hard" else kind])
@@ -257,13 +268,18 @@ def spoken(label: str, effort: str | None) -> str:
 def find(state_dir: Path, words: str) -> tuple[str, str, str, str | None] | None:
     """(backend, id, label, level) of a model the owner types for a kind of job ("terra", "Astra 6.3 high"): the newest
     of the family when no version is given; of a provider whose models are checked, as its one matcher finds it
-    (`model_health.match`: a working one first), else as for the others. None when no plan lists it."""
+    (`model_health.match`: a working one first), else as for the others. A route in front ("claude:opus") looks on that
+    plan alone. None when no plan lists it."""
     from agent_bridge.backends import model_health
 
+    route, sep, rest = words.strip().lower().partition(":")
+    only, words = (route, rest) if sep and route in AGENTS else (None, words)
     parts = words.lower().split()
     level = parts.pop() if len(parts) > 1 and parts[-1] in scores.LEVELS else None
     want, saved = " ".join(parts), model_names.load(state_dir)
     for agent, backend in AGENTS.items():
+        if only not in (None, agent):
+            continue
         entry = saved.get(agent)
         raw = entry.get("models") if isinstance(entry, dict) else None
         listed = [m for m in raw or () if isinstance(m, dict) and isinstance(m.get("id"), str)
@@ -288,7 +304,7 @@ def find(state_dir: Path, words: str) -> tuple[str, str, str, str | None] | None
 def _config(state_dir: Path) -> dict[str, Any]:
     """abc's settings file, read as a job starts."""
     try:
-        raw = json.loads((Path(state_dir) / "chat" / "config.json").read_text(encoding="utf-8"))
+        raw = json.loads((Path(state_dir) / "chat" / "config.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
     return raw if isinstance(raw, dict) else {}
@@ -306,4 +322,5 @@ def fixed(state_dir: Path, kind: str) -> tuple[str, str, str | None] | None:
 def avoided(state_dir: Path) -> frozenset[str]:
     """The families (`family`) the owner wants no job given to unless they name it."""
     raw = _config(state_dir).get("avoid")
-    return frozenset(one for one in raw if isinstance(one, str)) if isinstance(raw, list) else frozenset()
+    return frozenset(one.strip().lower() for one in raw if isinstance(one, str) and one.strip()
+                     ) if isinstance(raw, list) else frozenset()
