@@ -544,14 +544,7 @@ def _recover_job_row_cur(cur: sqlite3.Cursor, row: sqlite3.Row, now: float) -> b
             "possibly_running",
             "unknown",
         }:
-            cur.execute(
-                """
-                INSERT OR REPLACE INTO session_safety_state (
-                    backend, session_id, blocking_job_id, provider_state, updated_at
-                ) VALUES (?, ?, ?, ?, ?)
-                """,
-                (rec.backend, rec.session_id, rec.job_id, rec.provider_state, now),
-            )
+            _block_session_cur(cur, rec.backend, rec.session_id, rec.job_id, rec.provider_state, now)
     return changed
 
 
@@ -632,6 +625,20 @@ def session_held_guidance(session_id: str, holder_job_id: str) -> str:
     )
 
 
+def _block_session_cur(
+    cur: sqlite3.Cursor, backend: str, session_id: str, job_id: str, provider_state: str, ts: float,
+) -> None:
+    """Record that `job_id` may still be running in the session: no turn is let in until that is confirmed over."""
+    cur.execute(
+        """
+        INSERT OR REPLACE INTO session_safety_state (
+            backend, session_id, blocking_job_id, provider_state, updated_at
+        ) VALUES (?, ?, ?, ?, ?)
+        """,
+        (backend, session_id, job_id, provider_state, ts),
+    )
+
+
 def _reconcile_session_safety_cur(
     cur: sqlite3.Cursor,
     backend: str,
@@ -678,14 +685,7 @@ def _reconcile_session_safety_cur(
 
         if safety is None:
             if persist:
-                cur.execute(
-                    """
-                    INSERT OR REPLACE INTO session_safety_state (
-                        backend, session_id, blocking_job_id, provider_state, updated_at
-                    ) VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (backend, session_id, latest_id, latest_state, latest_ts),
-                )
+                _block_session_cur(cur, backend, session_id, latest_id, latest_state, latest_ts)
             return latest_id, latest_state
 
         safety_id = str(safety["blocking_job_id"])
@@ -699,14 +699,7 @@ def _reconcile_session_safety_cur(
         ).fetchone()
         if safety_job is not None or latest_ts >= float(safety["updated_at"]):
             if persist:
-                cur.execute(
-                    """
-                    INSERT OR REPLACE INTO session_safety_state (
-                        backend, session_id, blocking_job_id, provider_state, updated_at
-                    ) VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (backend, session_id, latest_id, latest_state, latest_ts),
-                )
+                _block_session_cur(cur, backend, session_id, latest_id, latest_state, latest_ts)
             return latest_id, latest_state
         return safety_id, safety_state
 
@@ -937,8 +930,7 @@ class BridgeStore:
         # `session_safety_state` (covers initial upgrade AND mixed-version older writers).
         uncertain_rows = cur.execute(
             """
-            SELECT j.backend, j.session_id, j.job_id, j.provider_state,
-                   COALESCE(j.finished_at, j.created_at) AS ts
+            SELECT j.backend, j.session_id
             FROM jobs j
             WHERE j.session_id IS NOT NULL
               AND j.status IN ('completed', 'failed', 'cancelled', 'timed_out')
@@ -968,53 +960,15 @@ class BridgeStore:
               )
             """
         ).fetchall()
-        now = time.time()
-        reconciled = False
-        for urow in uncertain_rows:
-            u_backend = str(urow["backend"])
-            u_sid = str(urow["session_id"])
-            u_jid = str(urow["job_id"])
-            u_state = str(urow["provider_state"])
-            u_ts = float(urow["ts"] or now)
-            existing = cur.execute(
-                """
-                SELECT blocking_job_id, updated_at
-                FROM session_safety_state
-                WHERE backend = ? AND session_id = ?
-                """,
-                (u_backend, u_sid),
-            ).fetchone()
-            if existing is None:
-                cur.execute(
-                    """
-                    INSERT INTO session_safety_state (
-                        backend, session_id, blocking_job_id, provider_state, updated_at
-                    ) VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (u_backend, u_sid, u_jid, u_state, u_ts),
-                )
-                reconciled = True
-            elif str(existing["blocking_job_id"]) != u_jid:
-                ex_job = cur.execute(
-                    "SELECT 1 FROM jobs WHERE job_id = ?",
-                    (str(existing["blocking_job_id"]),),
-                ).fetchone()
-                if ex_job is not None or u_ts >= float(existing["updated_at"]):
-                    cur.execute(
-                        """
-                        INSERT OR REPLACE INTO session_safety_state (
-                            backend, session_id, blocking_job_id, provider_state, updated_at
-                        ) VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (u_backend, u_sid, u_jid, u_state, u_ts),
-                    )
-                    reconciled = True
-        if reconciled or cur.execute(
+        written = cur.connection.total_changes
+        for row in uncertain_rows:
+            _reconcile_session_safety_cur(cur, str(row["backend"]), str(row["session_id"]), persist=True)
+        if cur.connection.total_changes > written or cur.execute(
             "SELECT 1 FROM meta WHERE key = 'session_safety_backfilled'"
         ).fetchone() is None:
             cur.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('session_safety_backfilled', ?)",
-                (str(now),),
+                (str(time.time()),),
             )
 
         self._migrate_owner_process_identity_cur(cur)
@@ -2033,19 +1987,9 @@ class BridgeStore:
             # Record uncertain provider state per session; clear only once an invoked turn cleanly stops.
             if invoked and record.session_id:
                 if record.provider_state in {"possibly_running", "unknown"}:
-                    cur.execute(
-                        """
-                        INSERT OR REPLACE INTO session_safety_state (
-                            backend, session_id, blocking_job_id, provider_state, updated_at
-                        ) VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (
-                            record.backend,
-                            record.session_id,
-                            record.job_id,
-                            str(record.provider_state),
-                            record.finished_at or now,
-                        ),
+                    _block_session_cur(
+                        cur, record.backend, record.session_id, record.job_id, str(record.provider_state),
+                        record.finished_at or now,
                     )
                 elif record.session_id == record.requested_session_id:
                     # The turn was let into this session past its block (confirmed), and has stopped.
