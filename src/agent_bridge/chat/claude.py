@@ -215,7 +215,7 @@ from agent_bridge.chat.images import ImageError, attachment_bytes, elsewhere
 from agent_bridge.chat.settings import CLAUDE_SUBAGENT_ADVISER
 from agent_bridge.nesting import CLAUDE_SESSION_ENV, ENV_PARENT_JOB, ENV_PARENT_OWNER
 from agent_bridge.status_text import line_model
-from agent_bridge.stream_events import StreamEvent, StreamParser
+from agent_bridge.stream_events import StreamEvent, StreamParser, counts_of as _counts, int_of as _int, text_of as _str
 from agent_bridge.toolsvc import launch as tools_launch
 
 ROUTE_ARGS: tuple[str, ...] = (
@@ -2353,23 +2353,6 @@ def _session_id(wanted: str) -> str | None:
         except ValueError:
             continue
     return None
-
-
-def _str(value: Any) -> str | None:
-    if value is None:
-        return None
-    return value if isinstance(value, str) else str(value)
-
-
-def _int(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _counts(raw: Any) -> dict[str, int] | None:
-    if not isinstance(raw, dict):
-        return None
-    out = {str(k): v for k, v in raw.items() if isinstance(v, int) and not isinstance(v, bool)}
-    return out or None
 
 
 def _inside(path: str, cwd: str | None) -> str:

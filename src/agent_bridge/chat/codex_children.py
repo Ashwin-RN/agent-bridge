@@ -97,7 +97,7 @@ from typing import Any
 from agent_bridge.chat.codex_holds import CLEANUP, DEFERRED, SECONDS, STARTING, WAITING, Holds
 from agent_bridge.chat.contract import ChatEvent, Notice, OrchestratorError, TaskActivity, TaskAnswer, TaskUpdated
 from agent_bridge.chat.rpc import Reply, RpcClosed
-from agent_bridge.stream_events import StreamEvent, unwrap_shell_command
+from agent_bridge.stream_events import StreamEvent, text_of as _str, unwrap_shell_command
 
 KIND = "agent"  # TaskUpdated.kind: one of the agent's own sub-agents
 BACKEND = "codex"
@@ -901,9 +901,3 @@ def _first_line(text: str) -> str | None:
 
 def _capital(text: str) -> str:
     return text[:1].upper() + text[1:]
-
-
-def _str(value: Any) -> str | None:
-    if value is None:
-        return None
-    return value if isinstance(value, str) else str(value)

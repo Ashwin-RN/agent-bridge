@@ -1336,6 +1336,23 @@ class Check:
     fix: str = ""
 
 
+def print_checks(checks: Sequence[Check], out: Callable[[str], Any], *, as_json: bool) -> int:
+    """The checks a line each and how to repair what is not ok, or all as JSON; 1 when one failed, else 0."""
+    failed = any(c.status == "fail" for c in checks)
+    if as_json:
+        out(json.dumps({"ok": not failed, "checks": [c.__dict__ for c in checks]}, indent=2))
+        return 1 if failed else 0
+    width = max(len(c.name) for c in checks)
+    for c in checks:
+        out(f"{c.status:<4}  {c.name:<{width}}  {c.detail}")
+    fixes = [c for c in checks if c.status != "ok" and c.fix]
+    if fixes:
+        out("\nTo fix:")
+        for c in fixes:
+            out(f"  {c.name}: {c.fix}")
+    return 1 if failed else 0
+
+
 def parse_version(text: str) -> tuple[int, ...] | None:
     match = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
     return tuple(int(p) for p in match.groups()) if match else None
@@ -1565,16 +1582,4 @@ def run_doctor(
     else:
         checks.append(Check("nesting", "ok", f"{ENV_PARENT_JOB} not set"))
 
-    failed = any(c.status == "fail" for c in checks)
-    if args.json:
-        out(json.dumps({"ok": not failed, "checks": [c.__dict__ for c in checks]}, indent=2))
-        return 1 if failed else 0
-    width = max(len(c.name) for c in checks)
-    for c in checks:
-        out(f"{c.status:<4}  {c.name:<{width}}  {c.detail}")
-    fixes = [c for c in checks if c.status != "ok" and c.fix]
-    if fixes:
-        out("\nTo fix:")
-        for c in fixes:
-            out(f"  {c.name}: {c.fix}")
-    return 1 if failed else 0
+    return print_checks(checks, out, as_json=args.json)

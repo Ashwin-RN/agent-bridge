@@ -59,7 +59,7 @@ from typing import Any
 from agent_bridge.chat.codex_children import Saved, label_of, spawn_line_shown, spawn_threads, task_label
 from agent_bridge.chat.contract import PastTurn, SessionHistory, UserMessage
 from agent_bridge.chat.images import MARK_RE
-from agent_bridge.stream_events import StreamEvent
+from agent_bridge.stream_events import StreamEvent, text_of as _text
 
 # How many of the newest turns a reopened session reads and at most shows, and how many entries those turns may
 # hold in all (see How much is shown).
@@ -314,9 +314,3 @@ def _user_text(content: Any) -> str:
             shown += " " if image or pieces[index - 1][0] else "\n"
         shown += piece
     return shown
-
-
-def _text(value: Any) -> str | None:
-    if value is None:
-        return None
-    return value if isinstance(value, str) else str(value)

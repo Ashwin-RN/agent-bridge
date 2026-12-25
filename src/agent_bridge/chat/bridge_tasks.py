@@ -47,7 +47,7 @@ from typing import Any
 from agent_bridge.chat.contract import OrchestratorError, TaskUpdated
 from agent_bridge.chat.rpc import RpcClosed
 from agent_bridge.chat.job_log import valid_job_id
-from agent_bridge.stream_events import STREAM_SUFFIX, StreamGone, StreamLogReader, read_header, stream_path, streams_dir
+from agent_bridge.stream_events import STREAM_SUFFIX, StreamGone, StreamLogReader, counts_of as _counts, read_header, stream_path, streams_dir, text_of as _str
 
 TASK_LABEL = "agent-bridge/run"  # the Claude route's word for the same task, so both rows read the same
 RUN, JOBS, CANCEL = "run", "jobs", "cancel"
@@ -989,16 +989,3 @@ def _text(value: Any) -> str | None:
         return None
     value = value.strip()
     return value or None
-
-
-def _str(value: Any) -> str | None:
-    if value is None:
-        return None
-    return value if isinstance(value, str) else str(value)
-
-
-def _counts(raw: Any) -> dict[str, int] | None:
-    if not isinstance(raw, dict):
-        return None
-    out = {str(k): v for k, v in raw.items() if isinstance(v, int) and not isinstance(v, bool)}
-    return out or None

@@ -487,7 +487,7 @@ from agent_bridge.chat.settings import AGY_ASKING_MODES
 from agent_bridge.nesting import process_identity
 from agent_bridge.process_control import is_pid_alive
 from agent_bridge.storage import _is_owner_row_alive, _reconcile_session_safety_cur
-from agent_bridge.stream_events import StreamEvent
+from agent_bridge.stream_events import StreamEvent, counts_of as _counts, int_of as _int, text_of as _str
 
 ROUTE_ARGS: tuple[str, ...] = ("acp", "--disable-telemetry")
 SKIP_PERMISSIONS = "--dangerously-skip-permissions"
@@ -3289,23 +3289,6 @@ def _as_json(value: Any) -> str:
 
 def _list(value: Any) -> list[dict[str, Any]]:
     return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
-
-
-def _str(value: Any) -> str | None:
-    if value is None:
-        return None
-    return value if isinstance(value, str) else str(value)
-
-
-def _int(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _counts(raw: Any) -> dict[str, int] | None:
-    if not isinstance(raw, dict):
-        return None
-    out = {str(k): v for k, v in raw.items() if isinstance(v, int) and not isinstance(v, bool)}
-    return out or None
 
 
 def _image_bytes(attachment: ImageAttachment) -> bytes:

@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
-from agent_bridge.install_cmd import Check, parse_version
+from agent_bridge.install_cmd import Check, parse_version, print_checks
 
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 Resolver = Callable[[str | None], list[str]]
@@ -1019,21 +1019,12 @@ def run(
     except Exception as exc:  # noqa: BLE001 - doctor never raises
         ctx["skills"] = [f"Skills: could not be read: {type(exc).__name__}"]
 
-    failed = any(c.status == "fail" for c in checks)
+    code = print_checks(checks, out, as_json=args.json)
     if args.json:
-        out(json.dumps({"ok": not failed, "checks": [c.__dict__ for c in checks]}, indent=2))
-        return 1 if failed else 0
-    width = max(len(c.name) for c in checks)
-    for c in checks:
-        out(f"{c.status:<4}  {c.name:<{width}}  {c.detail}")
-    fixes = [c for c in checks if c.status != "ok" and c.fix]
-    if fixes:
-        out("\nTo fix:")
-        for c in fixes:
-            out(f"  {c.name}: {c.fix}")
+        return code
     for key in ("skills", "mechanisms", "record", "tracing"):  # tracing last
         if ctx.get(key):
             out("")
             for line in ctx[key]:
                 out(line)
-    return 1 if failed else 0
+    return code

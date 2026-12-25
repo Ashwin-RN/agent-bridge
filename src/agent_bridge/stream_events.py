@@ -179,30 +179,25 @@ class StreamEvent:
     paths: tuple[str, ...] = field(default=(), compare=False)
 
 
-def _token_counts(raw: Any) -> dict[str, int] | None:
-    """The integer token counts at the top of a usage object; nested breakdowns are left out."""
-    if not isinstance(raw, dict):
-        return None
-    out = {
-        str(k): int(v)
-        for k, v in raw.items()
-        if isinstance(v, int) and not isinstance(v, bool)
-    }
-    return out or None
+# How every route reads a value of an agent's message, which may be missing or of another kind
 
 
-def _str_or_none(value: Any) -> str | None:
+def text_of(value: Any) -> str | None:
     if value is None:
         return None
     return value if isinstance(value, str) else str(value)
 
 
-def _int_or_none(value: Any) -> int | None:
-    if isinstance(value, bool):
+def int_of(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def counts_of(raw: Any) -> dict[str, int] | None:
+    """The whole numbers at the top of a usage object, by name, nested breakdowns left out; None when there are none."""
+    if not isinstance(raw, dict):
         return None
-    if isinstance(value, int):
-        return value
-    return None
+    out = {str(k): v for k, v in raw.items() if isinstance(v, int) and not isinstance(v, bool)}
+    return out or None
 
 
 _SHELL_WRAPPERS = {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}
@@ -237,9 +232,9 @@ def unwrap_shell_command(command: str) -> str:
 
 class _CodexParser:
     def feed(self, obj: dict[str, Any]) -> list[StreamEvent]:
-        etype = _str_or_none(obj.get("type"))  # a list or an object here is an unknown kind, never a crash
+        etype = text_of(obj.get("type"))  # a list or an object here is an unknown kind, never a crash
         if etype == "thread.started":
-            return [StreamEvent("session", text=_str_or_none(obj.get("thread_id")), raw_type=etype)]
+            return [StreamEvent("session", text=text_of(obj.get("thread_id")), raw_type=etype)]
         if etype in {"turn.started", "item.updated"}:
             return []
         if etype in {"item.started", "item.completed"}:
@@ -249,48 +244,48 @@ class _CodexParser:
             return self._item(item, completed=etype == "item.completed", raw_type=etype)
         if etype == "turn.completed":
             return [
-                StreamEvent("usage", usage=_token_counts(obj.get("usage")), raw_type=etype),
+                StreamEvent("usage", usage=counts_of(obj.get("usage")), raw_type=etype),
                 StreamEvent("done", status="completed", raw_type=etype),
             ]
         if etype in {"turn.failed", "error"}:
             msg = obj.get("message")
             if not msg and isinstance(obj.get("error"), dict):
                 msg = obj["error"].get("message")
-            events = [StreamEvent("error", text=_str_or_none(msg) or "the turn failed", raw_type=etype)]
+            events = [StreamEvent("error", text=text_of(msg) or "the turn failed", raw_type=etype)]
             if etype == "turn.failed":
                 events.append(StreamEvent("done", status="failed", raw_type=etype))
             return events
-        return [StreamEvent("notice", text=f"unrecognised codex event {etype!r}", raw_type=_str_or_none(etype))]
+        return [StreamEvent("notice", text=f"unrecognised codex event {etype!r}", raw_type=text_of(etype))]
 
     def _item(self, item: dict[str, Any], *, completed: bool, raw_type: str) -> list[StreamEvent]:
-        itype = _str_or_none(item.get("type"))
-        item_id = _str_or_none(item.get("id"))
-        status = _str_or_none(item.get("status"))
+        itype = text_of(item.get("type"))
+        item_id = text_of(item.get("id"))
+        status = text_of(item.get("status"))
         raw = f"{raw_type}:{itype}"
         if itype == "agent_message":
             if not completed:
                 return []
-            return [StreamEvent("message", text=_str_or_none(item.get("text")), item_id=item_id, raw_type=raw)]
+            return [StreamEvent("message", text=text_of(item.get("text")), item_id=item_id, raw_type=raw)]
         if itype == "reasoning":
             if not completed:
                 return []
-            return [StreamEvent("thinking", text=_str_or_none(item.get("text")), item_id=item_id, raw_type=raw)]
+            return [StreamEvent("thinking", text=text_of(item.get("text")), item_id=item_id, raw_type=raw)]
         if itype == "command_execution":
-            full = _str_or_none(item.get("command")) or ""
+            full = text_of(item.get("command")) or ""
             common = dict(text=unwrap_shell_command(full), input=full, item_id=item_id, status=status, raw_type=raw)
             if not completed:
                 return [StreamEvent("command", **common)]
             return [
                 StreamEvent(
                     "command_result",
-                    output=_str_or_none(item.get("aggregated_output")),
-                    exit_code=_int_or_none(item.get("exit_code")),
+                    output=text_of(item.get("aggregated_output")),
+                    exit_code=int_of(item.get("exit_code")),
                     **common,
                 )
             ]
         if itype == "mcp_tool_call":
             server, tool = item.get("server"), item.get("tool")
-            name = f"{server}.{tool}" if server else _str_or_none(tool)
+            name = f"{server}.{tool}" if server else text_of(tool)
             args = item.get("arguments")
             args = args if isinstance(args, (dict, str)) else None
             if not completed:
@@ -310,7 +305,7 @@ class _CodexParser:
                 if isinstance(change, dict) and change.get("path"):
                     events.append(
                         StreamEvent(
-                            "file_edit", path=str(change["path"]), text=_str_or_none(change.get("kind")),
+                            "file_edit", path=str(change["path"]), text=text_of(change.get("kind")),
                             item_id=item_id, status=status, raw_type=raw,
                         )
                     )
@@ -320,7 +315,7 @@ class _CodexParser:
             # enabled") as error items; a failed turn comes as `turn.failed` or a top-level `error`.
             if not completed:
                 return []
-            return [StreamEvent("notice", text=_str_or_none(item.get("message")), item_id=item_id, raw_type=raw)]
+            return [StreamEvent("notice", text=text_of(item.get("message")), item_id=item_id, raw_type=raw)]
         if not completed:
             return []
         return [StreamEvent("notice", text=f"codex item {itype}", item_id=item_id, raw_type=raw)]
@@ -374,8 +369,8 @@ class _ClaudeParser:
         self._seen: dict[str, int] = {}  # message id -> blocks seen in assistant lines
 
     def feed(self, obj: dict[str, Any]) -> list[StreamEvent]:
-        etype = _str_or_none(obj.get("type"))  # a list or an object here is an unknown kind, never a crash
-        parent = _str_or_none(obj.get("parent_tool_use_id"))
+        etype = text_of(obj.get("type"))  # a list or an object here is an unknown kind, never a crash
+        parent = text_of(obj.get("parent_tool_use_id"))
         if etype == "stream_event":
             event = obj.get("event")
             return self._stream(event, parent) if isinstance(event, dict) else []
@@ -396,52 +391,52 @@ class _ClaudeParser:
             return []
         if etype == "result":
             events: list[StreamEvent] = []
-            subtype = _str_or_none(obj.get("subtype"))
+            subtype = text_of(obj.get("subtype"))
             if obj.get("is_error"):
                 errors = obj.get("errors")
                 text = "; ".join(str(e) for e in errors) if isinstance(errors, list) and errors else None
-                events.append(StreamEvent("error", text=text or _str_or_none(obj.get("result")) or subtype, raw_type=etype))
-            usage = _token_counts(obj.get("usage"))
+                events.append(StreamEvent("error", text=text or text_of(obj.get("result")) or subtype, raw_type=etype))
+            usage = counts_of(obj.get("usage"))
             if usage:
                 events.append(StreamEvent("usage", usage=usage, raw_type=etype))
-            events.append(StreamEvent("done", text=_str_or_none(obj.get("result")), status=subtype, raw_type=etype))
+            events.append(StreamEvent("done", text=text_of(obj.get("result")), status=subtype, raw_type=etype))
             return events
-        return [StreamEvent("notice", text=f"unrecognised claude event {etype!r}", raw_type=_str_or_none(etype))]
+        return [StreamEvent("notice", text=f"unrecognised claude event {etype!r}", raw_type=text_of(etype))]
 
     def _system(self, obj: dict[str, Any]) -> list[StreamEvent]:
-        sub = _str_or_none(obj.get("subtype"))
+        sub = text_of(obj.get("subtype"))
         raw = f"system/{sub}"
         if sub == "init":
-            return [StreamEvent("session", text=_str_or_none(obj.get("session_id")), raw_type=raw)]
+            return [StreamEvent("session", text=text_of(obj.get("session_id")), raw_type=raw)]
         if sub in _CLAUDE_QUIET_SYSTEM:
             return []
-        parent = _str_or_none(obj.get("tool_use_id"))
-        task_id = _str_or_none(obj.get("task_id"))
+        parent = text_of(obj.get("tool_use_id"))
+        task_id = text_of(obj.get("task_id"))
         if sub == "task_started":
             text = f"sub-agent started: {obj.get('description') or obj.get('subagent_type') or ''}".rstrip(": ")
             return [StreamEvent("notice", text=text, item_id=task_id, parent_id=parent, raw_type=raw)]
         if sub == "task_progress":
-            return [StreamEvent("notice", text=_str_or_none(obj.get("description")), item_id=task_id,
+            return [StreamEvent("notice", text=text_of(obj.get("description")), item_id=task_id,
                                 parent_id=parent, raw_type=raw)]
         if sub == "task_notification":
-            status = _str_or_none(obj.get("status"))
+            status = text_of(obj.get("status"))
             text = f"sub-agent {status or 'finished'}: {obj.get('summary') or ''}".rstrip(": ")
             return [StreamEvent("notice", text=text, item_id=task_id, parent_id=parent, status=status, raw_type=raw)]
         return [StreamEvent("notice", text=f"claude system {sub}", raw_type=raw)]
 
     def _stream(self, event: dict[str, Any], parent: str | None) -> list[StreamEvent]:
-        etype = _str_or_none(event.get("type"))
+        etype = text_of(event.get("type"))
         raw = f"stream_event/{etype}"
         if etype == "message_start":
             message = event.get("message")
-            msg_id = _str_or_none(message.get("id")) if isinstance(message, dict) else None
+            msg_id = text_of(message.get("id")) if isinstance(message, dict) else None
             if msg_id:
                 self._stream_message[parent] = msg_id
                 self._remember(msg_id)
                 self._streamed.setdefault(msg_id, [])
             return []
         msg_id = self._stream_message.get(parent)
-        index = _int_or_none(event.get("index"))
+        index = int_of(event.get("index"))
         if etype == "content_block_start":
             block = event.get("content_block")
             btype = block.get("type") if isinstance(block, dict) else None
@@ -491,7 +486,7 @@ class _ClaudeParser:
     def _assistant(self, obj: dict[str, Any], parent: str | None) -> list[StreamEvent]:
         message = obj.get("message")
         content = message.get("content") if isinstance(message, dict) else None
-        msg_id = _str_or_none(message.get("id")) if isinstance(message, dict) else None
+        msg_id = text_of(message.get("id")) if isinstance(message, dict) else None
         events: list[StreamEvent] = []
         for block in content if isinstance(content, list) else []:
             if not isinstance(block, dict):
@@ -500,7 +495,7 @@ class _ClaudeParser:
             raw = f"assistant/{btype}"
             block_id = self._block_id(msg_id, btype) if isinstance(btype, str) else None
             if btype == "text":
-                events.append(StreamEvent("message", text=_str_or_none(block.get("text")), item_id=block_id,
+                events.append(StreamEvent("message", text=text_of(block.get("text")), item_id=block_id,
                                           parent_id=parent, raw_type=raw))
             elif btype == "thinking":
                 text = block.get("thinking")
@@ -509,11 +504,11 @@ class _ClaudeParser:
             elif btype == "tool_use":
                 name = str(block.get("name") or "")
                 tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
-                use_id = _str_or_none(block.get("id"))
+                use_id = text_of(block.get("id"))
                 if use_id:
                     self._tools[use_id] = (name, tool_input)
                 if name in _CLAUDE_COMMAND_TOOLS:
-                    events.append(StreamEvent("command", text=_str_or_none(tool_input.get("command")), tool=name,
+                    events.append(StreamEvent("command", text=text_of(tool_input.get("command")), tool=name,
                                               input=tool_input, item_id=use_id, parent_id=parent, raw_type=raw))
                 else:
                     events.append(StreamEvent("tool_call", tool=name, input=tool_input, item_id=use_id,
@@ -527,7 +522,7 @@ class _ClaudeParser:
         for block in content if isinstance(content, list) else []:
             if not isinstance(block, dict) or block.get("type") != "tool_result":
                 continue  # the prompt itself, or a sub-agent's prompt: not something the agent did
-            use_id = _str_or_none(block.get("tool_use_id"))
+            use_id = text_of(block.get("tool_use_id"))
             name, tool_input = self._tools.get(use_id or "", ("", {}))
             output = _block_text(block.get("content"))
             is_error = bool(block.get("is_error"))
@@ -537,12 +532,12 @@ class _ClaudeParser:
             raw = "user/tool_result"
             if name in _CLAUDE_COMMAND_TOOLS:
                 # Claude reports no exit code in a tool result; none is made up here.
-                events.append(StreamEvent("command_result", text=_str_or_none(tool_input.get("command")), tool=name,
+                events.append(StreamEvent("command_result", text=text_of(tool_input.get("command")), tool=name,
                                           input=tool_input, output=output, item_id=use_id, parent_id=parent,
                                           status=status, raw_type=raw))
             elif name in _CLAUDE_EDIT_TOOLS and not is_error:
                 path = tool_input.get("file_path") or tool_input.get("notebook_path")
-                events.append(StreamEvent("file_edit", path=_str_or_none(path), tool=name, text=output,
+                events.append(StreamEvent("file_edit", path=text_of(path), tool=name, text=output,
                                           item_id=use_id, parent_id=parent, status=status, raw_type=raw))
             else:
                 events.append(StreamEvent("tool_result", tool=name or None, output=output, item_id=use_id,
@@ -600,9 +595,9 @@ class _AgyParser:
         self._deltas: dict[str, list[str]] = {}
 
     def feed(self, obj: dict[str, Any]) -> list[StreamEvent]:
-        event = _str_or_none(obj.get("event"))
+        event = text_of(obj.get("event"))
         if event == "init":
-            return [StreamEvent("session", text=_str_or_none(obj.get("conversation_id")), raw_type=event)]
+            return [StreamEvent("session", text=text_of(obj.get("conversation_id")), raw_type=event)]
         if event == "step_update":
             su = obj.get("step_update")
             return self._step(su) if isinstance(su, dict) else []
@@ -610,23 +605,23 @@ class _AgyParser:
             result = obj.get("result")
             if not isinstance(result, dict):
                 return []
-            status = _str_or_none(result.get("status"))
+            status = text_of(result.get("status"))
             events: list[StreamEvent] = []
             if status not in (None, "SUCCESS", "OK"):
                 err = result.get("error")
                 text = err.get("message") if isinstance(err, dict) else err
-                events.append(StreamEvent("error", text=_str_or_none(text) or f"agy reported {status}", raw_type=event))
-            usage = _token_counts(result.get("usage"))
+                events.append(StreamEvent("error", text=text_of(text) or f"agy reported {status}", raw_type=event))
+            usage = counts_of(result.get("usage"))
             if usage:
                 events.append(StreamEvent("usage", usage=usage, raw_type=event))
-            events.append(StreamEvent("done", text=_str_or_none(result.get("response")), status=status, raw_type=event))
+            events.append(StreamEvent("done", text=text_of(result.get("response")), status=status, raw_type=event))
             return events
-        return [StreamEvent("notice", text=f"unrecognised agy event {event!r}", raw_type=_str_or_none(event))]
+        return [StreamEvent("notice", text=f"unrecognised agy event {event!r}", raw_type=text_of(event))]
 
     def _step(self, su: dict[str, Any]) -> list[StreamEvent]:
-        stype = _str_or_none(su.get("step_type"))
-        state = _str_or_none(su.get("state"))
-        step = _str_or_none(su.get("step_index"))
+        stype = text_of(su.get("step_type"))
+        state = text_of(su.get("state"))
+        step = text_of(su.get("step_index"))
         raw = f"step_update/{stype}"
         if stype in {"user_input", "system_message"}:
             return []
@@ -650,7 +645,7 @@ class _AgyParser:
         info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
         name = str(su.get("tool_name") or info.get("name") or "")
         params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
-        output = _str_or_none(info.get("output"))
+        output = text_of(info.get("output"))
         tool_name: str | None = name or None
         tool_input: dict[str, Any] | str | None = params
         if name == "call_mcp_tool":
@@ -661,7 +656,7 @@ class _AgyParser:
             tool_input = args if isinstance(args, (dict, str)) else params
         if state == "ACTIVE":
             if name in _AGY_COMMAND_TOOLS:
-                return [StreamEvent("command", text=_str_or_none(params.get("CommandLine")), tool=name,
+                return [StreamEvent("command", text=text_of(params.get("CommandLine")), tool=name,
                                     input=params, item_id=step, status=state, raw_type=raw)]
             return [StreamEvent("tool_call", tool=tool_name, input=tool_input, item_id=step, status=state, raw_type=raw)]
         if name in _AGY_COMMAND_TOOLS:
@@ -673,7 +668,7 @@ class _AgyParser:
                     exit_code = int(m.group(1))
                     out_m = _AGY_OUTPUT_RE.search(output)
                     body = out_m.group(1) if out_m else ""
-            return [StreamEvent("command_result", text=_str_or_none(params.get("CommandLine")), tool=name,
+            return [StreamEvent("command_result", text=text_of(params.get("CommandLine")), tool=name,
                                 input=params, output=body, exit_code=exit_code, item_id=step, status=state,
                                 raw_type=raw)]
         if name in _AGY_EDIT_TOOLS and state == "DONE":

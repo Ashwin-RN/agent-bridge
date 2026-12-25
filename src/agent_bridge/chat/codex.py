@@ -674,7 +674,7 @@ from agent_bridge.chat.contract import (
 from agent_bridge.chat.images import IMAGE_NO_BYTES, IMAGE_TOO_LARGE
 from agent_bridge.chat.rpc import METHOD_NOT_FOUND, Reply, RequestId, RpcClosed, RpcError, RpcPeer, RpcStartError
 from agent_bridge.nesting import ENV_PARENT_JOB, ENV_PARENT_OWNER
-from agent_bridge.stream_events import StreamEvent, unwrap_shell_command
+from agent_bridge.stream_events import StreamEvent, counts_of as _counts, int_of as _int, text_of as _str, unwrap_shell_command
 from agent_bridge.chat import tools_policy
 from agent_bridge.toolsvc import launch as tools_launch
 
@@ -4783,23 +4783,6 @@ async def _maybe(value: Any) -> None:
 
 def _on_off(on: bool) -> str:
     return "on" if on else "off"
-
-
-def _str(value: Any) -> str | None:
-    if value is None:
-        return None
-    return value if isinstance(value, str) else str(value)
-
-
-def _int(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _counts(raw: Any) -> dict[str, int] | None:
-    if not isinstance(raw, dict):
-        return None
-    out = {str(k): v for k, v in raw.items() if isinstance(v, int) and not isinstance(v, bool)}
-    return out or None
 
 
 def _joined(parts: Any) -> str:
