@@ -41,6 +41,7 @@ class Standin:
     def __init__(self, prefix: str = "/v1") -> None:
         self.prefix = prefix
         self.asked: list[tuple[str, str, str | None, str | None]] = []
+        self.sent: list[dict[str, Any]] = []  # what each POST held
         self.listed: list[dict[str, Any]] = []  # the entries `GET <prefix>/models` gives
         self.redirect: str | None = None  # `GET <prefix>/models` answered by a redirect there
         self.answers: dict[str, Answer] = {}  # a POST's answer by its model; any other gets `OK`
@@ -65,7 +66,8 @@ class Standin:
                 self._send(stand_in.on_get(self.path))
 
             def do_POST(self) -> None:  # noqa: N802 - http.server's name
-                model = json.loads(self.rfile.read(int(self.headers["Content-Length"]))).get("model")
+                stand_in.sent.append(body := json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                model = body.get("model")
                 stand_in.asked.append(("POST", self.path, self.headers.get("Authorization"), model))
                 time.sleep(stand_in.slow.get(model, 0.0))
                 self._send(stand_in.answers.get(model, OK))

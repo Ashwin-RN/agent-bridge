@@ -537,6 +537,7 @@ The test suite uses stand-ins for the CLIs, a throwaway state folder, and spends
 | `chat/skills.py`, `chat/skill_links.py` | The user's skills on every agent (`abc skill`), and links that put one folder of skills in reach of Claude Code and agy (`abc link-skills`) |
 | `chat/tools/` | MCP servers for every agent: the list (`servers.py`), the keys (`keys.py`), the sign-in (`signin.py`), one connection for each server (`links.py`), the calls and the question before each (`calls.py`), `abc tool` (`command.py`) and `abc mcp` (`owner.py`); and the owner's keys for commands: the store, the run and the blanking (`private.py`), `abc key` (`key_command.py`) |
 | `chat/stages/` | Work in stages (`/run`, `abc run`): the map and the contracts (`plan.py`), how far a run came and what the owner agreed to (`state.py`), the order, the checks and the questions (`runner.py`), and the window and the terminal it is shown in (`hosts.py`). An agent's stage is a job of `chat/agents/` |
+| `chat/panel/` | One question to several free models: finding them, asking them, laying out the answers (`asking.py`), and `abc ask` (`command.py`). The window's side, with the question to the owner, is in `chat/tools/calls.py` |
 | `chat/tools_policy.py`, `toolsvc/` | abc's own tool server (a trial, off by default) and what decides whether a session gets it |
 | `server.py` | The five MCP tools |
 | `dashboard.py` | The usage dashboard: its figures and its text view |

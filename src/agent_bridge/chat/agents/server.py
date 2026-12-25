@@ -45,7 +45,7 @@ HOST = "127.0.0.1"
 DROP_POLL = 0.1
 DROP_KEPT = 10.0  # a reply its command has not taken by then: the command has ended
 IGNORED = ".gitignore"
-OPS = frozenset({"start", "list", "models", "read", "tell", "stop", "page", "tool", "key"})  # `page`: `abc page` (`chat/pages`); `tool`, `key`: `abc tool`, `abc key` (`chat/tools`)
+OPS = frozenset({"start", "list", "models", "read", "tell", "stop", "page", "tool", "key", "ask"})  # `page`: `abc page` (`chat/pages`); `tool`, `key`, `ask`: `abc tool`, `abc key`, `abc ask` (`chat/tools`)
 JOB_ONLY = "abc agent: a job cannot do that: its pass is for `abc tool` and `abc key` alone."
 NO_TOKEN = "abc agent: refused: the request did not carry this window's token."
 
@@ -205,6 +205,8 @@ class AgentServer:
             from agent_bridge.chat.pages.answer import answer
 
             return await answer(args, root=manager.cwd, state_dir=manager.state_dir, window=manager.window_id)
+        if op == "ask":
+            return await manager.tools.ask(args, cwd)
         if op == "start":
             files = args.get("files") or []
             if not isinstance(files, list) or not all(isinstance(one, str) for one in files):

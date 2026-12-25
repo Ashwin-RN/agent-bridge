@@ -92,6 +92,7 @@ Commands that work with every agent:
 | `/update` or `/install` | Installs the newer Claude Code or Codex abc found, once this window has closed. `/update always` does it unasked from then on, `/update ask` goes back to saying so first, `/update off` stops looking. Antigravity updates itself. |
 | `/private` | Keeps your keys and passwords for your agents' commands, without the agent seeing them ([Keys](#keys-for-your-agents-commands-private-and-abc-key)). |
 | `/run` | Goes through the stages a folder lists in its `abc.md` ([Work in stages](#work-in-stages-abcmd-and-run)). In a folder without one, `/run` is the agent's own command, where it has one. |
+| `/ask QUESTION @file` | Asks four free models of different makers the same question and shows their answers side by side ([Other opinions](#other-opinions-ask-and-abc-ask)). |
 | `/jobs` | Which model each kind of sub-agent job goes to. `/jobs KIND MODEL` gives a kind of job a model of your choice, with a level if you like: `/jobs edit terra medium` puts jobs of the kind `edit` on Terra at medium. `/jobs edit auto` gives the choice back to abc. `/jobs avoid luna` keeps every job off Luna unless you name it, and `/jobs allow luna` ends that. Under the list, once jobs have run: how each model did so far. |
 | `/model`, `/effort`, `/mode` | A picker, or the value given after the command. |
 | `/tasks` | Puts the keyboard on the sub-agent rows (see below). |
@@ -401,6 +402,22 @@ Some commands need a secret: a token for an online service, or a password. If yo
 - A key you type into the ordinary prompt has gone to the agent. abc cannot take it back: make a new one at the service.
 - abc runs the program without a shell, so `|`, `>` and `$NAME` do nothing. Where a command needs them, the agent has to name the shell: `bash -c '...'`.
 - It works in abc's window on Windows. `abc -p`, macOS and Linux do not have it yet.
+
+### Other opinions: `/ask` and `abc ask`
+
+One question goes to four free models of different makers at the same time. It is for "what did I miss": edge cases, gaps in a plan, questions for a test. It is not for finding out what is true.
+
+**In the window:** `/ask Which cases does this parser miss? @src/parser.py`. A word that begins with `@` and names a file sends that file along. Each model has a row of its own, and its answer appears when it comes. Your agent gets all the answers with your next message, so you can go on with "which of these are real?". It is not woken before that.
+
+**In a terminal:** `abc ask "Which cases does this parser miss?" --files src/parser.py`. An agent can use the same command. You then see the question and the files first, and say yes or no each time.
+
+**Who is asked.** The free models on NVIDIA and OpenRouter for which you have a key, those that worked at the last check first. A model that is busy gives its place to the next maker. After two minutes abc goes on with the answers there are, and names the models that gave none.
+
+**What the models see:** the question and the files you name, and nothing else. They have no tools and no access to the folder. A file that may hold secrets stops the question, and so does one that is not text.
+
+**How to read the answers.** abc takes no vote and writes no summary. That several models say the same is little proof: in [one study](https://arxiv.org/html/2506.07962v1), two models that were both wrong gave the same wrong answer in about 60 of 100 cases on one public test and 42 on another. Your agent is told to check each point itself.
+
+**These are free services: they may keep what they are sent, and use it.** abc says so before your first question and sends nothing without your yes. Keep private code and data out of it.
 
 ### The agent's own MCP servers: /mcp add and /mcp remove
 

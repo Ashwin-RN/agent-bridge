@@ -76,11 +76,11 @@ def plain(line: object, folder: str, pages: Path) -> bool:
     """Whether `line` is one command of the window's that needs no question: a `--help`; `abc agent` list, read,
     tell, stop, or start of a job that only reads, given only files in `folder`; `abc page` of a page kept in
     `pages`; `abc skill`, which only prints a skill of the owner's; `abc tool`, as the window itself asks before a call
-    (`tools/calls.py`), given only a file in `folder`; an agent's `abc key`, as the window asks before a run too."""
+    (`tools/calls.py`), given only a file in `folder`; an agent's `abc key` and `abc ask`, as the window asks before those too."""
     if not isinstance(line, str):
         return False
     given = words(unwrapped(line))
-    if not given or given[0] != "abc" or given[1:2] not in (["agent"], ["page"], ["skill"], ["tool"], ["key"]):
+    if not given or given[0] != "abc" or given[1:2] not in (["agent"], ["page"], ["skill"], ["tool"], ["key"], ["ask"]):
         return False
     if given[1] == "agent":
         from agent_bridge.chat.agents.client import build_parser
@@ -92,6 +92,8 @@ def plain(line: object, folder: str, pages: Path) -> bool:
         from agent_bridge.chat.tools.command import parse
     elif given[1] == "key":
         from agent_bridge.chat.tools.key_command import parse
+    elif given[1] == "ask":
+        from agent_bridge.chat.panel.command import parse
     else:
         from agent_bridge.chat.pages.command import parse
     try:
@@ -101,6 +103,8 @@ def plain(line: object, folder: str, pages: Path) -> bool:
         return exc.code == 0  # argparse ends with 0 only after printing a help
     if given[1] == "skill":
         return True
+    if given[1] == "ask":
+        return args.do == "result" or all(inside(one, folder) for one in args.files)
     if given[1] == "key":
         return args.do in ("list", "run", "result")
     if given[1] == "tool":

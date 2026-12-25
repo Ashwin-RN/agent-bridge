@@ -54,12 +54,13 @@ const OWN: [(&str, &str); 11] = [
     ("private", "Keep keys that your agents' commands can use and your agents never see"),
 ];
 /// The commands abc (Python) runs.
-const ABCS: [(&str, &str); 6] = [
+const ABCS: [(&str, &str); 7] = [
     ("clear", "Clear the conversation and start a fresh session"),
     ("update", "Install newer versions of Claude Code and Codex when this window closes"),
     ("install", "The same as /update"),
     ("jobs", "Which model each kind of sub-agent job goes to, and giving one another: /jobs edit terra"),
     ("fast", "The agent's faster tier, where it offers one: on or off for this session"),
+    ("ask", "Ask four free models of different makers one question: /ask Which cases does this miss? @file"),
     ("rc", "Put this chat on your phone, through Discord; /rc off takes it off and deletes it there"),
 ];
 const RESUME: (&str, &str) = ("resume", "Open a saved session of this folder");

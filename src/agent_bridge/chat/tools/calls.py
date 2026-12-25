@@ -12,7 +12,8 @@ owner is asked when the sub-agent edits; one that only reads is refused it, and 
 What a server writes, in a result or about its tools, is marked as its words and not the owner's. A long result is kept
 in a file under `<state dir>/chat/tools`, deleted after 30 days as other big results are, and read in parts.
 
-The window's side of `abc key` is here too: a command with keys of the owner's (`private.py`) is asked about, waited for and
+The window's side of `abc ask` (`panel/`) is here too: a question to several free models, which the owner agrees to each time.
+So is that of `abc key`: a command with keys of the owner's (`private.py`) is asked about, waited for and
 read as a call is. "Always" and "for this chat" count for that same command alone (`Command.mark`), a sub-agent that only
 reads gets no key, and a command ends when the conversation or the job it is for does.
 """
@@ -34,12 +35,14 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from agent_bridge.chat.agents import wire
 from agent_bridge.chat.agents.job import AgentError
 from agent_bridge.chat.agents.plain import inside
-from agent_bridge.chat.contract import ApprovalClosed, ApprovalOption, ApprovalRequested
+from agent_bridge.chat.contract import ApprovalClosed, ApprovalOption, ApprovalRequested, TaskActivity, TaskAnswer, TaskUpdated, UserMessage
 from agent_bridge.chat.kept import RESULT_DAYS, drop_old
 from agent_bridge.chat.tools import servers
 from agent_bridge.chat.tools.servers import LinkError, plain
+from agent_bridge.stream_events import StreamEvent
 
 if TYPE_CHECKING:
+    from agent_bridge.chat.panel.asking import Model, Question, Reply
     from agent_bridge.chat.tools.links import Link
     from agent_bridge.chat.tools.private import Command
 
@@ -77,6 +80,9 @@ KEY_HOW = ("[Send `abc key run --with {name} -- PROGRAM ARGS` as a command of it
 KEY_NAMED = "\n\n[{names}: kept by the owner, and never shown to you. Do not ask for it.]\n"
 KEYS_FILE = Path("chat", "keys", ".private.json")  # the store of `private.py`, whose import takes a while: known here for who keeps no keys
 KEY_READS = "abc key: a sub-agent that only reads gets no key. Go on without it, and say in your answer what you needed it for."
+ASK_OPTIONS = (OPTIONS[0], OPTIONS[3])
+OWN_ASK_OPTIONS = (ApprovalOption(ONCE, "Yes, and do not say this again", "allow_once"), OPTIONS[3])
+ASK_ROW = "ask-"  # how the ids of the rows of models that were asked begin
 KEY_LEFT = "abc key: the conversation this was asked in is over, so nothing was run."
 
 
@@ -93,7 +99,7 @@ class Asker:
     tell: Callable[[Any], None]  # where its questions go
     helper: bool = False
     asks: bool = True  # whether the owner is asked for it: not for a sub-agent that only reads
-    calls: dict[str, Call | Run] = field(default_factory=dict)  # the lead's: of this conversation
+    calls: dict[str, Call | Run | Poll] = field(default_factory=dict)  # the lead's: of this conversation
     allowed: set[tuple[str, str]] = field(default_factory=set)  # the marks the owner allowed it, a lead for this chat
     chats: int = 0  # how many of its conversations were left, and how many turns ended
     turns: int = 0
@@ -120,6 +126,7 @@ class Call:
     failed: bool = False
     files: list[Path] = field(default_factory=list)
     by: ClassVar[str] = "abc tool"
+    does: ClassVar[str] = "call"
     gone: ClassVar[str] = f"abc tool: {GONE}"
 
     @property
@@ -141,6 +148,7 @@ class Run:
     text: str = ""
     failed: bool = False
     by: ClassVar[str] = "abc key"
+    does: ClassVar[str] = "run"
     gone: ClassVar[str] = "abc key: the owner had not answered when your turn ended, so nothing was run."
 
     @property
@@ -148,13 +156,36 @@ class Run:
         return self.command.words[0]
 
 
+@dataclass
+class Poll:
+    """One question to several free models, waited for as a call is."""
+
+    id: str
+    asked: Question
+    asker: Asker
+    chat: int
+    turn: int
+    task: asyncio.Task[None] | None = None
+    asking: bool = False
+    text: str = ""
+    failed: bool = False
+    rows: dict[str, Model] = field(default_factory=dict)  # of those that are still at it
+    count: int = 0
+    by: ClassVar[str] = "abc ask"
+    does: ClassVar[str] = "ask"
+    who: ClassVar[str] = "one of the models"
+    gone: ClassVar[str] = "abc ask: the owner had not answered when your turn ended, so nothing was asked."
+
+
 class Tools:
     def __init__(self, tell: Callable[[Any], None], *, state_dir: Path, cwd: str, window: Callable[[], str]) -> None:
         self.lead, self.state_dir, self.cwd, self.window = Asker(tell), state_dir, cwd, window
+        self.owner = Asker(tell)  # who asks several models with `/ask`: no turn of the lead's ends that
+        self.row = tell  # where the rows of models that are asked go
         self._links: dict[str, Link] = {}
         self._count, self._mark = 0, secrets.token_hex(2)  # of all its calls; another window's `t3` is not this one's
         self._going: set[asyncio.Task[None]] = set()
-        self._asks: dict[str, tuple[Call | Run, tuple[str, str], asyncio.Future[tuple[str, str]]]] = {}  # by their ids: for what, what an "always" counts for, and the answer
+        self._asks: dict[str, tuple[Call | Run | Poll, tuple[str, str], asyncio.Future[tuple[str, str]]]] = {}  # by their ids: for what, what an "always" counts for, and the answer
         self._key_names: tuple[int, list[str]] = (0, [])  # when their file was written, and the names in it
         self._closing: set[asyncio.Task[Any]] = set()
         self._closed = False
@@ -229,6 +260,35 @@ class Tools:
         run = Run(self._id(), command, asker, chat, turn)
         return await self._start(run, self._run(run), _wait(args)), {}
 
+    async def ask(self, args: Mapping[str, Any], cwd: str) -> tuple[str, dict[str, Any]]:
+        """The reply to one `abc ask` request of the lead, as `answer`."""
+        from agent_bridge.chat.panel import asking
+
+        text, call_id, lines = (value if isinstance(value := args.get(part), str) else "" for part in ("question", "id", "lines"))
+        if args.get("do") == "result":
+            return await self._result(self.lead, call_id, lines, _wait(args), Poll.by), {}
+        files = [one for one in held if isinstance(one, str)] if isinstance(held := args.get("files"), list) else []
+        if not all(inside(os.path.join(cwd, one), self.cwd) for one in files):
+            raise AgentError(f"abc ask: --files are files in the project's folder ({self.cwd}), and none that usually holds secrets.")
+        try:
+            asked = await asyncio.to_thread(asking.question, text, files, cwd)
+        except asking.PanelError as exc:
+            raise AgentError(f"abc ask: {exc}") from exc
+        poll = Poll(self._id(), asked, self.lead, self.lead.chats, self.lead.turns)
+        return await self._start(poll, self._poll(poll), _wait(args)), {}
+
+    async def ask_for_owner(self, text: str, files: Sequence[str], cwd: str, ended: Callable[[Poll], None]) -> None:
+        """`/ask`: begins it, and gives it to `ended` once it is over. The lead can read the answers as its own."""
+        from agent_bridge.chat.panel import asking
+
+        try:
+            asked = await asyncio.to_thread(asking.question, text, files, cwd)
+        except asking.PanelError as exc:
+            raise AgentError(f"Nothing was asked: {exc}") from exc
+        poll = Poll(self._id(), asked, self.owner, self.owner.chats, self.owner.turns)
+        self.lead.calls[poll.id] = poll
+        self._begin(poll, self._poll(poll)).add_done_callback(lambda task: None if task.cancelled() else ended(poll))
+
     def _from_file(self, file: Any) -> Any:
         """What `--file` holds. An agent picks the folder its command runs in, so the file is checked and read here."""
         if not isinstance(file, str) or not os.path.isabs(file) or not inside(file, self.cwd):
@@ -298,12 +358,16 @@ class Tools:
         call = Call(self._id(), server, tool, arguments, asker, chat, turn)
         return await self._start(call, self._go(call), wait)
 
-    async def _start(self, call: Call | Run, work: Coroutine[Any, Any, None], wait: float) -> str:
+    async def _start(self, call: Call | Run | Poll, work: Coroutine[Any, Any, None], wait: float) -> str:
+        self._begin(call, work)
+        return await self._reply(call, wait)
+
+    def _begin(self, call: Call | Run | Poll, work: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         call.asker.calls[call.id] = call
         call.task = asyncio.create_task(work)
         self._going.add(call.task)
         call.task.add_done_callback(self._going.discard)
-        return await self._reply(call, wait)
+        return call.task
 
     async def _result(self, asker: Asker, call_id: str, lines: str, wait: float, by: str = Call.by) -> str:
         call = asker.calls.get(call_id)
@@ -317,12 +381,12 @@ class Tools:
         text = "\n".join(call.text.split("\n")[int(match[1]) - 1:int(match[2])])
         return text if len(text) <= 2 * SHOWN else text[:2 * SHOWN] + "\n[abc cut this here: ask for fewer lines]"
 
-    async def _reply(self, call: Call | Run, wait: float) -> str:
+    async def _reply(self, call: Call | Run | Poll, wait: float) -> str:
         assert call.task is not None
         await asyncio.wait({call.task}, timeout=wait)
         if not call.task.done():
             what = "The owner has not answered yet" if call.asking else f"{call.who} is still at work"
-            return (f"[{what}. Do not {'run' if isinstance(call, Run) else 'call'} it again: `{call.by} result {call.id} --wait 600` waits for it, with your shell's "
+            return (f"[{what}. Do not {call.does} it again: `{call.by} result {call.id} --wait 600` waits for it, with your shell's "
                     "longest time limit.]")
         text = self._cut(call.text, call.asker, call)
         if call.failed:
@@ -378,6 +442,72 @@ class Tools:
             raise
         except Exception as exc:  # noqa: BLE001 - the agent is told, and the window goes on
             run.failed, run.text = True, f"abc key: the command could not be run: {type(exc).__name__}"
+
+    async def _poll(self, poll: Poll) -> None:
+        from agent_bridge.chat.panel import asking
+
+        try:
+            await self._ask_to_ask(poll)
+            if poll.chat != poll.asker.chats:
+                raise AgentError("abc ask: the conversation this was asked in is over, so nothing was asked.")
+            replies = await asking.answers(poll.asked, self.state_dir, lambda model, reply: self._asked_row(poll, model, reply))
+            poll.text = asking.laid_out(replies)
+        except AgentError as exc:
+            poll.failed, poll.text = True, "Nothing was asked." if poll.asker is self.owner else str(exc)
+        except asking.PanelError as exc:
+            poll.failed, poll.text = True, f"abc ask: {plain(str(exc))}"
+        except asyncio.CancelledError:
+            poll.failed, poll.text = True, "abc ask: it was stopped."
+            raise
+        except Exception as exc:  # noqa: BLE001 - the asker is told, and the window goes on
+            poll.failed, poll.text = True, f"abc ask: the models could not be asked: {type(exc).__name__}"
+        finally:
+            for row, model in poll.rows.items():
+                self.row(_model_row(row, model, "stopped"))
+            poll.rows.clear()
+
+    def _asked_row(self, poll: Poll, model: Model, reply: Reply | None) -> None:
+        """A row of its own for each model that is asked, with its answer."""
+        from agent_bridge.chat.panel.asking import shown
+
+        if reply is None:
+            poll.count += 1
+            poll.rows[f"{ASK_ROW}{poll.id}-{poll.count}"] = model
+        row = next(row for row, its in poll.rows.items() if its is model)
+        if reply is None:
+            self.row(_model_row(row, model, "started"))
+            self.row(TaskActivity(row, UserMessage(poll.asked.text)))
+            return
+        del poll.rows[row]
+        if not reply.failed:
+            self.row(TaskActivity(row, StreamEvent("message", text=shown(reply), item_id=row)))
+            self.row(TaskAnswer(row, shown(reply), name=model.name, label=model.provider))
+        self.row(_model_row(row, model, "failed" if reply.failed else "finished", reply.text if reply.failed else None))
+
+    async def _ask_to_ask(self, poll: Poll) -> None:
+        """Waits for the owner's yes: each time an agent asks, and once for the owner's own questions."""
+        from agent_bridge.chat.panel import asking
+
+        own, asked = poll.asker is self.owner, poll.asked
+        if own and await asyncio.to_thread(asking.warned, self.state_dir):
+            return
+        files = "".join(f"\nwith {name} ({len(held):,} characters)" for name, held in asked.files)
+        question = ApprovalRequested(
+            f"tool:{poll.id}:{secrets.token_hex(3)}", "other", "Ask several free models", OWN_ASK_OPTIONS if own else ASK_OPTIONS, tool="abc ask",
+            detail=plain(asked.text + files), heading=f"Ask {asking.AT_ONCE} free models of different makers", about=asking.WARNING, can_add_message=not own,
+            question="Send it?" if own else "Let the agent ask them?")
+        await self._put(poll, question, ("", poll.id), lambda: None)
+        await asyncio.to_thread(asking.keep_warned, self.state_dir)
+
+    def answers(self, poll: Poll) -> str:
+        """What a question of the owner's gave, for the lead."""
+        return self._cut(poll.text, self.lead, poll)
+
+    def stop_asking(self, row: str) -> None:
+        """Stops the question that the row is of."""
+        for call in list(self.lead.calls.values()):
+            if isinstance(call, Poll) and row in call.rows and call.task is not None:
+                call.task.cancel()
 
     async def _agreed_to_run(self, run: Run) -> None:
         """Waits until the owner agreed to the command, with the files it names as they are now."""
@@ -440,7 +570,7 @@ class Tools:
             question=f"Let the {'sub-agent' if asker.helper else 'agent'} use this tool, with what is shown?")
         return await self._put(call, question, (name, mark), lambda: servers.allow(self.state_dir, name, tool, mark, asker.kept))
 
-    async def _put(self, call: Call | Run, question: ApprovalRequested, bound: tuple[str, str], keep: Callable[[], None]) -> bool:
+    async def _put(self, call: Call | Run | Poll, question: ApprovalRequested, bound: tuple[str, str], keep: Callable[[], None]) -> bool:
         """Asks the owner: whether they said yes to this one, and not to its like while another was asked about. Raises
         `AgentError` for a no. `bound` is what a yes for more than once counts for, and `keep` writes one for always."""
         asker, request_id = call.asker, question.request_id
@@ -491,15 +621,18 @@ class Tools:
             self.end_runs(asker)
 
     def end_runs(self, asker: Asker | None = None) -> None:
-        """Stops the commands with a key that are still at work for `asker`, the lead by default."""
-        for call in (asker or self.lead).calls.values():
-            if isinstance(call, Run) and call.task is not None:
+        """Stops the commands with a key, and the questions to several models, that are still at work for `asker`, the lead by default."""
+        asker = asker or self.lead
+        for call in asker.calls.values():
+            if isinstance(call, Run | Poll) and call.asker is asker and call.task is not None:
                 call.task.cancel()
 
     def left(self) -> None:
         """The lead's conversation is left, with what was allowed for it and what its calls gave."""
-        self.let_go()
-        self.end_runs()
+        for asker in (self.lead, self.owner):
+            self.let_go(asker)
+            self.end_runs(asker)
+        self.owner.calls.clear()
         self.lead.chats += 1
         self.lead.allowed.clear()
         self.lead.calls.clear()
@@ -595,9 +728,10 @@ class Tools:
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(data)
 
-    def _cut(self, text: str, asker: Asker, call: Call | Run | None = None) -> str:
+    def _cut(self, text: str, asker: Asker, call: Call | Run | Poll | None = None) -> str:
         """The start of a long text, and how to read the rest."""
-        if len(text) <= SHOWN:
+        most = 4 * SHOWN if isinstance(call, Poll) else SHOWN  # it holds several answers
+        if len(text) <= most:
             return text
         if call is None:  # a description: kept as a call's result is, so that it can be read in parts
             call = Call(self._id(), servers.Server(""), None, {}, asker, text=text)
@@ -606,11 +740,15 @@ class Tools:
         file = self.folder / f"{call.id}.txt"
         if not file.exists():
             self._keep(file, text.encode("utf-8", "replace"))
-        head = text[:SHOWN]
-        head = head[:head.rfind("\n")] if "\n" in head[SHOWN // 2:] else head
+        head = text[:most]
+        head = head[:head.rfind("\n")] if "\n" in head[most // 2:] else head
         lines = text.count("\n") + 1
         return (f"{head}\n[abc left out {len(text) - len(head):,} characters: this is up to line {head.count(chr(10)) + 1:,} of "
                 f"{lines:,}. `{call.by} result {call.id} --lines START-END` gives others; the whole is in {file}]")
+
+
+def _model_row(row: str, model: Model, state: Any, detail: str | None = None) -> TaskUpdated:
+    return TaskUpdated(row, state, "agent", label=model.provider, detail=detail, name=model.name, model=model.id, activity=True)
 
 
 def _ending(kind: str) -> str:

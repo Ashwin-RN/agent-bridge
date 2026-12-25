@@ -614,8 +614,17 @@ MCP_WORDS = ("list", "add", "import", "login", "helpers", "ask", "remove", "-h",
 # (`agents/server.py`)
 WINDOW_COMMANDS = {"agent": "agent_bridge.chat.agents.client", "page": "agent_bridge.chat.pages.command",
                    "skill": "agent_bridge.chat.skills", "tool": "agent_bridge.chat.tools.command",
-                   "key": "agent_bridge.chat.tools.key_command"}
+                   "key": "agent_bridge.chat.tools.key_command", "ask": "agent_bridge.chat.panel.command"}
 KEY_WORDS = ("list", "run", "result", "add", "remove", "ask", "-h", "--help")  # `tools/key_command.py`; `abc key to the plan` is a message
+
+
+def _a_message(argv: Sequence[str]) -> bool:
+    """Whether a line that begins with the word of a command is a message all the same: `abc key to the plan`, `abc ask the team`."""
+    if argv[0] == "ask":
+        from agent_bridge.chat.panel.command import ours
+
+        return not ours(argv[1:])
+    return argv[0] == "key" and not (argv[1:2] and argv[1] in KEY_WORDS)
 
 
 def lead_options(options: Any) -> Any:
@@ -715,7 +724,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from agent_bridge.chat.skill_links import main as link_skills
 
         return link_skills(argv[1:])
-    if argv[:1] and (argv[0] in RECORD_COMMANDS or argv[0] in WINDOW_COMMANDS) and (argv[0] != "key" or argv[1:2] and argv[1] in KEY_WORDS):
+    if argv[:1] and (argv[0] in RECORD_COMMANDS or argv[0] in WINDOW_COMMANDS) and not _a_message(argv):
         # As doctor: before the parser. `recall`, `agent` (abc's own sub-agents,
         # `agents/client.py`) and `page` (`pages/command.py`) are run by a model in its own shell: written in UTF-8, as
         # `abc -p` writes, so no character can fail the command.

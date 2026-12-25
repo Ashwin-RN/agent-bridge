@@ -93,6 +93,7 @@ SCREEN_COMMANDS: dict[str, str | None] = {
     "rc": None,
     "fast": None,
     "private": None,
+    "ask": None,
 }
 
 PRIVATE_REFUSED = "/private is a command of the chat screen: in a terminal, give abc key add NAME instead. Nothing was sent."

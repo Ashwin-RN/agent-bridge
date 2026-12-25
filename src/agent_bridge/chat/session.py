@@ -21,6 +21,7 @@ import asyncio
 import bisect
 import dataclasses
 import os
+import re
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -36,7 +37,7 @@ from agent_bridge.chat import trace as tracing
 from agent_bridge.chat.agents import replies as job_replies
 from agent_bridge.chat.agents.plain import unasked as job_commands_unasked
 from agent_bridge.chat.agents.routes import BY_FILES, parent_job
-from agent_bridge.chat.agents.job import Job
+from agent_bridge.chat.agents.job import AgentError, Job
 from agent_bridge.chat.agents.manager import AgentManager
 from agent_bridge.chat.contract import (
     Activity, AgentColumn, ApprovalClosed, ApprovalRequested, Busy, CallFailed, Choice, Cleared, GivenBack, Hello,
@@ -52,7 +53,7 @@ from agent_bridge.chat.history import History
 from agent_bridge.chat.limit_wait import CONTINUE, LimitWait
 from agent_bridge.chat.plans import Plans
 from agent_bridge.chat.stages import hosts
-from agent_bridge.chat.tools.calls import Tools
+from agent_bridge.chat.tools.calls import ASK_ROW, Poll, Tools
 from agent_bridge.chat.remote import Remote
 from agent_bridge.stream_events import StreamEvent
 
@@ -73,6 +74,7 @@ ALREADY_HERE = "This window is in session {id} already."
 NO_SESSION_LIST = ("This agent keeps no list of saved sessions abc can show: this is a new session. "
                    "Give an id with -r ID, or reopen the last one with -c.")
 NO_SESSIONS_START = "There is no saved session in this folder yet, so this is a new session."
+ASK_HOW = "Give the question with it: /ask Which cases does this miss? @src/parser.py. Four free models of different makers answer it."
 PRIVATE = ("Nothing was sent. A key goes in on a screen of its own: type /private alone in abc's window, or run abc key add NAME in "
            "a terminal.")
 CLEAR_LATER = "A turn is running: /clear once it ends."
@@ -213,7 +215,7 @@ class Session:
                                  on_ended=self._job_ended, lead_session=self._lead_session,
                                  freshen=(lambda: self.plans.freshen()) if refresher is not None else None)
         self.tools = Tools(self.tell, state_dir=self.state_dir, cwd=starter.cwd, window=lambda: self.jobs.window_id)
-        self.jobs.tools = self.tools
+        self.jobs.tools, self.tools.row = self.tools, self._task
         self._keys_lock = asyncio.Lock()
         self.runs: hosts.InWindow | None = None  # of an `abc.md`, once one was asked for
         self._asks: dict[str, tuple[str, str]] = {}  # an edit job's question, as the window has it: (job, its id)
@@ -1098,6 +1100,9 @@ class Session:
                 self.runs = hosts.InWindow(self.jobs, self.state_dir, self.tell, self._task, self._run_ended)
             self.runs.command(rest, self._cwd())
             return True
+        if name == "ask":
+            await self._ask_several(rest.strip())
+            return True
         if name == "rc" and self.remote is not None:
             self.tell(Notice(await self.remote.turn(arg, folder=self._cwd(), working=lambda: self._shown_working)))
             return True
@@ -1461,6 +1466,9 @@ class Session:
         if task_id.startswith(hosts.ROW) and self.runs is not None:
             self.runs.stop()
             return
+        if task_id.startswith(ASK_ROW):
+            self.tools.stop_asking(task_id)
+            return
         await self._live().orchestrator.stop_task(task_id)
 
     async def tell_task(self, task_id: str, text: str) -> None:
@@ -1517,6 +1525,25 @@ class Session:
 
     def _run_ended(self, line: str) -> None:
         self.notes.append(f"[Not a message to you: the owner had abc go through the stages in {hosts.MAP}. {line}]")  # goes with their next message
+
+    async def _ask_several(self, text: str) -> None:
+        """`/ask QUESTION @FILE...`: a word that begins with @ and names a file goes with the question as that file."""
+        if not text:
+            raise OrchestratorError(ASK_HOW)
+        cwd = self._cwd()
+        named = [quoted or bare.rstrip(".,;:?!)") for quoted, bare in re.findall(r'(?<!\S)@(?:"([^"]+)"|(\S+))', text)]
+        files = await asyncio.to_thread(lambda: [name for name in named if os.path.isfile(os.path.join(cwd, name))])
+        try:
+            await self.tools.ask_for_owner(text, files, cwd, self._asked_several)
+        except AgentError as exc:
+            raise OrchestratorError(str(exc)) from exc
+
+    def _asked_several(self, poll: Poll) -> None:
+        if poll.failed:
+            self.tell(Notice(poll.text))
+            return
+        self.tell(Notice("Your agent gets these answers with your next message."))
+        self.notes.append(f"The owner asked several other models this: {poll.asked.text}\n\n{self.tools.answers(poll)}")
 
     def _job_ended(self, job: Job) -> None:
         self._runs_ended.append(job.id)
