@@ -1091,40 +1091,50 @@ def close_transport(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
+def _tell_of_exit(proc: asyncio.subprocess.Process, tell: Callable[[], None]) -> bool:
+    """Has `tell` called once the program itself has ended, from asyncio's own `process_exited`. The hook stays for the
+    life of the process and serves everyone who waits: one that a waiter took out again as it left would leave the
+    others with none. False when there is nothing to hook (a stand-in for a process)."""
+    proto = getattr(proc, "_protocol", None)
+    own = getattr(proto, "process_exited", None)
+    if not callable(own):
+        return False
+    told = getattr(own, "told", None)
+    if told is None:
+        told = []
+
+        def exited() -> None:
+            try:
+                own()
+            finally:
+                for each in told:
+                    each()
+
+        exited.told = told  # type: ignore[attr-defined]
+        setattr(proto, "process_exited", exited)
+    told.append(tell)
+    return True
+
+
 async def _wait_for_leader_exit(proc: asyncio.subprocess.Process) -> int:
     """Wait for the subprocess leader itself to exit, independent of descendant-held pipe EOF.
 
     Python's `asyncio.subprocess.Process.wait()` waits for `BaseSubprocessTransport._try_finish()`,
-    which blocks until ALL stdout/stderr pipes hit EOF too. By observing `proc.returncode` (set
-    immediately inside `BaseSubprocessTransport._process_exited`) and hooking `_protocol.process_exited`,
-    we detect leader exit right away even when a child process inherited and kept pipes open.
+    which blocks until ALL stdout/stderr pipes hit EOF too. `BaseSubprocessTransport._process_exited` sets
+    `proc.returncode` and then calls `_protocol.process_exited`, on every system, so with that hooked the exit is
+    known right away even when a child process inherited and kept pipes open, and nothing has to look for it. A look
+    each second stays as a net.
     """
     if proc.returncode is not None:
         return proc.returncode
-
-    exited_event = asyncio.Event()
-    proto = getattr(proc, "_protocol", None)
-    orig_cb = getattr(proto, "process_exited", None)
-    hooked = proto is not None and callable(orig_cb)
-    if hooked:
-        def _on_exited() -> None:
-            try:
-                orig_cb()
-            finally:
-                exited_event.set()
-
-        setattr(proto, "process_exited", _on_exited)
-
-    try:
-        while proc.returncode is None:
-            try:
-                await asyncio.wait_for(exited_event.wait(), timeout=0.05)
-            except asyncio.TimeoutError:
-                pass
-        return proc.returncode
-    finally:
-        if hooked:
-            setattr(proto, "process_exited", orig_cb)
+    exited = asyncio.Event()
+    look_every = 1.0 if _tell_of_exit(proc, exited.set) else 0.05
+    while proc.returncode is None:
+        try:
+            await asyncio.wait_for(exited.wait(), timeout=look_every)
+        except asyncio.TimeoutError:
+            pass
+    return proc.returncode
 
 
 async def run_managed_process_io(
