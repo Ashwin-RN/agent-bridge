@@ -483,6 +483,10 @@ To turn it on for every start, add `"claude_tools": "on"` or `"codex_tools": "on
 
 ## What differs by agent
 
+### Claude Code: your own `CLAUDE_CODE_*` variables
+
+What you set for Claude Code in your environment counts in abc too: a certificate, a proxy, or `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, with which it sends nothing but the model's requests. Three are not passed on, as abc does the same thing itself: `CLAUDE_CODE_EFFORT_LEVEL` (use `/effort`), `CLAUDE_CODE_RESUME_INTERRUPTED_TURN` and `CLAUDE_CODE_PROJECT_DIR_NAME`. If you start abc from inside a Claude Code session, only the variables abc knows and every `CLAUDE_CODE_DISABLE_*` switch go on, as the others may belong to that session.
+
 ### Claude Code: reopening a session
 
 With Claude Code, `--resume ID` and `--continue` reopen the session with Claude Code's own options and the conversation goes on, but the earlier messages are not shown. `--resume ID` of a session a bridge job is running in is refused with the same line as in the picker, given by its id or its session file's path; a name is refused when it matches, in whole or in part and whatever its case, the title of a session of this folder a bridge job holds, and any other name goes to Claude Code as it is. Before `--continue`, abc reads whether the folder has a saved session: when it has none, a new session starts and one line says so; when abc cannot tell, Claude Code's own `--continue` decides. `-r` with no id picks from Claude Code's saved sessions of the folder first (see the options above).

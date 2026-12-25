@@ -248,6 +248,28 @@ async def test_the_child_is_a_host_not_a_nested_session_or_a_bridge_job(tmp_path
                                                    "MCP_PROTOCOL_NEGOTIATION": "auto", "X": "1"}
 
 
+async def test_the_owners_own_claude_code_settings_reach_claude_code(tmp_path: Path) -> None:
+    own = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "Claude_Code_Client_Cert": "C:\\own\\cert.pem",
+           "CLAUDE_CODE_ENABLE_TELEMETRY": "0"}
+    marks = {"CLAUDE_CODE_SESSION_ID": "x", "CLAUDE_CODE_ENTRYPOINT": "cli"}
+    abcs = {"CLAUDE_CODE_EFFORT_LEVEL": "low"}  # it would overrule abc's /effort without a word
+    base = {k: v for k, v in os.environ.items() if not k.upper().startswith("CLAUDE")}
+    names = {}
+    for where, extra in (("terminal", {}), ("session", {"CLAUDECODE": "1", "CLAUDE_CODE_SOME_NEW_MARK": "1"})):
+        (tmp_path / where).mkdir()
+        s = Session(tmp_path / where, "permission", base_env={**base, **own, **marks, **abcs, **extra})
+        await _ready(s)
+        await s.close()
+        names[where] = {n.upper() for n in s.records("start")[0]["env_names"]}
+    assert {n.upper() for n in own} <= names["terminal"]
+    # Started inside a Claude Code session, a variable abc does not know may be that session's; a switch that turns a
+    # thing off is the owner's all the same.
+    assert "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" in names["session"]
+    assert "CLAUDE_CODE_SOME_NEW_MARK" not in names["session"]
+    for got in names.values():
+        assert not (got & {*marks, *abcs, "CLAUDECODE"})
+
+
 async def test_a_missing_binary_ends_the_session_as_failed_to_start(tmp_path: Path) -> None:
     s = Session(tmp_path, "permission", command=[str(tmp_path / "no-such-claude.exe")])
     await s.start()

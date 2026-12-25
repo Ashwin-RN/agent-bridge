@@ -257,11 +257,16 @@ SUBAGENT_HOOK = "abc_subagent_start"
 SUBAGENT_NOTE = ("Do the task you were given yourself. Do not consult the advisor tool unless that task asks you "
                  "to.")
 
-# User settings that start with CLAUDE_CODE_ but do not mark a running session; they are kept.
-# What a session sets for its children goes; what the owner set stays: where Git Bash is, the provider switches,
-# and the plan's sign-in token (without it a plan signed in by that token cannot start Claude Code at all).
+# Which CLAUDE_CODE_* variables reach Claude Code. Outside a Claude Code session all are the owner's own settings (a
+# certificate, a proxy, "send nothing but the model's requests") and go on, but for a session's known marks. Inside one
+# (`CLAUDECODE` is set) the unknown ones may be marks too, so only those below and the switches that turn a thing off do.
 _KEEP_CLAUDE_CODE_ENV = frozenset({"CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
                                    "CLAUDE_CODE_OAUTH_TOKEN"})
+_KEEP_CLAUDE_CODE_SWITCH = "CLAUDE_CODE_DISABLE_"
+# Never passed on, as abc does the same thing itself: the effort (it would overrule `/effort` unseen), going on with a
+# turn that was cut off, and the folder of a project's sessions, which abc looks up by Claude Code's own name for it.
+_ABC_DECIDES_ENV = frozenset({"CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CODE_RESUME_INTERRUPTED_TURN",
+                              "CLAUDE_CODE_PROJECT_DIR_NAME"})
 
 # Permission modes in the order Shift+Tab cycles them in Claude Code. `auto` is offered when a model
 # supports it, `bypassPermissions` only when the session was started with it allowed.
@@ -379,8 +384,8 @@ def host_env(base: Mapping[str, str] | None = None,
              extra: Mapping[str, str | None] | None = None) -> dict[str, str]:
     """The child's environment: `base` (this process's own by default) as a host, not a nested session.
 
-    Drops what marks a running Claude Code session (`CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT` and the
-    `CLAUDE_CODE_*` variables a session sets for its children) and what marks a bridge job
+    Drops what marks a running Claude Code session (`CLAUDE_SESSION_ENV`; inside such a session also every other
+    `CLAUDE_CODE_*` variable that may be one), what abc decides itself (`_ABC_DECIDES_ENV`) and what marks a bridge job
     (`AGENT_BRIDGE_PARENT_JOB`, `AGENT_BRIDGE_PARENT_OWNER`). Everything else is kept, the two
     background-task variables are set, and `extra` is put over it last (`contract.add_env`); then the keys no session
     is handed (`keyed.session_withheld`: OpenRouter's) are taken out, whichever gave them.
@@ -388,10 +393,13 @@ def host_env(base: Mapping[str, str] | None = None,
     from agent_bridge.backends.keyed import session_withheld, strip_env_var
 
     env = dict(os.environ if base is None else base)
-    drop = {"CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", ENV_PARENT_JOB, ENV_PARENT_OWNER, *CLAUDE_SESSION_ENV}
+    drop = {ENV_PARENT_JOB, ENV_PARENT_OWNER, *CLAUDE_SESSION_ENV, *_ABC_DECIDES_ENV}
+    nested = any(key.upper() == "CLAUDECODE" for key in env)
     for key in list(env):
         upper = key.upper()
-        if upper in drop or (upper.startswith("CLAUDE_CODE_") and upper not in _KEEP_CLAUDE_CODE_ENV):
+        maybe_mark = (nested and upper.startswith("CLAUDE_CODE_") and upper not in _KEEP_CLAUDE_CODE_ENV
+                      and not upper.startswith(_KEEP_CLAUDE_CODE_SWITCH))
+        if upper in drop or maybe_mark:
             env.pop(key)
     env.update(CHILD_ENV)
     env = add_env(env, extra)
