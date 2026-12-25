@@ -9,7 +9,8 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Iterator
+from collections import defaultdict
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime
@@ -27,6 +28,19 @@ logger = logging.getLogger("agent_bridge.storage")
 JOB_FILE_ID = re.compile(r"[\w.-]+-[0-9a-f]{8}")
 REPLIES = "replies"  # under the state folder: the saved replies, `<job>.md`
 JOB_FILES_MAX_AGE_SECONDS = 30 * 86400  # a finished job's stream log and saved reply are kept this long
+
+# The token columns of `usage_events`, named as in a run's `usage`
+_TOKEN_KEYS = (
+    "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens", "total_tokens",
+)
+# A row of `jobs` or `usage_events` from before `quota_pool` was written has none: what its backend says then
+_POOL_EXPR = "COALESCE(quota_pool, CASE WHEN backend = 'neon' THEN 'agy_gemini' ELSE backend END)"
+_COVERAGE = ("exact", "delta", "partial", "missing")  # how well a run's tokens are known: `usage_status`
+# Each token column summed over the runs whose count is a whole one
+_COUNTED_TOKENS = ", ".join(
+    f"SUM(CASE WHEN usage_status IN ('exact', 'delta') THEN COALESCE({key}, 0) ELSE 0 END) AS {key}"
+    for key in _TOKEN_KEYS
+)
 
 UsagePeriod = Literal["session", "today", "7d", "30d", "all"]
 
@@ -301,6 +315,15 @@ def _row_to_job(row: sqlite3.Row) -> JobRecord:
     )
 
 
+def _token_counts(usage: dict[str, Any]) -> tuple[int | None, ...]:
+    """The counts of `usage` in the order of the table's columns; None for one that is missing or no number."""
+    counts = (usage.get(key) for key in _TOKEN_KEYS)
+    return tuple(
+        int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+        for v in counts
+    )
+
+
 def _insert_usage_event_row_cur(
     cur: sqlite3.Cursor,
     *,
@@ -325,13 +348,7 @@ def _insert_usage_event_row_cur(
     provider_metrics: dict[str, Any] | None,
     keep_existing: bool = False,
 ) -> None:
-    u = usage if isinstance(usage, dict) else {}
     iso_time = datetime.fromtimestamp(now_ts).astimezone().isoformat(timespec="seconds")
-
-    def _opt_int(key: str) -> int | None:
-        v = u.get(key)
-        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
-
     conflict = "ON CONFLICT(job_id, attempt_number) DO NOTHING" if keep_existing else ""
     cur.execute(
         f"""
@@ -362,12 +379,7 @@ def _insert_usage_event_row_cur(
             label,
             session_id,
             usage_status,
-            _opt_int("input_tokens"),
-            _opt_int("output_tokens"),
-            _opt_int("cached_tokens"),
-            _opt_int("cache_write_tokens"),
-            _opt_int("reasoning_tokens"),
-            _opt_int("total_tokens"),
+            *_token_counts(usage if isinstance(usage, dict) else {}),
             json.dumps(provider_metrics, separators=(",", ":")) if provider_metrics else None,
         ),
     )
@@ -1156,16 +1168,9 @@ class BridgeStore:
                 or datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
             )
             status = str(entry.get("status") or "completed")
-            usage = entry.get("usage") if isinstance(entry.get("usage"), dict) else {}
-
-            def _opt_int(key: str) -> int | None:
-                v = usage.get(key)
-                return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
-
-            has_numeric_usage = any(
-                _opt_int(k) is not None
-                for k in ("input_tokens", "output_tokens", "total_tokens")
-            )
+            counts = _token_counts(entry.get("usage") if isinstance(entry.get("usage"), dict) else {})
+            input_tokens, output_tokens, *_, total_tokens = counts
+            has_numeric_usage = any(count is not None for count in (input_tokens, output_tokens, total_tokens))
             explicit_ustatus = entry.get("usage_status")
             if isinstance(explicit_ustatus, str) and explicit_ustatus in {"exact", "delta", "partial", "missing"}:
                 usage_status = explicit_ustatus
@@ -1210,12 +1215,7 @@ class BridgeStore:
                     entry.get("label"),
                     entry.get("session_id"),
                     usage_status,
-                    _opt_int("input_tokens"),
-                    _opt_int("output_tokens"),
-                    _opt_int("cached_tokens"),
-                    _opt_int("cache_write_tokens"),
-                    _opt_int("reasoning_tokens"),
-                    _opt_int("total_tokens"),
+                    *counts,
                     None,
                 ),
             )
@@ -2273,7 +2273,7 @@ class BridgeStore:
             clauses.append("backend = ?")
             vals.append(backend)
         if quota_pool:
-            clauses.append("COALESCE(quota_pool, CASE WHEN backend = 'neon' THEN 'agy_gemini' ELSE backend END) = ?")
+            clauses.append(f"{_POOL_EXPR} = ?")
             vals.append(quota_pool)
         if cwd:
             clauses.append("cwd = ?")
@@ -2285,7 +2285,7 @@ class BridgeStore:
         rows = cur.execute(
             f"""
             SELECT backend,
-                   COALESCE(quota_pool, CASE WHEN backend = 'neon' THEN 'agy_gemini' ELSE backend END) AS pool,
+                   {_POOL_EXPR} AS pool,
                    COUNT(*) AS cnt
             FROM jobs
             {where}
@@ -2364,9 +2364,7 @@ class BridgeStore:
             clauses.append("backend = ?")
             vals.append(backend)
         if quota_pool:
-            clauses.append(
-                "COALESCE(quota_pool, CASE WHEN backend = 'neon' THEN 'agy_gemini' ELSE backend END) = ?"
-            )
+            clauses.append(f"{_POOL_EXPR} = ?")
             vals.append(quota_pool)
         if cwd:
             clauses.append("cwd = ?")
@@ -2376,7 +2374,6 @@ class BridgeStore:
             vals.append(parent_run)
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        pool_expr = "COALESCE(quota_pool, CASE WHEN backend = 'neon' THEN 'agy_gemini' ELSE backend END)"
 
         with self._tx(write=False) as cur:
             in_flight, in_flight_by_pool = self._count_in_flight_cur(
@@ -2386,156 +2383,21 @@ class BridgeStore:
                 cwd=cwd,
                 parent_run=parent_run,
             )
-            backend_rows = cur.execute(
-                f"""
-                SELECT
-                    backend,
-                    COUNT(DISTINCT job_id) AS runs,
-                    COUNT(*) AS attempts,
-                    SUM(CASE WHEN is_final_attempt = 1 AND status = 'completed' THEN 1 ELSE 0 END) AS completed,
-                    SUM(CASE WHEN is_final_attempt = 1 AND status = 'failed' THEN 1 ELSE 0 END) AS failed,
-                    SUM(CASE WHEN is_final_attempt = 1 AND status = 'timed_out' THEN 1 ELSE 0 END) AS timed_out,
-                    SUM(CASE WHEN is_final_attempt = 1 AND status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
-                    ROUND(COALESCE(SUM(duration_seconds), 0.0), 2) AS duration_seconds,
-                    SUM(CASE WHEN usage_status = 'exact' THEN 1 ELSE 0 END) AS cov_exact,
-                    SUM(CASE WHEN usage_status = 'delta' THEN 1 ELSE 0 END) AS cov_delta,
-                    SUM(CASE WHEN usage_status = 'partial' THEN 1 ELSE 0 END) AS cov_partial,
-                    SUM(CASE WHEN usage_status NOT IN ('exact', 'delta', 'partial') THEN 1 ELSE 0 END) AS cov_missing,
-                    SUM(CASE WHEN usage_status IN ('exact', 'delta') THEN COALESCE(input_tokens, 0) ELSE 0 END) AS input_tokens,
-                    SUM(CASE WHEN usage_status IN ('exact', 'delta') THEN COALESCE(output_tokens, 0) ELSE 0 END) AS output_tokens,
-                    SUM(CASE WHEN usage_status IN ('exact', 'delta') THEN COALESCE(cached_tokens, 0) ELSE 0 END) AS cached_tokens,
-                    SUM(CASE WHEN usage_status IN ('exact', 'delta') THEN COALESCE(cache_write_tokens, 0) ELSE 0 END) AS cache_write_tokens,
-                    SUM(CASE WHEN usage_status IN ('exact', 'delta') THEN COALESCE(reasoning_tokens, 0) ELSE 0 END) AS reasoning_tokens,
-                    SUM(CASE WHEN usage_status IN ('exact', 'delta') THEN COALESCE(total_tokens, 0) ELSE 0 END) AS total_tokens,
-                    SUM(CASE WHEN usage_status = 'partial' THEN COALESCE(total_tokens, 0) ELSE 0 END) AS partial_total_tokens
-                FROM usage_events
-                {where}
-                GROUP BY backend
-                """,
-                vals,
-            ).fetchall()
+            by_backend = self._usage_buckets_cur(cur, "backend", where, vals, in_flight)
+            by_quota_pool = self._usage_buckets_cur(cur, _POOL_EXPR, where, vals, in_flight_by_pool)
 
-            pool_rows = cur.execute(
-                f"""
-                SELECT
-                    {pool_expr} AS pool,
-                    COUNT(DISTINCT job_id) AS runs,
-                    COUNT(*) AS attempts,
-                    SUM(CASE WHEN is_final_attempt = 1 AND status = 'completed' THEN 1 ELSE 0 END) AS completed,
-                    SUM(CASE WHEN is_final_attempt = 1 AND status = 'failed' THEN 1 ELSE 0 END) AS failed,
-                    SUM(CASE WHEN is_final_attempt = 1 AND status = 'timed_out' THEN 1 ELSE 0 END) AS timed_out,
-                    SUM(CASE WHEN is_final_attempt = 1 AND status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
-                    ROUND(COALESCE(SUM(duration_seconds), 0.0), 2) AS duration_seconds,
-                    SUM(CASE WHEN usage_status = 'exact' THEN 1 ELSE 0 END) AS cov_exact,
-                    SUM(CASE WHEN usage_status = 'delta' THEN 1 ELSE 0 END) AS cov_delta,
-                    SUM(CASE WHEN usage_status = 'partial' THEN 1 ELSE 0 END) AS cov_partial,
-                    SUM(CASE WHEN usage_status NOT IN ('exact', 'delta', 'partial') THEN 1 ELSE 0 END) AS cov_missing,
-                    SUM(CASE WHEN usage_status IN ('exact', 'delta') THEN COALESCE(input_tokens, 0) ELSE 0 END) AS input_tokens,
-                    SUM(CASE WHEN usage_status IN ('exact', 'delta') THEN COALESCE(output_tokens, 0) ELSE 0 END) AS output_tokens,
-                    SUM(CASE WHEN usage_status IN ('exact', 'delta') THEN COALESCE(cached_tokens, 0) ELSE 0 END) AS cached_tokens,
-                    SUM(CASE WHEN usage_status IN ('exact', 'delta') THEN COALESCE(cache_write_tokens, 0) ELSE 0 END) AS cache_write_tokens,
-                    SUM(CASE WHEN usage_status IN ('exact', 'delta') THEN COALESCE(reasoning_tokens, 0) ELSE 0 END) AS reasoning_tokens,
-                    SUM(CASE WHEN usage_status IN ('exact', 'delta') THEN COALESCE(total_tokens, 0) ELSE 0 END) AS total_tokens,
-                    SUM(CASE WHEN usage_status = 'partial' THEN COALESCE(total_tokens, 0) ELSE 0 END) AS partial_total_tokens
-                FROM usage_events
-                {where}
-                GROUP BY pool
-                """,
-                vals,
-            ).fetchall()
-
-        def _empty_bucket(in_flight_cnt: int) -> dict[str, Any]:
-            return {
-                "runs": 0,
-                "attempts": 0,
-                "completed": 0,
-                "failed": 0,
-                "timed_out": 0,
-                "cancelled": 0,
-                "in_flight": in_flight_cnt,
-                "duration_seconds": 0.0,
-                "tokens": {
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "cached_tokens": 0,
-                    "cache_write_tokens": 0,
-                    "reasoning_tokens": 0,
-                    "total_tokens": 0,
-                },
-                "usage_coverage": {
-                    "exact": 0,
-                    "delta": 0,
-                    "partial": 0,
-                    "missing": 0,
-                },
-            }
-
-        def _row_to_bucket(r: sqlite3.Row, in_flight_cnt: int) -> dict[str, Any]:
-            bucket: dict[str, Any] = {
-                "runs": int(r["runs"] or 0),
-                "attempts": int(r["attempts"] or 0),
-                "completed": int(r["completed"] or 0),
-                "failed": int(r["failed"] or 0),
-                "timed_out": int(r["timed_out"] or 0),
-                "cancelled": int(r["cancelled"] or 0),
-                "in_flight": in_flight_cnt,
-                "duration_seconds": round(float(r["duration_seconds"] or 0.0), 2),
-                "tokens": {
-                    "input_tokens": int(r["input_tokens"] or 0),
-                    "output_tokens": int(r["output_tokens"] or 0),
-                    "cached_tokens": int(r["cached_tokens"] or 0),
-                    "cache_write_tokens": int(r["cache_write_tokens"] or 0),
-                    "reasoning_tokens": int(r["reasoning_tokens"] or 0),
-                    "total_tokens": int(r["total_tokens"] or 0),
-                },
-                "usage_coverage": {
-                    "exact": int(r["cov_exact"] or 0),
-                    "delta": int(r["cov_delta"] or 0),
-                    "partial": int(r["cov_partial"] or 0),
-                    "missing": int(r["cov_missing"] or 0),
-                },
-            }
-            partial_total = int(r["partial_total_tokens"] or 0)
-            if partial_total > 0:
-                bucket["partial_total_tokens"] = partial_total
-            return bucket
-
-        overall_runs = 0
-        overall_attempts = 0
-        overall_completed = 0
-        overall_failed = 0
-        overall_timed_out = 0
-        overall_cancelled = 0
+        overview: dict[str, Any] = {
+            key: sum(bucket[key] for bucket in by_backend.values())
+            for key in ("runs", "attempts", "completed", "failed", "timed_out", "cancelled")
+        }
+        overview["in_flight"] = sum(in_flight.values())
         overall_duration = 0.0
-        overall_coverage = {"exact": 0, "delta": 0, "partial": 0, "missing": 0}
-        by_backend: dict[str, dict[str, Any]] = {}
-        by_quota_pool: dict[str, dict[str, Any]] = {}
-
-        for bname, cnt in in_flight.items():
-            if cnt > 0:
-                by_backend.setdefault(bname, _empty_bucket(cnt))
-        for pname, cnt in in_flight_by_pool.items():
-            if cnt > 0:
-                by_quota_pool.setdefault(pname, _empty_bucket(cnt))
-
-        for r in backend_rows:
-            bname = str(r["backend"])
-            bucket = _row_to_bucket(r, in_flight.get(bname, 0))
-            by_backend[bname] = bucket
-
-            overall_runs += bucket["runs"]
-            overall_attempts += bucket["attempts"]
-            overall_completed += bucket["completed"]
-            overall_failed += bucket["failed"]
-            overall_timed_out += bucket["timed_out"]
-            overall_cancelled += bucket["cancelled"]
+        for bucket in by_backend.values():
             overall_duration = round(overall_duration + bucket["duration_seconds"], 2)
-            for k in overall_coverage:
-                overall_coverage[k] += bucket["usage_coverage"][k]
-
-        for pr in pool_rows:
-            pname = str(pr["pool"])
-            by_quota_pool[pname] = _row_to_bucket(pr, in_flight_by_pool.get(pname, 0))
+        overview["duration_seconds"] = overall_duration
+        overview["usage_coverage"] = {
+            key: sum(bucket["usage_coverage"][key] for bucket in by_backend.values()) for key in _COVERAGE
+        }
 
         scope_info: dict[str, Any] = {"period": period}
         if backend:
@@ -2547,26 +2409,62 @@ class BridgeStore:
         if parent_run:
             scope_info["parent_run"] = parent_run
 
-        summary: dict[str, Any] = {
+        return {
             "scope": scope_info,
             "owner_id": owner_id,
             "db_path": str(self.db_path),
-            "overview": {
-                "runs": overall_runs,
-                "attempts": overall_attempts,
-                "completed": overall_completed,
-                "failed": overall_failed,
-                "timed_out": overall_timed_out,
-                "cancelled": overall_cancelled,
-                "in_flight": sum(in_flight.values()),
-                "duration_seconds": overall_duration,
-                "usage_coverage": overall_coverage,
-            },
+            "overview": overview,
             "by_backend": by_backend,
             "by_quota_pool": by_quota_pool,
         }
 
-        return summary
+    @staticmethod
+    def _usage_buckets_cur(
+        cur: sqlite3.Cursor, group: str, where: str, vals: list[Any], in_flight: dict[str, int],
+    ) -> dict[str, dict[str, Any]]:
+        """The usage records that `where` takes, summed for each value of `group`, a column or an expression. A group
+        with jobs in flight and no record yet comes first, with zeros."""
+        rows = cur.execute(
+            f"""
+            SELECT
+                {group} AS grouped,
+                COUNT(DISTINCT job_id) AS runs,
+                COUNT(*) AS attempts,
+                SUM(CASE WHEN is_final_attempt = 1 AND status = 'completed' THEN 1 ELSE 0 END) AS completed,
+                SUM(CASE WHEN is_final_attempt = 1 AND status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                SUM(CASE WHEN is_final_attempt = 1 AND status = 'timed_out' THEN 1 ELSE 0 END) AS timed_out,
+                SUM(CASE WHEN is_final_attempt = 1 AND status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
+                ROUND(COALESCE(SUM(duration_seconds), 0.0), 2) AS duration_seconds,
+                SUM(CASE WHEN usage_status = 'exact' THEN 1 ELSE 0 END) AS exact,
+                SUM(CASE WHEN usage_status = 'delta' THEN 1 ELSE 0 END) AS delta,
+                SUM(CASE WHEN usage_status = 'partial' THEN 1 ELSE 0 END) AS partial,
+                SUM(CASE WHEN usage_status NOT IN ('exact', 'delta', 'partial') THEN 1 ELSE 0 END) AS missing,
+                {_COUNTED_TOKENS},
+                SUM(CASE WHEN usage_status = 'partial' THEN COALESCE(total_tokens, 0) ELSE 0 END) AS partial_total_tokens
+            FROM usage_events
+            {where}
+            GROUP BY grouped
+            """,
+            vals,
+        ).fetchall()
+
+        def bucket(row: Mapping[str, Any] | sqlite3.Row, name: str) -> dict[str, Any]:
+            found: dict[str, Any] = {
+                key: int(row[key]) for key in ("runs", "attempts", "completed", "failed", "timed_out", "cancelled")
+            }
+            found["in_flight"] = in_flight.get(name, 0)
+            found["duration_seconds"] = round(float(row["duration_seconds"]), 2)
+            found["tokens"] = {key: int(row[key]) for key in _TOKEN_KEYS}
+            found["usage_coverage"] = {key: int(row[key]) for key in _COVERAGE}
+            if row["partial_total_tokens"] > 0:
+                found["partial_total_tokens"] = int(row["partial_total_tokens"])
+            return found
+
+        nothing: Mapping[str, Any] = defaultdict(int)
+        buckets = {name: bucket(nothing, name) for name in in_flight}
+        for row in rows:
+            buckets[str(row["grouped"])] = bucket(row, str(row["grouped"]))
+        return buckets
 
     def dashboard_records(
         self,
