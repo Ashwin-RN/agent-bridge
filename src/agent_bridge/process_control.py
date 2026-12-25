@@ -684,17 +684,10 @@ class ManagedProcess:
             self._tracker._unverified_stop = True
 
 
-async def _terminate_posix_pgid(
-    pgid: int,
-    *,
-    grace_seconds: float | None = None,
-    kill_wait_seconds: float | None = None,
-) -> bool:
+async def _terminate_posix_pgid(pgid: int) -> bool:
     """Terminate a POSIX process group by PGID directly (safe even before ManagedProcess exists)."""
     if sys.platform == "win32" or pgid <= 0:
         return True
-    grace = ManagedProcess._POSIX_GRACE_SECONDS if grace_seconds is None else grace_seconds
-    kill_wait = ManagedProcess._POSIX_KILL_WAIT_SECONDS if kill_wait_seconds is None else kill_wait_seconds
     sigkill = getattr(signal, "SIGKILL", 9)
     try:
         try:
@@ -704,7 +697,7 @@ async def _terminate_posix_pgid(
         except Exception:
             pass
 
-        grace_dl = time.monotonic() + max(0.0, grace)
+        grace_dl = time.monotonic() + ManagedProcess._POSIX_GRACE_SECONDS
         while is_pgid_alive(pgid) and time.monotonic() < grace_dl:
             await asyncio.sleep(min(0.05, max(0.0, grace_dl - time.monotonic())))
 
@@ -715,7 +708,7 @@ async def _terminate_posix_pgid(
                 return True
             except Exception:
                 pass
-            kill_dl = time.monotonic() + max(0.0, kill_wait)
+            kill_dl = time.monotonic() + ManagedProcess._POSIX_KILL_WAIT_SECONDS
             while is_pgid_alive(pgid) and time.monotonic() < kill_dl:
                 await asyncio.sleep(min(0.05, max(0.0, kill_dl - time.monotonic())))
 
