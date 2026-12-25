@@ -1559,6 +1559,70 @@ class JobManager:
                 last_activity_at=record.last_activity_at,
             )
 
+        async def _end_processes() -> tuple[bool, float, float]:
+            """Ends all the job started: whether it is known to be gone, when the work stopped, and what that took."""
+            stopped_at = time.time()
+            began = time.monotonic()
+            stopped = await tracker.terminate_all_and_verify()
+            took = round(max(time.monotonic() - began, tracker.total_cleanup_seconds), 2)
+            await _drain_progress(cancel_session_claims=True)
+            return stopped, stopped_at, took
+
+        async def _store_broken_off(activity: str, *, stopped_at: float, cleanup_seconds: float | None) -> bool:
+            """Stores a job that did not come to its own end, its status and reason set: whether that is committed."""
+            record.finished_at = time.time()
+            record.duration_seconds = (
+                round(max(0.0, stopped_at - record.started_at), 2) if record.started_at is not None else 0.0
+            )
+            record.cleanup_seconds = cleanup_seconds
+            record.last_activity = activity
+            attempts = _attach_interrupted_attempts()
+            return await self._finalize_job_durable(
+                record,
+                request_session_id=request.session_id,
+                touched_provider=record.provider_invoked,
+                attempts=attempts,
+            )
+
+        async def _store_cancelled(run: RunResult | None, *, remote_running: bool, unverified: str) -> bool:
+            """Ends and stores a job that was stopped; `run` is what its runner had come to, and `unverified` the
+            guidance when its processes are not known to be gone."""
+            if remote_running:
+                record.provider_state = "possibly_running"
+            stopped, stopped_at, cleanup_seconds = await _end_processes()
+            _keep_cancelled_usage(run)
+            with contextlib.suppress(asyncio.CancelledError):  # a second stop: the job still ends as cancelled
+                _note_files_changed(await _files_changed(within=2.0))
+            record.status = "cancelled"
+            record.failure_reason = "cancelled"
+            record.provider_state = "stopped" if (stopped and not remote_running) else "possibly_running"
+            record.error = adapter.remote_turn_cancel_error() if remote_running else "Job cancelled."
+            record.retry_guidance = (
+                adapter.remote_turn_cancel_guidance(record.job_id)
+                if remote_running
+                else "Subprocess tree was verified stopped. For edit tasks inspect git status/diff before retrying."
+                if stopped
+                else unverified
+            )
+            return await _store_broken_off("cancelled", stopped_at=stopped_at, cleanup_seconds=cleanup_seconds)
+
+        async def _store_refused(reason: str, error: str, guidance: str) -> bool:
+            """Stores a job that could not start its turn, so that no provider was reached."""
+            await _drain_progress(cancel_session_claims=True)
+            record.status = "failed"
+            record.failure_reason = reason
+            record.provider_state = "stopped"
+            record.error = error
+            record.retry_guidance = guidance
+            record.finished_at = time.time()
+            record.duration_seconds = 0.0
+            record.last_activity = reason
+            return await self._finalize_job_durable(
+                record,
+                request_session_id=request.session_id,
+                touched_provider=False,
+            )
+
         acquired_sem: asyncio.Semaphore | None = None
         result: RunResult | None = None
         finalized_committed = False
@@ -1708,90 +1772,33 @@ class JobManager:
             remote_running = (
                 isinstance(exc, RunCancelled) and exc.result.provider_state == "possibly_running"
             ) or (result is not None and result.failure_reason == "provider_timeout_still_running")
-            if remote_running:
-                record.provider_state = "possibly_running"
-            work_stop_wall = time.time()
-            c0 = time.monotonic()
-            stopped = await tracker.terminate_all_and_verify()
-            cleanup_secs = round(max(time.monotonic() - c0, tracker.total_cleanup_seconds), 2)
-            await _drain_progress(cancel_session_claims=True)
-            _keep_cancelled_usage(exc.result if isinstance(exc, RunCancelled) else result)
-            with contextlib.suppress(asyncio.CancelledError):  # a second stop: the job still ends as cancelled
-                _note_files_changed(await _files_changed(within=2.0))
-            record.status = "cancelled"
-            record.failure_reason = "cancelled"
-            record.provider_state = "stopped" if (stopped and not remote_running) else "possibly_running"
-            record.error = adapter.remote_turn_cancel_error() if remote_running else "Job cancelled."
-            record.retry_guidance = (
-                adapter.remote_turn_cancel_guidance(record.job_id)
-                if remote_running
-                else "Subprocess tree was verified stopped. For edit tasks inspect git status/diff before retrying."
-                if stopped
-                else "Job was cancelled, but child process termination could not be verified. "
-                "Verify no child process remains and inspect git status/diff before retrying."
-            )
-            record.finished_at = time.time()
-            record.duration_seconds = (
-                round(max(0.0, work_stop_wall - record.started_at), 2)
-                if record.started_at is not None
-                else 0.0
-            )
-            record.cleanup_seconds = cleanup_secs
-            record.last_activity = "cancelled"
-            final_attempts = _attach_interrupted_attempts()
-            finalized_committed = await self._finalize_job_durable(
-                record,
-                request_session_id=request.session_id,
-                touched_provider=record.provider_invoked,
-                attempts=final_attempts,
+            finalized_committed = await _store_cancelled(
+                exc.result if isinstance(exc, RunCancelled) else result,
+                remote_running=remote_running,
+                unverified="Job was cancelled, but child process termination could not be verified. "
+                "Verify no child process remains and inspect git status/diff before retrying.",
             )
             return
         except SessionResumeBlockedError as exc:
-            await _drain_progress(cancel_session_claims=True)
-            record.status = "failed"
-            record.failure_reason = "prior_turn_uncertain"
-            record.provider_state = "stopped"
-            record.error = str(exc)
-            record.retry_guidance = (
+            finalized_committed = await _store_refused(
+                "prior_turn_uncertain",
+                str(exc),
                 f"Prior turn {exc.prior_job_id!r} ended with provider_state={exc.prior_provider_state!r}. "
                 "Confirm that exact prior turn has stopped (and inspect git status/diff for edits), "
-                f"then retry with confirm_prior_job_id={exc.prior_job_id!r}."
-            )
-            record.finished_at = time.time()
-            record.duration_seconds = 0.0
-            record.last_activity = "prior_turn_uncertain"
-            finalized_committed = await self._finalize_job_durable(
-                record,
-                request_session_id=request.session_id,
-                touched_provider=False,
+                f"then retry with confirm_prior_job_id={exc.prior_job_id!r}.",
             )
             return
         except WorktreeMissingError as exc:
-            await _drain_progress(cancel_session_claims=True)
-            record.status = "failed"
-            record.failure_reason = "worktree_missing"
-            record.provider_state = "stopped"
-            record.error = str(exc)
-            record.retry_guidance = (
+            finalized_committed = await _store_refused(
+                "worktree_missing",
+                str(exc),
                 "Recorded Git worktree is missing. Inspect `git worktree list`, then retry with "
                 "relocate_cwd=True (and cwd) to intentionally move the session or worktree=True "
-                "(with mode='edit') to create a new worktree."
-            )
-            record.finished_at = time.time()
-            record.duration_seconds = 0.0
-            record.last_activity = "worktree_missing"
-            finalized_committed = await self._finalize_job_durable(
-                record,
-                request_session_id=request.session_id,
-                touched_provider=False,
+                "(with mode='edit') to create a new worktree.",
             )
             return
         except asyncio.TimeoutError as exc:
-            work_stop_wall = time.time()
-            c0 = time.monotonic()
-            stopped = await tracker.terminate_all_and_verify()
-            cleanup_secs = round(max(time.monotonic() - c0, tracker.total_cleanup_seconds), 2)
-            await _drain_progress(cancel_session_claims=True)
+            stopped, stopped_at, cleanup_seconds = await _end_processes()
             _note_files_changed(await _files_changed(within=2.0))
             _prepare_session_for_finalization(None)
             record.status = "timed_out"
@@ -1802,30 +1809,14 @@ class JobManager:
                 "Job deadline expired while queued or waiting on an active session turn or storage lock. "
                 "Increase timeout_seconds or wait for active work to finish."
             )
-            record.finished_at = time.time()
-            record.duration_seconds = (
-                round(max(0.0, work_stop_wall - record.started_at), 2)
-                if record.started_at is not None
-                else 0.0
-            )
-            record.cleanup_seconds = cleanup_secs
-            record.last_activity = "timed_out"
-            final_attempts = _attach_interrupted_attempts()
-            finalized_committed = await self._finalize_job_durable(
-                record,
-                request_session_id=request.session_id,
-                touched_provider=record.provider_invoked,
-                attempts=final_attempts,
+            finalized_committed = await _store_broken_off(
+                "timed_out", stopped_at=stopped_at, cleanup_seconds=cleanup_seconds,
             )
             return
         except SessionHeldError as exc:
             # The CLI reported a session another job holds and has not ended. Two turns must not run on one
             # session, so this run was stopped; it records neither that session nor anything about it.
-            work_stop_wall = time.time()
-            c0 = time.monotonic()
-            stopped = await tracker.terminate_all_and_verify()
-            cleanup_secs = round(max(time.monotonic() - c0, tracker.total_cleanup_seconds), 2)
-            await _drain_progress(cancel_session_claims=True)
+            stopped, stopped_at, cleanup_seconds = await _end_processes()
             _note_files_changed(await _files_changed(within=2.0))
             record.session_id = request.session_id
             self._uncommitted_session_ids.discard(record.job_id)
@@ -1834,29 +1825,13 @@ class JobManager:
             record.provider_state = "stopped" if stopped else "possibly_running"
             record.error = session_held_error_text(exc.session_id, exc.holder_job_id)
             record.retry_guidance = session_held_guidance(exc.session_id, exc.holder_job_id)
-            record.finished_at = time.time()
-            record.duration_seconds = (
-                round(max(0.0, work_stop_wall - record.started_at), 2)
-                if record.started_at is not None
-                else 0.0
-            )
-            record.cleanup_seconds = cleanup_secs
-            record.last_activity = "failed"
-            final_attempts = _attach_interrupted_attempts()
-            finalized_committed = await self._finalize_job_durable(
-                record,
-                request_session_id=request.session_id,
-                touched_provider=record.provider_invoked,
-                attempts=final_attempts,
+            finalized_committed = await _store_broken_off(
+                "failed", stopped_at=stopped_at, cleanup_seconds=cleanup_seconds,
             )
             return
         except Exception as exc:
             logger.exception("Unhandled error running job %s", record.job_id)
-            work_stop_wall = time.time()
-            c0 = time.monotonic()
-            stopped = await tracker.terminate_all_and_verify()
-            cleanup_secs = round(max(time.monotonic() - c0, tracker.total_cleanup_seconds), 2)
-            await _drain_progress(cancel_session_claims=True)
+            stopped, stopped_at, cleanup_seconds = await _end_processes()
             _note_files_changed(await _files_changed(within=2.0))
             _prepare_session_for_finalization(None)
             record.status = "failed"
@@ -1871,20 +1846,8 @@ class JobManager:
                 else "Subprocess cleanup could not be verified after an internal error; inspect running "
                 "processes and repository state before retrying."
             )
-            record.finished_at = time.time()
-            record.duration_seconds = (
-                round(max(0.0, work_stop_wall - record.started_at), 2)
-                if record.started_at is not None
-                else 0.0
-            )
-            record.cleanup_seconds = cleanup_secs if cleanup_secs > 0 else None
-            record.last_activity = "failed"
-            final_attempts = _attach_interrupted_attempts()
-            finalized_committed = await self._finalize_job_durable(
-                record,
-                request_session_id=request.session_id,
-                touched_provider=record.provider_invoked,
-                attempts=final_attempts,
+            finalized_committed = await _store_broken_off(
+                "failed", stopped_at=stopped_at, cleanup_seconds=cleanup_seconds if cleanup_seconds > 0 else None,
             )
             return
         else:
@@ -1904,42 +1867,10 @@ class JobManager:
             if record.job_id in self._cancelled_ids:
                 self._cancelled_ids.discard(record.job_id)
                 # The runner had already ended, perhaps with agy's word that its turn goes on at the server.
-                remote_running = result.failure_reason == "provider_timeout_still_running"
-                if remote_running:
-                    record.provider_state = "possibly_running"
-                work_stop_wall = time.time()
-                c0 = time.monotonic()
-                stopped = await tracker.terminate_all_and_verify()
-                cleanup_secs = round(max(time.monotonic() - c0, tracker.total_cleanup_seconds), 2)
-                await _drain_progress(cancel_session_claims=True)
-                _keep_cancelled_usage(result)
-                with contextlib.suppress(asyncio.CancelledError):
-                    _note_files_changed(await _files_changed(within=2.0))
-                record.status = "cancelled"
-                record.failure_reason = "cancelled"
-                record.provider_state = "stopped" if (stopped and not remote_running) else "possibly_running"
-                record.error = adapter.remote_turn_cancel_error() if remote_running else "Job cancelled."
-                record.retry_guidance = (
-                    adapter.remote_turn_cancel_guidance(record.job_id)
-                    if remote_running
-                    else "Subprocess tree was verified stopped. For edit tasks inspect git status/diff before retrying."
-                    if stopped
-                    else "Subprocess termination could not be verified after cancellation."
-                )
-                record.finished_at = time.time()
-                record.duration_seconds = (
-                    round(max(0.0, work_stop_wall - record.started_at), 2)
-                    if record.started_at is not None
-                    else 0.0
-                )
-                record.cleanup_seconds = cleanup_secs
-                record.last_activity = "cancelled"
-                final_attempts = _attach_interrupted_attempts()
-                finalized_committed = await self._finalize_job_durable(
-                    record,
-                    request_session_id=request.session_id,
-                    touched_provider=record.provider_invoked,
-                    attempts=final_attempts,
+                finalized_committed = await _store_cancelled(
+                    result,
+                    remote_running=result.failure_reason == "provider_timeout_still_running",
+                    unverified="Subprocess termination could not be verified after cancellation.",
                 )
                 return
 
