@@ -695,7 +695,7 @@ async def test_what_a_conversation_was_told_is_kept_when_it_starts(make, home, t
     await session.close()
 
 
-def test_a_sub_agent_is_told_of_no_server(home, tmp_path, monkeypatch):  # noqa: F811
+def test_job_options_alone_name_no_server(home, tmp_path, monkeypatch):  # noqa: F811
     from test_surface import _settings
 
     from agent_bridge.chat.agents.routes import job_options
