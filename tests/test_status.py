@@ -771,3 +771,13 @@ def test_command_imports_neither_store_jobs_server_nor_mcp(tmp_path: Path, has_d
         assert out.startswith("bridge: codex · requested gpt-6.2-sol")
     else:
         assert out.strip() == "BAD="
+
+
+def test_the_status_line_loads_nothing_of_the_network(tmp_path: Path) -> None:
+    """It runs every second or two: the config knows the providers, and what asks them is loaded by the asking."""
+    code = ("import sys\n"
+            "from agent_bridge.cli import main\n"
+            f"main(['status', '--line', '--state-dir', {str(tmp_path)!r}])\n"
+            "print(sorted(m for m in ('asyncio', 'http.client', 'ssl', 'urllib.request') if m in sys.modules))\n")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert done.stdout.strip() == "[]", done.stderr

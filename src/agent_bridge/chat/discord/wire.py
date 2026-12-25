@@ -25,7 +25,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
-from agent_bridge.backends.model_health import NoRedirect
+from agent_bridge.backends.key_request import NoRedirect
 
 API = "https://discord.com/api/v10"
 GATEWAY = "wss://gateway.discord.gg"

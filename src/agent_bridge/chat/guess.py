@@ -22,8 +22,6 @@ import asyncio
 import json
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,7 +61,9 @@ def one_line(text: Any) -> str:
 def ask(base_url: str, key: str, message: str, reply: str, *, timeout: float = WAIT_SECONDS) -> str:
     """The guess (`one_line`) from `MODEL`. Raises `RateLimited` on a 429 and anything else on any other failure;
     nothing it raises holds the key or the text."""
-    from agent_bridge.backends.model_health import NoRedirect
+    from urllib.error import HTTPError
+
+    from agent_bridge.backends.key_request import open_url
 
     if not base_url.lower().startswith(("https://", "http://")):
         raise ValueError("the base URL is not http or https")
@@ -71,14 +71,10 @@ def ask(base_url: str, key: str, message: str, reply: str, *, timeout: float = W
             "messages": [{"role": "system", "content": SYSTEM},
                          {"role": "user", "content": f"The developer's last message:\n{message}\n\n"
                                                      f"The end of the agent's reply:\n{reply}"}]}
-    request = urllib.request.Request(base_url.rstrip("/") + "/chat/completions", data=json.dumps(body).encode(),
-                                     method="POST", headers={"Authorization": f"Bearer {key}",
-                                                             "Content-Type": "application/json",
-                                                             "Accept": "application/json"})
     try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout) as response:
+        with open_url(base_url.rstrip("/") + "/chat/completions", key, timeout=timeout, body=body) as response:
             answer = response.read(ANSWER_MAX_BYTES + 1)
-    except urllib.error.HTTPError as exc:
+    except HTTPError as exc:
         if exc.code == 429:
             raise RateLimited from None
         raise ValueError(f"HTTP {exc.code}") from None

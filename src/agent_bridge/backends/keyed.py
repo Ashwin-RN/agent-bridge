@@ -34,8 +34,6 @@ import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -413,10 +411,11 @@ class Unreadable(ValueError):
 def _get_json(url: str, key: str, *, max_bytes: int, timeout: float) -> Any:
     """`GET url` with `key`, no redirect followed, the body bounded. Raises on any failure; nothing it raises holds
     the key."""
+    from agent_bridge.backends.key_request import open_url
+
     if not url.lower().startswith(("https://", "http://")):
         raise Unreadable("the address is not http or https")
-    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
-    with urllib.request.build_opener(model_health.NoRedirect).open(request, timeout=timeout) as response:
+    with open_url(url, key, timeout=timeout) as response:
         body = response.read(max_bytes + 1)
     if len(body) > max_bytes:
         raise Unreadable("the answer is too large")
@@ -428,7 +427,9 @@ def _get_json(url: str, key: str, *, max_bytes: int, timeout: float) -> Any:
 
 def _failed(exc: Exception) -> str:
     """A failed read in words that hold no key: only the status, or the bridge's own words, or the kind of error."""
-    if isinstance(exc, urllib.error.HTTPError):
+    from urllib.error import HTTPError
+
+    if isinstance(exc, HTTPError):
         return f"HTTP {exc.code}"
     if isinstance(exc, Unreadable):
         return str(exc)
@@ -549,6 +550,8 @@ def paid_not_built(provider: KeyedProvider) -> str:
 def guard(provider: KeyedProvider, base_url: str, key: str, model: str) -> tuple[str, str, str] | None:
     """Locks 2 and 3 for a job on `model`, the id first (no request), then the key, then the price list: the
     `(failure_reason, error, retry_guidance)` of the first that refuses, or None. Blocks: run it on a thread."""
+    from urllib.error import HTTPError
+
     paid = paid_not_built(provider)
     if not free_id(model):
         return ("model_unavailable", model_refusal(provider, model, []) or "",
@@ -556,7 +559,7 @@ def guard(provider: KeyedProvider, base_url: str, key: str, model: str) -> tuple
     try:
         data = read_key(base_url, key)
     except Exception as exc:  # noqa: BLE001 - every failure refuses
-        reason = "auth_error" if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403) else (
+        reason = "auth_error" if isinstance(exc, HTTPError) and exc.code in (401, 403) else (
             "transient_service")
         return (reason, f"{provider.label}'s key check (GET /key) failed ({_failed(exc)}): no job starts until it "
                 f"says the key's credit limit is 0.",

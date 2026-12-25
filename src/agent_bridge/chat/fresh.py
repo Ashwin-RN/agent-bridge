@@ -31,7 +31,6 @@ import json
 import re
 import threading
 import time
-import urllib.request
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -220,6 +219,8 @@ def command(agent: str, settings: Any) -> list[str]:
 
 def latest(agent: str, *, timeout: float = 10.0) -> str | None:
     """npm's `latest` version of `agent`'s CLI. Raises on any failure."""
+    import urllib.request
+
     request = urllib.request.Request(TAGS_URL.format(package=PACKAGES[agent]),
                                      headers={"Accept": "application/json", "User-Agent": "abc"})
     with urllib.request.urlopen(request, timeout=timeout) as response:

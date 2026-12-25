@@ -30,8 +30,6 @@ from __future__ import annotations
 import json
 import re
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -93,21 +91,14 @@ def eligible(provider: str, model: str) -> bool:
     return eligible(provider, model)
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect is a failure: urllib would send the key on to wherever it points."""
-
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
 def fetch_models(base_url: str, key: str, *, timeout: float = MODELS_TIMEOUT) -> list[dict[str, Any]]:
     """The entries of `GET <base_url>/models` (OpenAI's shape), asked with `key`. Raises on any failure; nothing it
     raises holds the key."""
+    from agent_bridge.backends.key_request import open_url
+
     if not base_url.lower().startswith(("https://", "http://")):
         raise ValueError("the base URL is not http or https")
-    request = urllib.request.Request(base_url.rstrip("/") + "/models",
-                                     headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
-    with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout) as response:
+    with open_url(base_url.rstrip("/") + "/models", key, timeout=timeout) as response:
         body = response.read(MODELS_MAX_BYTES + 1)
     if len(body) > MODELS_MAX_BYTES:
         raise ValueError("the model list is too large")
@@ -352,14 +343,15 @@ def facts(state_dir: Path, provider: str) -> dict[str, Any]:
 
 def _ask(base_url: str, key: str, model: str, timeout: float) -> tuple[str, str]:
     """`(state, why)` of one model, from one very small request on `/responses`."""
-    body = json.dumps({"model": model, "input": CHECK_PROMPT, "max_output_tokens": CHECK_TOKENS}).encode()
-    request = urllib.request.Request(base_url.rstrip("/") + "/responses", data=body, method="POST",
-                                     headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
-                                              "Accept": "application/json"})
+    from urllib.error import HTTPError
+
+    from agent_bridge.backends.key_request import open_url
+
+    body = {"model": model, "input": CHECK_PROMPT, "max_output_tokens": CHECK_TOKENS}
     try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout) as response:
+        with open_url(base_url.rstrip("/") + "/responses", key, timeout=timeout, body=body) as response:
             raw = response.read(ANSWER_MAX_BYTES + 1)
-    except urllib.error.HTTPError as exc:
+    except HTTPError as exc:
         try:
             text = exc.read(ANSWER_MAX_BYTES).decode("utf-8", errors="replace")
         except Exception:  # noqa: BLE001 - no body: the status says enough
@@ -377,7 +369,7 @@ def _ask(base_url: str, key: str, model: str, timeout: float) -> tuple[str, str]
         return UNKNOWN, f"HTTP {exc.code}"
     except TimeoutError:
         return UNKNOWN, f"no answer in {timeout:.0f} s"
-    except (urllib.error.URLError, OSError) as exc:
+    except OSError as exc:  # urllib's own `URLError` is one
         reason = getattr(exc, "reason", None)
         if isinstance(reason, TimeoutError):
             return UNKNOWN, f"no answer in {timeout:.0f} s"

@@ -23,7 +23,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlparse
-from urllib.request import url2pathname
 
 from agent_bridge.chat.contract import ImageAttachment, MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGE_BYTES
 
@@ -199,6 +198,8 @@ def pasted_path(text: str) -> str | None:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
         value = value[1:-1].strip()
     if value.lower().startswith("file://"):
+        from urllib.request import url2pathname
+
         try:
             parsed = urlparse(value)
             if parsed.netloc and parsed.netloc.lower() != "localhost":

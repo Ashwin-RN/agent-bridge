@@ -14,10 +14,7 @@ from __future__ import annotations
 
 import json
 import re
-import statistics
 import time
-import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -73,8 +70,12 @@ def table(state_dir: Path | None = None) -> tuple[str, tuple[Row, ...]]:
     return ours
 
 
-def fetch(config: str, *, timeout: float = 15.0, open_url: Callable[..., Any] = urllib.request.urlopen) -> list[dict[str, Any]]:
+def fetch(config: str, *, timeout: float = 15.0, open_url: Callable[..., Any] | None = None) -> list[dict[str, Any]]:
     """Every row of one table, or an error: never a part of it."""
+    import urllib.parse
+    import urllib.request
+
+    open_url = open_url or urllib.request.urlopen
     rows: list[dict[str, Any]] = []
     total = 1
     while len(rows) < total:
@@ -114,6 +115,8 @@ def combined(agent: Iterable[Mapping[str, Any]], capability: Iterable[Mapping[st
                 return None
             new[name] = (float(score), float(cost))
     before = {(row.model, row.level): row for row in held[1]}
+    import statistics  # slow to load, and a new table is taken in once a day at most
+
     common = [before[name].score - new[name][0] for name in new if name in before]
     if len(common) < COMMON_LEAST or abs(shift := statistics.median(common)) > SHIFT_MOST:
         return None
@@ -126,6 +129,8 @@ def combined(agent: Iterable[Mapping[str, Any]], capability: Iterable[Mapping[st
 
 
 def _code(capability: Iterable[Mapping[str, Any]], laid: Mapping[tuple[str, str], float]) -> dict[tuple[str, str], float]:
+    import statistics
+
     seen: dict[tuple[str, str], tuple[float, float, float]] = {}
     for row in capability:
         name = _named(row) if row.get("category") == "code" else None
