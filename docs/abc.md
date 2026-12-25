@@ -411,11 +411,13 @@ One question goes to four free models of different makers at the same time. It i
 
 **In a terminal:** `abc ask "Which cases does this parser miss?" --files src/parser.py`. An agent can use the same command. You then see the question and the files first, and say yes or no each time.
 
-**Who is asked.** The free models on NVIDIA and OpenRouter for which you have a key. First those that answered a question of yours in the last week, then those that worked for a job. A model that is busy gives its place to the next maker; one that took a question and never answered goes to the end for a week. So the first question may bring only one or two answers, and later ones more. After two minutes abc goes on with the answers there are, and names the models that gave none.
+**Who is asked.** The free models on NVIDIA and OpenRouter for which you have a key. First those that answered a question of yours in the last week, then those that worked for a job. A model that is busy gives its place to the next maker; one that took a question and never answered goes to the end for a week (one that had answered before, the second time). So the first question may bring only one or two answers, and later ones more. After two minutes abc goes on with the answers there are, and names the models that gave none.
 
 **What the models see:** the question and the files you name, and nothing else. They have no tools and no access to the folder. A file that may hold secrets stops the question, and so does one that is not text.
 
 **How to read the answers.** abc takes no vote and writes no summary. That several models say the same is little proof: in [one study](https://arxiv.org/html/2506.07962v1), two models that were both wrong gave the same wrong answer in about 60 of 100 cases on one public test and 42 on another. Your agent is told to check each point itself.
+
+**What it is worth, measured.** Ten small made-up programs with 55 known gaps: Opus 5.6 alone named 52 of them, Haiku 5.5 alone 52 as well, and the two together all 55. The free models together named 44, none of which Opus had missed and one of which Haiku had, and some of what they said was wrong. So for a second look at something that matters, ask your agent for a sub-agent on another model of your own plans. `/ask` is for a look that costs nothing of them. On the evening it was measured, one to three of the free services answered a question, never four.
 
 **These are free services: they may keep what they are sent, and use it.** abc says so before your first question and sends nothing without your yes. Keep private code and data out of it.
 

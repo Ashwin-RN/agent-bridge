@@ -387,7 +387,7 @@ class _ClaudeParser:
                 return []
             text = "Close to a limit of this plan" if status == "allowed_warning" else f"rate limit {status}"
             return [StreamEvent("notice", text=text, status=str(status), raw_type=etype)]
-        if etype == "conversation_reset":  # after /clear
+        if etype in ("conversation_reset", "tool_progress"):  # after /clear, and that a tool is still at work after some seconds
             return []
         if etype == "result":
             events: list[StreamEvent] = []

@@ -31,6 +31,7 @@ ANSWER_BYTES = 2_000_000
 QUESTION_MOST = 200_000  # characters of the question and its files
 KEPT_FILE = "ask.json"  # in the state folder's `chat`: that the owner was told what a free service may do, and who answered
 FRESH = 7 * 86400  # seconds that it counts whether a model answered
+AGAIN = 60  # characters at an answer's start that no answer has twice, unless it begins anew
 LATE, REFUSED, NOTHING = "no answer in time", "its service refused", "it said nothing"
 WARNING = "They are free services: they may keep what they are sent, and use it. Send nothing private."
 SYSTEM = ("Several models get the question below, and none sees another's answer. You have no tools, and see nothing but this message. "
@@ -191,6 +192,8 @@ def ask_one(model: Model, text: str, seconds: float) -> str:
     answer = re.sub(r"\A\s*<think>.*?</think>", "", said, flags=re.DOTALL).strip() if isinstance(said, str) else ""
     if not answer:
         raise PanelError(NOTHING)
+    if (again := answer.find(answer[:AGAIN], AGAIN)) > 0:  # some models write their whole answer two or three times over
+        answer, cut = answer[:again].rstrip(), False
     return answer + ("\n[It ran out of room here.]" if cut else "")
 
 
@@ -289,12 +292,14 @@ async def answers(asked: Question, state_dir: Path, told: Callable[[Model, Reply
 
 def _who_answered(state_dir: Path, replies: Sequence[Reply]) -> dict[str, Any]:
     """What is kept of which model answers here, with `replies` in it. One that was busy, or had little time left, is judged by
-    neither: it may answer the next time."""
+    neither: it may answer the next time. One that answered before and fails once is as one that nothing is known of."""
     held = kept(state_dir).get("models")
     told = dict(held) if isinstance(held, dict) else {}
     for one in replies:
         if not one.failed or one.text.startswith((REFUSED, NOTHING)) or one.text == LATE and one.seconds > SECONDS / 2:
-            told[one.model.id] = {"answered": not one.failed, "at": int(time.time())}
+            before = told.pop(one.model.id, None)
+            if not (one.failed and isinstance(before, dict) and before.get("answered") is True):
+                told[one.model.id] = {"answered": not one.failed, "at": int(time.time())}
     return told
 
 

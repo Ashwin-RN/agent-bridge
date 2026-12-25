@@ -378,6 +378,11 @@ def test_claudes_word_that_a_conversation_was_cleared_is_not_shown() -> None:
     assert StreamParser("claude").feed('{"type": "conversation_reset", "session_id": "s"}') == []
 
 
+def test_claudes_word_that_a_tool_is_still_at_work_is_not_shown() -> None:
+    line = '{"type": "tool_progress", "tool_use_id": "toolu_1", "tool_name": "Bash", "parent_tool_use_id": null, "elapsed_time_seconds": 30}'
+    assert StreamParser("claude").feed(line) == []
+
+
 def test_a_claude_plan_near_its_limit_is_told_in_plain_words() -> None:
     line = '{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning"}}'
     assert [event.text for event in StreamParser("claude").feed(line)] == ["Close to a limit of this plan"]

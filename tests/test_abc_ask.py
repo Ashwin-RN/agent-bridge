@@ -155,6 +155,14 @@ def test_the_question_goes_to_the_model_with_its_files_and_the_answer_comes_with
     assert "ran out of room" in asking.ask_one(model, "x", 5.0)
 
 
+def test_an_answer_that_a_model_writes_several_times_over_comes_once(service):
+    model = models(FIVE[0], base=service.base_url)[0]
+    once = "Most important: a booking inside a longer one makes the longer one shorter.\n\n1. Its end is taken.\n2. Most important too: no lock."
+    for sent in (once * 3, once + "\n\n" + once.replace("1. Its", "1.  Its"), once):
+        service.answers[model.id] = says(sent, finish_reason="stop" if sent == once else "length")
+        assert asking.ask_one(model, "x", 5.0) == once
+
+
 @pytest.mark.parametrize("answer, why", [
     ((429, {"error": {"message": "x"}}), "busy"), ((503, {}), "busy"), ((200, {"error": {"code": 429, "message": "x"}}), "busy"),
     ((200, {"error": {"code": 400, "message": "x"}}), "refused"), ((404, {}), "404"), (says("  "), "nothing"), (says(None), "nothing"),
@@ -219,6 +227,10 @@ def test_who_answered_here_goes_first_the_next_time_and_who_took_a_question_and_
     assert order() == [names[4], names[2], names[3], names[0], names[1]] and asking.warned(tmp_path)
     came(n4=("busy", True, 1), n0=("There it is.", False, 100))
     assert order() == [names[0], names[4], names[2], names[3], names[1]]
+    came(n0=("no answer in time", True, 119))  # once, after it had answered
+    assert order() == [names[4], names[0], names[2], names[3], names[1]]
+    came(n0=("no answer in time", True, 119))
+    assert order() == [names[4], names[2], names[3], names[0], names[1]]
     kept = json.loads((tmp_path / "chat/ask.json").read_text(encoding="utf-8"))
     kept["models"] = {one: {**did, "at": did["at"] - 8 * 86400} for one, did in kept["models"].items()}
     (tmp_path / "chat/ask.json").write_text(json.dumps(kept), encoding="utf-8")
