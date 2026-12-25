@@ -99,6 +99,15 @@ JOB_STATUSES: tuple[str, ...] = get_args(JobStatus)
 _JOB_ID_RE = re.compile(r"[a-z][a-z0-9_-]*-[0-9a-f]{8}")
 
 
+def _scope(backend: str | None, cwd: str | None, parent_run: str | None) -> dict[str, str | None]:
+    """The jobs or records a call asks for, as they are stored; None for what it leaves open."""
+    return {
+        "backend": normalize_backend(backend) if backend and backend.strip() else None,
+        "cwd": str(Path(cwd).expanduser().resolve()) if cwd and cwd.strip() else None,
+        "parent_run": parent_run.strip() if parent_run and parent_run.strip() else None,
+    }
+
+
 def _status_filter(status: str | None) -> str | None:
     """A `status` filter for listing jobs, refused when it is not a status a job can have."""
     norm = status.strip().lower() if status and status.strip() else None
@@ -240,11 +249,7 @@ class JobManager:
             # Only this process's own identity is known for certain; a pid passed in is some other process's.
             process_identity=self._process_identity(self._pid) if self._pid == os.getpid() else None,
         )
-        self.store.recover_dead_owner_jobs(
-            self.owner_id,
-            is_pid_alive_fn=self._is_pid_alive,
-            process_identity_fn=self._process_identity,
-        )
+        self._recover_dead_owners()
 
     @property
     def neon_runner(self) -> Any:
@@ -2020,6 +2025,14 @@ class JobManager:
                 await self._cancel_jobs_owned([record.job_id])
             raise
 
+    def _recover_dead_owners(self) -> None:
+        """Mark the jobs of windows that are gone as failed."""
+        self.store.recover_dead_owner_jobs(
+            self.owner_id,
+            is_pid_alive_fn=self._is_pid_alive,
+            process_identity_fn=self._process_identity,
+        )
+
     def peek_local(self, job_id: str) -> JobRecord | None:
         """This window's own copy of a job it runs or has not yet stored, from memory; never the database."""
         local = self._terminal_uncommitted.get(job_id) or self._local_jobs.get(job_id)
@@ -2050,11 +2063,7 @@ class JobManager:
                         is_pid_alive_fn=self._is_pid_alive,
                         process_identity_fn=self._process_identity,
                     ):
-                        self.store.recover_dead_owner_jobs(
-                            self.owner_id,
-                            is_pid_alive_fn=self._is_pid_alive,
-                            process_identity_fn=self._process_identity,
-                        )
+                        self._recover_dead_owners()
                         refreshed = self.store.get_job(job_id)
                         if refreshed is not None:
                             return refreshed
@@ -2150,41 +2159,28 @@ class JobManager:
                     if not w.done():
                         w.cancel()
                 await asyncio.gather(*waiters, return_exceptions=True)
-            return [
-                self._visible_record(self._terminal_uncommitted[jid])
-                if jid in self._terminal_uncommitted
-                else ((await self._db(self.store.get_job, jid)) or rec)
-                for jid, rec in zip(job_ids, records)
-            ]
+            return await self._as_stored(records)
 
         # Cross-window path: poll SQLite off the event loop while checking for remote owner crashes.
         while time.monotonic() < deadline:
-            try:
-                await self._db(
-                    self.store.recover_dead_owner_jobs,
-                    self.owner_id,
-                    is_pid_alive_fn=self._is_pid_alive,
-                    process_identity_fn=self._process_identity,
-                )
-            except Exception:
-                pass
-            current = [
-                self._visible_record(self._terminal_uncommitted[jid])
-                if jid in self._terminal_uncommitted
-                else ((await self._db(self.store.get_job, jid)) or rec)
-                for jid, rec in zip(job_ids, records)
-            ]
+            with contextlib.suppress(Exception):
+                await self._db(self._recover_dead_owners)
+            current = await self._as_stored(records)
             if wait_mode == "any" and any(r.is_terminal for r in current):
                 return current
             if wait_mode == "all" and all(r.is_terminal for r in current):
                 return current
             await asyncio.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
 
+        return await self._as_stored(records)
+
+    async def _as_stored(self, records: list[JobRecord]) -> list[JobRecord]:
+        """The jobs of `records` as they are now; one whose row is gone stays as given."""
         return [
-            self._visible_record(self._terminal_uncommitted[jid])
-            if jid in self._terminal_uncommitted
-            else ((await self._db(self.store.get_job, jid)) or rec)
-            for jid, rec in zip(job_ids, records)
+            self._visible_record(self._terminal_uncommitted[rec.job_id])
+            if rec.job_id in self._terminal_uncommitted
+            else ((await self._db(self.store.get_job, rec.job_id)) or rec)
+            for rec in records
         ]
 
     async def cancel(self, job_id: str) -> JobRecord:
@@ -2223,12 +2219,7 @@ class JobManager:
                     f"Job {job_id!r} is owned by another live bridge process ({record.owner_id}) "
                     "and must be cancelled from that window."
                 )
-            await self._db(
-                self.store.recover_dead_owner_jobs,
-                self.owner_id,
-                is_pid_alive_fn=self._is_pid_alive,
-                process_identity_fn=self._process_identity,
-            )
+            await self._db(self._recover_dead_owners)
             return await self.get_async(job_id)
 
         # One stop per job, whoever asks (a host's cancel, an abandoned wait, shutdown): a second
@@ -2349,28 +2340,25 @@ class JobManager:
         parent_run: str | None = None,
     ) -> list[dict[str, Any]]:
         norm_status = _status_filter(status)
-        self.store.recover_dead_owner_jobs(
-            self.owner_id,
-            is_pid_alive_fn=self._is_pid_alive,
-            process_identity_fn=self._process_identity,
-        )
-        norm_backend = normalize_backend(backend) if backend and backend.strip() else None
-        norm_cwd = str(Path(cwd).expanduser().resolve()) if cwd and cwd.strip() else None
-        norm_parent = parent_run.strip() if parent_run and parent_run.strip() else None
+        self._recover_dead_owners()
+        only = _scope(backend, cwd, parent_run)
         recs = self.store.list_jobs(
             limit=limit,
             status=norm_status,
-            backend=norm_backend,
-            cwd=norm_cwd,
-            parent_run=norm_parent,
+            **only,
         )
-        merged: list[JobRecord] = [
-            self._visible_record(self._terminal_uncommitted[r.job_id])
-            if r.job_id in self._terminal_uncommitted
-            else r
-            for r in recs
+        return self._summaries(recs)
+
+    def _summaries(self, records: list[JobRecord]) -> list[dict[str, Any]]:
+        """Rows as the caller sees them: a job that has ended here and is not stored yet reads as ended."""
+        return [
+            self.with_fast_request(
+                self._visible_record(self._terminal_uncommitted[rec.job_id])
+                if rec.job_id in self._terminal_uncommitted
+                else rec
+            ).to_summary()
+            for rec in records
         ]
-        return [self.with_fast_request(r).to_summary() for r in merged]
 
     async def list_jobs_async(
         self,
@@ -2382,33 +2370,16 @@ class JobManager:
         parent_run: str | None = None,
     ) -> list[dict[str, Any]]:
         norm_status = _status_filter(status)
-        try:
-            await self._db(
-                self.store.recover_dead_owner_jobs,
-                self.owner_id,
-                is_pid_alive_fn=self._is_pid_alive,
-                process_identity_fn=self._process_identity,
-            )
-        except Exception:
-            pass
-        norm_backend = normalize_backend(backend) if backend and backend.strip() else None
-        norm_cwd = str(Path(cwd).expanduser().resolve()) if cwd and cwd.strip() else None
-        norm_parent = parent_run.strip() if parent_run and parent_run.strip() else None
+        with contextlib.suppress(Exception):
+            await self._db(self._recover_dead_owners)
+        only = _scope(backend, cwd, parent_run)
         recs = await self._db(
             self.store.list_jobs,
             limit=limit,
             status=norm_status,
-            backend=norm_backend,
-            cwd=norm_cwd,
-            parent_run=norm_parent,
+            **only,
         )
-        merged: list[JobRecord] = [
-            self._visible_record(self._terminal_uncommitted[r.job_id])
-            if r.job_id in self._terminal_uncommitted
-            else r
-            for r in recs
-        ]
-        return [self.with_fast_request(r).to_summary() for r in merged]
+        return self._summaries(recs)
 
     async def get_usage_summary(
         self,
@@ -2427,18 +2398,9 @@ class JobManager:
         """
         now_ts = time.time()
         window = resolve_window(period, since, until, now_ts=now_ts)
-        try:
-            await self._db(
-                self.store.recover_dead_owner_jobs,
-                self.owner_id,
-                is_pid_alive_fn=self._is_pid_alive,
-                process_identity_fn=self._process_identity,
-            )
-        except Exception:
-            pass
-        norm_backend = normalize_backend(backend) if backend and backend.strip() else None
-        norm_cwd = str(Path(cwd).expanduser().resolve()) if cwd and cwd.strip() else None
-        norm_parent = parent_run.strip() if parent_run and parent_run.strip() else None
+        with contextlib.suppress(Exception):
+            await self._db(self._recover_dead_owners)
+        only = _scope(backend, cwd, parent_run)
 
         summary = await self._db(
             self.store.summarize_usage,
@@ -2446,17 +2408,13 @@ class JobManager:
             since_ts=window.since_ts,
             until_ts=window.until_ts,
             owner_id=self.owner_id,
-            backend=norm_backend,
-            cwd=norm_cwd,
-            parent_run=norm_parent,
+            **only,
         )
         scope: dict[str, Any] = {"period": window.name}
         for key, ts in (("from", window.since_ts), ("until", window.until_ts)):
             if ts is not None:
                 scope[key] = datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
-        for key, value in (("backend", norm_backend), ("cwd", norm_cwd), ("parent_run", norm_parent)):
-            if value:
-                scope[key] = value
+        scope.update({key: value for key, value in only.items() if value})
         summary["scope"] = scope
         return summary
 
