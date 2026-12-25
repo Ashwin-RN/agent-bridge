@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
@@ -125,6 +126,89 @@ def stderr_reader(proc: Any, chunks: list[bytes], slog: stream_log.StreamLog) ->
             slog.err_chunk(chunk)
 
     return read
+
+
+@dataclass(slots=True)
+class TurnEnd:
+    """How one run of a CLI ended, and what it had said on stderr."""
+
+    stopped: bool = True  # its whole process tree is known to be gone
+    timed_out: bool = False
+    cancelled: bool = False
+    broke_off: Exception | None = None  # what `on_line` raised to end the run (`breaks_off`)
+    seconds: float = 0.0  # of work, without the clean-up of its processes
+    cleanup_seconds: float | None = None
+    stderr: str = ""
+
+
+async def follow_turn(
+    proc: Any,
+    managed: Any,
+    on_line: Callable[[str], None],
+    *,
+    started: float,
+    deadline: float,
+    prompt: bytes | None = None,
+    prompt_unwritten: Callable[[Exception], None] | None = None,
+    breaks_off: tuple[type[Exception], ...] = (),
+) -> TurnEnd:
+    """Follow one run of a CLI to its end: `prompt` into its stdin, each line of its stdout to `on_line`, its stderr
+    kept and written to the job's stream log. A run still going at `deadline` is ended, and so is one that is cancelled:
+    that is told and not raised, so that the caller can keep what the run had used."""
+    import asyncio
+
+    from agent_bridge.process_control import run_managed_process_io
+
+    async def write_prompt() -> None:
+        if prompt is None or proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(prompt)
+            await proc.stdin.drain()
+        except Exception as exc:
+            if prompt_unwritten is not None:
+                prompt_unwritten(exc)
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    end = TurnEnd()
+    stderr_chunks: list[bytes] = []
+    try:
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            end.timed_out = True
+            managed.work_stopped_at = time.monotonic()
+            end.stopped = await managed.terminate()
+        else:
+            end.stopped = await run_managed_process_io(
+                proc,
+                managed,
+                read_stdout=stdout_reader(proc, on_line),
+                read_stderr=stderr_reader(proc, stderr_chunks, stream_log.current()),
+                write_stdin=write_prompt if prompt is not None else None,
+                timeout=budget,
+            )
+    except asyncio.TimeoutError:
+        end.timed_out = True
+        end.stopped = managed.verified_stopped and not managed.is_alive()
+    except asyncio.CancelledError:
+        end.cancelled = True
+    except breaks_off as exc:
+        end.broke_off = exc
+        end.stopped = managed.verified_stopped and not managed.is_alive()
+
+    # The work is timed apart from the clean-up of the process tree.
+    work_end = managed.work_stopped_at if managed.work_stopped_at is not None else time.monotonic()
+    end.seconds = round(max(0.0, work_end - started), 2)
+    if managed.last_cleanup_seconds > 0:
+        end.cleanup_seconds = round(managed.last_cleanup_seconds, 2)
+    elif end.timed_out:
+        end.cleanup_seconds = 0.0
+    end.stderr = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    return end
 
 
 async def cli_health(runner: Any) -> dict[str, Any]:

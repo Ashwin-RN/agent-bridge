@@ -258,6 +258,35 @@ def _can_auto_retry_attempt(
     return True
 
 
+async def retry_transient(
+    request: RunRequest,
+    result: RunResult,
+    again: Callable[[], Awaitable[RunResult]],
+    *,
+    backend: str,
+    deadline: float,
+    on_attempt: OnAttemptCallback | None,
+    on_activity: OnActivityCallback | None,
+    prior_watermark: dict[str, Any] | None = None,
+) -> RunResult:
+    """`result`, or the outcome of one more run (`again`) after a passing service error. Only for a NEW read-only task,
+    never for a turn that may have been done or that resumed a session."""
+    if not (
+        request.mode == "read_only"
+        and result.status == "failed"
+        and result.failure_reason == "transient_service"
+        and _can_auto_retry_attempt(request, result, kind="transient", prior_watermark=prior_watermark)
+        and (deadline - time.monotonic()) > TRANSIENT_RETRY_MIN_REMAINING_SECONDS
+    ):
+        return result
+    # The first attempt is recorded BEFORE the wait, so that a cancel during it keeps that attempt's usage.
+    await _maybe_await(on_attempt, _make_attempt_summary(1, result, backend=backend))
+    if on_activity:
+        on_activity("transient service error; retrying once")
+    await asyncio.sleep(TRANSIENT_RETRY_BACKOFF_SECONDS)
+    return _merge_retry_results(result, await again(), backend=backend)
+
+
 def _merge_retry_results(
     first: RunResult,
     second: RunResult,
@@ -691,6 +720,37 @@ async def prepare_job_worktree(
         "worktree_commit": head_commit,
         "git_common_dir": git_common_dir,
     }
+
+
+async def provide_worktree(request: RunRequest, *, backend: str, state_dir: Path, deadline: float) -> None:
+    """The worktree of a request that asks for one and has none yet: a runner called without a `JobManager`, which
+    would have made it. The request's folder and worktree are set to it."""
+    if not request.worktree or request.worktree_path:
+        return
+    made = await prepare_job_worktree(
+        job_id=request.job_id or f"{backend}-{int(time.time() * 1000)}",
+        cwd=request.cwd,
+        state_dir=state_dir,
+        deadline=deadline,
+    )
+    request.cwd = str(made["effective_cwd"] or request.cwd)
+    request.worktree_path = made["worktree_path"]
+    request.worktree_branch = made["worktree_branch"]
+    request.worktree_commit = made["worktree_commit"]
+    request.git_common_dir = made["git_common_dir"]
+
+
+async def worktree_head(request: RunRequest, *, deadline: float) -> tuple[str | None, str | None]:
+    """The branch and commit the request's worktree is on now; as the request has them when there is no such folder, no
+    time left to look, or no answer."""
+    branch, commit = request.worktree_branch, request.worktree_commit
+    path = request.worktree_path
+    if path and Path(path).is_dir() and deadline - time.monotonic() > 0.05:
+        new_branch, new_commit, _ = await _inspect_git_checkout(
+            path, timeout_seconds=5.0, deadline=deadline, include_common_dir=False,
+        )
+        return new_branch or branch, new_commit or commit
+    return branch, commit
 
 
 async def _check_cli_health(

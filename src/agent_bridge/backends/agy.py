@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import logging
@@ -23,8 +24,7 @@ from agent_bridge.backends.base import (
     Capabilities,
     QuotaPoolSpec,
     cli_health,
-    stderr_reader,
-    stdout_reader,
+    follow_turn,
     to_int,
     unhealthy_payload,
 )
@@ -686,10 +686,18 @@ class NeonRunner:
         from agent_bridge.process_control import (
             ProcessContainmentError,
             ProcessStartupTimeout,
-            run_managed_process_io,
             spawn_managed_process,
         )
 
+        early = functools.partial(  # the result of a run that was over before its CLI was up
+            RunResult,
+            session_id=request.session_id,
+            model=resolved_model,
+            effort=request.effort,
+            model_notice=model_notice,
+            effective_cwd=request.cwd,
+            usage_status="missing",
+        )
         started = time.monotonic()
         remaining = deadline - started
         if on_model:
@@ -703,15 +711,9 @@ class NeonRunner:
                 timed_out_locally=True,
                 process_stopped=True,
             )
-            return RunResult(
+            return early(
                 status=status,
-                session_id=request.session_id,
-                model=resolved_model,
-                effort=request.effort,
-                model_notice=model_notice,
-                effective_cwd=request.cwd,
                 duration_seconds=0.0,
-                usage_status="missing",
                 error="Job deadline expired before execution started.",
                 failure_reason=reason,
                 provider_state=pstate,
@@ -757,15 +759,9 @@ class NeonRunner:
                 timed_out_locally=True,
                 process_stopped=process_stopped,
             )
-            return RunResult(
+            return early(
                 status=status,
-                session_id=request.session_id,
-                model=resolved_model,
-                effort=request.effort,
-                model_notice=model_notice,
-                effective_cwd=request.cwd,
                 duration_seconds=round(max(0.0, time.monotonic() - started), 2),
-                usage_status="missing",
                 error=f"Neon subagent timed out during startup after {request.timeout_seconds}s.",
                 failure_reason=reason,
                 provider_state=pstate,
@@ -773,15 +769,9 @@ class NeonRunner:
                 provider_invoked=not process_stopped,
             )
         except ProcessContainmentError as exc:
-            return RunResult(
+            return early(
                 status="failed",
-                session_id=request.session_id,
-                model=resolved_model,
-                effort=request.effort,
-                model_notice=model_notice,
-                effective_cwd=request.cwd,
                 duration_seconds=round(max(0.0, time.monotonic() - started), 2),
-                usage_status="missing",
                 error=str(exc),
                 failure_reason="launch_error",
                 provider_state="possibly_running" if exc.process_still_alive else "stopped",
@@ -793,7 +783,6 @@ class NeonRunner:
             )
 
         stdout_lines: list[str] = []
-        stderr_chunks: list[bytes] = []
         slog = stream_log.current()
         session_id: str | None = request.session_id
         actual_model: str | None = resolved_model
@@ -876,40 +865,12 @@ class NeonRunner:
                     if on_session:
                         on_session(cid)
 
-        cancelled = False
-        timed_out_locally = False
-        too_many_agents = False
-        process_stopped = True
-        try:
-            wait_budget = deadline - time.monotonic()
-            if wait_budget <= 0:
-                timed_out_locally = True
-                managed.work_stopped_at = time.monotonic()
-                process_stopped = await managed.terminate()
-            else:
-                process_stopped = await run_managed_process_io(
-                    proc,
-                    managed,
-                    read_stdout=stdout_reader(proc, _handle_line),
-                    read_stderr=stderr_reader(proc, stderr_chunks, slog),
-                    timeout=wait_budget,
-                )
-        except asyncio.TimeoutError:
-            timed_out_locally = True
-            process_stopped = managed.verified_stopped and (not managed.is_alive())
-        except _TooManyAgents:
-            too_many_agents = True
-            process_stopped = managed.verified_stopped and (not managed.is_alive())
-        except asyncio.CancelledError:
-            cancelled = True
-
-        # Measure work duration separately from process-tree cleanup time!
-        work_end = managed.work_stopped_at if managed.work_stopped_at is not None else time.monotonic()
-        elapsed = round(max(0.0, work_end - started), 2)
-        cleanup_secs = round(managed.last_cleanup_seconds, 2) if managed.last_cleanup_seconds > 0 else (
-            0.0 if timed_out_locally else None
+        end = await follow_turn(
+            proc, managed, _handle_line, started=started, deadline=deadline, breaks_off=(_TooManyAgents,),
         )
-        stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        cancelled, timed_out_locally = end.cancelled, end.timed_out
+        provider_state = "stopped" if end.stopped else "possibly_running"
+        stderr_text = end.stderr
         stderr_tail = runners._tail(stderr_text)
         partial_text = "".join(partial_text_parts).strip()
 
@@ -1047,6 +1008,22 @@ class NeonRunner:
         combined_notice = " ".join(final_notice_parts) if final_notice_parts else None
 
         observed_progress = bool(step_usages_by_index or partial_text_parts)
+        final = functools.partial(
+            RunResult,
+            model=actual_model,
+            effort=request.effort,
+            model_notice=combined_notice,
+            effective_cwd=request.cwd,
+            duration_seconds=end.seconds,
+            cleanup_seconds=end.cleanup_seconds,
+            usage=usage,
+            provider_metrics=provider_metrics,
+            usage_status=usage_status,
+            observed_num_turns=num_turns,
+            observed_turn_progress=observed_progress,
+            stderr_tail=stderr_tail,
+            provider_invoked=True,
+        )
         if timed_out_locally:
             status, reason, pstate, guidance = runners.classify_failure(
                 backend="neon",
@@ -1054,88 +1031,47 @@ class NeonRunner:
                 error_text=f"Neon subagent timed out after {request.timeout_seconds}s.",
                 stderr_text=stderr_text,
                 timed_out_locally=True,
-                process_stopped=process_stopped,
+                process_stopped=end.stopped,
             )
-            return RunResult(
+            return final(
+                session_id=session_id,
                 status=status,
                 response=partial_text,
-                session_id=session_id,
-                model=actual_model,
-                effort=request.effort,
-                model_notice=combined_notice,
-                effective_cwd=request.cwd,
-                duration_seconds=elapsed,
-                cleanup_seconds=cleanup_secs,
-                usage=usage,
-                provider_metrics=provider_metrics,
-                usage_status=usage_status,
-                cumulative_usage=None,
-                num_turns=None,
-                observed_num_turns=num_turns,
-                observed_turn_progress=observed_progress,
                 exit_code=proc.returncode,
                 error=f"Neon subagent timed out after {request.timeout_seconds}s.",
                 failure_reason=reason,
                 provider_state=pstate,
                 retry_guidance=guidance,
-                stderr_tail=stderr_tail,
-                provider_invoked=True,
             )
 
-        if too_many_agents:
-            return RunResult(
+        if end.broke_off is not None:  # too many agents
+            return final(
+                session_id=session_id,
                 status="failed",
                 response=partial_text,
-                session_id=session_id,
-                model=actual_model,
-                effort=request.effort,
-                model_notice=combined_notice,
-                effective_cwd=request.cwd,
-                duration_seconds=elapsed,
-                cleanup_seconds=cleanup_secs,
-                usage=usage,
-                provider_metrics=provider_metrics,
-                usage_status=usage_status,
-                observed_turn_progress=observed_progress,
+                observed_num_turns=None,
                 exit_code=proc.returncode,
                 error=AGY_AGENTS_OVER.format(count=sum(own_agents.values()), limit=AGY_AGENT_LIMIT),
                 failure_reason="too_many_agents",
-                provider_state="stopped" if process_stopped else "possibly_running",
+                provider_state=provider_state,
                 retry_guidance=(
                     "Give a smaller job, or several small ones, and say in the prompt that the agent is to do the "
                     "work itself."
                 ),
-                stderr_tail=stderr_tail,
-                provider_invoked=True,
             )
 
         if final_event_missing:
             # Set directly, not through classify_failure, which would read the reply's own prose.
             env_response = str(envelope.get("response") or "").strip() if isinstance(envelope, dict) else ""
-            return RunResult(
+            return final(
+                session_id=session_id,
                 status="failed",
                 response=env_response or partial_text or runners._plain_stdout_reply(stdout_lines),
-                session_id=session_id,
-                model=actual_model,
-                effort=request.effort,
-                model_notice=combined_notice,
-                effective_cwd=request.cwd,
-                duration_seconds=elapsed,
-                cleanup_seconds=cleanup_secs,
-                usage=usage,
-                provider_metrics=provider_metrics,
-                usage_status=usage_status,
-                cumulative_usage=None,
-                num_turns=None,
-                observed_num_turns=num_turns,
-                observed_turn_progress=observed_progress,
                 exit_code=0,
                 error=runners.CLI_OUTPUT_CUT_SHORT_ERROR.format(event="a result event with a status"),
                 failure_reason="cli_error",
-                provider_state="stopped" if process_stopped else "possibly_running",
+                provider_state=provider_state,
                 retry_guidance=runners.CLI_OUTPUT_CUT_SHORT_GUIDANCE,
-                stderr_tail=stderr_tail,
-                provider_invoked=True,
             )
 
         if envelope is not None:
@@ -1157,60 +1093,34 @@ class NeonRunner:
                         }
                     )
                 ) or "unknown"
-                return RunResult(
+                return final(
+                    session_id=session_id,
                     status="failed",
                     response="",
-                    session_id=session_id,
-                    model=actual_model,
-                    effort=request.effort,
-                    model_notice=combined_notice,
-                    effective_cwd=request.cwd,
-                    duration_seconds=elapsed,
-                    cleanup_seconds=cleanup_secs,
-                    usage=usage,
-                    provider_metrics=provider_metrics,
-                    usage_status=usage_status,
                     cumulative_usage=published_cumulative,
                     num_turns=published_turns,
-                    observed_num_turns=num_turns,
-                    observed_turn_progress=observed_progress,
                     exit_code=0,
                     error=(
                         f"agy denied an action it could not ask about in headless mode ({denied_names}) "
                         "and ended the turn with no reply."
                     ),
                     failure_reason="permission_error",
-                    provider_state="stopped" if process_stopped else "possibly_running",
+                    provider_state=provider_state,
                     retry_guidance=(
                         "Resume the session and tell the subagent to use its file tools instead of the denied "
                         "action, or add an allow rule for it in agy's settings.json."
                     ),
-                    stderr_tail=stderr_tail,
-                    provider_invoked=True,
                 )
 
             if turn_completed_cleanly:
-                return RunResult(
+                return final(
+                    session_id=session_id,
                     status="completed",
                     response=response_text,
-                    session_id=session_id,
-                    model=actual_model,
-                    effort=request.effort,
-                    model_notice=combined_notice,
-                    effective_cwd=request.cwd,
-                    duration_seconds=elapsed,
-                    cleanup_seconds=cleanup_secs,
-                    usage=usage,
-                    provider_metrics=provider_metrics,
-                    usage_status=usage_status,
                     cumulative_usage=published_cumulative,
                     num_turns=published_turns,
-                    observed_num_turns=num_turns,
-                    observed_turn_progress=observed_progress,
                     exit_code=0,
-                    provider_state="stopped" if process_stopped else "possibly_running",
-                    stderr_tail=stderr_tail,
-                    provider_invoked=True,
+                    provider_state=provider_state,
                 )
 
             err_msg = str(
@@ -1225,57 +1135,27 @@ class NeonRunner:
                 error_text=err_msg,
                 stderr_text=stderr_text,
                 agy_permission_fallback=agy_perm_fallback,
-                process_stopped=process_stopped,
+                process_stopped=end.stopped,
             )
-            return RunResult(
+            return final(
+                session_id=session_id,
                 status=status,
                 response=response_text,
-                session_id=session_id,
-                model=actual_model,
-                effort=request.effort,
-                model_notice=combined_notice,
-                effective_cwd=request.cwd,
-                duration_seconds=elapsed,
-                cleanup_seconds=cleanup_secs,
-                usage=usage,
-                provider_metrics=provider_metrics,
-                usage_status=usage_status,
-                cumulative_usage=None,
-                num_turns=None,
-                observed_num_turns=num_turns,
-                observed_turn_progress=observed_progress,
                 exit_code=proc.returncode,
                 error=err_msg,
                 failure_reason=reason,
                 provider_state=pstate,
                 retry_guidance=guidance,
-                stderr_tail=stderr_tail,
-                provider_invoked=True,
             )
 
         plain_text = partial_text or "".join(stdout_lines).strip()
         if turn_completed_cleanly:
-            return RunResult(
+            return final(
+                session_id=session_id,
                 status="completed",
                 response=plain_text,
-                session_id=session_id,
-                model=actual_model,
-                effort=request.effort,
-                model_notice=combined_notice,
-                effective_cwd=request.cwd,
-                duration_seconds=elapsed,
-                cleanup_seconds=cleanup_secs,
-                usage=usage,
-                provider_metrics=provider_metrics,
-                usage_status=usage_status,
-                cumulative_usage=None,
-                num_turns=None,
-                observed_num_turns=num_turns,
-                observed_turn_progress=observed_progress,
                 exit_code=0,
-                provider_state="stopped" if process_stopped else "possibly_running",
-                stderr_tail=stderr_tail,
-                provider_invoked=True,
+                provider_state=provider_state,
             )
 
         err_msg = stderr_tail or plain_text or f"agy exited with code {proc.returncode}"
@@ -1285,32 +1165,17 @@ class NeonRunner:
             error_text=err_msg,
             stderr_text=stderr_text,
             agy_permission_fallback=agy_perm_fallback,
-            process_stopped=process_stopped,
+            process_stopped=end.stopped,
         )
-        return RunResult(
+        return final(
+            session_id=session_id,
             status=status,
             response=partial_text,
-            session_id=session_id,
-            model=actual_model,
-            effort=request.effort,
-            model_notice=combined_notice,
-            effective_cwd=request.cwd,
-            duration_seconds=elapsed,
-            cleanup_seconds=cleanup_secs,
-            usage=usage,
-            provider_metrics=provider_metrics,
-            usage_status=usage_status,
-            cumulative_usage=None,
-            num_turns=None,
-            observed_num_turns=num_turns,
-            observed_turn_progress=observed_progress,
             exit_code=proc.returncode,
             error=err_msg,
             failure_reason=reason,
             provider_state=pstate,
             retry_guidance=guidance,
-            stderr_tail=stderr_tail,
-            provider_invoked=True,
         )
 
     async def run(
@@ -1325,8 +1190,6 @@ class NeonRunner:
         on_provider_start: OnProviderStartCallback | None = None,
         on_attempt: OnAttemptCallback | None = None,
     ) -> RunResult:
-        import asyncio
-
         from agent_bridge import runners
         from agent_bridge.model_resolver import ModelPoolUnavailableError
         from agent_bridge.models import RunResult
@@ -1402,10 +1265,9 @@ class NeonRunner:
                     provider_invoked=False,
                 )
 
-            result = await self._run_once(
+            run_once = functools.partial(
+                self._run_once,
                 request,
-                resolved_model=resolution.resolved,
-                model_notice=resolution.notice,
                 prompt_text=prompt_text,
                 extra_dirs=extra_dirs,
                 deadline=overall_deadline,
@@ -1415,6 +1277,7 @@ class NeonRunner:
                 on_model=on_model,
                 on_provider_start=on_provider_start,
             )
+            result = await run_once(resolved_model=resolution.resolved, model_notice=resolution.notice)
 
             # Seamless self-healing retry ONLY if Attempt 1 is verified stopped and didn't advance a session.
             if (
@@ -1512,55 +1375,15 @@ class NeonRunner:
                     f"{retry_model or 'agy default'}."
                 )
                 await runners._maybe_await(on_attempt, runners._make_attempt_summary(1, result, backend="neon"))
-                second = await self._run_once(
-                    request,
-                    resolved_model=retry_model,
-                    model_notice=notice,
-                    prompt_text=prompt_text,
-                    extra_dirs=extra_dirs,
-                    deadline=overall_deadline,
-                    prior_watermark=prior_watermark,
-                    on_session=on_session,
-                    on_activity=on_activity,
-                    on_model=on_model,
-                    on_provider_start=on_provider_start,
-                )
+                second = await run_once(resolved_model=retry_model, model_notice=notice)
                 return runners._merge_retry_results(result, second, backend="neon")
 
-            # One bounded retry for transient service errors on NEW read-only tasks only.
-            if (
-                request.mode == "read_only"
-                and result.status == "failed"
-                and result.failure_reason == "transient_service"
-                and runners._can_auto_retry_attempt(
-                    request,
-                    result,
-                    kind="transient",
-                    prior_watermark=prior_watermark,
-                )
-                and (overall_deadline - time.monotonic()) > runners.TRANSIENT_RETRY_MIN_REMAINING_SECONDS
-            ):
-                # Record Attempt 1 BEFORE retry backoff sleep so cancelling during backoff keeps Attempt 1 usage!
-                await runners._maybe_await(on_attempt, runners._make_attempt_summary(1, result, backend="neon"))
-                if on_activity:
-                    on_activity("transient service error; retrying once")
-                await asyncio.sleep(runners.TRANSIENT_RETRY_BACKOFF_SECONDS)
-                second = await self._run_once(
-                    request,
-                    resolved_model=resolution.resolved,
-                    model_notice=resolution.notice,
-                    prompt_text=prompt_text,
-                    extra_dirs=extra_dirs,
-                    deadline=overall_deadline,
-                    prior_watermark=prior_watermark,
-                    on_session=on_session,
-                    on_activity=on_activity,
-                    on_model=on_model,
-                    on_provider_start=on_provider_start,
-                )
-                return runners._merge_retry_results(result, second, backend="neon")
-
-            return result
+            return await runners.retry_transient(
+                request, result,
+                functools.partial(run_once, resolved_model=resolution.resolved, model_notice=resolution.notice),
+                backend="neon", deadline=overall_deadline, on_attempt=on_attempt, on_activity=on_activity,
+                prior_watermark=prior_watermark,
+            )
         finally:
             if temp_dir:
                 shutil.rmtree(temp_dir, ignore_errors=True)

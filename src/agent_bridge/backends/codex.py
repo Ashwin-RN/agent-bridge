@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import logging
@@ -25,8 +26,7 @@ from agent_bridge.backends.base import (
     Capabilities,
     QuotaPoolSpec,
     cli_health,
-    stderr_reader,
-    stdout_reader,
+    follow_turn,
     to_int,
     unhealthy_payload,
 )
@@ -698,7 +698,6 @@ async def run_codex_turn(
     from agent_bridge.process_control import (
         ProcessContainmentError,
         ProcessStartupTimeout,
-        run_managed_process_io,
         spawn_managed_process,
     )
 
@@ -722,6 +721,21 @@ async def run_codex_turn(
             return post_classify(status, reason, pstate, guidance)
         return status, reason, pstate, guidance
 
+    def early(**fields: Any) -> RunResult:
+        """The result of a run that never started."""
+        return RunResult(
+            session_id=request.session_id,
+            model=reported_model,
+            effort=reported_effort,
+            model_notice=model_notice,
+            effective_cwd=request.cwd,
+            worktree_path=request.worktree_path,
+            worktree_branch=request.worktree_branch,
+            worktree_commit=request.worktree_commit,
+            usage_status="missing",
+            **fields,
+        )
+
     started = time.monotonic()
     if on_model:
         on_model(reported_model, "requested" if effective_model else "default")
@@ -735,39 +749,16 @@ async def run_codex_turn(
             timed_out_locally=True,
             process_stopped=True,
         )
-        return RunResult(
+        return early(
             status=status,
-            session_id=request.session_id,
-            model=reported_model,
-            effort=reported_effort,
-            model_notice=model_notice,
-            effective_cwd=request.cwd,
-            worktree_path=request.worktree_path,
-            worktree_branch=request.worktree_branch,
-            worktree_commit=request.worktree_commit,
             duration_seconds=0.0,
-            usage_status="missing",
             error="Job deadline expired before execution started.",
             failure_reason=reason,
             provider_state=pstate,
             retry_guidance=guidance,
         )
 
-    # Fallback worktree provisioning when the runner is invoked directly without JobManager.
-    if request.worktree and not request.worktree_path:
-        wt_job_id = request.job_id or f"{backend}-{int(time.time() * 1000)}"
-        wt_info = await runners.prepare_job_worktree(
-            job_id=wt_job_id,
-            cwd=request.cwd,
-            state_dir=settings.state_dir,
-            deadline=deadline,
-        )
-        request.cwd = str(wt_info["effective_cwd"] or request.cwd)
-        request.worktree_path = wt_info["worktree_path"]
-        request.worktree_branch = wt_info["worktree_branch"]
-        request.worktree_commit = wt_info["worktree_commit"]
-        request.git_common_dir = wt_info["git_common_dir"]
-
+    await runners.provide_worktree(request, backend=backend, state_dir=settings.state_dir, deadline=deadline)
     cmd, use_stdin_prompt = build_args(request, effective_model, effective_effort)
     if on_activity:
         on_activity(f"running {backend} ({reported_model})")
@@ -806,18 +797,9 @@ async def run_codex_turn(
             timed_out_locally=True,
             process_stopped=process_stopped,
         )
-        return RunResult(
+        return early(
             status=status,
-            session_id=request.session_id,
-            model=reported_model,
-            effort=reported_effort,
-            model_notice=model_notice,
-            effective_cwd=request.cwd,
-            worktree_path=request.worktree_path,
-            worktree_branch=request.worktree_branch,
-            worktree_commit=request.worktree_commit,
             duration_seconds=round(max(0.0, time.monotonic() - started), 2),
-            usage_status="missing",
             error=startup_err,
             failure_reason=reason,
             provider_state=pstate,
@@ -825,18 +807,9 @@ async def run_codex_turn(
             provider_invoked=not process_stopped,
         )
     except ProcessContainmentError as exc:
-        return RunResult(
+        return early(
             status="failed",
-            session_id=request.session_id,
-            model=reported_model,
-            effort=reported_effort,
-            model_notice=model_notice,
-            effective_cwd=request.cwd,
-            worktree_path=request.worktree_path,
-            worktree_branch=request.worktree_branch,
-            worktree_commit=request.worktree_commit,
             duration_seconds=round(max(0.0, time.monotonic() - started), 2),
-            usage_status="missing",
             error=_redact_text(str(exc), redact_values),
             failure_reason="launch_error",
             provider_state="possibly_running" if exc.process_still_alive else "stopped",
@@ -849,24 +822,9 @@ async def run_codex_turn(
 
     prompt_bytes = job_prompt(request, effective_model).encode("utf-8") if use_stdin_prompt else None
     stdout_lines: list[str] = []
-    stderr_chunks: list[bytes] = []
     slog = stream_log.current()
     if redact_values:
         slog.add_redaction(lambda text: _redact_text(text, redact_values))
-
-    async def _write_stdin() -> None:
-        if prompt_bytes is None or proc.stdin is None:
-            return
-        try:
-            proc.stdin.write(prompt_bytes)
-            await proc.stdin.drain()
-        except Exception as exc:
-            logger.warning("Failed writing prompt to %s stdin: %s", backend, exc)
-        finally:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
 
     def _handle_stdout_line(line: str) -> None:
         slog.out(line)
@@ -887,36 +845,18 @@ async def run_codex_turn(
                     if activity:
                         on_activity(_redact_text(activity, redact_values))
 
-    cancelled = False
-    timed_out_locally = False
-    process_stopped = True
-    try:
-        wait_budget = deadline - time.monotonic()
-        if wait_budget <= 0:
-            timed_out_locally = True
-            managed.work_stopped_at = time.monotonic()
-            process_stopped = await managed.terminate()
-        else:
-            process_stopped = await run_managed_process_io(
-                proc,
-                managed,
-                read_stdout=stdout_reader(proc, _handle_stdout_line),
-                read_stderr=stderr_reader(proc, stderr_chunks, slog),
-                write_stdin=_write_stdin if prompt_bytes is not None else None,
-                timeout=wait_budget,
-            )
-    except asyncio.TimeoutError:
-        timed_out_locally = True
-        process_stopped = managed.verified_stopped and (not managed.is_alive())
-    except asyncio.CancelledError:
-        cancelled = True
-
-    work_end = managed.work_stopped_at if managed.work_stopped_at is not None else time.monotonic()
-    elapsed = round(max(0.0, work_end - started), 2)
-    cleanup_secs = round(managed.last_cleanup_seconds, 2) if managed.last_cleanup_seconds > 0 else (
-        0.0 if timed_out_locally else None
+    end = await follow_turn(
+        proc,
+        managed,
+        _handle_stdout_line,
+        started=started,
+        deadline=deadline,
+        prompt=prompt_bytes,
+        prompt_unwritten=lambda exc: logger.warning("Failed writing prompt to %s stdin: %s", backend, exc),
     )
-    stderr_text = _redact_text(b"".join(stderr_chunks).decode("utf-8", errors="replace"), redact_values)
+    cancelled, timed_out_locally = end.cancelled, end.timed_out
+    provider_state: ProviderState = "stopped" if end.stopped else "possibly_running"
+    stderr_text = _redact_text(end.stderr, redact_values)
     stderr_tail = runners._tail(stderr_text)
     parsed = parse_codex_jsonl_events(stdout_lines, backend=backend)
     session_id = parsed["session_id"] or request.session_id
@@ -948,22 +888,12 @@ async def run_codex_turn(
     else:
         usage_status = "missing"
 
-    # Refresh commit/branch metadata on the pre-assigned worktree ONLY if budget remains!
-    effective_cwd = request.cwd
-    wt_path = request.worktree_path
-    wt_branch = request.worktree_branch
-    wt_commit = request.worktree_commit
-    if not cancelled and not timed_out_locally and wt_path and Path(wt_path).is_dir():
-        if deadline - time.monotonic() > 0.05:
-            try:
-                new_branch, new_commit, _ = await runners._inspect_git_checkout(
-                    wt_path, timeout_seconds=5.0, deadline=deadline, include_common_dir=False,
-                )
-            except asyncio.CancelledError:
-                cancelled = True
-            else:
-                wt_branch = new_branch or wt_branch
-                wt_commit = new_commit or wt_commit
+    wt_branch, wt_commit = request.worktree_branch, request.worktree_commit
+    if not cancelled and not timed_out_locally:
+        try:
+            wt_branch, wt_commit = await runners.worktree_head(request, deadline=deadline)
+        except asyncio.CancelledError:
+            cancelled = True
 
     if cancelled:
         raise RunCancelled(
@@ -976,6 +906,26 @@ async def run_codex_turn(
             )
         )
 
+    final = functools.partial(
+        RunResult,
+        response=response,
+        session_id=session_id,
+        model=reported_model,
+        effort=reported_effort,
+        model_notice=model_notice,
+        effective_cwd=request.cwd,
+        worktree_path=request.worktree_path,
+        worktree_branch=wt_branch,
+        worktree_commit=wt_commit,
+        duration_seconds=end.seconds,
+        cleanup_seconds=end.cleanup_seconds,
+        usage=usage,
+        provider_metrics=provider_metrics,
+        usage_status=usage_status,
+        stderr_tail=stderr_tail,
+        provider_invoked=True,
+    )
+
     if timed_out_locally:
         timeout_err = f"{cli_label} subagent timed out after {request.timeout_seconds}s."
         status, reason, pstate, guidance = _classify(
@@ -983,82 +933,34 @@ async def run_codex_turn(
             error_text=timeout_err,
             stderr_text=stderr_text,
             timed_out_locally=True,
-            process_stopped=process_stopped,
+            process_stopped=end.stopped,
         )
-        return RunResult(
+        return final(
             status=status,
-            response=response,
-            session_id=session_id,
-            model=reported_model,
-            effort=reported_effort,
-            model_notice=model_notice,
-            effective_cwd=effective_cwd,
-            worktree_path=wt_path,
-            worktree_branch=wt_branch,
-            worktree_commit=wt_commit,
-            duration_seconds=elapsed,
-            cleanup_seconds=cleanup_secs,
-            usage=usage,
-            provider_metrics=provider_metrics,
-            usage_status=usage_status,
             exit_code=proc.returncode,
             error=timeout_err,
             failure_reason=reason,
             provider_state=pstate,
             retry_guidance=guidance,
-            stderr_tail=stderr_tail,
-            provider_invoked=True,
         )
 
     if final_event_missing:
         # Set directly, not through classify_failure: stderr prose must not turn this into a
         # transient error that is retried by itself.
-        return RunResult(
+        return final(
             status="failed",
-            response=response,
-            session_id=session_id,
-            model=reported_model,
-            effort=reported_effort,
-            model_notice=model_notice,
-            effective_cwd=effective_cwd,
-            worktree_path=wt_path,
-            worktree_branch=wt_branch,
-            worktree_commit=wt_commit,
-            duration_seconds=elapsed,
-            cleanup_seconds=cleanup_secs,
-            usage=usage,
-            provider_metrics=provider_metrics,
-            usage_status=usage_status,
             exit_code=0,
             error=runners.CLI_OUTPUT_CUT_SHORT_ERROR.format(event="turn.completed"),
             failure_reason="cli_error",
-            provider_state="stopped" if process_stopped else "possibly_running",
+            provider_state=provider_state,
             retry_guidance=runners.CLI_OUTPUT_CUT_SHORT_GUIDANCE,
-            stderr_tail=stderr_tail,
-            provider_invoked=True,
         )
 
     if turn_completed_cleanly:
-        return RunResult(
+        return final(
             status="completed",
-            response=response,
-            session_id=session_id,
-            model=reported_model,
-            effort=reported_effort,
-            model_notice=model_notice,
-            effective_cwd=effective_cwd,
-            worktree_path=wt_path,
-            worktree_branch=wt_branch,
-            worktree_commit=wt_commit,
-            duration_seconds=elapsed,
-            cleanup_seconds=cleanup_secs,
-            usage=usage,
-            provider_metrics=provider_metrics,
-            usage_status=usage_status,
             exit_code=0,
-            provider_state="stopped" if process_stopped else "possibly_running",
-            stderr_tail=stderr_tail,
-            provider_invoked=True,
+            provider_state=provider_state,
         )
 
     err_msg = _redact_text(
@@ -1069,31 +971,15 @@ async def run_codex_turn(
         exit_code=proc.returncode,
         error_text=err_msg,
         stderr_text=stderr_text,
-        process_stopped=process_stopped,
+        process_stopped=end.stopped,
     )
-    return RunResult(
+    return final(
         status=status,
-        response=response,
-        session_id=session_id,
-        model=reported_model,
-        effort=reported_effort,
-        model_notice=model_notice,
-        effective_cwd=effective_cwd,
-        worktree_path=wt_path,
-        worktree_branch=wt_branch,
-        worktree_commit=wt_commit,
-        duration_seconds=elapsed,
-        cleanup_seconds=cleanup_secs,
-        usage=usage,
-        provider_metrics=provider_metrics,
-        usage_status=usage_status,
         exit_code=proc.returncode,
         error=err_msg,
         failure_reason=reason,
         provider_state=pstate,
         retry_guidance=guidance,
-        stderr_tail=stderr_tail,
-        provider_invoked=True,
     )
 
 
@@ -1202,8 +1088,6 @@ class CodexRunner:
         on_provider_start: OnProviderStartCallback | None = None,
         on_attempt: OnAttemptCallback | None = None,
     ) -> RunResult:
-        import asyncio
-
         from agent_bridge import runners
 
         _ = prior_watermark  # Unused for Codex (emits exact per-turn usage natively).
@@ -1212,17 +1096,17 @@ class CodexRunner:
         effective_model = self._effective_model(request.model, local_defaults=local_defaults)
         effective_effort = self._effective_effort(request.effort)
 
-        result = await self._run_once(
+        run_once = functools.partial(
+            self._run_once,
             request,
-            effective_model=effective_model,
             effective_effort=effective_effort,
-            model_notice=None,
             deadline=overall_deadline,
             on_session=on_session,
             on_activity=on_activity,
             on_model=on_model,
             on_provider_start=on_provider_start,
         )
+        result = await run_once(effective_model=effective_model, model_notice=None)
 
         # Seamless fallback ONLY if Attempt 1 is verified stopped and did not advance a resumed session.
         if (
@@ -1241,46 +1125,13 @@ class CodexRunner:
                 "seamlessly fell back to Codex's current default model."
             )
             await runners._maybe_await(on_attempt, runners._make_attempt_summary(1, result, backend="codex"))
-            second = await self._run_once(
-                request,
-                effective_model=None,
-                effective_effort=effective_effort,
-                model_notice=notice,
-                deadline=overall_deadline,
-                on_session=on_session,
-                on_activity=on_activity,
-                on_model=on_model,
-                on_provider_start=on_provider_start,
-            )
+            second = await run_once(effective_model=None, model_notice=notice)
             return runners._merge_retry_results(result, second, backend="codex")
 
-        # One bounded retry for transient service errors on NEW read-only tasks only (never on uncertain/resumed turns).
-        if (
-            request.mode == "read_only"
-            and result.status == "failed"
-            and result.failure_reason == "transient_service"
-            and runners._can_auto_retry_attempt(request, result, kind="transient")
-            and (overall_deadline - time.monotonic()) > runners.TRANSIENT_RETRY_MIN_REMAINING_SECONDS
-        ):
-            # Record Attempt 1 BEFORE retry backoff sleep so cancelling during backoff keeps Attempt 1 usage!
-            await runners._maybe_await(on_attempt, runners._make_attempt_summary(1, result, backend="codex"))
-            if on_activity:
-                on_activity("transient service error; retrying once")
-            await asyncio.sleep(runners.TRANSIENT_RETRY_BACKOFF_SECONDS)
-            second = await self._run_once(
-                request,
-                effective_model=effective_model,
-                effective_effort=effective_effort,
-                model_notice=None,
-                deadline=overall_deadline,
-                on_session=on_session,
-                on_activity=on_activity,
-                on_model=on_model,
-                on_provider_start=on_provider_start,
-            )
-            return runners._merge_retry_results(result, second, backend="codex")
-
-        return result
+        return await runners.retry_transient(
+            request, result, functools.partial(run_once, effective_model=effective_model, model_notice=None),
+            backend="codex", deadline=overall_deadline, on_attempt=on_attempt, on_activity=on_activity,
+        )
 
 
 class CodexAdapter(BackendAdapter):

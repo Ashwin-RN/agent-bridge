@@ -28,6 +28,7 @@ with the request. `OPENROUTER_API_KEY`, the owner's key with credits, is never r
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -819,8 +820,6 @@ class KeyedRunner:
         on_provider_start: OnProviderStartCallback | None = None,
         on_attempt: OnAttemptCallback | None = None,
     ) -> RunResult:
-        import asyncio
-
         from agent_bridge import runners
 
         _ = prior_watermark  # Codex JSONL reports exact per-turn usage natively.
@@ -836,17 +835,17 @@ class KeyedRunner:
                                  f"Name one of the models known to work, or none for the default. "
                                  f"backends(refresh_models=True) checks {provider.label}'s models again.")
 
-        result = await self._run_once(
+        run_once = functools.partial(
+            self._run_once,
             request,
-            effective_model=effective_model,
             effective_effort=effective_effort,
-            model_notice=None,
             deadline=overall_deadline,
             on_session=on_session,
             on_activity=on_activity,
             on_model=on_model,
             on_provider_start=on_provider_start,
         )
+        result = await run_once(effective_model=effective_model, model_notice=None)
 
         # Never retry model_unavailable by dropping -m: the provider always needs an explicit model. A job that
         # named no model and whose default the provider refused runs once more on a model known to work, and says
@@ -879,45 +878,13 @@ class KeyedRunner:
             await runners._maybe_await(on_attempt, runners._make_attempt_summary(1, result, backend=provider.name))
             if on_activity:
                 on_activity(f"default model refused; running on {other}")
-            second = await self._run_once(
-                request,
-                effective_model=other,
-                effective_effort=effective_effort,
-                model_notice=notice,
-                deadline=overall_deadline,
-                on_session=on_session,
-                on_activity=on_activity,
-                on_model=on_model,
-                on_provider_start=on_provider_start,
-            )
+            second = await run_once(effective_model=other, model_notice=notice)
             return runners._merge_retry_results(result, second, backend=provider.name)
 
-        # Keep one bounded retry for transient service errors on NEW read-only tasks only.
-        if (
-            request.mode == "read_only"
-            and result.status == "failed"
-            and result.failure_reason == "transient_service"
-            and runners._can_auto_retry_attempt(request, result, kind="transient")
-            and (overall_deadline - time.monotonic()) > runners.TRANSIENT_RETRY_MIN_REMAINING_SECONDS
-        ):
-            await runners._maybe_await(on_attempt, runners._make_attempt_summary(1, result, backend=provider.name))
-            if on_activity:
-                on_activity("transient service error; retrying once")
-            await asyncio.sleep(runners.TRANSIENT_RETRY_BACKOFF_SECONDS)
-            second = await self._run_once(
-                request,
-                effective_model=effective_model,
-                effective_effort=effective_effort,
-                model_notice=None,
-                deadline=overall_deadline,
-                on_session=on_session,
-                on_activity=on_activity,
-                on_model=on_model,
-                on_provider_start=on_provider_start,
-            )
-            return runners._merge_retry_results(result, second, backend=provider.name)
-
-        return result
+        return await runners.retry_transient(
+            request, result, functools.partial(run_once, effective_model=effective_model, model_notice=None),
+            backend=provider.name, deadline=overall_deadline, on_attempt=on_attempt, on_activity=on_activity,
+        )
 
 
 def _refused_as(result: RunResult) -> tuple[str, str] | None:
