@@ -495,3 +495,55 @@ Whenever an agent used the key, abc asked once, the program had it, and the agen
 **The full suite** on this change, on top of the repairs to the tools of sub-agents (`helper-tools-2`, b9ff892), four files at a time and those that time things alone, 20 minutes: 4,621 passed, 2 skipped, none failed. The two skipped ones need the right to make symlinks. After it only this page changed.
 
 **Not tested:** OpenRouter's models, macOS and Linux (abc keeps no such keys there yet), and an agent that sets out to decrypt the store: it runs as the user, so it could.
+
+## The slimmer code, work in stages, and one question to several free models (2026-12-25, Windows 11)
+
+Three changes that land together: the source gone through for code that is there twice or does more than it needs to (made in a Linux sandbox, checked here on Windows), `/run` with `abc.md`, and `/ask`.
+
+**The slimmer code.** About 870 lines fewer in `src`, with the same behaviour. 17 of its 18 commits are in; one that saved two millionths of a second for each event was left out. Two reviews, by Claude Opus 5.6 over every commit and GPT-6.3 Astra (high) over the processes and the store, found no new failure and four small things, all repaired. What it brings on this PC, medians of 15 starts in turns:
+
+| Command | Before | After |
+| --- | --- | --- |
+| `abc agent list` | 201 ms | 135 ms |
+| `abc tool find` | 199 ms | 135 ms |
+| `abc skill find` | 287 ms | 178 ms |
+| the bridge's status line | 214 ms | 153 ms |
+
+It also ended an old fault: after one error the thread that writes the work record stopped for good, and what came later was lost.
+
+**Ends by force, with the real CLIs.** On Claude Code (Haiku) and Codex: a job cancelled (0.1 s for both), one out of its time, and one whose program was killed in the middle of its turn. Each was reported as what it was, and no process was left. Ctrl+C in `abc -p` in the middle of an answer ended it in 0.7 s and 0.1 s with exit code 130. `smoke_backends.py` (Claude, Codex, Neon), `smoke_resume.py` (Claude, Codex), `chat_codex_session.py` and `chat_claude_session.py` passed.
+
+**Work in stages** (`scripts/live-checks/stages.py`). A made-up folder with a command, an agent that sorts and an agent that writes and is checked by a second one. The run is killed in the second stage and started again, and the report is spoiled once behind its writer's back.
+
+| Agent | Time | What happened |
+| --- | --- | --- |
+| Claude Code, Haiku 5.5 low | 70 s | all checks passed |
+| Codex, GPT-6.3 Astra low | 145 s | all checks passed |
+| agy, Gemini 4 Neon | 265 s | all checks passed |
+
+On each, the run went on where it was killed, the second agent found the spoiled report, the first one repaired it, and abc stopped only where the map says so. In a real terminal, Ctrl+C at a question and while a command ran ended the run in 0.1 s with exit code 130, and the command with it.
+
+**What the runs changed.** The first run on Codex failed: its sandbox is a user of its own on Windows and could not read a folder made for one user alone (now in the known limits). agy gave up once when it was refused a shell command it did not need, so an agent's brief now says to use its file tools.
+
+**`/ask` in the real window,** with Haiku as the agent and the real free services: a question with a file went out after the notice. Three models that were busy gave up their places at once, four of different makers were at work, and three answered within the two minutes. Haiku had the answers with the next message, named the gap all three agreed on, and checked it against the code by itself. When it ran `abc ask` on its own, abc asked first, with the file above the question.
+
+**What four other opinions bring: measured.** Ten made-up programs of 10 to 25 lines with 55 known gaps between them, one question each: which cases does it get wrong or leave open? The answers were read by hand against the list.
+
+| Who | Known gaps named |
+| --- | --- |
+| Claude Opus 5.6 alone | 52 of 55 |
+| Claude Haiku 5.5 alone | 52 of 55 |
+| Opus and Haiku together | 55 of 55 |
+| the free models, all their answers together | 44 of 55 |
+
+The three gaps Opus missed, Haiku found, and the other way round. The free models found none of the three that Opus had missed, and one of those Haiku had. Some of what they said was wrong: one called nearly every line of a correct calculation of months a fault. So this did not show what was hoped for, that four small opinions find what the user's own agent alone does not. A second agent on one of the user's own plans did. The docs say so.
+
+**Who answers.** The first round showed a fault in the order. Two models that never answer took two of the four places each time, for the whole two minutes. abc now remembers who answered: first those that did in the last week, last those that took a question and never answered. In the second round 19 answers came to ten questions, one or two to each: on that evening most of the free services were busy or silent, among them the largest models on NVIDIA's list. Nemotron 3.5 Super wrote its whole answer two or three times over in three of its replies; abc keeps it once.
+
+**The review.** Gemini 4 Neon (high) read both features and found 7 faults in the stages and 8 in asking. All that were real are repaired. Three things stay as they are: NVIDIA's address may be plain http, as for jobs; an agent outside the window may run `abc ask` if its own rules let it, which the page on safety now says; and the owner's own question goes on when the agent's session ends. That `abc run` hangs at Ctrl+C did not hold (above). The ones that mattered most: a check that its own agent had changed ran again without a new yes; a pattern of what goes out could free the check from being watched; a link in the folder led to files outside it; an answer of a free model could pass for a message of the owner.
+
+**Tests.** 81 new ones for the two features, which make 113 cases, 3 for how the end of a program is noticed, 3 more with the slimmer code, and one for an event that new versions of Claude Code send while a tool runs, which showed as an unknown line in the window. 165 behaviours of the two features were broken on purpose, each by itself, and each was noticed in the end; six were not at first, and their tests were made sharper.
+
+**The full suite.** On all of it together (363ca76), six files at a time and those that time things alone, 12 minutes: 4,746 passed, 2 skipped, 1 failed. The failure was a real fault, in `/private` since it landed: abc read the names of the keys anew only when their file carried another time, and Windows gives two writes in quick succession the same one (13 of 150 removals), so a key just taken out was still named to the agent. The key itself was gone. abc now also looks at the file's number and size, and a new test holds it to that (none of 150). After this repair the six test files that go through the changed code ran again, 343 passed; the whole suite was not run a second time. The two skipped ones need the right to make symlinks. One test, `test_429_is_quota_error_and_auth_error_names_key_var`, asks NVIDIA's real address; it passes, and is still to be put right.
+
+**Not tested:** macOS and Linux in real use, a run of stages over hours, and a run started by Windows' Task Scheduler.
