@@ -78,6 +78,7 @@ class Job:
     idle_timer: asyncio.TimerHandle | None = None
     next_messages: list[str] = field(default_factory=list)
     approvals: dict[str, ApprovalRequested] = field(default_factory=dict)
+    asker: Any = None  # as the user of the owner's MCP servers (`tools.calls.Asker`)
     texts: dict[str, str] = field(default_factory=dict)  # the run's messages since its last step, by item
     last_text: str = ""
     piece: str | None = None  # the key of a run of pieces with no item id (contract rule 4)

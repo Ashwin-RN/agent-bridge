@@ -2,11 +2,12 @@
 
     {"servers": {"fitness": {"url": "https://...", "headers": ["X-Key"], "about": "my fitness log"},
                  "files": {"command": "npx", "args": ["-y", "..."], "env": ["TOKEN"]}},
-     "always": {"fitness": {"get_log": "<mark>"}}}
+     "always": {"fitness": {"get_log": "<mark>"}},
+     "helpers": {"fitness": {"get_log": "<mark>"}}}
 
 Of environment variables and headers it holds the names only; their values are keys and are kept in `keys.py`. `always`
-holds the tools that need no question. Each has a mark (`mark`) made of the server's entry and of the tool as the server
-described it when the owner said "always", so that a changed tool, or another server under the same name, is asked about
+holds the tools that need no question from a lead, `helpers` those that sub-agents use freely. Each has a mark (`mark`) made of the server's entry and of the tool as the server
+described it when the owner allowed it, so that a changed tool, or another server under the same name, is asked about
 again. A list that cannot be read counts as empty, and nothing is written over it.
 """
 
@@ -33,10 +34,11 @@ if TYPE_CHECKING:
 
 FILE = "mcp.json"
 THIS_PC = ("127.0.0.1", "localhost", "::1")  # hosts to which an address need not be encrypted
+ALWAYS, HELPERS = "always", "helpers"  # the list's parts for tools that need no question: a lead's, a sub-agent's
 KEPT = "mcp"  # in the state folder: what each session was told of the servers, by its id (`skills.Shown`)
 LINE = ("MCP servers you reach through abc: {names}. In the shell, each alone on its line: `abc tool find \"words\"` finds "
-        "a tool, `abc tool show SERVER TOOL` says what it takes, `abc tool call SERVER TOOL name=\"value\"` uses it; the "
-        "owner is asked where needed.")
+        "a tool, `abc tool show SERVER TOOL` says what it takes, `abc tool call SERVER TOOL name=\"value\"` uses it; ")
+ASKED, TICKED = "the owner is asked where needed.", "you have the tools the owner lets sub-agents use."
 
 
 class ListError(Exception):
@@ -138,7 +140,7 @@ def save(state_dir: Path, server: Server) -> None:
 
 def remove(state_dir: Path, name: str) -> None:
     def change(raw: dict[str, Any]) -> None:
-        for key in ("servers", "always"):
+        for key in ("servers", ALWAYS, HELPERS):
             raw[key] = {one: value for one, value in _part(raw, key).items() if one != name}
 
     _change(state_dir, change)
@@ -153,25 +155,35 @@ def mark(server: Server, tool: Any) -> str:
     return hashlib.sha256(json.dumps(said, sort_keys=True).encode()).hexdigest()
 
 
-def always(state_dir: Path, name: str) -> dict[str, str]:
-    """The tools of `name` that need no question, each with its mark; none when the list cannot be read."""
+def always(state_dir: Path, name: str, kept: str = ALWAYS) -> dict[str, str]:
+    """The tools of `name` that need no question from a lead, or (`HELPERS`) from a sub-agent, each with its mark; none
+    when the list cannot be read."""
     try:
-        return {tool: str(value) for tool, value in _part(_part(_read(state_dir), "always"), name).items()}
+        return {tool: str(value) for tool, value in _part(_part(_read(state_dir), kept), name).items()}
     except ListError:
         return {}
 
 
-def allow(state_dir: Path, name: str, tool: str, value: str) -> None:
+def allow(state_dir: Path, name: str, tool: str, value: str, kept: str = ALWAYS) -> None:
     def change(raw: dict[str, Any]) -> None:
-        kept = _part(raw, "always")
-        raw["always"] = {**kept, name: {**_part(kept, name), tool: value}}
+        part = _part(raw, kept)
+        raw[kept] = {**part, name: {**_part(part, name), tool: value}}
+
+    _change(state_dir, change)
+
+
+def tick(state_dir: Path, name: str, marks: Mapping[str, str]) -> None:
+    """These tools of `name`, each with its mark, and no others are for sub-agents to use freely."""
+    def change(raw: dict[str, Any]) -> None:
+        raw[HELPERS] = {**{one: value for one, value in _part(raw, HELPERS).items() if one != name}, **({name: dict(marks)} if marks else {})}
 
     _change(state_dir, change)
 
 
 def ask_again(state_dir: Path, name: str) -> None:
     def change(raw: dict[str, Any]) -> None:
-        raw["always"] = {one: value for one, value in _part(raw, "always").items() if one != name}
+        for key in (ALWAYS, HELPERS):
+            raw[key] = {one: value for one, value in _part(raw, key).items() if one != name}
 
     _change(state_dir, change)
 
@@ -232,17 +244,19 @@ def _same(one: Server, other: McpChange) -> bool:
     return (one.command, one.args) == (other.command, other.args)
 
 
-def reach(options: SessionOptions, agent: str, state_dir: Path) -> SessionOptions:
-    """A lead's options with a line on the servers it has not got itself (`SessionOptions.tools`), the same for the
-    session's whole life. As they were when there is nothing to tell, or when it fails."""
+def reach(options: SessionOptions, agent: str, state_dir: Path, *, helper: str | None = None) -> SessionOptions:
+    """A session's options with a line on the servers it has not got itself (`SessionOptions.tools`), the same for its
+    whole life. `helper`: a sub-agent's, and its mode; one that only reads is told of the servers with a tool ticked for
+    it. As they were when there is nothing to tell, or when it fails."""
     from agent_bridge.chat.skills import Shown
 
     env = {**os.environ, **{key: value for key, value in (options.env or {}).items() if value is not None}}
     try:
-        known = load(state_dir)
-        own = theirs(agent, Path(options.cwd), env) if known else []
+        known = {name: one for name, one in load(state_dir).items() if helper != "read" or always(state_dir, name, HELPERS)}
+        own = theirs(agent, Path(options.cwd), env) if known and (options.own_servers or agent == "agy") else []
         told = [f"{one.name} ({one.about})" if one.about else one.name for one in known.values()
                 if not any(_same(one, other) for other in own)]
-        return dataclasses.replace(options, tools=Shown(LINE.format(names=", ".join(told)) if told else "", state_dir / KEPT))
+        line = LINE.format(names=", ".join(told)) + (TICKED if helper == "read" else ASKED) if told else ""
+        return dataclasses.replace(options, tools=Shown(line, state_dir / KEPT))
     except Exception:  # noqa: BLE001 - never a reason not to start
         return options

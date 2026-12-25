@@ -878,6 +878,7 @@ CONTINUE_UNANSWERED = "Codex did not list this folder's sessions in time, so thi
 # could not be read, so nothing was added and the owner's stand as they are.
 INSTRUCTIONS_UNREAD = ("abc could not read your Codex developer instructions, so its line about the work record (abc "
                        "recall) was not added to them. Yours are unchanged.")
+SERVERS_UNREAD = "Codex did not say which MCP servers it has, so abc could not turn them off for this job."
 LIST_UNANSWERED = "Codex did not list the sessions in time. Try again."
 LIST_ENDED = "Codex did not list the sessions: the session ended first."
 # A user's switch of a setting still unanswered, or waiting its turn, when the session ends (contract rule 8).
@@ -1301,6 +1302,7 @@ class CodexOrchestrator:
         # the owner's own `developer_instructions` ("" for none), read when abc adds its standing line; None: unread
         self._own_instructions: str | None = None
         self._instructions_read = False
+        self._own_names: tuple[str, ...] = ()  # the MCP servers Codex has, for a session that is not to have them
         self._ready = False
         self._held: list[ChatEvent] = []
         self._thread_id: str | None = None
@@ -2837,14 +2839,21 @@ class CodexOrchestrator:
         `developerInstructions` a thread is opened with, so abc sends theirs with its line after it
         (`_developer_instructions`). The start waits for the answer within the bound (`SETUP` in `_holds`): an error,
         an answer that cannot be read or none in time sends no line (nothing of theirs is replaced), and one line
-        says so once the session is ready. Read once: a change to the file in the window's life is not seen."""
-        if not self._standing():
+        says so once the session is ready. Read once: a change to the file in the window's life is not seen.
+
+        The same answer names the MCP servers Codex has, which a session without `own_servers` turns off (`_no_bridge`);
+        such a session does not start when they cannot be read."""
+        if not (self._standing() or self._servers_off()):
             return
         key = object()
 
-        def known(text: str | None) -> None:
+        def known(text: str | None, names: tuple[str, ...] | None = None) -> None:
             if self._instructions_read or self._ended or self._closing:
                 return
+            if names is None and self._servers_off():
+                self._fail_start(SERVERS_UNREAD)
+                return
+            self._own_names = names or ()
             self._instructions_read = True
             self._own_instructions = text
             if text is None:
@@ -2853,7 +2862,7 @@ class CodexOrchestrator:
 
         def replied(reply: Reply) -> None:
             if self._holds.release(SETUP, key):
-                known(_own_instructions(reply.result) if reply.error is None else None)
+                known(*((_own_instructions(reply.result), _own_names(reply.result)) if reply.error is None else (None,)))
 
         self._holds.hold(SETUP, key, lambda: known(None))
         self._call(CONFIG_READ, {"includeLayers": False, "cwd": self._options.cwd}, replied, on_error=replied,
@@ -2862,8 +2871,8 @@ class CodexOrchestrator:
     def _after_account_and_models(self) -> None:
         if self._account is None or self._model_list is None:
             return
-        if self._standing() and not self._instructions_read:
-            return  # the owner's own developer instructions are not known yet (`_ask_instructions`)
+        if (self._standing() or self._servers_off()) and not self._instructions_read:
+            return  # the owner's own settings are not known yet (`_ask_instructions`)
         if self._account.get("account") is None and self._account.get("requiresOpenaiAuth") is True:
             self._fail_start(NOT_LOGGED_IN)
             return
@@ -2982,7 +2991,7 @@ class CodexOrchestrator:
                 drop_tools = tools and self._tools_entry is not None and TOOLS_CONFIG_KEY in message
                 # Not with a state folder handed over (`bridge_env`): without the config the bridge Codex starts would
                 # open the usual folder, so the refusal is shown instead.
-                drop_bridge = (bridge and BRIDGE_CONFIG_KEY in message and (not self._options.bridge_server or (
+                drop_bridge = (bridge and not self._servers_off() and BRIDGE_CONFIG_KEY in message and (not self._options.bridge_server or (
                     self._retry_without_config and not self._bridge_env)))
                 if not (drop_tools or drop_bridge):
                     refusal(reply)
@@ -2996,10 +3005,16 @@ class CodexOrchestrator:
 
         self._call(method, params, started, on_error=retry(True, True), fail=fail, alive=alive, late=late)
 
+    def _servers_off(self) -> bool:
+        return self._options is not None and not self._options.own_servers
+
     def _no_bridge(self) -> dict[str, Any]:
         """The config of a thread that is not to have the bridge's server (`SessionOptions.bridge_server` off): the
         server the owner registered with Codex turned off for it. A Codex with none registered refuses the entry, and
-        the call goes again without it (`_open_thread`)."""
+        the call goes again without it (`_open_thread`). Without `own_servers`, all the servers Codex named are turned off
+        (`_ask_instructions`), and the connectors of the owner's ChatGPT account, which Codex calls apps."""
+        if self._servers_off():
+            return {"features": {"apps": False}, "mcp_servers": {name: {"enabled": False} for name in self._own_names}}
         return {"mcp_servers": {BRIDGE_SERVER: {"enabled": False}}}
 
     def _drop_tools(self, message: str) -> None:
@@ -4637,6 +4652,15 @@ def _own_instructions(result: Any) -> str | None:
     if text is None:
         return ""
     return text if isinstance(text, str) else None
+
+
+def _own_names(result: Any) -> tuple[str, ...] | None:
+    """The MCP servers of a `config/read` reply's effective `config`; None when the reply cannot be read."""
+    config = result.get("config") if isinstance(result, dict) else None
+    servers = config.get("mcp_servers") if isinstance(config, dict) else None
+    if not isinstance(config, dict) or servers is not None and not isinstance(servers, dict):
+        return None
+    return tuple(servers or ())
 
 
 def _user_layer(result: Any) -> tuple[str | None, str | None, set[str]]:

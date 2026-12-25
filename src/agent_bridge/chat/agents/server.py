@@ -15,11 +15,13 @@ Rules kept here:
 - a random token per window (`secrets.token_urlsafe`), compared in constant time; a request without it gets nothing
   but a refusal, and nothing of the request is acted on;
 - one request line of at most `wire.MAX_REQUEST` bytes, read within `wire.READ_SECONDS`; one reply;
+- a job's own pass (`job_env`), good for `abc tool` alone and while the job is at work: what it asks is answered as that
+  job's (`AgentManager.use_tool`), so it can neither start nor read jobs, nor use what the owner allowed the lead;
 - the same requests as files in the drop folder (`wire.DROP_ENV`): `.abc-agent/<the window's process id>` in the
   window's folder, ignored by Git, only for a lead whose sandbox keeps it off the loopback (`routes.BY_FILES`); looked
   in every `DROP_POLL`, and gone at the close. A window that ended without its close leaves its folder: the next one
   that needs its own there removes each one whose process is no longer running;
-- the address and the token go to the lead only through `env()`; nothing here logs or writes either;
+- the address and the token go to the lead only through `env()`, a pass to its job only through `job_env()`; nothing here logs or writes either;
 - what a client sends wrong is answered with a line (`AgentError`); a client that goes away is let go.
 """
 
@@ -35,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat.agents import replies, wire
-from agent_bridge.chat.agents.job import AgentError, StartRequest
+from agent_bridge.chat.agents.job import AgentError, Job, StartRequest
 from agent_bridge.chat.agents.manager import AgentManager
 from agent_bridge.process_control import is_pid_alive
 
@@ -43,6 +45,7 @@ HOST = "127.0.0.1"
 DROP_POLL = 0.1
 IGNORED = ".gitignore"
 OPS = frozenset({"start", "list", "read", "tell", "stop", "page", "tool"})  # `page`: `abc page` (`chat/pages`); `tool`: `abc tool` (`chat/tools`)
+JOB_ONLY = "abc agent: a job cannot do that: its pass is for `abc tool` alone."
 NO_TOKEN = "abc agent: refused: the request did not carry this window's token."
 
 
@@ -50,6 +53,7 @@ class AgentServer:
     def __init__(self, manager: AgentManager, root: Path) -> None:
         self.manager, self.root, self.drop = manager, root, root / str(os.getpid())
         self._token = secrets.token_urlsafe(32)
+        self._passes: list[tuple[str, Job]] = []
         self._server: asyncio.base_events.Server | None = None
         self._port: int | None = None
         self._clients: set[asyncio.Task[Any]] = set()
@@ -65,12 +69,22 @@ class AgentServer:
 
     def env(self, by_files: bool = False) -> dict[str, str]:
         """What a lead's shell needs to reach this server; `by_files` for one kept off the loopback."""
+        return dict(zip(wire.WINDOW_ENV, self._way(self._token, by_files), strict=True))
+
+    def job_env(self, job: Job, by_files: bool = False) -> dict[str, str]:
+        """The same for a job, with a pass of its own."""
+        held = next((one for one, other in self._passes if other is job), None)
+        if held is None:
+            self._passes.append((held := secrets.token_urlsafe(32), job))
+        return dict(zip(wire.PASS_ENV, self._way(held, by_files), strict=True))
+
+    def _way(self, token: str, by_files: bool) -> tuple[str, str, str]:
         if by_files and not self._watched:
             try:
                 self._open_drop()
             except OSError:  # a folder that cannot be written: the command says that it does not reach the window
                 by_files = False
-        return {wire.ADDR_ENV: self.address, wire.TOKEN_ENV: self._token, wire.DROP_ENV: str(self.drop) if by_files else ""}
+        return self.address, token, str(self.drop) if by_files else ""
 
     def _open_drop(self) -> None:
         self.root.mkdir(exist_ok=True)
@@ -163,13 +177,20 @@ class AgentServer:
         if not isinstance(request, dict):
             return _error("abc agent: the request could not be read.")
         token = request.get("token")
-        if not isinstance(token, str) or not hmac.compare_digest(token.encode("utf-8"), self._token.encode("utf-8")):
+        if not isinstance(token, str):
             return _error(NO_TOKEN)
+        held = [other for one, other in ((self._token, None), *self._passes) if hmac.compare_digest(token.encode("utf-8"), one.encode("utf-8"))]
+        if not held:
+            return _error(NO_TOKEN)
+        job = held[0]
         op, args, cwd = request.get("op"), request.get("args"), request.get("cwd")
         if op not in OPS or not isinstance(args, dict):
             return _error("abc agent: the window does not know that request.", 2)
         try:
-            text, data = await self._do(op, args, cwd if isinstance(cwd, str) else "")
+            if job is not None and op != "tool":
+                raise AgentError(JOB_ONLY)
+            text, data = await (self.manager.use_tool(job, args) if op == "tool"
+                                else self._do(op, args, cwd if isinstance(cwd, str) else ""))
         except AgentError as exc:
             return _error(str(exc), exc.code)
         return {"ok": True, "text": text, "data": data}
@@ -180,10 +201,6 @@ class AgentServer:
             from agent_bridge.chat.pages.answer import answer
 
             return await answer(args, root=manager.cwd, state_dir=manager.state_dir, window=manager.window_id)
-        if op == "tool":
-            if manager.tools is None:
-                raise AgentError("abc tool: this window has no MCP servers.")
-            return await manager.tools.answer(args)
         if op == "start":
             files = args.get("files") or []
             if not isinstance(files, list) or not all(isinstance(one, str) for one in files):

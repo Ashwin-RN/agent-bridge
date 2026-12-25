@@ -329,6 +329,9 @@ class SessionOptions:
     # Code and agy as the owner registered it. Off for abc's own jobs and leads (`agents/`): left out of Codex's and
     # NVIDIA's threads, its tools refused on Claude Code; agy has no switch for it.
     bridge_server: bool = True
+    # The MCP servers and connectors the owner set up in the agent itself. Off for abc's own jobs, which use those of
+    # abc's list (`tools/`): turned off for Codex's threads; Claude Code's go by the job's flags (`agents/routes.py`).
+    own_servers: bool = True
     # The agent's own sub-agents: Claude Code's Agent tool, Codex's (`agents.enabled`). Off for abc's leads, which
     # start sub-agents with `abc agent`; agy has no switch for them.
     own_agents: bool = True
@@ -338,7 +341,7 @@ class SessionOptions:
     # What the session starts with for the owner's skills (`skills.Shown`; `skills.reach` fills it): the lines on
     # those the agent does not list by itself, sent after `agents_note`; on Claude Code what its `--settings` takes.
     skills: Any = None
-    # A lead's line on the owner's MCP servers it has not got itself (`skills.Shown`; `tools.servers.reach` fills it), sent
+    # The line on the owner's MCP servers the agent has not got itself (`skills.Shown`; `tools.servers.reach` fills it), sent
     # after the others.
     tools: Any = None
 

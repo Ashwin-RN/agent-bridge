@@ -115,11 +115,15 @@ def plain(line: object, folder: str, pages: Path) -> bool:
         inside(path, folder) for path in given_files)  # what a pattern names is not told by its text
 
 
-def only_a_skill(request: Any) -> str | None:
-    """The answer that lets a helper's command run when it is one `abc skill` and nothing more; None for any other."""
+def let_through(request: Any, folder: str) -> str | None:
+    """The answer that lets a helper's command run when it is one `abc skill`, or one `abc tool` that is `plain` for its
+    `folder`, and nothing more; None for any other."""
     given = request.input if isinstance(request.input, dict) else {}
     line = given.get("command") or given.get("CommandLine")
-    if request.kind != "command" or not isinstance(line, str) or (words(unwrapped(line)) or [])[:2] != ["abc", "skill"]:
+    if request.kind != "command" or not isinstance(line, str):
+        return None
+    start = (words(unwrapped(line)) or [])[:2]
+    if start != ["abc", "skill"] and (start != ["abc", "tool"] or not plain(line, folder, Path(folder))):
         return None
     return next((option.id for option in request.options if option.kind == "allow_once"), None)
 

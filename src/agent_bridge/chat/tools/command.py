@@ -7,7 +7,8 @@
     abc tool result t3 --lines 40-120                a call's result again, or a part of it
 
 The window does the work (`calls.py`), asked over the same address and token as `abc agent` (`agents/wire.py`), so an
-agent never holds a server's key. This module imports only the standard library and the wire, so it starts fast. Exit
+agent never holds a server's key. A sub-agent has a pass of its own in place of them (`wire.PASS_ENV`), which is good for
+this command alone. This module imports only the standard library and the wire, so it starts fast. Exit
 codes: 0 done, 1 refused or failed, 2 a mistyped command.
 """
 
@@ -23,7 +24,8 @@ from agent_bridge.chat.agents import wire
 
 WAIT = 90.0  # seconds: an agent's shell commonly ends a command after two minutes
 LINK_SECONDS = 140.0  # beyond the wait: for connecting to a server and listing its tools
-NO_WINDOW = "abc tool: this works only for an agent of abc's window, not in print mode or for a sub-agent."
+NO_WINDOW = ("abc tool: this works only for the agents of abc's window, not in print mode, and not for a sub-agent on NVIDIA or "
+             "OpenRouter that only reads.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -68,7 +70,8 @@ def main(argv: Sequence[str] | None = None, *, environ: Any = None, stdout: Any 
         args = parse(list(sys.argv[1:] if argv is None else argv))
     except SystemExit as exc:
         return int(exc.code or 0) if isinstance(exc.code, int) else 2
-    address, token = ((environ.get(name) or "").strip() for name in (wire.ADDR_ENV, wire.TOKEN_ENV))
+    given = [[(environ.get(name) or "").strip() for name in names] for names in (wire.WINDOW_ENV, wire.PASS_ENV)]
+    address, token, drop = next((one for one in given if one[0] and one[1]), given[0])
     if not address or not token:
         print(NO_WINDOW, file=stderr)
         return 1
@@ -78,7 +81,7 @@ def main(argv: Sequence[str] | None = None, *, environ: Any = None, stdout: Any 
     if getattr(args, "file", None):
         sent["file"] = os.path.abspath(args.file)  # the window checks where it is, and reads it
     try:
-        reply = wire.request(address, token, "tool", sent, cwd=os.getcwd(), drop=(environ.get(wire.DROP_ENV) or "").strip(),
+        reply = wire.request(address, token, "tool", sent, cwd=os.getcwd(), drop=drop,
                              timeout=min(getattr(args, "wait", 0.0), wire.MAX_WAIT) + LINK_SECONDS)
     except wire.WireError as exc:
         print(str(exc).replace("abc agent", "abc tool"), file=stderr)

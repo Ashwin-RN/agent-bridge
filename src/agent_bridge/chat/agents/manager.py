@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import os
 import re
 import secrets
@@ -47,7 +48,7 @@ from agent_bridge.chat.agents import replies, routes, scope as scoping, wire
 from agent_bridge.chat.agents.choose import ChooseError, Chosen, choose
 from agent_bridge.chat.agents.job import (ENDED, QUEUED, RUNNING, STARTING, WAITING, AgentError, Job, StartRequest,
                                           one_line, step_line)
-from agent_bridge.chat.agents.plain import inside, only_a_skill
+from agent_bridge.chat.agents.plain import inside, let_through
 from agent_bridge.chat.agents.reads import ReadRecord
 from agent_bridge.chat.contract import (
     Activity,
@@ -71,6 +72,7 @@ from agent_bridge.chat.contract import (
     UserMessage,
 )
 from agent_bridge.chat.kept import drop_old
+from agent_bridge.chat.tools import servers
 from agent_bridge.chat.trace import SessionTrace
 from agent_bridge.config import Settings, classify_quota_pool
 from agent_bridge.pick import REST_SECONDS
@@ -82,7 +84,7 @@ TELL_WAIT = 3.0  # how long `tell` waits to say whether a message went into the 
 START_TRIES = 3  # models tried for a job whose picked model's route did not start
 FILES_TOLD_MOST = 200  # files listed under the brief
 # Goes with the refusal: agy ends its turn at a bare one, and the job would end with no answer.
-READS_ONLY = ("This job only reads, so that was refused. Of commands it may run only `abc skill NAME`, alone on its line. "
+READS_ONLY = ("This job only reads, so that was refused. Of commands it may run only `abc skill` and `abc tool`, alone on their line. "
               "Go on with your tools for reading files, and give your whole answer.")
 NAME_MOST = 60
 IDLE_SECONDS = 600.0  # an ended job's session is closed after sitting idle this long
@@ -324,7 +326,7 @@ class AgentManager:
         options = routes.job_options(self.base_options, route=job.chosen.route, mode=job.mode, cwd=job.cwd,
                                      model=job.chosen.model, effort=job.chosen.effort, job_id=self.job_key(job),
                                      settings=self.settings, resume=job.session_id if job.reopen else None)
-        options = skills.reach(options, job.chosen.route, self.state_dir)
+        options = self._with_tools(job, skills.reach(options, job.chosen.route, self.state_dir))
         trace = SessionTrace.open(self.state_dir, route=job.chosen.route, options=options,
                                   parent=job.lead_session) if options.tracing else None
         if trace is not None:
@@ -353,8 +355,10 @@ class AgentManager:
                     if not job.stopping:
                         self._end_run(job, "failed", event.error or f"the session ended ({event.reason})")
                     break
-                if isinstance(event, SessionReady) and options.skills is not None:
-                    options.skills.keep(event.session_id)
+                if isinstance(event, SessionReady):
+                    for shown in (options.skills, options.tools):
+                        if shown is not None:
+                            shown.keep(event.session_id)
                 await self._handle(job, event)
                 self._touch(job)
         except asyncio.CancelledError:
@@ -367,6 +371,34 @@ class AgentManager:
             if trace is not None:
                 await trace.finish()
         return None
+
+    def _with_tools(self, job: Job, options: SessionOptions) -> SessionOptions:
+        """A job's options with the owner's MCP servers in reach: a pass good for `abc tool` alone, and the line that tells
+        of them. Not on a route whose shell reaches the window by files only when it may write none."""
+        by_files = job.chosen.route in routes.BY_FILES
+        if self._server is None or self.tools is None or by_files and job.mode == routes.READ:
+            return options
+        if job.asker is None:
+            from agent_bridge.chat.tools.calls import Asker
+
+            job.asker = Asker(lambda event: self._tool_asks(job, event), helper=True,
+                              asks=job.mode == routes.EDIT and self.on_approval is not None)
+        options = servers.reach(options, job.chosen.route, self.state_dir, helper=job.mode)
+        return dataclasses.replace(options, env={**(options.env or {}), **self._server.job_env(job, by_files)})
+
+    async def use_tool(self, job: Job | None, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """One `abc tool` request, of the lead or of a job at work."""
+        if self.tools is None:
+            raise AgentError("abc tool: this window has no MCP servers.")
+        if job is not None and (job.stopping or not job.run_open):
+            raise AgentError("abc tool: this job is not at work any more, so nothing was called.")
+        return await self.tools.answer(args, job.asker if job is not None else None)
+
+    def _tool_asks(self, job: Job, event: ApprovalRequested | ApprovalClosed) -> None:
+        if isinstance(event, ApprovalRequested):
+            self._ask_owner(job, event)
+        else:
+            self._closed_question(job, event)
 
     async def _handle(self, job: Job, event: Any) -> None:
         if isinstance(event, SessionReady):
@@ -385,10 +417,7 @@ class AgentManager:
         elif isinstance(event, ApprovalRequested):
             await self._approval(job, event)
         elif isinstance(event, ApprovalClosed):
-            if job.approvals.pop(event.request_id, None) is not None and self.on_approval is not None:
-                self.on_approval(job.id, event)
-            if not job.approvals and job.state == WAITING:
-                job.state = RUNNING
+            self._closed_question(job, event)
         elif isinstance(event, UsageUpdated):
             if event.tokens:
                 job.run_tokens = dict(event.tokens)
@@ -469,16 +498,26 @@ class AgentManager:
             job.detail = line
             self._emit_task(job, "progress")
 
+    def _ask_owner(self, job: Job, event: ApprovalRequested) -> None:
+        assert self.on_approval is not None
+        job.approvals[event.request_id] = event
+        job.state, job.detail = WAITING, one_line(f"waiting for an answer: {event.title or event.kind}")
+        self._emit_task(job, "progress")
+        self.on_approval(job.id, event)
+
+    def _closed_question(self, job: Job, event: ApprovalClosed) -> None:
+        if job.approvals.pop(event.request_id, None) is not None and self.on_approval is not None:
+            self.on_approval(job.id, event)
+        if not job.approvals and job.state == WAITING:
+            job.state = RUNNING
+
     async def _approval(self, job: Job, event: ApprovalRequested) -> None:
-        if (yes := only_a_skill(event)) is not None and not job.stopping:
+        if (yes := let_through(event, job.cwd)) is not None and not job.stopping:
             with contextlib.suppress(OrchestratorError):  # closed meanwhile: it asks nothing any more
                 await job.orchestrator.answer(event.request_id, yes)
             return
         if job.mode == routes.EDIT and self.on_approval is not None and not job.stopping:
-            job.approvals[event.request_id] = event
-            job.state, job.detail = WAITING, one_line(f"waiting for an answer: {event.title or event.kind}")
-            self._emit_task(job, "progress")
-            self.on_approval(job.id, event)
+            self._ask_owner(job, event)
             return
         title = event.title or event.kind
         deny = next((option for option in event.options if option.kind == "deny"), None)
@@ -558,6 +597,8 @@ class AgentManager:
         for request_id in job.approvals:  # only an edit job's are kept, so there is one to tell
             self.on_approval(job.id, ApprovalClosed(request_id, "cancelled"))
         job.approvals.clear()
+        if job.asker is not None:
+            self.tools.let_go(job.asker)
         job.answer = answer or None  # the last ended run's, and none when that run gave none
         job.answer_path = self._save(job, answer) if answer else None
         if answer:
@@ -762,6 +803,8 @@ class AgentManager:
         job = self.job(job_id)
         if request_id not in job.approvals:
             raise AgentError(f"abc agent: {job.id} has no open question {request_id!r}.")
+        if self.tools is not None and self.tools.answered(request_id, option_id, kwargs.get("message")):
+            return
         await job.orchestrator.answer(request_id, option_id, **kwargs)
 
     def forget(self) -> Coroutine[Any, Any, list[BaseException | None]]:

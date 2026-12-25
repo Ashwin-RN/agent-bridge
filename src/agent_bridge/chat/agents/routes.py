@@ -5,6 +5,8 @@ A read job asks for nothing and cannot write. The manager also refuses, itself, 
 
 - Claude Code: `dontAsk` (whatever would ask is refused) with Write, Edit and NotebookEdit removed outright, as the
   bridge's read_only jobs run (`backends/claude.py`): a user's own allow rule for Edit cannot let one through.
+  Only `abc tool`, alone on its line, is allowed in advance (`TOOL_RULES`): the window itself decides on each use, and
+  Claude Code refuses it with a redirect, a pipe, a second command or a substitution (seen on 2.1, 2026-12-25).
 - Codex, NVIDIA and OpenRouter: `read-only` (approval policy `never`, sandbox `read-only`, collaboration `default`), a
   mode the Codex route keeps for jobs and leaves out of the owner's mode menu (`chat/codex.py`).
 - agy: its `default` mode, which asks before edits and commands (every ask refused by the manager), with the bridge's
@@ -20,7 +22,14 @@ owner through the host (`AgentManager(on_approval=...)`), and is refused when th
 No job gets the bridge's MCP server: Claude Code's by `--strict-mcp-config`; those over Codex by
 `SessionOptions.bridge_server` off, as Codex hands that server only the variables its config names, so the nesting
 marker set here would not reach it. agy's own MCP settings still name the bridge for a job: there the nesting marker
-in the environment is what refuses it (NOT CHECKED on the real agy).
+in the environment is what refuses it (on agy 1.6.4 the bridge says there that it is nested; no start was tried).
+
+Nor has a job the owner's other MCP servers and connectors by its agent's own way (`SessionOptions.own_servers` off): the
+owner says which tools sub-agents use freely in abc's list (`abc mcp helpers`), and a job uses them with `abc tool`, over a
+pass of its own that is good for nothing else (`wire.PASS_ENV`, `server.py`). Claude Code's go by `--strict-mcp-config`,
+Codex's are turned off for the job's thread. agy has no switch for its own: it asks before each use, so a read job is
+refused and the owner is asked for an edit job, but for a tool that the owner's agy settings allow (`mcp(NAME/*)`), which
+agy runs unasked (seen on 1.6.4, 2026-12-25).
 
 A job's session is checked once it is ready: a route that reports another mode than the one asked for ends the job
 before the brief is sent (`manager.py`), so a job never runs in a mode it was not meant to.
@@ -41,7 +50,7 @@ from agent_bridge.config import Settings
 READ, EDIT = "read", "edit"
 BY_FILES = ("nvidia", "openrouter")  # the routes whose shell is kept off the loopback (Windows' container sandbox,
 # `keyed.config_flags`): a lead there asks by files (`wire.DROP_ENV`)
-WINDOW_ENV = (wire.ADDR_ENV, wire.TOKEN_ENV, wire.DROP_ENV)  # how a lead reaches its window: blank in a job's
+WINDOW_ENV = (*wire.WINDOW_ENV, *wire.PASS_ENV)  # how a lead, or another job, reaches its window: blank in a job's
 # A lead's standing line (`SessionOptions.agents_note`): sent with every session, so as short as it can be.
 PAGE_NOTE = ('Web pages, PDFs and long documents: `abc page URL-or-FILE "question"` gives the passages that answer; '
              "ask again in the page's own words when they do not. Never fetch them whole.")
@@ -67,6 +76,9 @@ class RouteMode:
     guard: str = ""  # words put before the brief
 
 
+TOOL_RULES = ("Bash(abc tool:*)", "PowerShell(abc tool:*)")
+
+
 def _claude() -> dict[str, RouteMode]:
     from agent_bridge.backends.claude import (CLAUDE_EDIT_DENY_RULES, CLAUDE_READ_ONLY_PERMISSION_MODE,
                                               CLAUDE_READ_ONLY_REMOVED_TOOLS)
@@ -74,7 +86,8 @@ def _claude() -> dict[str, RouteMode]:
     # No MCP servers of the owner's (`--strict-mcp-config`), as the bridge's Claude jobs: an allowed tool of one could
     # write in `dontAsk`, and the bridge's own would start jobs. abc's own tool server, when given, still comes.
     return {READ: RouteMode(CLAUDE_READ_ONLY_PERMISSION_MODE,
-                            ("--strict-mcp-config", "--disallowedTools", *CLAUDE_READ_ONLY_REMOVED_TOOLS)),
+                            ("--strict-mcp-config", "--disallowedTools", *CLAUDE_READ_ONLY_REMOVED_TOOLS,
+                             "--allowedTools", *TOOL_RULES)),
             EDIT: RouteMode("acceptEdits", ("--strict-mcp-config", "--disallowedTools", *CLAUDE_EDIT_DENY_RULES))}
 
 
@@ -106,7 +119,8 @@ def job_env(base: Mapping[str, str] | None, job_id: str, *, route: str, settings
             environ: Mapping[str, str] | None = None) -> dict[str, str | None]:
     """A job's own environment additions; a variable the job must not have is given `REMOVED`:
 
-    - the window's address, token and drop folder: a job cannot reach the window;
+    - the window's address, token and drop folder: a job cannot reach the window but by its own pass, which the
+      manager adds;
     - the job's id (`wire.JOB_ENV`), under which the command refuses to work, and the bridge's nesting marker
       (`nesting.ENV_PARENT_JOB`), under which a bridge server the job's agent starts with its own environment refuses
       to start jobs;
@@ -158,6 +172,6 @@ def job_options(base: SessionOptions | None, *, route: str, mode: str, cwd: str,
               "continue_last": False, "skip_permissions": False, "chrome": False, "extra_args": chosen.extra_args,
               "env": job_env(base.env if base is not None else None, job_id, route=route, settings=settings),
               "guess": False, "guess_nvidia": False, "fresh_start": False, "fresh_start_warm": False,
-              "bridge_server": False, "own_agents": False,
+              "bridge_server": False, "own_servers": False, "own_agents": False,
               "agents_note": PAGE_NOTE if runs_page(route, mode) else None, "skills": None, "tools": None}
     return dataclasses.replace(base, **fields) if base is not None else SessionOptions(**fields)

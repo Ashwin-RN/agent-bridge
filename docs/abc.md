@@ -286,6 +286,7 @@ abc mcp add --env TOKEN files npx -y some-mcp-server     a program; abc asks for
 abc mcp import                                           take over servers Claude Code, Codex or agy have, one by one
 abc mcp                                                  the list, and the tools you always allow
 abc mcp login fitness                                    sign in again
+abc mcp helpers fitness                                  tick the tools that sub-agents may use without asking you
 abc mcp ask fitness                                      ask again before each tool of it
 abc mcp remove fitness                                   take it and its keys out
 ```
@@ -296,12 +297,19 @@ abc mcp remove fitness                                   take it and its keys ou
 
 **What you are asked.** Before a call you see the server, the tool and everything that is sent, on the screen and on your phone. You say yes once, for this chat, or always. abc asks this also when the agent acts without asking (`--dangerously-skip-permissions`), as such a tool can reach outside your PC. Before each call you no longer see, abc reads the tool anew, and the question comes back when the server has changed it. It goes when the agent's turn ends.
 
+**Sub-agents** (`abc agent`) use the same servers, by rules of their own. `abc mcp helpers SERVER` shows a server's tools, and you tick those that every sub-agent may use without asking you. What you allowed the main agent does not count for them, nor the other way round.
+
+- A sub-agent that only reads gets the ticked tools and no others. It is told that there are more, and nobody is asked.
+- A sub-agent that edits asks you for any other tool, under its own name: once, for this sub-agent, or always, which ticks the tool.
+- A tick ends when the server changes the tool. abc shows what a tool says of itself, and does not take a server's word that a tool only reads: that is yours to judge.
+- The servers you set up in the agents themselves are not for sub-agents. Claude Code's and Codex's are off for them, and so are the connectors of your ChatGPT account (mail, Drive and the like). Antigravity has no such switch: there a sub-agent that only reads is refused them and one that edits asks you, unless your Antigravity settings allow the tool.
+
 **Where the keys are.** In a file under the state folder (`chat/keys`) that only your Windows account can decrypt. abc renews a sign-in by itself. An address or an argument is kept readable, so do not put a key there: use `--header` or `--env`.
 
 **What it does not do:**
 
 - An agent can take a call's input from a file, but only from one in the project's folder that does not usually hold secrets.
-- It works in abc's window, not with `abc -p`, and not for sub-agents.
+- It works in abc's window, not with `abc -p`. It does not work for a sub-agent on NVIDIA or OpenRouter that only reads: its sandbox lets it neither reach the window nor write a request.
 - macOS and Linux have no key store in abc yet, so there only servers without a key or a sign-in work.
 - A tool whose name has other characters than letters, digits and `_ . : / -`, those MCP names for it, is left out; `abc tool show SERVER` says how many are.
 - "For this chat" ends with the conversation, and when you change the agent. A call whose turn or conversation ends before it is made is not made.

@@ -29,6 +29,8 @@ VERSION = 1
 ADDR_ENV = "ABC_AGENT_ADDR"
 TOKEN_ENV = "ABC_AGENT_TOKEN"
 DROP_ENV = "ABC_AGENT_DROP"
+WINDOW_ENV = (ADDR_ENV, TOKEN_ENV, DROP_ENV)  # a lead's
+PASS_ENV = ("ABC_TOOL_ADDR", "ABC_TOOL_PASS", "ABC_TOOL_DROP")  # the same three for a job, whose pass is for `abc tool` alone
 DROP_FOLDER = ".abc-agent"  # in the window's folder; holds the folder DROP_ENV names
 # Set in a job's own environment (with the two above set empty): a job cannot start or manage jobs.
 JOB_ENV = "ABC_AGENT_JOB"

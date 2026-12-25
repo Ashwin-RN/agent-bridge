@@ -616,6 +616,9 @@ class NvidiaOrchestrator(CodexOrchestrator):
     def _no_bridge(self) -> dict[str, Any]:
         return {}  # the provider's home registers no bridge: leaving the handed server out is enough
 
+    def _servers_off(self) -> bool:
+        return False  # that home has none of the owner's servers, and no ChatGPT account
+
     def _ask_models(self) -> None:
         """`model/list` is written as on the Codex route, so the start-up is the one recorded, but not waited for:
         the list is OpenAI's and none of it is offered (`_offered_models`). Its reply, an error too, is let go."""
