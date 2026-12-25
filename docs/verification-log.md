@@ -419,24 +419,25 @@ Each repair has a test, and each was broken on purpose and seen caught, 15 of 15
 
 ## abc against Claude Code on Terminal-Bench (2026-12-25, Windows 11 with Docker)
 
-Terminal-Bench 2.1 is a public set of 89 tasks done in a terminal, each in a Linux container of its own and judged by hidden tests. It was used because nobody who works on abc wrote its tasks. 15 tasks were drawn at random before any run, and each was done three times a side: Claude Code 2.1.358 by itself, and the same Claude Code through `abc -p` (abc at acd21af). Both ran Claude Opus 5.6 at high effort, with everything allowed inside the container and no MCP servers.
+Terminal-Bench 2.1 is a public set of 89 tasks done in a terminal, each in a Linux container of its own and judged by hidden tests. It was used because nobody who works on abc wrote its tasks. 15 tasks were drawn at random before any run, and each was done three times a side: Claude Code 2.1.358 by itself, and the same Claude Code through `abc -p` (abc at 52bf361). Both ran Claude Opus 5.6 at high effort, with everything allowed inside the container and no MCP servers.
 
-**The two sides were not set up alike, through a fault of abc's found afterwards.** The benchmark sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, with which Claude Code sends nothing but the model's requests. abc took that variable away, as it did nearly all `CLAUDE_CODE_*` variables. So Claude Code fetched its remote settings on abc's side only, and with those its instructions were others: the paragraph "When you have enough information to act, act. Do not re-derive facts already established in the conversation …" was there in 45 of 45 runs without abc and in none of the 45 through abc. How much of the figures below comes from that is not known; abc's side has to be run again.
+**abc's side was run twice, and the second time counts.** The benchmark sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, with which Claude Code sends nothing but the model's requests. abc took that variable away, as it did nearly all `CLAUDE_CODE_*` variables. So in the first run (abc at acd21af) Claude Code fetched its remote settings on abc's side only, and its instructions lacked a paragraph: "When you have enough information to act, act. Do not re-derive facts already established in the conversation …" was there in 45 of 45 runs without abc and in none of the 45 through abc. After the repair all 45 of abc's runs were done again the next day, and the paragraph was there in 45 of 45. Claude Code's own side was not run again.
 
-| | Claude Code by itself | Through abc | Difference |
-| --- | --- | --- | --- |
-| Solved | 39 of 45 | 41 of 45 | |
-| Tokens sent | | | 9.6% fewer |
-| Tokens written by the model | | | 5.9% more |
-| Calls to the model | | | 5.1% more |
-| Cost at list prices | | | 0.5% more |
+| Against Claude Code by itself | Through abc | abc's first run, not set up alike |
+| --- | --- | --- |
+| Solved (by itself: 39 of 45) | 39 of 45 | 41 of 45 |
+| Tokens sent | 2.8% fewer | 9.6% fewer |
+| Tokens written by the model | 3.5% more | 5.9% more |
+| Calls to the model | 5.4% more | 5.1% more |
+| Cost at list prices | 1.0% less | 0.5% more |
 
-- **Solved.** The same tasks but one. `dna-insert` was solved 0 of 3 times by Claude Code and 2 of 3 through abc. Claude Code's safety check moved that task from Opus 5.6 to Opus 4.8 on both sides, and three tries are too few to call it a difference. `filter-js-from-html` failed 3 of 3 on both sides, each time because a clean page did not come through unchanged. All other tasks were solved each time.
-- **Fewer tokens, the same cost.** abc's first call is smaller, 13,598 tokens against 18,002 (medians). But text that is sent again from the cache makes up only about a tenth of the cost, and what the model writes about half. abc sent fewer tokens in 10 of the 15 tasks and was cheaper in 7.
-- **The one that stands out** is `headless-terminal`: 256% more tokens and 118% more cost through abc, as the model tested its own work for many more rounds in two of the three tries. In one of the two it hunted a real fault, a Ctrl-C that got lost in 17% of tries, for eight rounds; in the other it chose to draw the screen with another package and then measured its speed. The missing paragraph asks for the opposite, so it may be the cause; three tries cannot prove it.
+- **No real difference.** Single tasks go from 51% fewer tokens (`sanitize-git-repo`) to 33% more (`cobol-modernization`, `headless-terminal`, `regex-chess`), with three tries each; differences of a few percent in the whole are well within that. abc sent fewer tokens in 8 of the 15 tasks and was cheaper in 7.
+- **Solved.** The same tasks on both sides, each 3 of 3 or 0 of 3. `dna-insert` was solved by neither: Claude Code's safety check moved it from Opus 5.6 to Opus 4.8 on both sides. The 2 of 3 of abc's first run did not come again. `filter-js-from-html` failed each time because clean pages did not come through unchanged.
+- **A smaller start saves little here.** abc's first call is 13,170 tokens against 18,002 (medians). But text that is sent again from the cache makes up only about a tenth of the cost, and what the model writes about half.
+- **`headless-terminal`,** 256% more tokens through abc in the first run, was 33% more in the second: 5, 5 and 8 calls a try, against 4, 4 and 5 by itself, where the first run had 5, 12 and 15. That fits the missing paragraph as the cause; three tries cannot prove it.
 - **How far this is from the aim** in `AGENTS.md` (75% fewer tokens and at least 60% less of a plan's limits): far. On tasks like these the saving has to come from what is written and from new text, not from a smaller start.
 - **Not tested here:** sub-agents and messages sent into a running turn, which `abc -p` does not have, and every agent but Claude Code.
-- The run was stopped twice, as the PC ran low on memory, and went on where it was; a try that was cut off was done again from the start. No try ended in an error.
+- **Stops.** Each time the PC ran low on memory (twice in the first run, once in the second) the runs went on where they were, and a try that was cut off was done again from the start. So was one try of `torch-pipeline-parallelism` in the second run: the laptop's battery ran out, and the benchmark counted two hours of sleep as working time. That was decided before its result was known. No try that counts ended in an error. Other work ran on the PC during some of abc's second runs, so how long they took is not reported.
 - **The fault, repaired** (branch `helper-tools`). From a terminal every `CLAUDE_CODE_*` variable the user set now reaches Claude Code, but for the marks of a running session and three things abc decides itself (the effort, going on with a turn that was cut off, the name of a project's folder). Checked with Claude Code 2.1.358 in empty config folders against a stand-in for the model's server: by itself it had the paragraph in 4 of 4 starts with the switch and 0 of 3 without; through `abc -p` with the switch the old version did not have it and the repaired one does. The owner's own sessions on this PC had the paragraph all along, in 700 of 700, abc's included.
 
 ## MCP servers for sub-agents (2026-12-25, Windows 11, branch `helper-tools`)
