@@ -290,7 +290,9 @@ class Phone:
             skip = [option for option in event.options if option.kind == "deny"]
             rows += [_row([self._choice(ask, option) for option in skip])] if skip else []
         else:
-            shown = [self._choice(ask, option) for option in event.options[:25]]
+            # a key is given at the PC and never here: from here it can be refused
+            offered = [option for option in event.options if event.kind != "key" or option.kind == "deny"]
+            shown = [self._choice(ask, option) for option in offered[:25]]
             rows = [_row(shown[n:n + 5]) for n in range(0, len(shown), 5)]
 
         async def show() -> None:
@@ -681,4 +683,6 @@ def _ask_text(event: ApprovalRequested) -> str:
         said += _files(event)
     elif event.detail:
         said.append(_block(event.detail))  # whole: the yes is for all of it
+    if event.kind == "key":
+        said.append("*Paste it at the PC, never here. From here you can only refuse it.*")
     return "\n".join(line for line in (*said, event.question) if line)

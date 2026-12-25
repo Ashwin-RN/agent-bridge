@@ -4,6 +4,8 @@
     abc key run --with GH_TOKEN -- gh repo list      an agent runs a program with a key in its environment; the owner is
                                                      asked first
     abc key result t3-1f2a --lines 40-120            what a run gave, again or a part of it
+    abc key need STRIPE_KEY --in .env --why TEXT     an agent asks the owner for a key, which goes into that file, or without
+                                                     `--in` to the keys kept; the agent learns only that it is there
     abc key add GH_TOKEN                             the owner keeps one: abc asks for it, and nothing shows
     abc key remove GH_TOKEN                          the owner takes it out
     abc key ask GH_TOKEN                             the owner is asked again before each command with it
@@ -40,7 +42,11 @@ def build_parser() -> argparse.ArgumentParser:
     result = does.add_parser("result", help="what a run gave, or a part of it")
     result.add_argument("id")
     result.add_argument("--lines", default="", metavar="START-END")
-    for one in (run, result):
+    need = does.add_parser("need", help="ask the owner for a key; you are told that it is there, and never see it")
+    need.add_argument("name")
+    need.add_argument("--in", dest="file", default="", metavar="FILE", help="the env file it goes into; without it abc keeps it for `abc key run`")
+    need.add_argument("--why", default="", metavar="TEXT", help="what it is for, and where the owner finds it")
+    for one in (run, result, need):
         one.add_argument("--wait", type=seconds, default=WAIT, metavar="SECONDS", help=f"at most {wire.MAX_WAIT:.0f}")
     for word, about in (("add", "keep a key: abc asks for it, and nothing shows"), ("remove", "take a key out"),
                         ("ask", "ask again before each command with this key")):
@@ -71,7 +77,7 @@ def main(argv: Sequence[str] | None = None, *, environ: Any = None, stdout: Any 
         args = parse(list(sys.argv[1:] if argv is None else argv))
     except SystemExit as exc:
         return int(exc.code or 0) if isinstance(exc.code, int) else 2
-    if args.do in ("run", "result") or args.do == "list" and window(environ)[0]:
+    if args.do in ("run", "result", "need") or args.do == "list" and window(environ)[0]:
         return ask("key", dict(vars(args)), getattr(args, "wait", 0.0) + ASKED_SECONDS, NO_WINDOW, environ, stdout, stderr)
     return _owner(args, stdout, stderr, state_dir, tty, hidden)
 

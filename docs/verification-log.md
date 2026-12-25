@@ -556,3 +556,35 @@ In the comparison of job types on this day, one job spent 128 of its 201 seconds
 - **A changed file never gives its old text.** The text is kept under the path and a mark of the content. This holds too when two quick writes get the same time from Windows.
 - **The owner's rules still hold.** The file is opened through the same check at every look, so one that was denied in between is refused although its text is kept.
 - **Tests:** 4 new ones, each seen failing with its part broken.
+
+## The private chat, and a key an agent asks for (2026-12-25, Windows 11, branch `private-chat`)
+
+`/private` has a chat with a model that runs on this PC, Qwen 3.5 4B by Ollama, opened with Tab. With `abc key need NAME --in FILE` an agent asks for a key that it never sees.
+
+**Tried on the laptop, with made-up keys.** No graphics card of its own, nothing beside the model, `qwen3.5:4b`.
+
+Thirteen requests in one conversation, such as a key out of a copied web page into `.env`, a key into the store, a setting, a Windows variable (in a test place of the registry), a letter, a sum and a mail. Twelve were right. The first answer came after 42 s, the time to read its rules included, each later one began after 3 to 21 s, and no key was repeated. The thirteenth, two sentences to a landlord, it wanted to put into a file, although a new rule told it not to. More words did not help: in a harder test of 7 requests, 4 for a text, 2 for a file and a setting, it made or changed a file each time, 3 of 7 right. So abc now sees to it: when the owner's message names no file, the first try to make or change one is turned back, and a second goes on to the question. With that 7 of 7 were right, and so was the mail. It has a price: a text the model first wrote for a file it writes again.
+
+**In the real window,** in a hidden terminal: a key went from a pasted page into `.env`, a sum was worked out, a story stopped with Esc, and `/clear` forgot all. Claude Haiku 5.5 asked for a key with `abc key need`, got it into `.env`, and heard only that it is there. Both times the key was in that file and in none of the others written meanwhile, those of Claude Code and Ollama among them, and no part of Ollama was left running.
+
+**Two reviews,** of the first version. Claude Fable 5.2 (xhigh) ran the code and found 26 faults: 2 high, 7 medium, 17 low. Gemini 4 Neon (high) read it and found 23, many of them the same. Each was held against the code first. All high and medium ones are repaired, and nearly all low ones. What mattered most:
+
+- **A line of an env file could be taken for a part of the one before it.** After `DIR='C:\data\'` abc looked for the closing quote in another way than it reads env files elsewhere, so a change could take the next lines with it. It now changes only the piece that its own reader takes for the value, and keeps the comment behind it and the line ends of all others.
+- **A value from a file passed for one the owner wrote.** The question said "as you wrote it" and showed only the ends, also when the model had it from a README. It is now shown whole, with the file's name.
+- **A key that the model cut short passed.** It stood letter for letter in what the owner wrote, as a piece. It now has to stand there whole.
+- **A piece of a path the owner wrote opened the folders above it,** and `~` in a sentence the home folder. Only a whole path counts now.
+- **A folder changed for a link between the question and the yes** led the write out of the project.
+- **A fault nobody had foreseen ended the whole window,** such as a key store that cannot be read. It is now a line in the chat.
+- **Esc after the yes** left the owner and the model without word of whether the change was made.
+- **Enter pressed while still typing** answered a question that had just come up.
+- **For `abc key need`:** a key pasted with another name in front, or with the name in small letters, went into the file with that name as part of it; a file changed since the question was written over; the screen for the key stayed when the agent no longer waited.
+
+One fault neither review named came up during the repairs: python-dotenv cannot read `DIR='C:\data\'` and loses the lines behind it. abc refuses to write a value that programs read in different ways.
+
+**Not repaired, on purpose.** A path inside a letter that the owner pasted counts as written by the owner, as abc cannot tell the two apart. From the phone, a yes can put a key that abc keeps already into the file it names. In files other than env files a key is not checked letter for letter; the owner sees the text whole. The docs say all three. One finding did not hold: abc does warn when Git tracks a file that `.gitignore` names.
+
+**Tests.** 74 new ones in Python, which make 126 cases, and 14 in the window. 73 of the repaired behaviours were broken on purpose, each by itself, and each was noticed in the end; two were not at first, and their tests were made sharper.
+
+**The full suite,** for this branch and `page-files` together: six files at a time and those that time things alone, 17 minutes: 4,877 passed, 2 skipped, 1 failed. The failure was a test of time, `test_the_guard_on_a_long_paste_takes_time_in_step_with_its_length`: it allows 5.0 s and took 5.16 with five other files beside it. Alone it passed six times out of six, in about 1.5 s, and the code it times is the same as before. The suite was not run a second time. The two skipped ones need the right to make symlinks. After it only this page changed.
+
+**Not tested:** a PC with a graphics card, a larger model, macOS and Linux.

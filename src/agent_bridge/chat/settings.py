@@ -31,6 +31,8 @@ in it is a value of the wrong type. `theme`, `scene` and `vim` are kept here for
 Discord is off. It is a string of digits, as JSON's numbers do not hold one whole everywhere. `discord_name` is what the
 owner calls this PC, at the head of its chats' threads there (`abc discord name`).
 
+`private_model` names another of Ollama's models on this PC for the private chat (`private_chat/`); it is set in the file.
+
 `claude_start` turns back on the parts of Claude Code's start that abc leaves out by default (the small start, see
 `claude.py`): each of `CLAUDE_SWITCHES` set to true is put back, and `all` true starts Claude Code as it starts by
 itself. A part set to false, or not there, stays out. A key in it that this abc does not know is no problem (a later
@@ -212,6 +214,7 @@ class Settings:
     updates: str | None = None  # one of `UPDATES`, when the file sets it
     discord_user: str | None = None  # the owner's Discord user ID, when Discord is on
     discord_name: str | None = None  # what they call this PC there
+    private_model: str | None = None  # of Ollama's on this PC, for the private chat, when the file names one
     jobs: dict[str, str] = field(default_factory=dict)  # kind of job: backend, model and level, in one line
     avoid: list[str] = field(default_factory=list)  # families of models (`pick.family`) no job goes to unasked
     problem: str | None = None
@@ -266,6 +269,7 @@ class Settings:
         self.updates = values.updates
         self.discord_user = values.discord_user
         self.discord_name = values.discord_name
+        self.private_model = values.private_model
         self.jobs = values.jobs
         self.avoid = values.avoid
         return None
@@ -391,6 +395,11 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
             settings.discord_name = raw["discord_name"]
         else:
             bad.append("discord_name")
+    if "private_model" in raw:
+        if _text(raw["private_model"]):
+            settings.private_model = raw["private_model"]
+        else:
+            bad.append("private_model")
     jobs = raw.get("jobs")
     if "jobs" in raw and not isinstance(jobs, dict):
         bad.append("jobs")

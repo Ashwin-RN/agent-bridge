@@ -90,7 +90,7 @@ Commands that work with every agent:
 | `/fast` | The agent's own faster tier, on or off for this session, where the agent offers one (see below). |
 | `/rc [name]` | Puts this chat on your phone, through Discord; `/rc off` takes it off and deletes its thread there ([From your phone](#from-your-phone-discord)). |
 | `/update` or `/install` | Installs the newer Claude Code or Codex abc found, once this window has closed. `/update always` does it unasked from then on, `/update ask` goes back to saying so first, `/update off` stops looking. Antigravity updates itself. |
-| `/private` | Keeps your keys and passwords for your agents' commands, without the agent seeing them ([Keys](#keys-for-your-agents-commands-private-and-abc-key)). |
+| `/private` | Keeps your keys and passwords for your agents' commands, without the agent seeing them ([Keys](#keys-for-your-agents-commands-private-and-abc-key)). Tab there opens a chat with a model on this PC, for what should not leave it ([The private chat](#the-private-chat)). |
 | `/run` | Goes through the stages a folder lists in its `abc.md` ([Work in stages](#work-in-stages-abcmd-and-run)). In a folder without one, `/run` is the agent's own command, where it has one. |
 | `/ask QUESTION @file` | Asks four free models of different makers the same question and shows their answers side by side ([Other opinions](#other-opinions-ask-and-abc-ask)). |
 | `/jobs` | Which model each kind of sub-agent job goes to. `/jobs KIND MODEL` gives a kind of job a model of your choice, with a level if you like: `/jobs edit terra medium` puts jobs of the kind `edit` on Terra at medium. `/jobs edit auto` gives the choice back to abc. `/jobs avoid luna` keeps every job off Luna unless you name it, and `/jobs allow luna` ends that. Under the list, once jobs have run: how each model did so far. |
@@ -394,6 +394,10 @@ Some commands need a secret: a token for an online service, or a password. If yo
 
 **Sub-agents.** One that edits can ask you for a command with a key, under its own name. One that only reads gets none.
 
+**When an agent needs a key you have not kept.** It asks with `abc key need PAY_KEY --in .env.local --why "for the checkout page"`. You see which key, which file and what for, and paste the key on the same screen, as dots. abc writes that one line, with the comment behind it if there is one, and leaves every other line as it was. The agent hears that the key is there, and not what it is. Without `--in` the key goes into the encrypted store, and the agent uses it with `abc key run`. That is the safer of the two: an agent that opens a file can read the key in it. The question ends with the agent's turn, and the screen for the key closes with it.
+
+abc refuses a few things there and says why: a paste that begins with another name than the one asked for, a file that got a value for that name while you were looking, and a value that programs read from an env file in different ways (a quote together with `$` or `\`, or a `\` at its end).
+
 **What it does not do:**
 
 - It cannot vouch for the program. One that gets a key can send it somewhere or write it to a file. Read the command before you say yes, and look at a script the agent has just written.
@@ -402,6 +406,31 @@ Some commands need a secret: a token for an online service, or a password. If yo
 - A key you type into the ordinary prompt has gone to the agent. abc cannot take it back: make a new one at the service.
 - abc runs the program without a shell, so `|`, `>` and `$NAME` do nothing. Where a command needs them, the agent has to name the shell: `bash -c '...'`.
 - It works in abc's window on Windows. `abc -p`, macOS and Linux do not have it yet.
+
+
+### The private chat
+
+`/private`, then Tab: a chat with a model that runs on this PC, for what you would not send to a provider. Paste a page with keys on it and say "put the secret key into .env as STRIPE_KEY", ask what a letter says, or have it add up your costs.
+
+**What it needs.** [Ollama](https://ollama.com/download), and the model once: `ollama pull qwen3.5:4b` (3.3 GB). abc starts it when you first open the chat, with a server of its own that only this PC can reach, and ends it when nothing was asked for five minutes, and with the window. It takes about 4.5 GB of memory meanwhile. On a PC without a graphics card the first answer begins about ten seconds after you send it, once the model has read its rules and what is in the folder. That takes about 40 seconds, and you can write in that time. Another of Ollama's models is set with `"private_model": "NAME"` in `chat/config.json`. A model that Ollama runs in its cloud is refused.
+
+**What it knows from the start.** The files of the folder, the names of the variables in its env files and in Windows, and the names of the keys abc keeps. Names alone: a value it sees only when it reads a file or you write it.
+
+**What it can do:**
+
+- read and list files in this folder, `.env` included, and calculate;
+- put a value into an env file, keep a key in the store of `/private`, set a Windows variable;
+- change a piece of text in a file, or make a new file.
+
+It cannot run a command, delete anything or go online. What you ask it to write, such as a letter, it answers in the chat: when your message names no file, abc turns its first try to make or change one back. Outside this folder it reaches only a file or a folder whose whole path, from the drive or `~` on, stands in what you wrote or pasted there. Git's own files and abc's folder are closed to it.
+
+**You see each change first,** the old line and the new one, and nothing is written before your yes. A long value of yours is shown by its ends. A small model now and then copies a long key wrong or leaves out its end. So abc takes a value of eight characters or more for an env file, the store or Windows only when it stands whole and letter for letter in what you wrote or in a file that was read. One that stands only in a file is shown whole, with the name of the file: you did not write it, so look at it. In any other file, such as a JSON file, abc does not check a key this way: you see the text as it will be written. If the file changed while you looked, nothing is written. A yes counts only when you have stopped typing for a moment, so the message you are still writing answers nothing.
+
+**abc checks the work, not another model.** After each change it reads the file, the store or the variable back and compares it with what you agreed to. Before that it refuses what a small model typically gets wrong: a value put into an env file in any way but as a whole line, a variable taken out that you did not name, a change that runs two words together, and one after which a JSON or TOML file could not be read. What no program can tell is whether it is the key you meant, so look at the name, the file and the ends of the value.
+
+**What it is not.** It is a small model. It does well at finding, copying and placing things, and at short questions about a text. Give anything harder to your agent, without the secret. Check what it says about a long text: about 12,000 characters of a file is what it reads at once.
+
+`/clear` there forgets the conversation. So does closing the window; abc keeps it nowhere.
 
 ### Other opinions: `/ask` and `abc ask`
 

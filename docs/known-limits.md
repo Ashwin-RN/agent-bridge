@@ -147,6 +147,11 @@ What abc and the bridge cannot do yet, what has not been checked, and what may s
 - **`abc key`: a small model may not follow it.** On 25 December 2026 a command with a made-up key was run in real sessions by Claude Code (Haiku 5.5), Codex (GPT-6.3 Astra) and agy (Gemini 4 Neon). Of NVIDIA's free models, Nemotron 3.5 Lightning once made up a value and Nemotron 3.5 Super once asked for the key itself. Since then abc adds how to use a key to a message that names it, and both used it, in one run each. Name the key in your message. Not tried with OpenRouter's models.
 - **`abc key`: Claude Code asks once more when the agent joins commands.** Haiku put `cd` in front of `abc key run`. Claude Code then asks about its own command first, and abc about the key after it.
 
+- **The private chat: Windows alone so far, and one model tried.** On 25 December 2026 Qwen 3.5 4B did eleven made-up jobs on a PC without a graphics card: keys from a pasted page into `.env`, a key into the store, a Windows variable, a change to a config file, questions about a letter and a sum. No value was copied wrong. Two changes were: a new line put in the place of another, and `DEBUG=false=true`. abc now refuses both kinds, and the model then did it right. It still misreads now and then.
+- **The private chat: it holds about 20,000 characters.** Of a longer conversation the oldest messages are no longer sent to the model, though you still see them.
+- **The private chat: a path with a blank in it.** Put it in quotes. Without them abc cannot tell where it ends, and the part before the blank counts as a path you wrote too.
+- **`abc key need`: the question ends with the agent's turn.** An agent that asks and does not wait finds it gone, and has to ask again.
+
 ## The work record, the fresh start and carrying on
 
 - **abc's tracing: the savings are estimates.** A shortened result is counted at 4 characters a token and taken to stay in the conversation, with no compaction, for every later call of the run. The small start's figure is the measured size of the parts left out. Model names of NVIDIA and agy are checked by their shape only. Nothing is recorded until `abc migrate --apply` has made the table.

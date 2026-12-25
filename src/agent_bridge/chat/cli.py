@@ -615,7 +615,7 @@ MCP_WORDS = ("list", "add", "import", "login", "helpers", "ask", "remove", "-h",
 WINDOW_COMMANDS = {"agent": "agent_bridge.chat.agents.client", "page": "agent_bridge.chat.pages.command",
                    "skill": "agent_bridge.chat.skills", "tool": "agent_bridge.chat.tools.command",
                    "key": "agent_bridge.chat.tools.key_command", "ask": "agent_bridge.chat.panel.command"}
-KEY_WORDS = ("list", "run", "result", "add", "remove", "ask", "-h", "--help")  # `tools/key_command.py`; `abc key to the plan` is a message
+KEY_WORDS = ("list", "run", "result", "need", "add", "remove", "ask", "-h", "--help")  # `tools/key_command.py`; `abc key to the plan` is a message
 
 
 def _a_message(argv: Sequence[str]) -> bool:

@@ -143,7 +143,8 @@ def _without(allowed: Mapping[str, Any], name: str) -> dict[str, Any]:
 
 # --- what the owner pastes ------------------------------------------------------------------------------------------
 
-_LINE = re.compile(r"\s*(?:export\s+)?(" + NAME.pattern + r")\s*=[ \t]*(.*)", re.DOTALL)
+_LINE = re.compile(r"\s*(?:export\s+)?(" + NAME.pattern + r")\s*=(.*)", re.DOTALL)
+CLOSED = {'"': re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL), "'": re.compile(r"'([^']*)'", re.DOTALL)}  # a value between quotes, whole
 _ESCAPES = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
 
 
@@ -156,30 +157,7 @@ def parsed(text: str, name: str = "") -> dict[str, str]:
             raise KeysError("A key's name is letters, digits and _, and does not start with a digit.")
         found = {name: text.strip()}
     else:
-        found, lines, number = {}, text.split("\n"), 0
-        while number < len(lines):
-            line, first = lines[number], number + 1
-            number += 1
-            if not line.strip() or line.lstrip().startswith("#"):
-                continue
-            if (match := _LINE.fullmatch(line)) is None:
-                raise KeysError(f"Line {first} is not NAME=VALUE. A value of several lines goes in double quotes.")
-            value = match[2]
-            if value[:1] in ('"', "'"):
-                sign = value[0]
-                closed = re.compile(r'"((?:[^"\\]|\\.)*)"' if sign == '"' else r"'([^']*)'", re.DOTALL)
-                while (whole := closed.match(value)) is None and number < len(lines):
-                    value += "\n" + lines[number]
-                    number += 1
-                if whole is None:
-                    raise KeysError(f"The {sign} that opens the value of {match[1]} is not closed.")
-                if (after := value[whole.end():].strip()) and not after.startswith("#"):
-                    raise KeysError(f"The value of {match[1]} goes on after the quote that closes it. Paste that key alone, without its "
-                                    "name and quotes: abc then asks for the name.")
-                value = re.sub(r"\\(.)", lambda at: _ESCAPES.get(at[1], at[0]), whole[1], flags=re.DOTALL) if sign == '"' else whole[1]
-            else:
-                value = re.sub(r"\s+#.*", "", value).strip()
-            found = {one: kept for one, kept in found.items() if one.upper() != match[1].upper()} | {match[1]: value}
+        found = variables(text)
     if not found:
         raise KeysError("There is no key in that. Write NAME=VALUE.")
     if empty := [one for one, value in found.items() if not value]:
@@ -187,6 +165,53 @@ def parsed(text: str, name: str = "") -> dict[str, str]:
     if held := [one for one, value in found.items() if "\0" in value]:
         raise KeysError(f"The value of {', '.join(held)} holds a character no program can be given.")
     return found
+
+
+def variables(text: str) -> dict[str, str]:
+    """Those of the lines of an `.env` file, also the ones without a value. Raises `KeysError`, as `parsed`."""
+    found: dict[str, str] = {}
+    lines, number = text.split("\n"), 0
+    while number < len(lines):
+        line, first = lines[number], number + 1
+        number += 1
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if (match := _LINE.fullmatch(line)) is None:
+            raise KeysError(f"Line {first} is not NAME=VALUE. A value of several lines goes in double quotes.")
+        value = match[2].lstrip(" \t")
+        if value[:1] in CLOSED:
+            sign = value[0]
+            while (whole := CLOSED[sign].match(value)) is None and number < len(lines):
+                value += "\n" + lines[number]
+                number += 1
+            if whole is None:
+                raise KeysError(f"The {sign} that opens the value of {match[1]} is not closed.")
+            if (after := value[whole.end():].strip()) and not after.startswith("#"):
+                raise KeysError(f"The value of {match[1]} goes on after the quote that closes it. Paste that key alone, without its "
+                                "name and quotes: abc then asks for the name.")
+            value = re.sub(r"\\(.)", lambda at: _ESCAPES.get(at[1], at[0]), whole[1], flags=re.DOTALL) if sign == '"' else whole[1]
+        else:
+            value = re.sub(r"\s+#.*", "", match[2]).strip()  # with a blank before it, `#` begins a comment also where no value is
+        found = {one: kept for one, kept in found.items() if one.upper() != match[1].upper()} | {match[1]: value}
+    return found
+
+
+_NAMED = re.compile(r"(?:[ \t]*(?:#[^\n]*)?\n)*\s*(?:export\s+)?(" + NAME.pattern + r")[ \t]*=[ \t]*[^\s=]")
+
+
+def pasted(text: str, name: str) -> str:
+    """The value of `name` in what the owner pasted for it: the key alone, or lines of an `.env` file with that name among
+    them. Raises `KeysError`: a line with another name is not the key."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    first = _NAMED.match(text)
+    its = re.match(rf"(?:[ \t]*(?:#[^\n]*)?\n)*\s*(?:export\s+)?{name}\s*=", text, re.IGNORECASE)
+    # small and capital letters before the first `=`, as in `AccountName=x;`, are a connection string's
+    if its is None and (first is None or not (first[1].isupper() or first[1].islower())):
+        return parsed(text, name)[name]
+    for one, value in parsed(text).items():
+        if one.upper() == name.upper():
+            return value
+    raise KeysError(f"That begins with another name than {name}. Paste the key alone. If all of it is the key, write {name}= before it.")
 
 
 # --- a command ------------------------------------------------------------------------------------------------------

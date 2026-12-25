@@ -28,6 +28,15 @@ pub enum Wish {
     /// With the name typed for it, when the text has none.
     Keep(String, String),
     Remove(String),
+    /// The key an agent asked for, with the id of its question.
+    Give(String, String),
+}
+
+/// A key an agent needs.
+struct Need {
+    question: String,
+    name: String,
+    about: String,
 }
 
 #[derive(Default)]
@@ -38,6 +47,7 @@ pub struct Keys {
     /// What went to abc, until it answers: it comes back when it is refused.
     sent: Option<(String, String)>,
     names: Vec<String>,
+    need: Option<Need>,
     /// The name the arrows are on, and whether Delete was pressed on it.
     at: Option<usize>,
     sure: bool,
@@ -90,6 +100,15 @@ fn hidden(text: &str) -> Vec<Range<usize>> {
     text.split('\n').map(line).collect()
 }
 
+/// The same for a key an agent asked for: only that key's own name shows, as any other may be a part of the key.
+fn hidden_but(name: &str, text: &str) -> Vec<Range<usize>> {
+    let shows = named(text).filter(|&end| {
+        let word = text[..end - 1].trim();
+        word.strip_prefix("export ").unwrap_or(word).trim_start().eq_ignore_ascii_case(name)
+    });
+    std::iter::once(shows.unwrap_or(0)..text.len()).collect()
+}
+
 /// Whether the quote stands in the text, other than after a `\` between double ones.
 fn closes(text: &str, quote: char) -> bool {
     let mut escaped = false;
@@ -105,6 +124,22 @@ impl Keys {
         let mut keys = Keys::default();
         keys.editor.set(text);
         keys
+    }
+
+    /// For one key an agent asked for: `about` says where it goes.
+    pub fn needed(question: &str, name: &str, about: &str) -> Keys {
+        let need = Need { question: question.into(), name: name.into(), about: about.into() };
+        Keys { need: Some(need), ..Keys::default() }
+    }
+
+    /// The question of the agent's it is open for.
+    pub fn question(&self) -> Option<&str> {
+        self.need.as_ref().map(|need| need.question.as_str())
+    }
+
+    /// Whether the key the agent asked for is on its way to abc.
+    pub fn gives(&self) -> bool {
+        self.need.is_some() && self.sent.is_some()
     }
 
     pub fn key(&mut self, key: &KeyEvent) -> Option<Wish> {
@@ -149,6 +184,10 @@ impl Keys {
         self.note.clear();
         let text = self.editor.text.clone();
         self.editor = Editor::default(); // with what it could undo
+        if let Some(need) = &self.need {
+            self.sent = Some((text.clone(), String::new()));
+            return Some(Wish::Give(need.question.clone(), text));
+        }
         let sent = match self.value.take() {
             Some(value) => (value, text.trim().to_string()),
             None if is_file(&text) => (text, String::new()),
@@ -202,8 +241,12 @@ impl Keys {
 
     pub fn draw(&mut self, width: usize, palette: &Palette) -> Sheet {
         let mut sheet = Sheet { colour: Some(COLOUR), ..Sheet::default() };
-        sheet.say(palette, &[("Private: keys for your agents' commands".into(), TITLE)]);
-        let about = if self.value.is_some() {
+        let title = self.need.as_ref().map(|need| format!("Private: {} for your agent", need.name));
+        sheet.say(palette, &[(title.unwrap_or("Private: keys for your agents' commands".into()), TITLE)]);
+        let about = if let Some(need) = &self.need {
+            sheet.words(palette, &need.about, "TEXT", 0, width);
+            "Paste the key alone. It shows as dots, and your agent hears only that it is there."
+        } else if self.value.is_some() {
             "What is this key called? Your agents ask for it by this name, such as GITHUB_TOKEN."
         } else {
             "Paste NAME=VALUE, the lines of an .env file, or only the key. It goes into Windows' encrypted store, and not to \
@@ -211,7 +254,11 @@ impl Keys {
         };
         sheet.words(palette, about, "DIM", 0, width);
         sheet.say(palette, &[]);
-        self.editor.hidden = if self.value.is_some() { Vec::new() } else { hidden(&self.editor.text) };
+        self.editor.hidden = match &self.need {
+            Some(need) => hidden_but(&need.name, &self.editor.text),
+            None if self.value.is_some() => Vec::new(),
+            None => hidden(&self.editor.text),
+        };
         let lines = self.editor.layout(width, BOX_ROWS);
         sheet.editor = Some((sheet.lines.len(), lines));
         sheet.lines.resize_with(sheet.lines.len() + lines + 1, Default::default);
@@ -234,9 +281,10 @@ impl Keys {
             sheet.say(palette, &[(format!("  {} in all", self.names.len()), "DIM")]);
         }
         let hint = match (&self.value, self.names.is_empty()) {
+            _ if self.need.is_some() => "Enter to give it · Esc to refuse it",
             (Some(_), _) => "Enter to keep it · Esc to go back",
-            (None, true) => "Enter to keep it · Esc to close",
-            (None, false) => "Enter to keep it · ↑/↓ then Delete to take one out · Esc to close",
+            (None, true) => "Enter to keep it · Tab to chat about it · Esc to close",
+            (None, false) => "Enter to keep it · ↑/↓, Delete to take one out · Tab to chat · Esc to close",
         };
         sheet.say(palette, &[(hint.into(), "DIM")]);
         sheet

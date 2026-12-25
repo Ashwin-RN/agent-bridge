@@ -106,7 +106,7 @@ def plain(line: object, folder: str, pages: Path) -> bool:
     if given[1] == "ask":
         return args.do == "result" or all(inside(one, folder) for one in args.files)
     if given[1] == "key":
-        return args.do in ("list", "run", "result")
+        return args.do in ("list", "run", "result", "need")
     if given[1] == "tool":
         file = getattr(args, "file", None)
         return file is None or not glob.has_magic(file) and inside(file, folder)

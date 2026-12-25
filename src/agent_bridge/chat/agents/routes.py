@@ -54,7 +54,8 @@ WINDOW_ENV = (*wire.WINDOW_ENV, *wire.PASS_ENV)  # how a lead, or another job, r
 # A lead's standing line (`SessionOptions.agents_note`): sent with every session, so as short as it can be.
 PAGE_NOTE = ('Web pages, PDFs and long documents: `abc page URL-or-FILE "question"` gives the passages that answer; '
              "ask again in the page's own words when they do not. Never fetch them whole.")
-KEY_NOTE = "Never ask for a secret key in the chat: `abc key list` names those the owner keeps for you, and says how to use one."
+KEY_NOTE = ("Never ask for a secret key in the chat: `abc key list` names those the owner keeps for you, and says how to use one; "
+            '`abc key need NAME [--in .env] --why "TEXT"` asks the owner for another, unseen by you.')
 ASK_NOTE = '`abc ask "QUESTION" --files PATH...` asks four free models of other makers: only when the owner wants other opinions.'
 LEAD_NOTE = ("Sub-agents: in the shell, `abc agent start --kind " + "|".join(KINDS) + " --size " + "|".join(SIZES)
              + ' --name NAME --brief "TEXT" --files PATH... (all it is to read) [--mode edit] [--model MODEL]`. '

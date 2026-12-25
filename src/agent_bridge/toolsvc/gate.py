@@ -379,11 +379,13 @@ class Gate:
     def is_denied(self, real: Path) -> bool:
         return self.deny is not None and self.deny.matches(real)
 
-    def __init__(self, root: str | os.PathLike[str], hidden: tuple[str | os.PathLike[str], ...] = ()) -> None:
+    def __init__(self, root: str | os.PathLike[str], hidden: tuple[str | os.PathLike[str], ...] = (), *,
+                 secrets: bool = False) -> None:
         real = plain_path(Path(plain_path(Path(root))).resolve(strict=True))
         if not real.is_dir():
             raise NotADirectoryError(str(real))
         self.root = real
+        self.secrets = secrets  # whether secrets files are given too: only to the private chat, whose model runs on this PC
         # Folders inside the root that are never shown: abc's own state folder, when it lies there.
         self.hidden = tuple(plain_path(Path(plain_path(Path(h))).resolve()) for h in hidden)
 
@@ -411,7 +413,7 @@ class Gate:
                 raise Refused("a ':' inside a path (an alternate data stream) is not read")
         candidate = Path(given) if Path(given).is_absolute() else self.root / given
         lexical = candidate.parts[len(self.root.parts):] if inside(candidate, self.root) else ()
-        if is_secret(lexical) or is_secret(Path(given).parts):
+        if not self.secrets and (is_secret(lexical) or is_secret(Path(given).parts)):
             raise Refused(SECRET_REFUSED)
         if self.is_denied(Path(os.path.normpath(candidate))):  # said the same whether or not it exists
             raise Refused(DENIED)
@@ -432,8 +434,8 @@ class Gate:
             raise Refused(STATE_REFUSED)
         if self.is_denied(real):
             raise Refused(DENIED)
-        if is_secret(real.parts[len(self.root.parts):]) or secret_place(real.parts[:len(self.root.parts)],
-                                                                        real.parts[len(self.root.parts):]):
+        above, below = real.parts[:len(self.root.parts)], real.parts[len(self.root.parts):]
+        if not self.secrets and (is_secret(below) or secret_place(above, below)):
             raise Refused(SECRET_REFUSED)
         return real
 

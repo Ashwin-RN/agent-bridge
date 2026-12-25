@@ -437,7 +437,7 @@ class ApprovalRequested:
     """The agent wants to do something and waits for the user. The route supplies the answers."""
 
     request_id: str
-    kind: Literal["command", "edit", "tool", "mcp", "plan", "question", "other"]
+    kind: Literal["command", "edit", "tool", "mcp", "plan", "question", "key", "other"]  # `key`: a yes is `WindowCalls.give_key`
     title: str
     options: tuple[ApprovalOption, ...]
     tool: str | None = None
@@ -1039,6 +1039,28 @@ class WindowCalls(Protocol):
         nowhere else: into no message, history, record or log."""
 
     async def remove_key(self, name: str) -> KeysKept: ...
+
+    async def give_key(self, request_id: str, text: str) -> str:
+        """The key an agent asked for (an `ApprovalRequested` of kind `key`). Answers with where it is now."""
+
+    # The private chat (`private_chat/`), with a model on this PC. What it says comes as the answer to `private_next` and
+    # never as an event: an event goes to more than the window.
+
+    async def private_ready(self) -> str:
+        """Starts the model, so that it is ready for the first message. Answers with its name."""
+
+    async def private_say(self, text: str) -> None: ...
+
+    async def private_next(self) -> tuple[dict[str, Any], ...]:
+        """What came since the last call, waited for: `text` of the model, what was `did`, a change it wants to make
+        (`ask`, with its `id`, `title`, `lines` and `warn`), and the `end` of its turn."""
+
+    async def private_answer(self, asked: int, yes: bool) -> None: ...
+
+    async def private_stop(self) -> None: ...
+
+    async def private_clear(self) -> None:
+        """Forgets the conversation."""
 
     async def files(self) -> tuple[str, ...]:
         """The project's files, for `@`."""

@@ -1194,3 +1194,273 @@ fn a_line_with_a_key_is_not_brought_back_and_a_quick_esc_answers_no_question() {
     w.press(KeyCode::Esc);
     assert!(w.calls().is_empty() && w.shows("Run rm?"));
 }
+
+// --- the private chat ---
+
+/// The chat, open and with its model there.
+fn chat() -> Window {
+    let mut w = private(&["A"]);
+    w.press(KeyCode::Tab);
+    let (id, method, _) = w.only_call();
+    assert_eq!(method, "private_ready");
+    assert!(w.shows("It is starting"));
+    w.answer(json!({"id": id, "result": "small:4b"}));
+    w
+}
+
+/// Sends it a message, and gives the id of the call that waits for what comes.
+fn tell(w: &mut Window, text: &str) -> u64 {
+    w.write(text);
+    w.press(KeyCode::Enter);
+    let calls = w.calls();
+    assert_eq!((calls[0].1.as_str(), &calls[0].2), ("private_say", &json!({"text": text})));
+    assert_eq!((calls.len(), calls[1].1.as_str()), (2, "private_next"));
+    calls[1].0
+}
+
+#[test]
+fn what_is_written_in_the_private_chat_is_shown_there_and_nowhere_else() {
+    let mut w = chat();
+    assert!(w.shows("chat with small:4b on this PC") && !w.shows("It is starting"));
+    let next = tell(&mut w, "my key is made-up");
+    w.answer(json!({"id": next, "result": [{"kind": "text", "text": "It is "}]}));
+    let (next, method, _) = w.only_call();
+    assert_eq!(method, "private_next");
+    w.answer(
+        json!({"id": next, "result": [{"kind": "text", "text": "**kept**."}, {"kind": "did", "text": "Read a.txt"},
+        {"kind": "end", "text": ""}]}),
+    );
+    assert!(w.calls().is_empty(), "its turn has ended");
+    assert!(w.shows("❯ my key is made-up") && w.shows("It is kept.") && w.shows("Read a.txt"));
+    w.press(KeyCode::Esc);
+    assert!(!w.shows("made-up") && !w.shows("kept"));
+    w.press(KeyCode::Up);
+    assert_eq!(w.app.prompt.editor.text, "/private");
+    w.press(KeyCode::Enter); // the conversation is still there
+    assert!(w.shows("my key is made-up"));
+}
+
+#[test]
+fn a_change_the_private_chat_wants_to_make_is_shown_and_waits_for_a_yes() {
+    let ask = |id: u64| json!({"kind": "ask", "id": id, "title": "Change .env", "lines": ["- A=1", "+ A=2"], "warn": "Git takes it along."});
+    for (key, yes) in [(KeyCode::Enter, true), (KeyCode::Char('2'), false), (KeyCode::Esc, false)] {
+        let mut w = chat();
+        let next = tell(&mut w, "A is 2");
+        w.answer(json!({"id": next, "result": [ask(7)]}));
+        assert_eq!(w.only_call().1, "private_next");
+        assert!(w.shows("Change .env") && w.shows("- A=1") && w.shows("+ A=2") && w.shows("Git takes it along."));
+        w.press(KeyCode::Enter); // pressed as it came up: it was not for this
+        assert!(w.calls().is_empty() && w.shows("Change .env"));
+        w.app.chat.look();
+        w.press(key);
+        let (_, method, params) = w.only_call();
+        assert_eq!((method.as_str(), params), ("private_answer", json!({"asked": 7, "yes": yes})));
+        assert!(!w.shows("+ A=2"));
+    }
+}
+
+#[test]
+fn what_is_still_being_typed_is_no_answer_to_a_change_that_comes_up() {
+    let mut w = chat();
+    let next = tell(&mut w, "A is 2");
+    let ask = json!({"kind": "ask", "id": 7, "title": "Change .env", "lines": ["+ A=2"], "warn": ""});
+    w.answer(json!({"id": next, "result": [ask]}));
+    w.only_call();
+    w.app.chat.ask.as_mut().unwrap().1.look(); // it has been there for a while
+    for key in ['8', '0', '0', '1'] {
+        w.app.chat.key(&KeyEvent::from(KeyCode::Char(key)));
+        w.app.chat.key(&KeyEvent::from(KeyCode::Enter));
+    }
+    assert!(w.calls().is_empty() && w.shows("Change .env"));
+    w.app.chat.look();
+    w.press(KeyCode::Char('1'));
+    assert_eq!(w.only_call().2, json!({"asked": 7, "yes": true}));
+}
+
+#[test]
+fn a_model_that_answers_after_all_is_no_longer_said_to_be_missing() {
+    let mut w = private(&[]);
+    w.press(KeyCode::Tab);
+    let (id, _, _) = w.only_call();
+    w.answer(json!({"id": id, "error": {"code": 1, "message": "Ollama is not on this PC."}}));
+    let next = tell(&mut w, "And now?");
+    assert!(w.shows("Ollama is not on this PC."));
+    w.answer(json!({"id": next, "result": [{"kind": "text", "text": "Hello."}]}));
+    assert!(w.shows("Hello.") && !w.shows("Ollama is not on this PC."));
+}
+
+#[test]
+fn esc_stops_the_private_chats_answer_and_the_next_one_closes_it() {
+    let mut w = chat();
+    let next = tell(&mut w, "go on");
+    w.write("and");
+    w.press(KeyCode::Enter); // not while it answers
+    assert!(w.calls().is_empty() && w.shows("and") && w.shows("Working…"));
+    w.press(KeyCode::Esc);
+    assert_eq!(w.only_call().1, "private_stop");
+    w.answer(json!({"id": next, "result": [{"kind": "end", "text": "Stopped."}]}));
+    assert!(w.shows("Stopped.") && !w.shows("Working…") && w.calls().is_empty());
+    w.press(KeyCode::Esc);
+    assert!(w.calls().is_empty() && !w.shows("Private:"));
+}
+
+#[test]
+fn a_message_the_private_chat_does_not_take_comes_back_and_a_missing_model_is_said() {
+    let mut w = private(&[]);
+    w.app.paste("made-up", false); // a key half written stays, and out of the chat
+    w.press(KeyCode::Tab);
+    let (id, _, _) = w.only_call();
+    w.answer(json!({"id": id, "error": {"code": 1, "message": "Ollama is not on this PC."}}));
+    assert!(w.shows("Ollama is not on this PC.") && !w.shows("made-up"));
+    w.write("hello");
+    w.press(KeyCode::Enter);
+    let calls = w.calls();
+    w.answer(json!({"id": calls[0].0, "error": {"code": 1, "message": "Not now."}}));
+    assert!(w.shows("Not now.") && w.app.chat.editor.text == "hello");
+    w.press(KeyCode::Enter);
+    assert_eq!(w.only_call().1, "private_say", "one call waits already for what comes");
+    w.press(KeyCode::Tab);
+    assert!(w.shows("•••••••"));
+}
+
+#[test]
+fn another_theme_colours_the_private_chat_anew_too() {
+    let mut w = chat();
+    let next = tell(&mut w, "hello");
+    w.answer(json!({"id": next, "result": [{"kind": "end", "text": ""}]}));
+    w.shows("hello"); // drawn once in the first colours
+    let mut drawn = |anew: bool| {
+        if anew {
+            w.app.chat.painter.view.redo();
+        } else {
+            w.app.answer(Some(super::Asked::Saved("theme".into())), json!({"theme": "light"}));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal.draw(|frame| w.app.draw(frame)).unwrap();
+        terminal.backend().buffer().content().iter().map(|c| c.fg).collect::<Vec<_>>()
+    };
+    assert_eq!(drawn(false), drawn(true));
+}
+
+#[test]
+fn clear_leaves_nothing_of_the_private_chat() {
+    let mut w = chat();
+    let next = tell(&mut w, "made-up");
+    w.answer(json!({"id": next, "result": [{"kind": "end", "text": ""}]}));
+    w.write("/clear");
+    w.press(KeyCode::Enter);
+    assert_eq!(w.only_call().1, "private_clear");
+    assert!(!w.shows("made-up") && w.shows("small:4b"));
+    w.app.key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(w.app.chat.editor.text.is_empty());
+}
+
+#[test]
+fn a_question_of_the_agents_waits_while_the_private_chat_is_open() {
+    let mut w = chat();
+    w.approval("rm");
+    w.look();
+    assert!(w.shows("Your agent asks something") && !w.shows("Run rm?"));
+    let next = tell(&mut w, "1");
+    w.answer(json!({"id": next, "result": [{"kind": "end", "text": ""}]}));
+    w.press(KeyCode::Esc);
+    assert!(w.shows("Run rm?") && w.calls().is_empty());
+}
+
+/// An agent needs a key, and the user says that they paste it.
+fn needed() -> Window {
+    let mut w = Window::new();
+    ask_for_key(&mut w);
+    w
+}
+
+fn ask_for_key(w: &mut Window) {
+    w.say(
+        "ApprovalRequested",
+        json!({"request_id": "tool:1", "kind": "key", "heading": "Your agent needs PAY_KEY", "input": {"name": "PAY_KEY"},
+            "detail": "Change .env.local", "about": "An agent that reads this file sees the value.", "can_add_message": true,
+            "options": [{"id": "once", "label": "Yes, I paste it now", "kind": "allow_once"}, {"id": "no", "label": "No", "kind": "deny"}]}),
+    );
+    assert!(w.shows("Your agent needs PAY_KEY") && w.shows("Change .env.local"));
+    w.look();
+    w.press(KeyCode::Enter);
+    assert!(w.calls().is_empty() && w.shows("Private: PAY_KEY for your agent") && w.shows("Change .env.local"));
+}
+
+#[test]
+fn a_key_an_agent_needs_is_pasted_unseen_and_goes_by_a_call_of_its_own() {
+    let mut w = needed();
+    w.app.paste("made-up\n", false);
+    w.press(KeyCode::Tab); // no chat here
+    assert!(w.shows("•••••••") && !w.shows("made-up"));
+    w.press(KeyCode::Enter);
+    let (id, method, params) = w.only_call();
+    assert_eq!((method.as_str(), params), ("give_key", json!({"request_id": "tool:1", "text": "made-up\n"})));
+    w.answer(json!({"id": id, "error": {"code": 1, "message": "It has a line break."}}));
+    assert!(w.shows("It has a line break.") && w.shows("•••••••"));
+    w.press(KeyCode::Enter);
+    let (id, _, _) = w.only_call();
+    w.answer(json!({"id": id, "result": "PAY_KEY is in .env.local."}));
+    assert!(w.shows("PAY_KEY is in .env.local.") && !w.shows("Private:"));
+    w.press(KeyCode::Up);
+    assert!(w.app.prompt.editor.text.is_empty(), "nothing of it is in the history");
+}
+
+#[test]
+fn esc_on_the_screen_for_a_key_an_agent_needs_refuses_it() {
+    let mut w = needed();
+    w.app.paste("made-up", false);
+    w.press(KeyCode::Esc);
+    let (_, method, params) = w.only_call();
+    assert_eq!((method.as_str(), params), ("answer", json!({"request_id": "tool:1", "option_id": "no"})));
+    assert!(!w.shows("Private:"));
+}
+
+#[test]
+fn the_screen_for_a_key_closes_when_the_agent_does_not_wait_and_stays_while_the_key_is_on_its_way() {
+    let mut w = needed();
+    w.app.paste("made-up", false);
+    w.say("ApprovalClosed", json!({"request_id": "tool:1", "resolution": "cancelled"}));
+    assert!(!w.shows("Private:") && w.shows("does not wait for this key") && w.calls().is_empty());
+
+    let mut w = needed();
+    w.app.paste("made-up", false);
+    w.press(KeyCode::Enter);
+    let (id, _, _) = w.only_call();
+    w.say("ApprovalClosed", json!({"request_id": "tool:1", "resolution": "cancelled"}));
+    assert!(w.shows("Private: PAY_KEY"));
+    w.answer(json!({"id": id, "error": {"code": 1, "message": "Nothing was written."}}));
+    assert!(w.shows("Nothing was written.") && w.shows("•••••••"));
+}
+
+#[test]
+fn a_late_answer_about_the_users_own_keys_does_not_reach_the_screen_for_an_agents() {
+    let mut w = private(&["A"]);
+    w.app.paste("B=made-up", false);
+    w.press(KeyCode::Enter);
+    let (late, _, _) = w.only_call();
+    w.press(KeyCode::Esc);
+    ask_for_key(&mut w);
+    w.app.paste("made-up", false);
+    w.press(KeyCode::Enter);
+    let (id, _, _) = w.only_call();
+    w.answer(json!({"id": late, "result": {"names": ["A", "B"], "note": "B is kept."}}));
+    assert!(!w.shows("Your keys:") && w.app.dialog.is_some());
+    w.press(KeyCode::Esc); // closed while its key is on the way, and another screen opened
+    w.calls();
+    w.app.private("");
+    w.calls();
+    w.answer(json!({"id": id, "result": "PAY_KEY is in .env.local."}));
+    assert!(w.shows("PAY_KEY is in .env.local.") && w.shows("Private: keys for your"));
+}
+
+#[test]
+fn of_a_key_an_agent_needs_only_its_own_name_shows() {
+    for (pasted, shows, hides) in
+        [("abc_token=made-up", "•", "abc_token"), ("pay_key=made-up", "pay_key=•", "made-up"), ("A=1\nB=2", "•", "A=")]
+    {
+        let mut w = needed();
+        w.app.paste(pasted, false);
+        assert!(w.shows(shows) && !w.shows(hides), "{pasted}");
+    }
+}

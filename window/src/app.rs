@@ -7,10 +7,13 @@ mod draw;
 #[cfg(test)]
 mod tests;
 
-use crate::contract::{self, Event, Hello, Incoming, SessionInfo, SessionList, SessionReady, TaskUpdated};
+use crate::contract::{
+    self, ApprovalRequested, Event, Hello, Incoming, SessionInfo, SessionList, SessionReady, TaskUpdated,
+};
 use crate::dialog::{Answer, Ask, Dialog, Done, Item, List, Models, Picked, What};
 use crate::facts::{Facts, Panel, clock, span};
 use crate::keys::{self, Keys, Wish};
+use crate::private::{self, Chat};
 use crate::prompt::{Act, Prompt};
 use crate::rows::{Painter, short_path};
 use crate::scene::Scene;
@@ -85,6 +88,12 @@ enum Asked {
     Saved(String),
     /// The names of the keys, and whether a key was sent with it.
     Keys(bool),
+    /// The key an agent asked for, by its question.
+    Given(String),
+    /// The private chat's model, a message to it, and what comes of it.
+    PrivateReady,
+    PrivateSaid(String),
+    PrivateNext,
 }
 
 pub struct App {
@@ -100,6 +109,8 @@ pub struct App {
     dialog: Option<Dialog>,
     later: VecDeque<Dialog>,    // those that came while the screen for keys was open
     left_keys: bool,            // the last Esc closed that screen
+    chat: Chat,                 // the private one
+    talks: bool,                // that screen, when it is open, shows the chat and not the keys
     sessions: Vec<SessionInfo>, // those in the list, and where the next page starts
     more_sessions: Option<String>,
     working: Option<Instant>,
@@ -138,6 +149,8 @@ impl App {
             dialog: None,
             later: VecDeque::new(),
             left_keys: false,
+            chat: Chat::new(),
+            talks: false,
             sessions: Vec::new(),
             more_sessions: None,
             working: None,
@@ -221,11 +234,23 @@ impl App {
                 }
             }
             Some(Asked::Keys(sent)) => {
-                if let Some(Dialog::Keys(keys)) = &mut self.dialog {
+                if let Some(keys) = self.own_keys() {
                     keys.have(contract::shaped(value), sent);
                 }
             }
-            Some(Asked::Message(_) | Asked::Limits | Asked::Stop(_)) | None => {}
+            Some(Asked::Given(question)) => {
+                if self.needed().as_ref() == Some(&question) {
+                    self.dialog = self.later.pop_front();
+                }
+                self.say(value.as_str().unwrap_or_default());
+            }
+            Some(Asked::PrivateReady) => self.chat.ready(Ok(value.as_str().unwrap_or_default())),
+            Some(Asked::PrivateNext) => {
+                if self.chat.have(contract::shaped(value)) {
+                    self.hear_private();
+                }
+            }
+            Some(Asked::Message(_) | Asked::Limits | Asked::Stop(_) | Asked::PrivateSaid(_)) | None => {}
         }
     }
 
@@ -235,8 +260,22 @@ impl App {
         {
             return self.say(&format!("{} has already ended", task.name()));
         }
-        if let (Some(Asked::Keys(sent)), Some(Dialog::Keys(keys))) = (&why, &mut self.dialog) {
-            return keys.refuse(line, *sent);
+        let keys = match &why {
+            Some(Asked::Keys(_)) => self.own_keys(),
+            Some(Asked::Given(question)) => self.keys_for(question),
+            _ => None,
+        };
+        if let Some(keys) = keys {
+            return keys.refuse(line, !matches!(why, Some(Asked::Keys(false))));
+        }
+        match why {
+            Some(Asked::PrivateReady) => return self.chat.ready(Err(line)),
+            Some(Asked::PrivateSaid(text)) => return self.chat.refused(&text, line),
+            Some(Asked::PrivateNext) => {
+                self.chat.waits = false;
+                return self.chat.refused("", line);
+            }
+            _ => {}
         }
         self.painter.error(line);
         match why {
@@ -321,6 +360,10 @@ impl App {
             Event::ApprovalClosed { request_id } => {
                 self.asks.retain(|a| a.request.request_id != request_id);
                 self.hits.clear();
+                if self.keys_for(&request_id).is_some_and(|keys| !keys.gives()) {
+                    self.dialog = self.later.pop_front();
+                    self.say("Your agent does not wait for this key any more");
+                }
             }
             Event::TaskUpdated(task) => self.task(*task),
             Event::TaskActivity { task_id, event } => self.tasks.did(&task_id, &event),
@@ -495,6 +538,7 @@ impl App {
         self.skin = self.themes.skin(saved("theme").as_deref(), saved("scene").as_deref(), Local::now().hour());
         self.scene = self.skin.scene.as_ref().and_then(|(look, focus)| Scene::of(look, *focus));
         self.painter.view.redo();
+        self.chat.painter.view.redo();
         self.tasks.list.iter_mut().for_each(|t| t.painter.view.redo());
     }
     fn vim(&mut self) {
@@ -513,7 +557,7 @@ impl App {
 
     /// When something is to change with no one doing anything; None when nothing is.
     pub fn next_frame(&self) -> Option<Instant> {
-        let moves = self.working.is_some() || self.tasks.running() || self.scene_plays();
+        let moves = self.working.is_some() || self.chat.since.is_some() || self.tasks.running() || self.scene_plays();
         let flash = self.flash.as_ref().map(|(_, until)| *until);
         [moves.then_some(self.due), flash, self.prompt.due(), self.tasks.due()].into_iter().flatten().min()
     }
@@ -535,7 +579,7 @@ impl App {
         let step = if self.scene_plays() {
             self.scene.as_mut().into_iter().for_each(Scene::step);
             SCENE_FRAME
-        } else if self.working.is_some() {
+        } else if self.working.is_some() || self.chat.since.is_some() {
             WORK_FRAME
         } else {
             TASK_FRAME
@@ -568,6 +612,20 @@ impl App {
             _ => {}
         }
         let private = self.private_open();
+        if private && key.code == KeyCode::Tab && self.needed().is_none() {
+            return self.talk(!self.talks);
+        }
+        if self.talking() {
+            match key.code {
+                KeyCode::PageUp if self.chat.ask.is_none() => self.view().page(-1),
+                KeyCode::PageDown if self.chat.ask.is_none() => self.view().page(1),
+                _ => {
+                    let wish = self.chat.key(&key);
+                    self.privately(wish);
+                }
+            }
+            return;
+        }
         match self.asks.front_mut().filter(|_| !private) {
             Some(ask) if ask.seen() => {
                 let answer = ask.key(&key);
@@ -598,7 +656,9 @@ impl App {
     /// Text that came faster than a hand types.
     pub fn paste(&mut self, text: &str, follows: bool) {
         self.still();
-        if let Some(Dialog::Keys(keys)) = &mut self.dialog {
+        if self.talking() {
+            self.chat.editor.insert(text);
+        } else if let Some(Dialog::Keys(keys)) = &mut self.dialog {
             keys.paste(text);
         } else if let Some(ask) = self.asks.front_mut().filter(|ask| ask.follows || ask.seen()) {
             if ask.typing() {
@@ -698,10 +758,56 @@ impl App {
             _ => self.quit = true,
         }
     }
-    /// The screen for keys. While it is open a question waits: what is typed there is never taken for an answer.
+    /// The screen for keys, and beside it the private chat. While it is open a question waits: what is typed there is
+    /// never taken for an answer.
     fn private(&mut self, typed: &str) {
         self.open(Dialog::Keys(Keys::new(typed)));
         self.ask("keys", json!({}), Asked::Keys(false));
+        self.talk(typed.is_empty() && self.chat.used);
+    }
+    /// Shows the chat there, or the keys. The model starts when the chat is looked at, and not before.
+    fn talk(&mut self, on: bool) {
+        self.talks = on;
+        if on && !self.chat.starts && self.chat.since.is_none() {
+            self.chat.starts = true;
+            self.ask("private_ready", json!({}), Asked::PrivateReady);
+        }
+    }
+    /// The agent's question that screen is open for.
+    fn needed(&self) -> Option<String> {
+        if let Some(Dialog::Keys(keys)) = &self.dialog { keys.question().map(String::from) } else { None }
+    }
+    /// That screen, when it is open for this question.
+    fn keys_for(&mut self, question: &str) -> Option<&mut Keys> {
+        if let Some(Dialog::Keys(keys)) = &mut self.dialog {
+            (keys.question() == Some(question)).then_some(keys)
+        } else {
+            None
+        }
+    }
+    /// The screen for the user's own keys, when it is that one.
+    fn own_keys(&mut self) -> Option<&mut Keys> {
+        if let Some(Dialog::Keys(keys)) = &mut self.dialog { keys.question().is_none().then_some(keys) } else { None }
+    }
+    fn talking(&self) -> bool {
+        self.talks && self.private_open()
+    }
+    fn privately(&mut self, wish: Option<private::Wish>) {
+        match wish {
+            None => {}
+            Some(private::Wish::Say(text)) => {
+                self.ask("private_say", json!({"text": text}), Asked::PrivateSaid(text));
+                self.hear_private();
+            }
+            Some(private::Wish::Answer(id, yes)) => _ = self.call("private_answer", json!({"asked": id, "yes": yes})),
+            Some(private::Wish::Stop) => _ = self.call("private_stop", json!({})),
+            Some(private::Wish::Clear) => _ = self.call("private_clear", json!({})),
+        }
+    }
+    fn hear_private(&mut self) {
+        if !std::mem::replace(&mut self.chat.waits, true) {
+            self.ask("private_next", json!({}), Asked::PrivateNext);
+        }
     }
     fn private_open(&self) -> bool {
         matches!(self.dialog, Some(Dialog::Keys(_)))
@@ -778,8 +884,15 @@ impl App {
     fn escape(&mut self) {
         let again = self.last_esc.replace(Instant::now()).is_some_and(|t| t.elapsed() < TWICE);
         let left_keys = std::mem::take(&mut self.left_keys);
+        let talks = self.talking();
+        if let Some(question) = self.needed() {
+            self.call("answer", json!({"request_id": question, "option_id": "no"}));
+        }
         if let Some(Dialog::Keys(keys)) = &mut self.dialog {
-            if !keys.back() {
+            let wish = if talks { self.chat.back() } else { None };
+            if wish.is_some() {
+                self.privately(wish);
+            } else if talks || !keys.back() {
                 self.dialog = self.later.pop_front();
                 self.left_keys = true;
             }
@@ -834,9 +947,18 @@ impl App {
 
     fn ctrl_c(&mut self) {
         let art = Art { picture: &[], scene: None, scene_rows: 0 };
-        let painter = self.tasks.open.map_or(&self.painter, |n| &self.tasks.list[n].painter);
+        let talks = self.talking();
+        let painter = match self.tasks.open {
+            _ if talks => &self.chat.painter,
+            Some(n) => &self.tasks.list[n].painter,
+            None => &self.painter,
+        };
         let of_view = painter.view.picked_text(&self.skin.palette, &art);
-        let editor = self.asks.front_mut().map_or(&mut self.prompt.editor, |ask| &mut ask.editor);
+        let editor = match self.asks.front_mut() {
+            _ if talks => &mut self.chat.editor,
+            Some(ask) => &mut ask.editor,
+            None => &mut self.prompt.editor,
+        };
         let picked = editor.selection().map(|(from, to)| editor.text[from..to].to_string());
         if let Some(text) = of_view.or(picked) {
             editor.go(editor.at, false);
@@ -866,7 +988,14 @@ impl App {
 
     fn answered(&mut self, answer: Option<Answer>) {
         let Some(mut answer) = answer else { return };
-        self.asks.pop_front();
+        let ask = self.asks.pop_front();
+        if let Some(ask) = ask.filter(|ask| ask.request.kind == "key" && answer.allows()) {
+            let ApprovalRequested { request_id, input, about, detail, .. } = &ask.request;
+            let about = words([detail.clone(), Some(about.clone())], "\n");
+            let name = input["name"].as_str().unwrap_or_default();
+            self.talks = false;
+            return self.open(Dialog::Keys(Keys::needed(request_id, name, &about)));
+        }
         let (params, note) = (answer.params(), answer.note.take());
         let id = self.call("answer", params);
         if let Some(note) = note {
@@ -879,6 +1008,9 @@ impl App {
             None => {}
             Some(Done::Keys(Wish::Keep(text, name))) => {
                 self.ask("keep_keys", json!({"text": text, "name": name}), Asked::Keys(true));
+            }
+            Some(Done::Keys(Wish::Give(id, text))) => {
+                self.ask("give_key", json!({"request_id": id, "text": text}), Asked::Given(id));
             }
             Some(Done::Keys(Wish::Remove(name))) => self.ask("remove_key", json!({"name": name}), Asked::Keys(false)),
             Some(Done::Model(picked)) => {
@@ -994,6 +1126,10 @@ impl App {
                 self.act(act);
             }
             Hit::Task(n) => self.open_task(Some(n)),
+            Hit::Spot(spot) if self.talking() => {
+                let wish = self.chat.click(spot);
+                self.privately(wish);
+            }
             Hit::Spot(spot) => {
                 let private = self.private_open();
                 if let Some(ask) = self.asks.front_mut().filter(|_| !private) {
@@ -1009,12 +1145,15 @@ impl App {
 
     pub fn coloured(&mut self) {
         self.painter.view.coloured();
+        self.chat.painter.view.coloured();
         self.tasks.list.iter_mut().for_each(|t| t.painter.view.coloured());
     }
 
-    /// The conversation on the screen: a task's, or the main one.
+    /// The conversation on the screen: the private one, a task's, or the main one.
     fn painter(&mut self) -> &mut Painter {
+        let talks = self.talking();
         match self.tasks.open {
+            _ if talks => &mut self.chat.painter,
             Some(n) => &mut self.tasks.list[n].painter,
             None => &mut self.painter,
         }

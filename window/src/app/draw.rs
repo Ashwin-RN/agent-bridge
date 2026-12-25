@@ -62,17 +62,16 @@ impl App {
         }
         let most = under.area.height.saturating_sub(KEPT_LINES) as usize;
         let palette = &self.skin.palette;
-        let private = self.private_open();
-        if let Some(ask) = self.asks.front_mut().filter(|_| !private) {
+        let (private, talks) = (self.private_open(), self.talking());
+        if talks {
+            let sheet = self.chat.draw(width.saturating_sub(4).max(1), most, palette);
+            under.sheet(&sheet, Some(&mut self.chat.editor), palette);
+        } else if let Some(ask) = self.asks.front_mut().filter(|_| !private) {
             let sheet = ask.draw(width.saturating_sub(4).max(1), most, palette);
             under.sheet(&sheet, Some(&mut ask.editor), palette);
         } else if let Some(dialog) = &mut self.dialog {
             let sheet = dialog.draw(width.saturating_sub(4).max(1), most, palette, &self.facts);
             under.sheet(&sheet, dialog.editor(), palette);
-            if private && !self.asks.is_empty() {
-                let waits = Ln::of(palette.fg("WARNING"), "  Your agent asks something: Esc closes this and shows it");
-                under.line(&waits, None);
-            }
         } else {
             let strip = self.working.is_some() && settings::saved(&self.facts, &["strip"]).as_deref() != Some("off");
             let edge = if strip && !self.skin.strip.is_empty() {
@@ -89,12 +88,18 @@ impl App {
                 under.line(line, None);
             }
         }
+        if private && !self.asks.is_empty() {
+            let waits = Ln::of(palette.fg("WARNING"), "  Your agent asks something: Esc closes this and shows it");
+            under.line(&waits, None);
+        }
         let waiting = |texts: &[String], mark: &str| -> Vec<Vec<Run>> {
             let line =
                 |t: &String| vec![(format!("  {POINTER}{}", t.replace('\n', " ")), "DIM"), (mark.into(), "SUBTLE")];
             texts.iter().map(line).collect()
         };
-        let lines = if let Some(n) = self.tasks.open {
+        let lines = if talks {
+            Vec::new()
+        } else if let Some(n) = self.tasks.open {
             waiting(&self.tasks.list[n].waiting, " · on its way")
         } else {
             let mut lines = waiting(&self.steering, " · going into this turn");
@@ -104,10 +109,10 @@ impl App {
         for line in text_lines(&lines, width, 0, false, palette).iter().rev() {
             under.line(line, None);
         }
-        if let Some(since) = self.working {
+        if let Some(since) = if talks { self.chat.since } else { self.working } {
             under.line(&Ln::default(), None);
             under.line(&self.working_line(since), None);
-        } else if let Some(at) = &self.resuming {
+        } else if let Some(at) = self.resuming.as_ref().filter(|_| !talks) {
             let mut line = Ln::of(palette.fg("BRAND"), format!("Resuming at {at}"));
             line.push(palette.fg("DIM"), &format!(" · {} to cancel", self.esc()));
             under.line(&Ln::default(), None);
@@ -117,13 +122,15 @@ impl App {
 
         let Stack { area: mut view, mut hits, .. } = under;
         let rows = self.scene.as_ref().map_or(0, |s| s.rows(area.width, area.height)) as usize;
-        let (scene, scene_rows) = if self.tasks.open.is_some() { (None, 0) } else { (self.scene.as_ref(), rows) };
+        let (scene, scene_rows) =
+            if talks || self.tasks.open.is_some() { (None, 0) } else { (self.scene.as_ref(), rows) };
         let art = Art { picture: self.skin.picture(self.frame), scene, scene_rows };
-        if let Some(n) = self.tasks.open.filter(|_| !view.is_empty()) {
+        if let Some(n) = self.tasks.open.filter(|_| !talks && !view.is_empty()) {
             self.tasks.head(n, width, palette).draw(buf, view.x, view.y, view.width);
             (view.y, view.height) = (view.y + 1, view.height - 1);
         }
         let painter = match self.tasks.open {
+            _ if talks => &mut self.chat.painter,
             Some(n) => &mut self.tasks.list[n].painter,
             None => &mut self.painter,
         };
@@ -135,7 +142,7 @@ impl App {
 
     /// What Esc has to be pressed for to reach the agent: vim takes the first one while text is typed.
     fn esc(&self) -> &'static str {
-        if self.prompt.vim.as_ref().is_some_and(Vim::types) { "esc esc" } else { "esc" }
+        if !self.talking() && self.prompt.vim.as_ref().is_some_and(Vim::types) { "esc esc" } else { "esc" }
     }
 
     fn working_line(&self, since: Instant) -> Ln {

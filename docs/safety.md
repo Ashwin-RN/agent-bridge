@@ -166,8 +166,18 @@ abc keeps a record of what each conversation worked out (see [abc's work record 
 - **You are asked before a command gets one, in every mode,** and see the folder, the program, the files the command names and the command itself. What abc says stands first and further left, so that the agent's words cannot pass for it. "For this chat" and "always" are kept with a mark of all of these and of the contents of the program and the files the command names, and they end when you take the key out or run `abc key ask NAME`. abc looks at the mark again after your yes, so a file changed while you read is asked about anew.
 - **abc runs the program itself,** outside the agent's sandbox and with your rights. The program is taken from the PATH and never from the project folder by its bare name. Only that program has the key in its environment, and it gets none of the other keys abc knows of, such as those for NVIDIA and OpenRouter. A folder or a program on another PC (`\\server\...`) is refused.
 - **What it prints is blanked,** in plain text and as JSON, in a web address, in hex, base64 and UTF-16, and when it is broken over lines. A program can still send a key away, write it to a file, print a part of it or change it beyond recognition.
+- **A key an agent asks for** (`abc key need`) goes from your paste into the file or the store, by abc and not by the agent. The question names the file, says that an agent which reads that file sees the key, and says so when Git would take the file into a commit. The file has to be in the project folder. A key is never pasted on the phone: from there you can refuse the question. When abc keeps the key already, no paste is needed, and a yes from the phone writes it into the file.
 - **A sub-agent that only reads gets no key.** A command ends with the conversation or the sub-agent it is for, and when you stop the turn.
 - **The store opens to your Windows account.** An agent that runs without a sandbox runs as you, and if it set out to decrypt the store, it could. This protects you from a key in the wrong place and from an agent's mistakes, not from a program that means harm.
+
+## The private chat
+
+The chat on `/private` is with a model on this PC (see [The private chat](abc.md#the-private-chat)).
+
+- **Nothing of it leaves the PC.** abc runs Ollama's server itself, on a port of this PC alone, with Ollama's cloud models and web search switched off, and asks no model that Ollama marks as one of its cloud. The model has no tool that reaches a network.
+- **Nothing of it is kept.** The conversation is in the memory of abc, the window and Ollama's server, and ends with them. It is not in the work record, the trace, the prompt history or what goes to Discord, and your agent does not see it. Ollama's own log of requests is switched off. abc does not control what else Ollama writes on this PC; after a chat with a made-up key, that key was in none of the files it had written. Windows can put memory into its page file, as it can for any program.
+- **It changes nothing without your yes,** and has no tool that runs a command or deletes. What a file or a letter says to the model can lead it to propose a change, so read the change: that is the lock. You see it as it will be made. Only a long value that you wrote yourself is shown by its ends; one that comes from a file is shown whole, with the file's name.
+- **Ollama is a program you trust.** abc does not check what its server does on this PC.
 
 ## Questions to several free models: `/ask`
 

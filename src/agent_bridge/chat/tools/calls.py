@@ -14,8 +14,9 @@ in a file under `<state dir>/chat/tools`, deleted after 30 days as other big res
 
 The window's side of `abc ask` (`panel/`) is here too: a question to several free models, which the owner agrees to each time.
 So is that of `abc key`: a command with keys of the owner's (`private.py`) is asked about, waited for and
-read as a call is. "Always" and "for this chat" count for that same command alone (`Command.mark`), a sub-agent that only
-reads gets no key, and a command ends when the conversation or the job it is for does.
+read as a call is; and a key an agent needs (`Need`) goes from the owner's paste to its place, never to the agent. "Always" and "for this
+chat" count for that same command alone (`Command.mark`), a sub-agent that only reads gets no key, and a command ends when
+the conversation or the job it is for does.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from agent_bridge.stream_events import StreamEvent
 
 if TYPE_CHECKING:
     from agent_bridge.chat.panel.asking import Model, Question, Reply
+    from agent_bridge.chat.private_chat.does import Change
     from agent_bridge.chat.tools.links import Link
     from agent_bridge.chat.tools.private import Command
 
@@ -83,7 +85,18 @@ KEY_READS = "abc key: a sub-agent that only reads gets no key. Go on without it,
 ASK_OPTIONS = (OPTIONS[0], OPTIONS[3])
 OWN_ASK_OPTIONS = (ApprovalOption(ONCE, "Yes, and do not say this again", "allow_once"), OPTIONS[3])
 ASK_ROW = "ask-"  # how the ids of the rows of models that were asked begin
+WHY_MOST = 300  # characters of what an agent says a key is for
+NEED_OPTIONS = (ApprovalOption(ONCE, "Yes, I paste it now", "allow_once"), OPTIONS[3])
+NEED_STORE = "It goes into Windows' encrypted store. Your agent learns the name alone, and you are asked before a command gets the key."
+NEED_HELPER = "abc key: a sub-agent does not ask the owner for a key. Say in your answer which one you need, and what for."
+NEED_OVER = "Your agent does not wait for this key any more, so nothing was written."
+NEED_CHANGED = "The file is not as it was when you were asked, so nothing was written. Refuse this, and have your agent ask again."
+NEED_DONE = "{done} You are not shown its value: do not print it."
 KEY_LEFT = "abc key: the conversation this was asked in is over, so nothing was run."
+
+
+def _told(change: Change) -> tuple[str, ...]:
+    return change.title, *(line for line in change.lines if line.startswith("- "))
 
 
 def _sentence(text: str | None, most: int = 160) -> str:
@@ -99,7 +112,7 @@ class Asker:
     tell: Callable[[Any], None]  # where its questions go
     helper: bool = False
     asks: bool = True  # whether the owner is asked for it: not for a sub-agent that only reads
-    calls: dict[str, Call | Run | Poll] = field(default_factory=dict)  # the lead's: of this conversation
+    calls: dict[str, Call | Run | Poll | Need] = field(default_factory=dict)  # the lead's: of this conversation
     allowed: set[tuple[str, str]] = field(default_factory=set)  # the marks the owner allowed it, a lead for this chat
     chats: int = 0  # how many of its conversations were left, and how many turns ended
     turns: int = 0
@@ -157,6 +170,30 @@ class Run:
 
 
 @dataclass
+class Need:
+    """A key the lead asks the owner for."""
+
+    id: str
+    name: str
+    file: str  # the env file it goes into, else abc keeps it
+    why: str
+    kept: bool  # abc has it already: a yes is all it takes
+    asker: Asker
+    chat: int
+    turn: int
+    task: asyncio.Task[None] | None = None
+    asking: bool = False
+    text: str = ""
+    failed: bool = False
+    told: tuple[str, ...] = ()  # what the owner was told of the file: that it is made or changed, and the value it has
+    placing: bool = False  # the owner gave the key, and it is being written: a no or the end of the turn comes too late
+    by: ClassVar[str] = "abc key"
+    does: ClassVar[str] = "ask for"
+    who: ClassVar[str] = "abc"
+    gone: ClassVar[str] = "abc key: the owner had not answered when your turn ended, so the key is not there."
+
+
+@dataclass
 class Poll:
     """One question to several free models, waited for as a call is."""
 
@@ -185,7 +222,7 @@ class Tools:
         self._links: dict[str, Link] = {}
         self._count, self._mark = 0, secrets.token_hex(2)  # of all its calls; another window's `t3` is not this one's
         self._going: set[asyncio.Task[None]] = set()
-        self._asks: dict[str, tuple[Call | Run | Poll, tuple[str, str], asyncio.Future[tuple[str, str]]]] = {}  # by their ids: for what, what an "always" counts for, and the answer
+        self._asks: dict[str, tuple[Call | Run | Poll | Need, tuple[str, str], asyncio.Future[tuple[str, str]]]] = {}  # by their ids: for what, what an "always" counts for, and the answer
         self._key_names: tuple[tuple[int, ...], list[str]] = ((), [])  # which writing of their file was read, and the names in it
         self._closing: set[asyncio.Task[Any]] = set()
         self._closed = False
@@ -249,6 +286,8 @@ class Tools:
             if do == "result":
                 call_id, lines = (value if isinstance(value := args.get(part), str) else "" for part in ("id", "lines"))
                 return await self._result(asker, call_id, lines, _wait(args), Run.by), {}
+            if do == "need":
+                return await self._start(need := await self._needed(args, cwd, asker), self._need(need), _wait(args)), {}
             if do != "run" or not names:
                 raise AgentError("abc key: the window does not know that request.", 2)
             if not asker.asks:
@@ -260,6 +299,97 @@ class Tools:
             raise AgentError(f"abc key: {plain(str(exc))}") from exc
         run = Run(self._id(), command, asker, chat, turn)
         return await self._start(run, self._run(run), _wait(args)), {}
+
+    async def _needed(self, args: Mapping[str, Any], cwd: str, asker: Asker) -> Need:
+        from agent_bridge.chat.tools import private
+
+        name, file, why = (value.strip() if isinstance(value := args.get(part), str) else "" for part in ("name", "file", "why"))
+        if asker.helper:
+            raise AgentError(NEED_HELPER)
+        if not private.NAME.fullmatch(name):
+            raise AgentError("abc key: a key's name is letters, digits and _, and does not start with a digit.", 2)
+        chat, turn = asker.chats, asker.turns
+        there = {one.upper(): one for one in await asyncio.to_thread(private.names, self.state_dir)}
+        if name.upper() in there and not file:
+            raise AgentError(f"abc key: the owner keeps {there[name.upper()]} already. {KEY_HOW.format(name=there[name.upper()])}")
+        why = " ".join(why.split())  # one line, and no long one: it cannot pass for what abc says, nor push that away
+        return Need(self._id(), name, os.path.join(cwd, file) if file else "", why if len(why) <= WHY_MOST else why[:WHY_MOST] + "…",
+                    name.upper() in there, asker, chat, turn)
+
+    async def _need(self, need: Need) -> None:
+        from agent_bridge.chat.tools import private
+
+        try:
+            detail, about = "", NEED_STORE
+            if need.file:
+                change = await asyncio.to_thread(self._into_file, need, "x" * 40, "")
+                need.told = _told(change)
+                there = any(line.startswith("- ") and line != f"- {need.name}=" for line in change.lines)
+                detail, about = change.title + (", which has a value for it already" if there else ""), change.warn
+            question = ApprovalRequested(
+                f"tool:{need.id}:{secrets.token_hex(3)}", "other" if need.kept else "key", f"Your agent needs {need.name}",
+                ASK_OPTIONS if need.kept else NEED_OPTIONS, tool="abc key", input={"name": need.name}, about=about, can_add_message=True,
+                detail=plain("\n".join(filter(None, (detail, need.why and f"It says: {need.why}")))),
+                question=f"Write {need.name}, which abc keeps, into that file?" if need.kept else "Give it this key?")
+            if await self._put(need, question, (KEY, need.id), lambda: None) and need.kept:
+                value, = (await asyncio.to_thread(private.values, self.state_dir, [need.name])).values()  # whatever case its name has
+                _, need.text = await asyncio.to_thread(self._place, need, value)
+        except AgentError as exc:
+            need.failed, need.text = True, str(exc)
+        except private.KeysError as exc:
+            need.failed, need.text = True, f"abc key: {plain(str(exc))}"
+        except asyncio.CancelledError:
+            need.failed, need.text = True, "abc key: it was stopped."
+            raise
+
+    def _into_file(self, need: Need, value: str, looks: str) -> Change:
+        from agent_bridge.chat.private_chat.does import Does, Not
+        from agent_bridge.chat.tools import private
+        from agent_bridge.toolsvc.gate import Refused
+
+        try:
+            return Does(self.cwd, self.state_dir).in_env(need.file, need.name, value, looks)
+        except (Not, Refused, private.KeysError, OSError) as exc:
+            raise AgentError(f"abc key: {plain(str(exc))}") from exc
+
+    def _place(self, need: Need, value: str) -> tuple[str, str]:
+        """Puts the key where it is needed, and says where that is: to the owner, and to the agent."""
+        from agent_bridge.chat.private_chat.does import Not
+        from agent_bridge.chat.tools import private
+
+        try:
+            if need.file:
+                change = self._into_file(need, value, "")
+                if _told(change) != need.told:
+                    raise AgentError(NEED_CHANGED)
+                done = change.make()
+                return done, NEED_DONE.format(done=done)
+            short = private.too_short(private.keep(self.state_dir, {need.name: value}))
+            done = f"{need.name} is kept."
+            return f"{done} {short}".strip(), f"{done} {KEY_HOW.format(name=need.name)}"
+        except (Not, private.KeysError, OSError) as exc:
+            raise AgentError(plain(str(exc))) from exc
+
+    async def given(self, request_id: str, text: str) -> str:
+        """The key the owner pasted for the question of a `Need`: put in its place, and then the agent goes on."""
+        from agent_bridge.chat.tools import private
+
+        need, _, answered = self._asks.get(request_id, (None, None, None))
+        if not isinstance(need, Need) or need.kept or need.placing or answered.done():
+            raise AgentError(NEED_OVER)
+        try:
+            value = private.pasted(text, need.name)
+        except private.KeysError as exc:
+            raise AgentError(str(exc)) from exc
+        need.placing = True
+        try:
+            done, need.text = await asyncio.to_thread(self._place, need, value)
+            answered.set_result((ONCE, ""))
+        finally:
+            need.placing = False
+            if need.turn != need.asker.turns and not answered.done():  # the turn ended meanwhile, and it was not written
+                answered.set_result(("", ""))
+        return done
 
     async def ask(self, args: Mapping[str, Any], cwd: str) -> tuple[str, dict[str, Any]]:
         """The reply to one `abc ask` request of the lead, as `answer`."""
@@ -361,11 +491,11 @@ class Tools:
         call = Call(self._id(), server, tool, arguments, asker, chat, turn)
         return await self._start(call, self._go(call), wait)
 
-    async def _start(self, call: Call | Run | Poll, work: Coroutine[Any, Any, None], wait: float) -> str:
+    async def _start(self, call: Call | Run | Poll | Need, work: Coroutine[Any, Any, None], wait: float) -> str:
         self._begin(call, work)
         return await self._reply(call, wait)
 
-    def _begin(self, call: Call | Run | Poll, work: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+    def _begin(self, call: Call | Run | Poll | Need, work: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         call.asker.calls[call.id] = call
         call.task = asyncio.create_task(work)
         self._going.add(call.task)
@@ -384,7 +514,7 @@ class Tools:
         text = "\n".join(call.text.split("\n")[int(match[1]) - 1:int(match[2])])
         return text if len(text) <= 2 * SHOWN else text[:2 * SHOWN] + "\n[abc cut this here: ask for fewer lines]"
 
-    async def _reply(self, call: Call | Run | Poll, wait: float) -> str:
+    async def _reply(self, call: Call | Run | Poll | Need, wait: float) -> str:
         assert call.task is not None
         await asyncio.wait({call.task}, timeout=wait)
         if not call.task.done():
@@ -579,7 +709,7 @@ class Tools:
             question=f"Let the {'sub-agent' if asker.helper else 'agent'} use this tool, with what is shown?")
         return await self._put(call, question, (name, mark), lambda: servers.allow(self.state_dir, name, tool, mark, asker.kept))
 
-    async def _put(self, call: Call | Run | Poll, question: ApprovalRequested, bound: tuple[str, str], keep: Callable[[], None]) -> bool:
+    async def _put(self, call: Call | Run | Poll | Need, question: ApprovalRequested, bound: tuple[str, str], keep: Callable[[], None]) -> bool:
         """Asks the owner: whether they said yes to this one, and not to its like while another was asked about. Raises
         `AgentError` for a no. `bound` is what a yes for more than once counts for, and `keep` writes one for always."""
         asker, request_id = call.asker, question.request_id
@@ -614,6 +744,8 @@ class Tools:
         """The owner's answer, when the question was one of these."""
         if (asked := self._asks.get(request_id)) is None:
             return request_id.startswith("tool:")  # over already
+        if isinstance(asked[0], Need) and (asked[0].placing or not asked[0].kept and option_id == ONCE):
+            return True  # a yes comes with the key (`given`), and a no after it comes too late
         if not asked[2].done():
             asked[2].set_result((option_id if option_id in (ONCE, CHAT, ALWAYS) else NO, (message or "").strip()))
         return True
@@ -624,7 +756,7 @@ class Tools:
         asker = asker or self.lead
         asker.turns += 1
         for call, _, future in list(self._asks.values()):
-            if call.asker is asker and not future.done():
+            if call.asker is asker and not future.done() and not (isinstance(call, Need) and call.placing):
                 future.set_result(("", ""))
         if asker.helper:
             self.end_runs(asker)
@@ -740,7 +872,7 @@ class Tools:
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(data)
 
-    def _cut(self, text: str, asker: Asker, call: Call | Run | Poll | None = None) -> str:
+    def _cut(self, text: str, asker: Asker, call: Call | Run | Poll | Need | None = None) -> str:
         """The start of a long text, and how to read the rest."""
         most = 4 * SHOWN if isinstance(call, Poll) else SHOWN  # it holds several answers
         if len(text) <= most:

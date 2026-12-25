@@ -23,7 +23,7 @@ pub const POINTER: &str = "❯ ";
 const LIST_ROWS: usize = 10;
 const EDITOR_ROWS: usize = 10;
 /// How long a question is on the screen before it takes an answer.
-const SEEN: Duration = Duration::from_millis(400);
+pub const SEEN: Duration = Duration::from_millis(400);
 /// Letters typed within this long of one another are one word in the model picker.
 const WORD: Duration = Duration::from_millis(1200);
 /// A window narrower than this shows the model picker's agents one at a time.
@@ -480,6 +480,7 @@ impl Models {
 pub struct Answer {
     request: String,
     option: String,
+    allows: bool,
     edited: Value,
     message: Option<String>,
     answers: Option<BTreeMap<String, Vec<String>>>,
@@ -544,8 +545,13 @@ impl Ask {
                 .map(|lines| Part::diff(lines, &request.about)),
             _ => None,
         };
-        let plain =
-            || Part::Text { lines: text.lines().map(|l| vec![(l.to_string(), "TEXT")]).collect(), hang: 0, wrap: true };
+        let style = |line: &str| match line.get(..2) {
+            Some("+ ") if request.kind == "change" => "SUCCESS",
+            Some("- ") if request.kind == "change" => "ERROR",
+            _ => "TEXT",
+        };
+        let lines = || text.lines().map(|l| vec![(l.to_string(), style(l))]).collect();
+        let plain = || Part::Text { lines: lines(), hang: 0, wrap: true };
         let mut detail = Row::new(0, vec![part.unwrap_or_else(plain)]);
         detail.top = 0;
         let stage = if request.questions.is_empty() { Stage::Options } else { Stage::Question };
@@ -598,15 +604,17 @@ impl Ask {
         let option = self.request.options.get(n)?;
         let (edited, message, note) =
             if option.allows() { (self.edited.clone(), None, message) } else { (Value::Null, message, None) };
-        let (request, option) = (self.request.request_id.clone(), option.id.clone());
-        Some(Answer { request, option, edited, message, answers: None, note })
+        let (request, allows, option) = (self.request.request_id.clone(), option.allows(), option.id.clone());
+        Some(Answer { request, option, allows, edited, message, answers: None, note })
     }
 
     /// A note goes with a refusal as what to do instead, and after a yes as the user's next words, which would not
     /// reach a sub-agent.
     fn takes_note(&self, n: usize) -> bool {
         let option = self.request.options.get(n);
-        let of_sub_agent = self.request.parent_id.is_some() || self.request.task_id.is_some();
+        // nor would it go with a yes to a key, which is pasted next
+        let of_sub_agent =
+            self.request.parent_id.is_some() || self.request.task_id.is_some() || self.request.kind == "key";
         self.request.can_add_message && option.is_some_and(|o| o.kind == "deny" || (o.allows() && !of_sub_agent))
     }
 
@@ -971,6 +979,9 @@ impl List {
 }
 
 impl Answer {
+    pub fn allows(&self) -> bool {
+        self.allows
+    }
     pub fn params(&self) -> Value {
         json!({"request_id": self.request, "option_id": self.option, "edited_input": self.edited,
                "message": self.message, "answers": self.answers})

@@ -15,6 +15,7 @@ mod editor;
 mod facts;
 mod keys;
 mod md;
+mod private;
 mod prompt;
 mod rows;
 mod scene;

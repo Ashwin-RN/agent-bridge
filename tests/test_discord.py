@@ -499,6 +499,16 @@ async def test_all_a_tool_would_send_is_there_before_the_yes(tmp_path):
         assert shown["components"]  # the yes stands under the last of it
 
 
+async def test_a_key_can_be_refused_from_the_phone_and_not_given_there(tmp_path):
+    async with beside(tmp_path, [TurnStarted("t"), asks("key", detail="Change .env")]) as (discord, session, window, agent):
+        await session.submit("build it")
+        shown = await discord.until("Paste it at the PC")
+        assert [b["label"] for b in shown["components"][0]["components"]] == ["No"]
+        await discord.press(shown, "No")
+        await discord.until(lambda: answers(agent))
+        assert answers(agent) == [("r1", "deny", None)]
+
+
 async def test_a_message_given_back_is_not_taken_for_another_that_holds_its_words(tmp_path):
     async with beside(tmp_path, [TurnStarted("t")]) as (discord, session, window, agent):
         await session.submit("build it")

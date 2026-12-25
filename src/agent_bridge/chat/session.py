@@ -217,6 +217,7 @@ class Session:
         self.tools = Tools(self.tell, state_dir=self.state_dir, cwd=starter.cwd, window=lambda: self.jobs.window_id)
         self.jobs.tools, self.tools.row = self.tools, self._task
         self._keys_lock = asyncio.Lock()
+        self._private: Any = None  # `private_chat.talk.Talk`, once `/private` was talked to
         self.runs: hosts.InWindow | None = None  # of an `abc.md`, once one was asked for
         self._asks: dict[str, tuple[str, str]] = {}  # an edit job's question, as the window has it: (job, its id)
         self._runs_ended: list[str] = []  # jobs whose runs ended, to tell the lead of
@@ -1190,6 +1191,12 @@ class Session:
 
         return await self._keys(remove)
 
+    async def give_key(self, request_id: str, text: str) -> str:
+        try:
+            return await self.tools.given(request_id, text)
+        except AgentError as exc:
+            raise OrchestratorError(str(exc)) from exc
+
     async def _keys(self, change: Callable[[Any], str]) -> KeysKept:
         from agent_bridge.chat.tools import private  # here, as what it needs takes a while to load
 
@@ -1202,6 +1209,46 @@ class Session:
                 return await asyncio.to_thread(done)
         except private.KeysError as exc:
             raise OrchestratorError(str(exc)) from exc
+
+    # --- the private chat (`/private`) ---
+
+    def _talk(self) -> Any:
+        if self._private is None:
+            from agent_bridge.chat.private_chat import MODEL
+            from agent_bridge.chat.private_chat.server import Server
+            from agent_bridge.chat.private_chat.talk import Talk
+
+            self._private = Talk(Server(self.settings.private_model or MODEL), self.starter.cwd, self.state_dir)
+        return self._private
+
+    async def private_ready(self) -> str:
+        from agent_bridge.chat.private_chat.server import ModelError
+
+        try:
+            await self._talk().ready()
+        except ModelError as exc:
+            raise OrchestratorError(str(exc)) from exc
+        return self._talk().server.model
+
+    async def private_say(self, text: str) -> None:
+        from agent_bridge.chat.private_chat.server import ModelError
+
+        try:
+            self._talk().say(text)
+        except ModelError as exc:
+            raise OrchestratorError(str(exc)) from exc
+
+    async def private_next(self) -> tuple[dict[str, Any], ...]:
+        return tuple(await self._talk().next())
+
+    async def private_answer(self, asked: int, yes: bool) -> None:
+        self._talk().answer(asked, yes)
+
+    async def private_stop(self) -> None:
+        self._talk().stop()
+
+    async def private_clear(self) -> None:
+        self._talk().clear()
 
     # --- settings of the session ---
 
@@ -1619,6 +1666,8 @@ class Session:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)  # a shell's own clean-up, and a refused call's line
         away = [self.remote.close()] if self.remote is not None else []
+        if self._private is not None:
+            away.append(self._private.close())
         faults = await asyncio.gather(self.jobs.close(), self.tools.close(), *away, *self._closing, *(self._finish(a) for a in self._agents),
                                       return_exceptions=True)
         self.images.clear()
