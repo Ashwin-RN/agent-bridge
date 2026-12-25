@@ -91,6 +91,7 @@ Commands that work with every agent:
 | `/rc [name]` | Puts this chat on your phone, through Discord; `/rc off` takes it off and deletes its thread there ([From your phone](#from-your-phone-discord)). |
 | `/update` or `/install` | Installs the newer Claude Code or Codex abc found, once this window has closed. `/update always` does it unasked from then on, `/update ask` goes back to saying so first, `/update off` stops looking. Antigravity updates itself. |
 | `/private` | Keeps your keys and passwords for your agents' commands, without the agent seeing them ([Keys](#keys-for-your-agents-commands-private-and-abc-key)). |
+| `/run` | Goes through the stages a folder lists in its `abc.md` ([Work in stages](#work-in-stages-abcmd-and-run)). In a folder without one, `/run` is the agent's own command, where it has one. |
 | `/jobs` | Which model each kind of sub-agent job goes to. `/jobs KIND MODEL` gives a kind of job a model of your choice, with a level if you like: `/jobs edit terra medium` puts jobs of the kind `edit` on Terra at medium. `/jobs edit auto` gives the choice back to abc. `/jobs avoid luna` keeps every job off Luna unless you name it, and `/jobs allow luna` ends that. Under the list, once jobs have run: how each model did so far. |
 | `/model`, `/effort`, `/mode` | A picker, or the value given after the command. |
 | `/tasks` | Puts the keyboard on the sub-agent rows (see below). |
@@ -236,6 +237,65 @@ In abc's window the agent you talk to can give work to another agent, on any pla
 - **What you see.** Each job has a row under the prompt with its model, its time and its latest step. Ctrl+T goes to the rows and Enter opens a job's whole conversation; what you write there goes to that job, into its running turn where its agent can take it, else as its next message. The agent that started it is told when it ends.
 - **What it may do.** A job reads only, unless it was started with `--mode edit`; then what its agent asks is asked of you. One job at a time edits a folder, and four run at once; the others wait.
 - **What it read.** With its answer comes a line that says how much of the files it was given came up in what its tools showed it, and which parts did not. It is counted from the tools' own output, not from what the job says.
+
+### Work in stages: `abc.md` and `/run`
+
+Work that is done in the same steps each time can be written down once and run from end to end. `abc.md` at the top of a folder lists the stages, each in a folder of its own:
+
+```
+# Weekly report
+1. collect/: run `python fetch.py`
+2. sort/: read, small
+3. report/: writing, check, stop for me
+```
+
+Type `/run` in the window, or `abc run` in a terminal.
+
+**A stage is one of two things.** After `run` comes a command, which abc starts itself, with no model. Anything else is an agent's work: a kind of job (`look-up`, `read`, `edit`, `writing`, `build`, `review`, `hard`), with a size (`small`, `normal`, `large`) or `model NAME` if you like. abc picks the model as it does for sub-agents. Three more words:
+
+- `stop` (or `stop for me`): abc waits for you after this stage, on every run.
+- `check`: a second agent, which only reads, holds the result against the contract.
+- After a command, `with NAME` gives it a key you keep with `/private`, and `from the top` starts it in the folder of `abc.md` instead of the stage's own.
+
+**The contract.** Each agent's stage has a `STAGE.md` in its folder. A command's stage may have one. Write it as you like; abc itself reads three headings:
+
+```
+Write one page on what changed this week, for a reader with two minutes.
+
+## What comes in
+- `../sort/sorted.csv`
+
+## What goes out
+- `report.md`
+
+## Done when
+- run `python check.py`
+```
+
+- **What comes in** (or Inputs): files, folders or patterns in backticks, seen from the stage's folder. They must be there before the stage starts. The agent reads them without asking you. Those that are not text, such as a spreadsheet or a picture, are named to it as well; one that may hold secrets, such as `.env`, is not.
+- **What goes out** (or Outputs): the same. Each must have been written in this run. An agent writes only in its own stage's folder.
+- **Done when** (or Check): commands that must pass, each as run `COMMAND`.
+
+Each agent starts fresh. It gets its own contract and the files that come in, and nothing of the other stages.
+
+**What abc checks.** It does not take the agent's word. It looks for the files, runs the commands and, with `check`, asks the second agent. What is wrong goes back to the same agent once. If it is still wrong, abc shows it to you and asks. An agent that changes its own contract, or a file its check runs, has failed.
+
+**When you are asked.** Before the first run abc shows every command and asks. After that it asks only about commands that are new or changed. The first time a stage is run it waits for you when the stage is done, and later only where the map says `stop`. You can edit what a stage made before you go on: the next stage reads what is there.
+
+**Going on.** A run that ended early goes on where it was. Stages that are done are skipped as long as nothing they were made from has changed. If a stage was cut off while it ran, abc asks before it runs it again, as it cannot know what the stage had done by then. After a finished run, `/run` starts from the beginning.
+
+| | |
+|---|---|
+| `/run look` | reads the map and all contracts, says what is wrong or still to do, and runs nothing |
+| `/run from 2`, `/run from sort` | from this stage on, done or not |
+| `/run only 2` | only this stage |
+| `/run anew` | from the beginning, whatever is done |
+| `/run stop` | stops the run that is at work; `x` on its row does the same |
+| `/run weekly` | the map in the folder `weekly`; the words above may follow |
+
+`abc run` takes the same words but `stop` (there it is Ctrl+C), and a folder anywhere on this PC; the window runs only a map in its own folder or below. Where nobody can answer, as in a scheduled task, a run ends at the first question and says so. Its exit code is 0 when it is done, 1 when something failed, 3 when it waits for you and 4 when you stopped it.
+
+How far a run came is kept in `.abc-run/` beside `abc.md`, out of Git, with what each command printed.
 
 ### Skills: `abc skill`
 

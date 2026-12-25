@@ -50,10 +50,14 @@ class Given:
 class Scope:
     files: list[Given] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
-    not_text: int = 0
+    others: list[str] = field(default_factory=list)  # files that are not text: named by their whole path, not counted
     secret: int = 0  # files that may hold secrets, left out
     links: int = 0  # links found in a folder, not followed
     cut: bool = False  # more than FILES_MOST files
+
+    @property
+    def not_text(self) -> int:
+        return len(self.others)
 
     @property
     def total(self) -> int:
@@ -66,7 +70,7 @@ class Scope:
         if self.missing:
             extra.append(f"not found: {listed(self.missing)}")
         if self.not_text:
-            extra.append(f"{plural(self.not_text, 'file')} not text, left out")
+            extra.append(f"{plural(self.not_text, 'file')} not text, not counted")
         if self.secret:
             extra.append(f"{plural(self.secret, 'file')} that may hold secrets, left out")
         if self.links:
@@ -180,7 +184,7 @@ def count(entries: list[str], cwd: str) -> Scope:
             seen.add(key)
             lines = count_lines(one)
             if lines is None:
-                scope.not_text += 1
+                scope.others.append(one)
                 continue
             if start is not None and end is not None:
                 part = max(0, min(end, lines) - start + 1)

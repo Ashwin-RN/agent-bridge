@@ -51,6 +51,7 @@ from agent_bridge.chat.guess import Asked, Guesser
 from agent_bridge.chat.history import History
 from agent_bridge.chat.limit_wait import CONTINUE, LimitWait
 from agent_bridge.chat.plans import Plans
+from agent_bridge.chat.stages import hosts
 from agent_bridge.chat.tools.calls import Tools
 from agent_bridge.chat.remote import Remote
 from agent_bridge.stream_events import StreamEvent
@@ -214,6 +215,7 @@ class Session:
         self.tools = Tools(self.tell, state_dir=self.state_dir, cwd=starter.cwd, window=lambda: self.jobs.window_id)
         self.jobs.tools = self.tools
         self._keys_lock = asyncio.Lock()
+        self.runs: hosts.InWindow | None = None  # of an `abc.md`, once one was asked for
         self._asks: dict[str, tuple[str, str]] = {}  # an edit job's question, as the window has it: (job, its id)
         self._runs_ended: list[str] = []  # jobs whose runs ended, to tell the lead of
         self._telling: asyncio.TimerHandle | None = None
@@ -507,6 +509,8 @@ class Session:
             self._spawn(self._send_first())
 
     def _ready(self, agent: Agent, ready: SessionReady) -> None:
+        if hosts.here("", ready.cwd or self.starter.cwd):
+            ready = dataclasses.replace(ready, slash_commands=(hosts.COMMAND, *(one for one in ready.slash_commands if one.name.lower() != "run")))
         first = agent.ready is None
         moved = not first and ready.session_id != agent.ready.session_id  # type: ignore[union-attr]
         agent.ready = ready
@@ -1062,7 +1066,8 @@ class Session:
 
     async def answer(self, request_id: str, option_id: str, edited_input: dict[str, Any] | str | None = None,
                      message: str | None = None, answers: Mapping[str, Sequence[str]] | None = None) -> None:
-        if self.limit.answer(request_id, option_id) or self.tools.answered(request_id, option_id, message):
+        if (self.limit.answer(request_id, option_id) or self.tools.answered(request_id, option_id, message)
+                or self.runs is not None and self.runs.answered(request_id, option_id, message)):
             return
         extra = {"answers": answers} if answers is not None else {}
         if (asked := self._asks.get(request_id)) is not None:  # an edit job's
@@ -1087,6 +1092,11 @@ class Session:
             line, wanted = job_commands.update(self.refresher, self.settings, arg.lower())
             self.update_wanted = self.update_wanted if wanted is None else wanted
             self.tell(Notice(line))
+            return True
+        if name == "run" and (self.runs is not None and self.runs.going or await asyncio.to_thread(hosts.here, rest, self._cwd())):
+            if self.runs is None:
+                self.runs = hosts.InWindow(self.jobs, self.state_dir, self.tell, self._task, self._run_ended)
+            self.runs.command(rest, self._cwd())
             return True
         if name == "rc" and self.remote is not None:
             self.tell(Notice(await self.remote.turn(arg, folder=self._cwd(), working=lambda: self._shown_working)))
@@ -1448,6 +1458,9 @@ class Session:
         if task_id in self.jobs.jobs:
             await self.jobs.stop(task_id)
             return
+        if task_id.startswith(hosts.ROW) and self.runs is not None:
+            self.runs.stop()
+            return
         await self._live().orchestrator.stop_task(task_id)
 
     async def tell_task(self, task_id: str, text: str) -> None:
@@ -1502,6 +1515,9 @@ class Session:
         self.tell(dataclasses.replace(event, request_id=request_id, task_id=job_id,
                                       heading=f"{name} ({job_id}): {event.heading or event.title}"))
 
+    def _run_ended(self, line: str) -> None:
+        self.notes.append(f"[Not a message to you: the owner had abc go through the stages in {hosts.MAP}. {line}]")  # goes with their next message
+
     def _job_ended(self, job: Job) -> None:
         self._runs_ended.append(job.id)
         if self._telling is None:
@@ -1549,7 +1565,9 @@ class Session:
                     self._go()
 
     def _forget_jobs(self) -> None:
-        """The conversation is left: its jobs are stopped, and their rows and what waited to be told of them go."""
+        """The conversation is left: its jobs are stopped, a run's with it, and their rows and what waited to be told of them go."""
+        if self.runs is not None:
+            self.runs.stop()
         for task_id in self.jobs.jobs:
             self.tasks.known.pop(task_id, None)
         self._runs_ended.clear()
@@ -1567,6 +1585,8 @@ class Session:
         last rows."""
         if self._telling is not None:
             self._telling.cancel()
+        if self.runs is not None and (run := self.runs.stop()) is not None:
+            await asyncio.gather(run, return_exceptions=True)
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()

@@ -25,7 +25,7 @@ import re
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from agent_bridge.chat.agents.scope import PART
+from agent_bridge.chat.agents.scope import PART, Scope
 from agent_bridge.toolsvc.gate import is_secret
 
 _CURLY = "‘’‚‛“”„‟"
@@ -128,6 +128,21 @@ def let_through(request: Any, folder: str) -> str | None:
         return None
     start = (words(unwrapped(line)) or [])[:2]
     if start != ["abc", "skill"] and (start not in (["abc", "tool"], ["abc", "key"]) or not plain(line, folder, Path(folder))):
+        return None
+    return next((option.id for option in request.options if option.kind == "allow_once"), None)
+
+
+READS = {"Read": "file_path", "read_file": "Path", "view_file": "AbsolutePath"}  # Claude Code's tool and agy's: where each names its file
+
+
+def let_read(request: Any, given: Scope) -> str | None:
+    """The answer that lets a helper read a file it was given, which its agent asks about when it lies outside the helper's folder;
+    None for any other file."""
+    asked = request.input.get(READS.get(request.tool or "")) if isinstance(request.input, dict) else None
+    if request.kind != "tool" or not isinstance(asked, str) or not os.path.isabs(asked):
+        return None
+    file = os.path.normcase(os.path.abspath(asked))
+    if not any(os.path.normcase(one) == file for one in (*(held.path for held in given.files), *given.others)):
         return None
     return next((option.id for option in request.options if option.kind == "allow_once"), None)
 

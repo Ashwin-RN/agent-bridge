@@ -48,7 +48,7 @@ from agent_bridge.chat.agents import catalog, replies, routes, scope as scoping,
 from agent_bridge.chat.agents.choose import ChooseError, Chosen, choose
 from agent_bridge.chat.agents.job import (ENDED, QUEUED, RUNNING, STARTING, WAITING, AgentError, Job, StartRequest,
                                           one_line, step_line)
-from agent_bridge.chat.agents.plain import inside, let_through
+from agent_bridge.chat.agents.plain import inside, let_read, let_through
 from agent_bridge.chat.agents.reads import ReadRecord
 from agent_bridge.chat.contract import (
     Activity,
@@ -234,7 +234,7 @@ class AgentManager:
         given = scoping.Scope()
         if request.files:
             given = await asyncio.to_thread(scoping.count, list(request.files), cwd)
-            if not given.files:
+            if not given.files and not given.others:
                 raise AgentError(f"abc agent: none of the files given could be read ({given.words()}).")
             refusal = None if request.whole else scoping.over_limit(given, self.line_limit)
             if refusal:
@@ -295,6 +295,9 @@ class AgentManager:
             more = len(files) - FILES_TOLD_MOST
             text += (f"\n\nThe files you were given ({job.scope.words()}):\n{listed}"
                      + (f"\n- and {more:,} more" if more > 0 else ""))
+        if others := job.scope.others:
+            text += ("\n\nAlso given, and not text:\n" + "\n".join(f"- {scoping.shown_path(one, job.cwd)}" for one in others[:FILES_TOLD_MOST])
+                     + (f"\n- and {len(others) - FILES_TOLD_MOST:,} more" if len(others) > FILES_TOLD_MOST else ""))
         if "abc page" in job.brief and not routes.runs_page(job.chosen.route, job.mode):
             text += f"\n\n{routes.NO_PAGE_NOTE}"
         return text
@@ -549,7 +552,7 @@ class AgentManager:
             job.state = RUNNING
 
     async def _approval(self, job: Job, event: ApprovalRequested) -> None:
-        if (yes := let_through(event, job.cwd)) is not None and not job.stopping:
+        if (yes := let_through(event, job.cwd) or let_read(event, job.scope)) is not None and not job.stopping:
             with contextlib.suppress(OrchestratorError):  # closed meanwhile: it asks nothing any more
                 await job.orchestrator.answer(event.request_id, yes)
             return
@@ -743,6 +746,12 @@ class AgentManager:
             job.read_run = job.run
         await asyncio.to_thread(job.reads.catch_up)
         return job
+
+    async def ended(self, job: Job) -> None:
+        """Waits for the end of the job's run, however long the owner takes to answer it. Nobody else is told of that end."""
+        while not await self._wait(job, lambda: job.state == ENDED, 3600.0):
+            pass
+        job.read_run = job.run
 
     async def tell(self, job_id: str, text: str) -> tuple[str, bool]:
         """Send a job a message: the line that says what happened to it, and whether it simply went (into the running

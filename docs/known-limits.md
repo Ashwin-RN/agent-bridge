@@ -9,6 +9,7 @@ What abc and the bridge cannot do yet, what has not been checked, and what may s
 - [NVIDIA and OpenRouter](#nvidia-and-openrouter)
 - [abc on Antigravity (`agy`)](#abc-on-antigravity-agy)
 - [Sub-agents](#sub-agents)
+- [Work in stages](#work-in-stages)
 - [Skills and MCP servers](#skills-and-mcp-servers)
 - [The work record, the fresh start and carrying on](#the-work-record-the-fresh-start-and-carrying-on)
 - [Print mode: `abc -p`](#print-mode-abc--p)
@@ -113,6 +114,14 @@ What abc and the bridge cannot do yet, what has not been checked, and what may s
 - **The bridge's pick of a model** goes by one public source (LMArena), which scores agent work as a whole and code apart, not each kind of job. A model it does not know, such as a wholly new family, is never picked unasked; `/jobs` can give it a kind of job. The source scores only some levels of a model. abc works out the others from them: a level between two scored ones lies between them, and one below them is guessed low. `~` marks them in `abc agent models`. The scores are read again only while an abc window is open. How each model did is counted and shown in `/jobs`, and does not weigh in yet. "Given more to do afterwards" is a rough sign only: a follow-up can be a new question as well as a repair. The table's `max` level is asked for as `xhigh`, the highest the bridge has. Fable is never picked unasked.
 - **What each model is good for** (`abc agent models`) is a dated file in the package (`model_notes.json`), written by hand from the makers' own pages. It names the day it was last checked, and nothing renews it by itself. A model it does not know is listed without a note.
 - **agy's own sub-agents: stopped at more than three, and their tokens are not counted.** agy can open sub-agents of its own and has no switch that takes them away; one bridge job opened 28 and used up the plan's five-hour limit. A read-only job is told to work alone, and a job or a turn of abc's that opens more than three is stopped with a line that says so. agy reports no tokens for them, so a job's count is the main agent's only; the number of them is kept with the job. A sub-agent opened right before the stop has already used some of the plan. Tested against agy's recorded messages, not yet on real agy. Codex and Claude Code jobs of the bridge have no such limit; abc itself turns their own sub-agents off.
+
+## Work in stages
+
+- **`/run`: a stage that was cut off may have acted already.** abc knows that it was at work, not what it had done by then. It asks before it runs the stage again; a command that sends or books something is best written so that doing it twice does no harm.
+- **`/run`: the checks are as good as the contract.** Without a command under "Done when", abc knows that a file was written in this run and is not empty, not that it is right. `check` puts a second agent to it, which can miss a fault too.
+- **`/run`: a command may run for a day, and has no keyboard input.** One that asks a question ends or waits; `/run stop`, or Ctrl+C in a terminal, ends it.
+- **`/run`: one stage after the other.** There are no stages side by side, no branches and no timetable. For a fixed time, start `abc run FOLDER` from Windows' own Task Scheduler.
+- **`abc run` in a terminal shows less than the window.** You see when each agent starts and ends and what it asks, not its single steps, and you cannot send it a message.
 
 ## Skills and MCP servers
 

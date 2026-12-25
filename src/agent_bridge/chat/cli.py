@@ -706,6 +706,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         from agent_bridge.chat.tools.owner import main as mcp
 
         return mcp(argv[1:])
+    if argv[:1] == ["run"]:
+        from agent_bridge.chat.stages import hosts
+
+        if hosts.taken(argv):  # else it is a message, as in: abc run the tests
+            return hosts.main(argv[1:])
     if argv[:1] == ["link-skills"]:
         from agent_bridge.chat.skill_links import main as link_skills
 

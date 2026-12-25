@@ -178,6 +178,13 @@ abc keeps a record of what each conversation worked out (see [abc's work record 
 - **The way in.** The window listens on 127.0.0.1 only, on a port of its own, and answers only with that window's token, which the lead gets in its environment; a sub-agent gets a pass for your MCP servers and keys alone. A lead or an editing sub-agent that cannot reach it (NVIDIA, OpenRouter) leaves its requests in `.abc-agent/` in the project folder, kept out of Git and removed at the end.
 - **A page is fetched from public addresses only,** checked again at each redirect, with nothing about you in the request. Its text is given to the agent marked as data.
 
+## Work in stages: `/run`
+
+- **No command runs that you have not seen.** abc shows all commands of a folder's `abc.md` and contracts before the first run, and each that is new or changed after that. What you agreed to is kept in abc's own state folder, never in the project, so a folder from somebody else cannot bring your yes with it.
+- **The commands run as you,** outside any sandbox, as if you had typed them. Your yes is to the command's words. The program behind them can change without a new question, unless the command gets a key: then abc also asks when the program or a file it names has changed.
+- **An agent's stage writes in its own folder,** by the same rules as any sub-agent that edits. Beyond that it reads the files its contract says come in; whatever else it wants to do, it asks you. If a later command runs something an agent wrote, put `stop` after that agent's stage and look at it first.
+- **A `stop` holds.** When nobody is there to answer, the run ends at it, and the next one asks again before it goes on.
+
 ## abc on Discord
 
 Off unless you set it up ([From your phone](abc.md#from-your-phone-discord)), and then only for a chat you put there with `/rc`. It is the one part of abc that sends a conversation anywhere but to the agent's own provider: what you write on the phone, the beginning of what you type in the window, the agent's answers, what it asks leave for (a command whole, an edit by the names of its files) and the names of its jobs pass through Discord. They stay in the chat's thread until the chat is taken off, which deletes the thread. What Discord itself keeps of deleted messages is Discord's to say.
