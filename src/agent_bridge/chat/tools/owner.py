@@ -11,7 +11,6 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from agent_bridge.chat import mcp_edit
 from agent_bridge.chat.contract import McpChange, OrchestratorError
@@ -130,8 +129,7 @@ def _typed(args: argparse.Namespace, hidden: Callable[[str], str]) -> McpChange:
 def _keep(state: Path, change: McpChange, about: str = "") -> servers.Server:
     """Check a server and put it in the list, its keys first."""
     mcp_edit.check(change)
-    if change.url and not change.url.lower().startswith("https://") and (
-            urlsplit(change.url).hostname not in servers.THIS_PC):
+    if change.url and not servers.safe(change.url):
         raise OrchestratorError("the address has to start with https://, or be on this PC.")
     known = servers.load(state)
     if (other := next((name for name in known if name.lower() == change.name.lower()), None)) is not None:

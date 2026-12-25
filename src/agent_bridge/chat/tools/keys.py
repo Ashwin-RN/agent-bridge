@@ -22,6 +22,7 @@ from urllib.parse import quote
 import httpx2
 
 from agent_bridge.chat.settings import _write_atomic, locked
+from agent_bridge.chat.tools.servers import safe
 
 FOLDER = "keys"
 _ENTROPY = b"agent-bridge mcp"  # not a secret: it keeps these apart from other programs' encrypted data
@@ -112,6 +113,8 @@ def token(state_dir: Path, name: str, refused: str | None = None) -> str | None:
 
 
 def _renew(name: str, kept: dict[str, Any]) -> dict[str, Any]:
+    if not safe(kept["token_endpoint"]):
+        raise SignIn(name)
     form = {"grant_type": "refresh_token", "refresh_token": kept["refresh_token"], "client_id": kept["client_id"]}
     if kept.get("resource"):
         form["resource"] = kept["resource"]

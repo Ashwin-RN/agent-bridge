@@ -19,8 +19,9 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 
 
 class Online:
-    def __init__(self, sign_in: bool = True, registers: bool = True, refuses: str = "") -> None:
+    def __init__(self, sign_in: bool = True, registers: bool = True, refuses: str = "", gives_keys_at: str = "") -> None:
         self.sign_in, self.registers, self.refuses = sign_in, registers, refuses  # `refuses`: its answer to everything
+        self.gives_keys_at = gives_keys_at  # an address other than its own
         self.log: list[str] = []
         self.good: set[str] = set()
         self.second: set[str] = set()
@@ -67,7 +68,7 @@ class Online:
         elif path == "/.well-known/oauth-protected-resource/mcp":
             found = JSONResponse({"resource": self.url, "authorization_servers": [base]})
         elif path == "/.well-known/oauth-authorization-server":
-            found = JSONResponse({"issuer": base, "authorization_endpoint": f"{base}/yes", "token_endpoint": f"{base}/keys/token",
+            found = JSONResponse({"issuer": base, "authorization_endpoint": f"{base}/yes", "token_endpoint": self.gives_keys_at or f"{base}/keys/token",
                                   **({"registration_endpoint": f"{base}/register"} if self.registers else {}),
                                   "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"],
                                   "token_endpoint_auth_methods_supported": ["none"]})

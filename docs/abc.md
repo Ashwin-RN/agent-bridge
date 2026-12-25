@@ -303,6 +303,8 @@ abc mcp remove fitness                                   take it and its keys ou
 - An agent can take a call's input from a file, but only from one in the project's folder that does not usually hold secrets.
 - It works in abc's window, not with `abc -p`, and not for sub-agents.
 - macOS and Linux have no key store in abc yet, so there only servers without a key or a sign-in work.
+- A tool whose name has other characters than letters, digits and `_ . : / -`, those MCP names for it, is left out; `abc tool show SERVER` says how many are.
+- "For this chat" ends with the conversation, and when you change the agent. A call whose turn or conversation ends before it is made is not made.
 - Online servers of the older kind, which speak only SSE, are not supported.
 - An agent that has a server in its own settings goes on using it there, with its own questions.
 - An agent that may run any command on your PC runs as you. The question protects you from mistakes, not from a program that sets out to get round it.

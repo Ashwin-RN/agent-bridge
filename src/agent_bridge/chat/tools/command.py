@@ -14,7 +14,6 @@ codes: 0 done, 1 refused or failed, 2 a mistyped command.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from collections.abc import Sequence
@@ -77,13 +76,7 @@ def main(argv: Sequence[str] | None = None, *, environ: Any = None, stdout: Any 
     if args.do == "find":
         sent["words"] = " ".join(args.words)
     if getattr(args, "file", None):
-        sent["file"] = os.path.abspath(args.file)  # the window checks where it is: it may think of another folder
-        try:
-            with open(args.file, encoding="utf-8-sig") as file:
-                sent["object"] = json.load(file)
-        except (OSError, ValueError) as exc:
-            print(f"abc tool: {args.file} cannot be read as JSON: {exc}", file=stderr)
-            return 1
+        sent["file"] = os.path.abspath(args.file)  # the window checks where it is, and reads it
     try:
         reply = wire.request(address, token, "tool", sent, cwd=os.getcwd(), drop=(environ.get(wire.DROP_ENV) or "").strip(),
                              timeout=min(getattr(args, "wait", 0.0), wire.MAX_WAIT) + LINK_SECONDS)

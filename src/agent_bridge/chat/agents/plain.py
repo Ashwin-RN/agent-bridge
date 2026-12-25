@@ -12,7 +12,7 @@ backslash before the closing quote; a Windows path's backslashes are kept by eve
 which comes to the same path). No single quotes (cmd does not read them as quotes), no second command, redirect,
 pipe, glob or substitution. Whatever does not match, or does not parse as one of the command's own forms, is asked. A route
 that wraps the command in a shell of its own (Codex: `powershell.exe -Command '...'`, `bash -lc '...'`) is read
-inside that wrapper, only when it is exactly that.
+inside that wrapper, only when it is exactly that, and the shell is named alone or by the folder Windows has it in.
 """
 
 from __future__ import annotations
@@ -31,8 +31,11 @@ from agent_bridge.toolsvc.gate import is_secret
 _CURLY = "‘’‚‛“”„‟"
 _WORD = r'(?=[^ ])[A-Za-z0-9_./:=+-]*(?:"(?:[^"$`\\%!^\x00-\x1f\x7f' + _CURLY + r']|\\(?!"))*")?'
 _LINE = re.compile(f" *{_WORD}(?: +{_WORD})* *")  # no word is empty, so a line is read once over, however it ends
-_WRAPPED = (re.compile(r'(?:"[^"\']*[\\/](?:powershell|pwsh)(?:\.exe)?"|(?:[^\s"\']*[\\/])?(?:powershell|pwsh)(?:\.exe)?)'
-                       r' -Command \'([^\']*)\'', re.I),
+_SHELL = r"(?:powershell|pwsh)(?:\.exe)?"
+_WINDOWS = r"[a-z]:[\\/]windows[\\/](?:system32|syswow64|sysnative)[\\/]windowspowershell[\\/]v1\.0[\\/]"
+_PLACED = (r"[a-z]:[\\/](?:program files(?: \(x86\))?[\\/](?:powershell|windowsapps)[\\/][\w-][\w.-]*"
+           r"|users[\\/][\w-][\w. -]*[\\/]appdata[\\/]local[\\/]microsoft[\\/]windowsapps)[\\/]")
+_WRAPPED = (re.compile(rf"(?:(?:{_WINDOWS})?{_SHELL}|\"(?:{_WINDOWS}|{_PLACED}){_SHELL}\") -Command '([^']*)'", re.I | re.A),
             re.compile(r'(?:/usr)?/bin/(?:ba|z)?sh -lc \'([^\']*)\''))
 
 

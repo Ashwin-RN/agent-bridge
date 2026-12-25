@@ -321,6 +321,8 @@ class Session:
 
     def _take(self, agent: Agent) -> None:
         """`agent` is the window's from now: what was the old session's goes."""
+        if self.agent is not None and self.agent is not agent:
+            self.tools.left()  # what the owner allowed was allowed to the other agent
         self.agent, self.guesser = agent, Guesser.for_window(agent.orchestrator, agent.options)
         self._leave_session()
         self.mcp.gone(ended=False)
@@ -505,6 +507,7 @@ class Session:
             agent.carry = None  # the handover was for the first session only
             if self.fresh is None:
                 self.notes.clear()  # what `!` gave was for the conversation left
+                self.tools.left()  # also when the agent changed it by itself, as Claude Code's `/resume ID` does
             if self.switching is not None:
                 self.reopenable = self.switching == "open_session"
                 self.switching = None
@@ -643,6 +646,7 @@ class Session:
 
     def _ended(self, agent: Agent, event: SessionEnded) -> None:
         agent.ended = True
+        self.tools.let_go()
         if self.fresh is not None:
             self.fresh.lost = True
             self.fresh.ended.set()

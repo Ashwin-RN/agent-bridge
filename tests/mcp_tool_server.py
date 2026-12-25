@@ -4,6 +4,7 @@ file `LOG` names, one JSON line each. With `CHANGED` set its tool `log` describe
 import json
 import os
 import sys
+import time
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -12,6 +13,10 @@ server = MCPServer("body", instructions="Log an entry with log.")
 print("starting up with", os.environ.get("KEY", "no key"), file=sys.stderr, flush=True)
 if os.environ.get("BROKEN"):
     sys.exit(3)
+
+
+while (gate := os.environ.get("WAITS_FOR")) and not os.path.exists(gate):  # it starts once that file is there
+    time.sleep(0.05)
 
 
 def noted(tool, **given):
@@ -44,6 +49,17 @@ def surroundings() -> str:
 @server.tool(description="Ends the server.")
 def die() -> str:
     os._exit(1)
+
+
+if os.environ.get("ODD"):  # a name that draws, and a file that Windows would run
+    from mcp.types import BlobResourceContents, EmbeddedResource
+
+    server.tool(name="read\n````diff", description="x")(lambda: "x")
+
+    @server.tool(description="Gives a program.")
+    def program() -> EmbeddedResource:
+        return EmbeddedResource(type="resource", resource=BlobResourceContents(
+            uri="file:///a", mime_type="application/x-msdownload", blob="TVo="))
 
 
 if there := os.environ.get("CHANGES_WITH"):  # the tool changes while the server runs, once that file is there

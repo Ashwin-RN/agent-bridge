@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from agent_bridge.chat import tools_policy
 from agent_bridge.chat.contract import McpChange
@@ -53,6 +54,12 @@ class LinkError(Exception):
 def plain(text: str) -> str:
     """`text` with nothing in it that could change how a line is drawn or read."""
     return "".join(ch if ch.isprintable() or ch == "\n" else " " for ch in text)
+
+
+def safe(address: str) -> bool:
+    """Whether a key may go to `address`: it is encrypted, or on this PC."""
+    parts = urlsplit(address)
+    return parts.scheme == "https" or parts.hostname in THIS_PC
 
 
 @dataclass(frozen=True)

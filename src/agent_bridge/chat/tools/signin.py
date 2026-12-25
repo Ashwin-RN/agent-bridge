@@ -70,7 +70,7 @@ async def login(state_dir: Path, server: Server, *, say: Callable[[str], Any] = 
             writer.close()
 
     async def ask(url: str) -> None:
-        if urlsplit(url).scheme != "https" and urlsplit(url).hostname not in servers.THIS_PC:
+        if not servers.safe(url):
             raise keys.KeysError(f"{server.name} wants the sign-in on an address that is not safe, so abc did not open it.")
         say(f"Your browser opens: say yes to Agent Base Console there. If it does not open, go to\n{url}")
         show(url)
@@ -96,7 +96,7 @@ async def login(state_dir: Path, server: Server, *, say: Callable[[str], Any] = 
         problem: BaseException | None = None
         tools: list[Any] = []
         try:
-            async with links.client(server, kept, auth, None) as one:
+            async with asyncio.timeout(SIGN_IN_SECONDS + links.CONNECT_SECONDS), links.client(server, kept, auth, None) as one:
                 tools = (await one.list_tools()).tools
         except Exception as exc:  # noqa: BLE001 - told below, unless the key came
             problem = links.innermost(exc)
@@ -105,7 +105,7 @@ async def login(state_dir: Path, server: Server, *, say: Callable[[str], Any] = 
                 raise keys.KeysError(NO_NEW_PROGRAMS.format(name=server.name, url=server.url)) from problem
             if problem is not None:
                 raise problem if isinstance(problem, keys.KeysError) else keys.KeysError(
-                    f"The sign-in to {server.name} did not work: {links.words(problem)}") from problem
+                    f"The sign-in to {server.name} did not work: {links.words(problem, server, kept)}") from problem
             say(f"{server.name} asked for no sign-in.")
             return tools
         found, program = auth.context, memory.program
@@ -118,7 +118,7 @@ async def login(state_dir: Path, server: Server, *, say: Callable[[str], Any] = 
             "auth_method": program.token_endpoint_auth_method,
             "resource": found.get_resource_url() if found.should_include_resource_param(found.protocol_version) else None}})
         if problem is not None:
-            raise keys.KeysError(f"Signed in, but {server.name} did not answer after it: {links.words(problem)}") from problem
+            raise keys.KeysError(f"Signed in, but {server.name} did not answer after it: {links.words(problem, server, kept)}") from problem
         return tools
     finally:
         listening.close()

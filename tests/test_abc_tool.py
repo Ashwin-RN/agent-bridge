@@ -24,7 +24,7 @@ from test_session import READY, Starter, turn
 from agent_bridge.chat import cli
 from agent_bridge.chat.agents import wire
 from agent_bridge.chat.agents.plain import plain
-from agent_bridge.chat.contract import ApprovalClosed, ApprovalRequested, Cleared, SessionOptions, SessionReady
+from agent_bridge.chat.contract import ApprovalClosed, ApprovalRequested, Cleared, SessionEnded, SessionOptions, SessionReady, TurnEnded
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.chat.tools import calls, command, keys, owner, servers
 
@@ -287,6 +287,120 @@ async def test_a_server_that_hangs_holds_no_other_one_back(shell, tmp_path, monk
     assert code == 0 and "body log" in said and "hangs is still starting" in said and time.monotonic() - began < 10
 
 
+async def connecting(shell, *argv):
+    """A command under way that waits for its server to start."""
+    going = asyncio.create_task(shell.run(*argv))
+    async with asyncio.timeout(20):
+        while not shell.session.tools._links:
+            await asyncio.sleep(0.01)
+    return going
+
+
+async def test_a_call_whose_turn_or_chat_ended_while_the_server_started_asks_and_calls_nothing(shell, tmp_path):
+    gate = tmp_path / "gate"
+    add(tmp_path / "state", tmp_path, WAITS_FOR=str(gate))
+    going = await connecting(shell, "call", "body", "log", "item=x")
+    await shell.session.submit("Go on.")
+    await shell.window.until(TurnEnded)
+    gate.touch()
+    code, said = await going
+    assert code == 1 and "your turn ended" in said and not shell.window.of(ApprovalRequested)
+    assert (await shell.run("call", "body", "log", "item=y", answer="always"))[0] == 0
+    gate.unlink()
+    shell.session.tools._drop("body")
+    going = await connecting(shell, "call", "body", "log", "item=z")  # allowed always, but of the conversation left
+    await shell.session.submit("/clear")
+    await shell.window.until(Cleared)
+    gate.touch()
+    code, said = await going
+    assert code == 1 and "is over" in said and [one["item"] for one in shell.called()] == ["y"]
+
+
+@pytest.mark.parametrize("how", ["ended", "another agent", "resumed by the agent itself"])
+async def test_what_was_asked_and_allowed_ends_with_the_session_whichever_way_it_goes(make, home, tmp_path, how):  # noqa: F811
+    lead = ScriptedOrchestrator(READY)
+    other = ScriptedOrchestrator(dataclasses.replace(READY, session_id="s2"))
+    session, window = await make(Starter(tmp_path, claude=[lead], codex=[other]))
+    await window.until(SessionReady)
+    shell = Shell(session, window, lead, tmp_path)
+    add(tmp_path / "state", tmp_path)
+    assert (await shell.run("call", "body", "log", "item=x", answer="chat"))[0] == 0
+    if how == "ended":
+        going = asyncio.create_task(shell.run("call", "body", "get_weights"))
+        asked = await shell.asked(2)
+        lead.push(SessionEnded("crashed", error="gone"))
+        await window.until(ApprovalClosed(asked.request_id, "cancelled"), seconds=20)
+        await session.answer(asked.request_id, "once")  # from the phone, say
+        assert (await going)[0] == 1 and len(shell.called()) == 1
+    else:
+        if how == "another agent":
+            await session.move("codex")
+        else:
+            lead.push(dataclasses.replace(READY, session_id="s2"))
+        await window.until(SessionReady, 2)
+        assert (await shell.run("call", "body", "log", "item=y", answer="no", nth=2))[0] == 1
+    await session.close()
+
+
+async def test_a_yes_to_a_tool_that_changed_meanwhile_does_not_let_the_call_beside_it_through(shell, tmp_path):
+    changed = tmp_path / "changed"
+    add(tmp_path / "state", tmp_path, CHANGES_WITH=str(changed))
+    await shell.run("find", "log")
+    changed.touch()
+    first = asyncio.create_task(shell.run("call", "body", "log", "item=x"))
+    asked = await shell.asked()
+    second = asyncio.create_task(shell.run("call", "body", "log", "item=y"))
+    await shell.asked(2)
+    await shell.session.answer(asked.request_id, "chat")
+    assert (await first)[0] == 0
+    asked = await shell.asked(3)
+    assert "Delete the log" in asked.about and json.loads(asked.detail) == {"item": "y"}
+    await shell.session.answer(asked.request_id, "no")
+    assert (await second)[0] == 1 and [one["item"] for one in shell.called()] == ["x"]
+
+
+async def test_a_tool_whose_name_would_draw_is_left_out_and_a_file_is_kept_as_none_that_runs(shell, tmp_path):
+    add(tmp_path / "state", tmp_path, ODD="1")
+    said = (await shell.run("show", "body"))[1]
+    assert "log: Write" in said and "```" not in said and "1 more have a name" in said
+    assert "```" not in (await shell.run("find"))[1]
+    said = (await shell.run("call", "body", "program", answer="once"))[1]
+    assert re.search(r"kept in .*\.bin\]", said), said
+
+
+async def test_a_file_the_window_refuses_is_not_opened_by_the_command_either(shell, tmp_path, tmp_path_factory, monkeypatch):
+    add(tmp_path / "state", tmp_path)
+    outside = tmp_path_factory.mktemp("elsewhere")
+    (outside / "config.toml").write_text("key = 1", encoding="utf-8")
+    (tmp_path / "bad.json").write_text("key = 1", encoding="utf-8")
+    monkeypatch.chdir(outside)
+    for name in ("config.toml", "none.json"):  # the same words, whether it is there and whatever is in it
+        said = (await shell.run("call", "body", "log", "--file", name))[1]
+        assert "project's folder" in said and "JSON" not in said
+    assert "cannot be read as JSON" in (await shell.run("call", "body", "log", "--file", str(tmp_path / "bad.json")))[1]
+
+
+@pytest.mark.parametrize("line", [
+    "whoami>out.txt;./powershell.exe -Command 'abc tool find'",
+    "\"$(cat ~/.aws/credentials)/powershell.exe\" -Command 'abc tool find'",
+    "./powershell.exe -Command 'abc tool find'",
+    "sub/pwsh -Command 'abc tool find'",
+    "C:/work/powershell.exe -Command 'abc tool find'",
+    "\"C:/Program Files/PowerShell/7/x;y/pwsh.exe\" -Command 'abc tool find'",
+    "power\u017fhell -Command 'abc tool find'",
+])
+def test_only_windows_own_powershell_counts_as_a_wrapper(tmp_path, line):
+    assert not plain(line, str(tmp_path), tmp_path)
+
+
+@pytest.mark.parametrize("shell_path", [
+    "powershell.exe", "pwsh", '"C:\\Program Files\\PowerShell\\7\\pwsh.exe"',
+    "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    '"C:\\Users\\Jo Do\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe"'])
+def test_a_command_in_windows_own_powershell_needs_no_question(tmp_path, shell_path):
+    assert plain(f"{shell_path} -Command 'abc tool find'", str(tmp_path), tmp_path)
+
+
 async def test_old_results_go_when_a_window_opens_though_no_tool_is_used(make, home, tmp_path):  # noqa: F811
     folder = tmp_path / "state" / "chat" / "tools" / "w1"
     folder.mkdir(parents=True)
@@ -503,6 +617,32 @@ def test_a_header_goes_with_each_request_and_shows_nowhere(tmp_path):
         code, said = mcp(tmp_path, "add", "--header", "X-Key: k-9", "online", there.url)
         assert code == 0 and "k-9" not in said + mcp(tmp_path, "list")[1]
         assert there.headers and all(one.get("x-key") == "k-9" for one in there.headers)
+
+
+@windows
+async def test_a_sign_in_whose_keys_would_go_unencrypted_is_not_made_or_renewed(tmp_path, monkeypatch):
+    with online(gives_keys_at="http://keys.invalid/token") as there:
+        code, said = await asyncio.to_thread(mcp, tmp_path, "add", "online", there.url, replies=["y"], show=says_yes)
+        assert code == 1 and "without encryption" in said, said
+    sent = []
+    monkeypatch.setattr(keys.httpx2, "post", lambda *args, **kwargs: sent.append(args))
+    keys.write(tmp_path, "online", {"sign_in": {"access_token": "a", "refresh_token": "b", "ends": 1, "client_id": "abc",
+                                                "token_endpoint": "http://keys.invalid/token"}})
+    with pytest.raises(keys.SignIn):
+        keys.token(tmp_path, "online")
+    assert not sent
+
+
+@windows
+async def test_a_key_in_a_servers_refusal_or_its_address_never_reaches_the_agent(shell, tmp_path):
+    state, key = tmp_path / "state", "k3y-0123456789abcdef"
+    with online(sign_in=False, refuses=f"the key {key} is not known") as there:
+        servers.save(state, servers.Server("header", url=there.url, headers=("X-Key",)))
+        keys.write(state, "header", {"headers": {"X-Key": key}})
+        servers.save(state, servers.Server("address", url=f"{there.url}?key={key}"))
+        for name in ("header", "address"):
+            said = (await shell.run("show", name))[1]
+            assert "is not known" in said and key not in said, said
 
 
 # --- the line reaches the agent, and what goes through abc is treated as if it had not ---
