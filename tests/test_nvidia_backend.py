@@ -695,7 +695,8 @@ async def test_429_is_quota_error_and_auth_error_names_key_var(
 ) -> None:
     custom_var = "MY_NV_AUTH_VAR"
     monkeypatch.setenv(custom_var, SENTINEL_KEY)
-    settings = _make_settings(tmp_path, nvidia_key_env=custom_var)
+    # after a refused key abc looks at the service's list of models: here, where nothing listens, and not at NVIDIA's
+    settings = _make_settings(tmp_path, nvidia_key_env=custom_var, nvidia_base_url="http://127.0.0.1:9/v1")
     script = _write_fake_codex(tmp_path)
     manager = JobManager(settings, nvidia_runner=StubNvidiaRunner(settings, script))
     try:
