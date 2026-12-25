@@ -6,7 +6,7 @@ import asyncio
 import sys
 import time
 
-from agent_bridge.process_control import _wait_for_leader_exit, spawn_managed_process
+from agent_bridge.process_control import _told_of_exit, _wait_for_leader_exit, spawn_managed_process
 
 WAITS = "import sys; sys.stdin.readline(); sys.exit(7)"
 
@@ -20,6 +20,7 @@ async def test_each_of_several_that_wait_for_a_programs_end_is_told_though_the_f
             await asyncio.sleep(0)
         waiting.pop(gives_up).cancel()
         await asyncio.sleep(0.05)
+        assert len(_told_of_exit(proc)) == 2  # who gave up is not kept until the program ends
         proc.stdin.write(b"\n")
         assert await asyncio.wait_for(asyncio.gather(*waiting), 10) == [7, 7]
         assert await _wait_for_leader_exit(proc) == 7  # asked once it is over

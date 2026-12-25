@@ -2338,6 +2338,7 @@ class BridgeStore:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
         with self._tx(write=False) as cur:
+            cur.execute("BEGIN")  # one snapshot, so that the figures by backend and by pool agree
             in_flight, in_flight_by_pool = self._count_in_flight_cur(
                 cur,
                 backend=backend,

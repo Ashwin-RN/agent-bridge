@@ -953,6 +953,7 @@ async def each_line(stream: asyncio.StreamReader, handle: Callable[[bytes], Awai
             held = [lines.pop()]
             for line in lines:
                 await handle(line)
+            del lines, line  # one can hold a whole session's history, and the next may be long in coming
     last = b"".join(held)
     if last.strip():
         await handle(last)
@@ -987,14 +988,14 @@ def close_transport(proc: asyncio.subprocess.Process) -> None:
     _quietly(transport.close)
 
 
-def _tell_of_exit(proc: asyncio.subprocess.Process, tell: Callable[[], None]) -> bool:
-    """Has `tell` called once the program itself has ended, from asyncio's own `process_exited`. The hook stays for the
-    life of the process and serves everyone who waits: one that a waiter took out again as it left would leave the
-    others with none. False when there is nothing to hook (a stand-in for a process)."""
+def _told_of_exit(proc: asyncio.subprocess.Process) -> list[Callable[[], None]] | None:
+    """What is called once the program itself has ended, from asyncio's own `process_exited`: a waiter puts its call in and
+    takes it out as it leaves. The hook stays for the life of the process and serves everyone who waits: one that a waiter
+    took out again would leave the others with none. None when there is nothing to hook (a stand-in for a process)."""
     proto = getattr(proc, "_protocol", None)
     own = getattr(proto, "process_exited", None)
     if not callable(own):
-        return False
+        return None
     told = getattr(own, "told", None)
     if told is None:
         told = []
@@ -1003,13 +1004,12 @@ def _tell_of_exit(proc: asyncio.subprocess.Process, tell: Callable[[], None]) ->
             try:
                 own()
             finally:
-                for each in told:
+                for each in list(told):
                     each()
 
         exited.told = told  # type: ignore[attr-defined]
         setattr(proto, "process_exited", exited)
-    told.append(tell)
-    return True
+    return told
 
 
 async def _wait_for_leader_exit(proc: asyncio.subprocess.Process) -> int:
@@ -1019,17 +1019,22 @@ async def _wait_for_leader_exit(proc: asyncio.subprocess.Process) -> int:
     which blocks until ALL stdout/stderr pipes hit EOF too. `BaseSubprocessTransport._process_exited` sets
     `proc.returncode` and then calls `_protocol.process_exited`, on every system, so with that hooked the exit is
     known right away even when a child process inherited and kept pipes open, and nothing has to look for it. A look
-    each second stays as a net.
+    twice a second stays as a net.
     """
     if proc.returncode is not None:
         return proc.returncode
-    exited = asyncio.Event()
-    look_every = 1.0 if _tell_of_exit(proc, exited.set) else 0.05
-    while proc.returncode is None:
-        try:
-            await asyncio.wait_for(exited.wait(), timeout=look_every)
-        except asyncio.TimeoutError:
-            pass
+    exited, told = asyncio.Event(), _told_of_exit(proc)
+    if told is not None:
+        told.append(exited.set)
+    try:
+        while proc.returncode is None:
+            try:
+                await asyncio.wait_for(exited.wait(), timeout=0.05 if told is None else 0.5)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        if told is not None:
+            told.remove(exited.set)
     return proc.returncode
 
 
