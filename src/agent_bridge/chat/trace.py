@@ -53,23 +53,21 @@ from __future__ import annotations
 import asyncio
 import calendar
 import contextlib
-import functools
 import hashlib
 import json
 import math
 import os
-import queue
 import random
 import re
 import sqlite3
 import textwrap
-import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from agent_bridge.chat.background import FLUSH_SECONDS, BackgroundWriter, guarded
 from agent_bridge.pick import KINDS
 
 TABLE = "trace_events"
@@ -150,8 +148,6 @@ _PROJECT = re.compile(r"^[0-9a-f]{12}$")
 
 BUSY_MS = 250  # how long a write waits for a lock before the row is let go
 LIMITS_SECONDS = 3.0  # how long the quiet read at a session's start is waited for (in the background)
-FLUSH_SECONDS = 0.5  # how long closing waits for the session's last rows to be written
-WRITER_IDLE_SECONDS = 30.0  # how long the writer's thread waits for work before it ends (the next job starts one)
 FOLD_LINES = 2000  # the most count lines one fold takes in; the rest come at the next
 FOLD_BATCH = 200  # count lines a transaction: the write lock is held for one batch only
 FOLD_BYTES = 4 << 20  # the most of the count file one fold, or one view, reads
@@ -439,16 +435,10 @@ def migrate_main(argv: Sequence[str], *, out: Callable[[str], None] = print) -> 
 # --- the writer thread --------------------------------------------------------------------------------------------
 
 
-class Writer:
-    """One daemon thread that does the writes in order, each with a short connection of its own. `rows` and `fold`
-    never block and never raise; `flush` waits, at most `timeout`, for what was given before it."""
+class Writer(BackgroundWriter):
+    """The trace's writes, in order, each with a short connection of its own."""
 
-    def __init__(self, state_dir: Path, *, idle: float = WRITER_IDLE_SECONDS) -> None:
-        self.state_dir = Path(state_dir)
-        self.idle = idle
-        self._jobs: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
-        self._thread: threading.Thread | None = None
-        self._lock = threading.Lock()
+    thread_name = "abc-trace"
 
     def rows(self, rows: Sequence[Row]) -> None:
         if rows:
@@ -457,39 +447,11 @@ class Writer:
     def fold(self) -> None:
         self._put(("fold", None))
 
-    def flush(self, timeout: float = FLUSH_SECONDS) -> bool:
-        done = threading.Event()
-        self._put(("flush", done))
-        return done.wait(timeout)
-
-    def _put(self, job: tuple[str, Any]) -> None:
-        # Under the lock, as the thread's leaving is: a job is either taken by the thread that is running or starts
-        # a new one, never left behind a thread on its way out.
-        with self._lock:
-            self._jobs.put(job)
-            if self._thread is None:
-                self._thread = threading.Thread(target=self._run, name="abc-trace", daemon=True)
-                self._thread.start()
-
-    def _run(self) -> None:
-        while True:
-            try:
-                job, value = self._jobs.get(timeout=self.idle)
-            except queue.Empty:
-                with self._lock:
-                    if not self._jobs.empty():
-                        continue  # a job came while this thread was leaving: it is taken here
-                    self._thread = None  # idle: the next job starts a new thread
-                    return
-            try:
-                if job == "rows":
-                    write(self.state_dir, value)
-                elif job == "fold":
-                    fold(self.state_dir)
-                else:
-                    value.set()
-            except Exception:  # noqa: BLE001 - a lost trace row is never a lost turn
-                pass
+    def _do_job(self, job: str, value: Any) -> None:
+        if job == "rows":
+            write(self.state_dir, value)
+        else:
+            fold(self.state_dir)
 
 
 _WRITERS: dict[Path, Writer] = {}
@@ -719,19 +681,6 @@ def _counting(obj: Mapping[str, Any]) -> bool:
     return kind in ("assistant", "result", "system")
 
 
-def _guarded(method: Callable[..., Any]) -> Callable[..., Any]:
-    """A trace call never raises into the session: what goes wrong loses the count, not the turn."""
-
-    @functools.wraps(method)
-    def call(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return method(*args, **kwargs)
-        except Exception:  # noqa: BLE001
-            return None
-
-    return call
-
-
 def _int(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
@@ -928,7 +877,7 @@ class SessionTrace:
 
     # --- the contract's events ---
 
-    @_guarded
+    @guarded
     def event(self, event: Any) -> None:
         kind = type(event).__name__
         if kind == "SessionReady":
@@ -1033,7 +982,7 @@ class SessionTrace:
 
     # --- Claude Code's raw lines (`claude.py`) ---
 
-    @_guarded
+    @guarded
     def claude_line(self, obj: Mapping[str, Any]) -> None:
         """One line of Claude Code's, read as it comes (before the window's queue hands the trace the events read
         with it). Counted for the session the line itself names: a line of a session the trace has not seen start
@@ -1176,12 +1125,12 @@ class SessionTrace:
                         "cache_read_input_tokens")) + _int(step.get("cache_creation_input_tokens")))
                     self._add("adviser_output", _int(step.get("output_tokens")))
 
-    @_guarded
+    @guarded
     def fresh_start(self, context: int, handover: int) -> None:
         """abc started this session from a handover (`handover.py`): the context set aside and the handover's size."""
         self._emit("mechanism", "fresh_start", {"context": int(context), "handover": int(handover)})
 
-    @_guarded
+    @guarded
     def subagent_instructed(self, agent_id: Any = None) -> None:
         """abc answered its `SubagentStart` hook for the sub-agent `agent_id` (Claude Code's id for it, the
         `task_id` its `task_started` gives): that one was told not to consult the adviser. An answer with no id
@@ -1192,7 +1141,7 @@ class SessionTrace:
 
     # --- Codex's raw lines (`codex.py`) ---
 
-    @_guarded
+    @guarded
     def codex_turn(self, params: Mapping[str, Any]) -> None:
         """A `turn/started`: that turn is one this session ran, so its token reports are new tokens. One on a thread
         the trace has not seen its session start for yet is kept for that session."""
@@ -1205,7 +1154,7 @@ class SessionTrace:
         elif isinstance(thread, str):
             self._turns_ahead.setdefault(thread, set()).add(turn["id"])
 
-    @_guarded
+    @guarded
     def codex_usage(self, params: Mapping[str, Any], *, main: bool) -> None:
         """One `thread/tokenUsage/updated`: what the thread's total grew by is one model call's tokens. A report of
         the main thread that comes before the trace has seen its session start (a switch replays the thread's held
@@ -1287,7 +1236,7 @@ class SessionTrace:
             return  # a switch or the end came first: the reading is let go, never written under another session
         counts = limit_counts(limits or ())
         if counts:
-            _guarded(self._emit)("limits", "start", counts)
+            guarded(self._emit)("limits", "start", counts)
             if not self._limits_newer:  # a reading the session gave while this one was on its way is newer
                 self._last_limits = dict(counts)
 
@@ -1295,12 +1244,12 @@ class SessionTrace:
         """The session's end, after the route is closed: its last rows (the end's limits are the last reading the
         session's events gave: nothing is asked), a short bounded wait for them, then the hook's count lines folded
         in the background."""
-        _guarded(self._end)()
+        guarded(self._end)()
         try:
             await asyncio.wait_for(asyncio.to_thread(self.writer.flush, FLUSH_SECONDS), FLUSH_SECONDS + 0.25)
         except Exception:  # noqa: BLE001
             pass
-        _guarded(self.writer.fold)()
+        guarded(self.writer.fold)()
 
 
 SUBAGENT_HOOKED = "subagent-adviser"  # settings.CLAUDE_SUBAGENT_ADVISER

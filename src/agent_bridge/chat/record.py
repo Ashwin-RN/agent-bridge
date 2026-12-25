@@ -58,7 +58,6 @@ import functools
 import hashlib
 import json
 import os
-import queue
 import re
 import sqlite3
 import threading
@@ -69,6 +68,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from agent_bridge.chat.background import FLUSH_SECONDS, IDLE_SECONDS, BackgroundWriter, guarded
 from agent_bridge.toolsvc.gate import SECRET_FILES, SECRET_FOLDERS, SECRET_IN_FOLDERS, is_secret
 
 DB_NAME = "record.db"
@@ -140,8 +140,6 @@ ROUTES = ("claude", "codex", "agy")  # the routes whose sessions are recorded: N
 READ_ROUTES = ("claude", "codex", "agy")
 KEEP_DAYS = 90
 BUSY_MS = 250  # how long a write waits for a lock before the batch is let go
-FLUSH_SECONDS = 0.5  # how long closing waits for the session's last entries to be written
-WRITER_IDLE_SECONDS = 30.0
 MESSAGE_MOST = 4000  # an owner's message and a reply: start and end kept
 UNSURE_MOST = 1000
 TRIED_TAIL = 500  # the last characters of a failed command's output
@@ -1000,20 +998,16 @@ def _locked(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and ("locked" in text or "busy" in text)
 
 
-class Writer:
-    """One daemon thread that does the writes in order, each with a short connection of its own. Before a write it
-    deletes the conversations past their time (`prune`), once, then again a day later. A write that meets a lock is
-    tried again a few times, then let go. `put` never blocks and never raises; `flush` waits, at most `timeout`, for
-    what was given before it."""
+class Writer(BackgroundWriter):
+    """The record's writes, in order, each with a short connection of its own. Before a write it deletes the
+    conversations past their time (`prune`), once, then again a day later. A write that meets a lock is tried again a
+    few times, then let go."""
 
-    def __init__(self, state_dir: Path, *, idle: float = WRITER_IDLE_SECONDS,
-                 clock: Callable[[], float] = time.time) -> None:
-        self.state_dir = Path(state_dir)
-        self.idle = idle
+    thread_name = "abc-record"
+
+    def __init__(self, state_dir: Path, *, idle: float = IDLE_SECONDS, clock: Callable[[], float] = time.time) -> None:
+        super().__init__(state_dir, idle=idle)
         self.clock = clock
-        self._jobs: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
-        self._thread: threading.Thread | None = None
-        self._lock = threading.Lock()
         self._pruned_at: float | None = None
 
     # Each write that gives a session's row its route or model goes through `_row` (see above), and is told of with
@@ -1050,47 +1044,23 @@ class Writer:
     def drop_turn(self, session_id: str, turn: int, since: float) -> None:
         self._put(("drop", (session_id, turn, since)))
 
-    def flush(self, timeout: float = FLUSH_SECONDS) -> bool:
-        done = threading.Event()
-        self._put(("flush", done))
-        return done.wait(timeout)
-
-    def _put(self, job: tuple[str, Any]) -> None:
-        with self._lock:
-            self._jobs.put(job)
-            if self._thread is None:
-                self._thread = threading.Thread(target=self._run, name="abc-record", daemon=True)
-                self._thread.start()
-
-    def _run(self) -> None:
-        while True:
+    def _do_job(self, job: str, value: Any) -> None:
+        placed: tuple[str | None, frozenset[str]] | None = None
+        for attempt in range(WRITE_TRIES):
             try:
-                job, value = self._jobs.get(timeout=self.idle)
-            except queue.Empty:
-                with self._lock:
-                    if not self._jobs.empty():
-                        continue
-                    self._thread = None
-                    return
-            if job == "flush":
-                value.set()
-                continue
-            placed: tuple[str | None, frozenset[str]] | None = None
-            for attempt in range(WRITE_TRIES):
-                try:
-                    placed = self._do(job, value)
+                placed = self._do(job, value)
+                break
+            except Exception as exc:  # noqa: BLE001 - a lost entry is never a lost turn
+                if not _locked(exc) or attempt + 1 == WRITE_TRIES:
                     break
-                except Exception as exc:  # noqa: BLE001 - a lost entry is never a lost turn
-                    if not _locked(exc) or attempt + 1 == WRITE_TRIES:
-                        break
-                    time.sleep(RETRY_SECONDS)
-            tell = _tell_of(job, value)
-            if tell is not None:
-                try:
-                    conv, news = placed if placed is not None else self._unwritten(job, value)
-                    _say(tell, conv, news)
-                finally:
-                    settle(tell)
+                time.sleep(RETRY_SECONDS)
+        tell = _tell_of(job, value)
+        if tell is not None:
+            try:
+                conv, news = placed if placed is not None else self._unwritten(job, value)
+                _say(tell, conv, news)
+            finally:
+                settle(tell)
 
     def _unwritten(self, job: str, value: Any) -> tuple[str | None, frozenset[str]]:
         """What a write that could not be made would have told of: decided as it would have been (`_place`), through
@@ -1229,19 +1199,6 @@ def writer_for(state_dir: Path) -> Writer:
 
 
 # --- one session's feed ---------------------------------------------------------------------------------------------
-
-
-def _guarded(method: Callable[..., Any]) -> Callable[..., Any]:
-    """A record call never raises into the session: what goes wrong loses an entry, not the turn."""
-
-    @functools.wraps(method)
-    def call(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return method(*args, **kwargs)
-        except Exception:  # noqa: BLE001
-            return None
-
-    return call
 
 
 READ_TOOLS = {"read": ("file_path",), "notebookread": ("notebook_path",)}
@@ -1418,7 +1375,7 @@ class SessionRecord:
 
     # --- the owner ---
 
-    @_guarded
+    @guarded
     def owner(self, text: str) -> Entry | None:
         """The owner's message, as it is sent: kept with the turn it starts. The entry, for `withdraw`."""
         if not isinstance(text, str) or not text.strip():
@@ -1427,21 +1384,21 @@ class SessionRecord:
         self._turn.owners.append(entry)
         return entry
 
-    @_guarded
+    @guarded
     def withdraw(self, entry: Entry | None) -> None:
         """A message whose send failed: it never reached the agent (it may be sent again)."""
         if entry is not None:
             self._turn.owners = [e for e in self._turn.owners if e is not entry]
 
-    @_guarded
+    @guarded
     def steer(self, message_id: str, text: str) -> None:
         self._steers[message_id] = text
 
-    @_guarded
+    @guarded
     def steer_dropped(self, message_id: str) -> None:
         self._steers.pop(message_id, None)
 
-    @_guarded
+    @guarded
     def opening(self, session_id: str | None, *, crossing: str | None = None,
                 told: tuple[str, Iterable[str]] | None = None) -> None:
         """The window asks to open a saved session by its id (None: the switch was refused): the next new session id
@@ -1457,7 +1414,7 @@ class SessionRecord:
 
     # --- the events ---
 
-    @_guarded
+    @guarded
     def event(self, event: Any) -> None:
         kind = type(event).__name__
         if self._unfiled is not None:
@@ -2035,8 +1992,8 @@ class SessionRecord:
         """The session's end, after the route is closed: what is still open is written, with a short bounded wait."""
         import asyncio
 
-        _guarded(self._settle)()
-        _guarded(self._end_turn)()
+        guarded(self._settle)()
+        guarded(self._end_turn)()
         try:
             await asyncio.wait_for(asyncio.to_thread(self.writer.flush, FLUSH_SECONDS), FLUSH_SECONDS + 0.25)
         except Exception:  # noqa: BLE001
