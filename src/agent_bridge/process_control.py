@@ -45,10 +45,7 @@ def _ensure_spawn_capture_hook() -> None:
         if cb is not None:
             proc_obj = getattr(self, "_proc", None)
             if proc_obj is not None:
-                try:
-                    cb(proc_obj)
-                except Exception:
-                    pass
+                _quietly(cb, proc_obj)
 
     _base_subprocess.BaseSubprocessTransport.__init__ = _wrapped_init  # type: ignore[method-assign]
     _BASE_SUBPROCESS_HOOKED = True
@@ -230,6 +227,24 @@ def _resume_suspended_windows_process(pid: int, proc_handle: int | None = None) 
     finally:
         _kernel32.CloseHandle(snap)
     return resumed
+
+
+def _quietly(call: Callable[..., Any], *args: Any) -> None:
+    """`call`, whose failure changes nothing: a process that is already gone, a handle that is already closed."""
+    try:
+        call(*args)
+    except Exception:
+        pass
+
+
+async def _taskkill(pid: int) -> None:
+    """Windows' own command to end a process and all it started, waited for 5 seconds at most."""
+    killer = await asyncio.create_subprocess_exec(
+        "taskkill", "/PID", str(pid), "/T", "/F",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    await asyncio.wait_for(killer.wait(), timeout=5.0)
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -420,31 +435,17 @@ class ManagedProcess:
             logger.debug("Could not attach Windows Job Object to pid %s: %s", pid, exc)
         finally:
             if job:
-                try:
-                    _kernel32.CloseHandle(job)
-                except Exception:
-                    pass
+                _quietly(_kernel32.CloseHandle, job)
 
         # Fail closed: if containment failed while required, NEVER resume the still-suspended worker!
         if self._job_handle is None and require_containment:
             try:
                 if proc_handle:
-                    try:
-                        _kernel32.TerminateProcess(wintypes.HANDLE(proc_handle), 1)
-                    except Exception:
-                        pass
-                try:
-                    self.proc.kill()
-                except ProcessLookupError:
-                    pass
-                except Exception:
-                    pass
+                    _quietly(_kernel32.TerminateProcess, wintypes.HANDLE(proc_handle), 1)
+                _quietly(self.proc.kill)
             finally:
                 if proc_handle:
-                    try:
-                        _kernel32.CloseHandle(proc_handle)
-                    except Exception:
-                        pass
+                    _quietly(_kernel32.CloseHandle, proc_handle)
             raise ProcessContainmentError(
                 f"Failed to contain Windows subprocess pid={pid} in a Job Object "
                 f"({failure_reason or 'unknown error'}); terminated suspended worker before execution."
@@ -456,26 +457,12 @@ class ManagedProcess:
                 if not resumed:
                     logger.warning("Failed to resume suspended process pid %s; terminating it.", pid)
                     if self._job_handle is not None:
-                        try:
-                            _kernel32.TerminateJobObject(wintypes.HANDLE(self._job_handle), 1)
-                        except Exception:
-                            pass
-                        try:
-                            _kernel32.CloseHandle(wintypes.HANDLE(self._job_handle))
-                        except Exception:
-                            pass
+                        _quietly(_kernel32.TerminateJobObject, wintypes.HANDLE(self._job_handle), 1)
+                        _quietly(_kernel32.CloseHandle, wintypes.HANDLE(self._job_handle))
                         self._job_handle = None
                     if proc_handle:
-                        try:
-                            _kernel32.TerminateProcess(wintypes.HANDLE(proc_handle), 1)
-                        except Exception:
-                            pass
-                    try:
-                        self.proc.kill()
-                    except ProcessLookupError:
-                        pass
-                    except Exception:
-                        pass
+                        _quietly(_kernel32.TerminateProcess, wintypes.HANDLE(proc_handle), 1)
+                    _quietly(self.proc.kill)
                     if require_containment:
                         raise ProcessContainmentError(
                             f"Failed to resume suspended Windows subprocess pid={pid} after Job Object "
@@ -483,10 +470,7 @@ class ManagedProcess:
                         )
         finally:
             if proc_handle:
-                try:
-                    _kernel32.CloseHandle(proc_handle)
-                except Exception:
-                    pass
+                _quietly(_kernel32.CloseHandle, proc_handle)
 
     def _windows_job_active_processes(self) -> int | None:
         if sys.platform != "win32" or self._job_handle is None:
@@ -528,39 +512,19 @@ class ManagedProcess:
         if sys.platform == "win32":
             if self._job_handle is not None:
                 try:
-                    _kernel32.TerminateJobObject(wintypes.HANDLE(self._job_handle), 1)
-                except Exception:
-                    pass
+                    _quietly(_kernel32.TerminateJobObject, wintypes.HANDLE(self._job_handle), 1)
                 finally:
-                    try:
-                        _kernel32.CloseHandle(wintypes.HANDLE(self._job_handle))
-                    except Exception:
-                        pass
+                    _quietly(_kernel32.CloseHandle, wintypes.HANDLE(self._job_handle))
                     self._job_handle = None
             if self.proc.returncode is None:
-                try:
-                    self.proc.kill()
-                except ProcessLookupError:
-                    pass
-                except Exception:
-                    pass
+                _quietly(self.proc.kill)
         else:
             pgid = self._pgid or self.proc.pid
             sigkill = getattr(signal, "SIGKILL", 9)
             if pgid:
-                try:
-                    os.killpg(pgid, sigkill)
-                except ProcessLookupError:
-                    pass
-                except Exception:
-                    pass
+                _quietly(os.killpg, pgid, sigkill)
             if self.proc.returncode is None:
-                try:
-                    self.proc.kill()
-                except ProcessLookupError:
-                    pass
-                except Exception:
-                    pass
+                _quietly(self.proc.kill)
 
     async def terminate(self) -> bool:
         """Terminate the process and all descendants cleanly, returning True only if verified stopped."""
@@ -574,10 +538,7 @@ class ManagedProcess:
         try:
             if sys.platform == "win32":
                 if self._job_handle is not None:
-                    try:
-                        _kernel32.TerminateJobObject(wintypes.HANDLE(self._job_handle), 1)
-                    except Exception:
-                        pass
+                    _quietly(_kernel32.TerminateJobObject, wintypes.HANDLE(self._job_handle), 1)
 
                     # Wait while handle is still open so we can verify ActiveProcesses == 0!
                     drain_deadline = time.monotonic() + self._WIN_JOB_WAIT_SECONDS
@@ -597,10 +558,7 @@ class ManagedProcess:
                     if active_final is not None and active_final > 0:
                         win_job_drained = False
 
-                    try:
-                        _kernel32.CloseHandle(wintypes.HANDLE(self._job_handle))
-                    except Exception:
-                        pass
+                    _quietly(_kernel32.CloseHandle, wintypes.HANDLE(self._job_handle))
                     self._job_handle = None
 
                 if self.proc.returncode is None:
@@ -611,23 +569,9 @@ class ManagedProcess:
 
                 if self.proc.returncode is None and self.proc.pid:
                     try:
-                        killer = await asyncio.create_subprocess_exec(
-                            "taskkill",
-                            "/PID",
-                            str(self.proc.pid),
-                            "/T",
-                            "/F",
-                            stdout=asyncio.subprocess.DEVNULL,
-                            stderr=asyncio.subprocess.DEVNULL,
-                        )
-                        await asyncio.wait_for(killer.wait(), timeout=5.0)
+                        await _taskkill(self.proc.pid)
                     except Exception:
-                        try:
-                            self.proc.kill()
-                        except ProcessLookupError:
-                            pass
-                        except Exception:
-                            pass
+                        _quietly(self.proc.kill)
             else:
                 pgid = self._pgid or self.proc.pid
                 if pgid:
@@ -730,10 +674,7 @@ class ManagedProcess:
             return
         alive_before_close = self.is_alive()
         if sys.platform == "win32" and self._job_handle is not None:
-            try:
-                _kernel32.CloseHandle(wintypes.HANDLE(self._job_handle))
-            except Exception:
-                pass
+            _quietly(_kernel32.CloseHandle, wintypes.HANDLE(self._job_handle))
             self._job_handle = None
         if not alive_before_close:
             self._closed_cleanly = True
@@ -780,10 +721,7 @@ async def _terminate_posix_pgid(
 
         return not is_pgid_alive(pgid)
     except BaseException:
-        try:
-            os.killpg(pgid, sigkill)
-        except Exception:
-            pass
+        _quietly(os.killpg, pgid, sigkill)
         raise
 
 
@@ -792,36 +730,18 @@ async def _terminate_windows_early(popen_obj: Any) -> bool:
     pid = getattr(popen_obj, "pid", None)
     handle = getattr(popen_obj, "_handle", None)
     if sys.platform == "win32" and handle:
-        try:
-            _kernel32.TerminateProcess(wintypes.HANDLE(int(handle)), 1)
-        except Exception:
-            pass
-    try:
-        popen_obj.kill()
-    except Exception:
-        pass
+        _quietly(_kernel32.TerminateProcess, wintypes.HANDLE(int(handle)), 1)
+    _quietly(popen_obj.kill)
     if pid and is_pid_alive(int(pid)):
         dl = time.monotonic() + 1.5
         while is_pid_alive(int(pid)) and time.monotonic() < dl:
             await asyncio.sleep(min(0.05, max(0.0, dl - time.monotonic())))
     if pid and is_pid_alive(int(pid)):
         try:
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill",
-                "/PID",
-                str(int(pid)),
-                "/T",
-                "/F",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(killer.wait(), timeout=5.0)
+            await _taskkill(int(pid))
         except Exception:
             pass
-    try:
-        popen_obj.poll()
-    except Exception:
-        pass
+    _quietly(popen_obj.poll)
     return not (pid and is_pid_alive(int(pid)))
 
 
@@ -865,12 +785,7 @@ async def spawn_managed_process(
 
     async def _reap_failed_windows_proc(proc: asyncio.subprocess.Process) -> bool:
         if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            except Exception:
-                pass
+            _quietly(proc.kill)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except asyncio.TimeoutError:
@@ -879,16 +794,7 @@ async def spawn_managed_process(
                 pass
         if proc.returncode is None and proc.pid and is_pid_alive(proc.pid):
             try:
-                killer = await asyncio.create_subprocess_exec(
-                    "taskkill",
-                    "/PID",
-                    str(proc.pid),
-                    "/T",
-                    "/F",
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await asyncio.wait_for(killer.wait(), timeout=5.0)
+                await _taskkill(proc.pid)
             except Exception:
                 pass
             try:
@@ -1085,10 +991,7 @@ def close_transport(proc: asyncio.subprocess.Process) -> None:
     transport = getattr(proc, "_transport", None)
     if transport is None:
         return
-    try:
-        transport.close()
-    except Exception:
-        pass
+    _quietly(transport.close)
 
 
 def _tell_of_exit(proc: asyncio.subprocess.Process, tell: Callable[[], None]) -> bool:
