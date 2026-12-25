@@ -43,6 +43,7 @@ from agent_bridge.process_control import is_pid_alive
 
 HOST = "127.0.0.1"
 DROP_POLL = 0.1
+DROP_KEPT = 10.0  # a reply its command has not taken by then: the command has ended
 IGNORED = ".gitignore"
 OPS = frozenset({"start", "list", "models", "read", "tell", "stop", "page", "tool"})  # `page`: `abc page` (`chat/pages`); `tool`: `abc tool` (`chat/tools`)
 JOB_ONLY = "abc agent: a job cannot do that: its pass is for `abc tool` alone."
@@ -143,6 +144,8 @@ class AgentServer:
         try:
             temp.write_text(json.dumps(reply, ensure_ascii=False) + "\n", encoding="utf-8")
             os.replace(temp, path.with_suffix(".res"))
+            await asyncio.sleep(DROP_KEPT)
+            path.with_suffix(".res").unlink(missing_ok=True)
         except OSError:
             pass  # the folder is gone: the command says the window did not answer
 

@@ -242,9 +242,10 @@ class Tools:
         link = None
         try:
             await self._agreed(call)
+            link = self._link(call.server)
+            await link.ready()  # a new one, when the last was lost meanwhile, takes its time
             if call.chat != call.asker.chats or call.asker.helper and call.turn != call.asker.turns:
                 raise AgentError(f"abc tool: {LEFT}")
-            link = self._link(call.server)
             result = await link.call(call.tool.name, call.arguments)
             said = await asyncio.to_thread(self._read, call, result)
             call.failed = bool(result.is_error)
@@ -262,14 +263,14 @@ class Tools:
         except Exception as exc:  # noqa: BLE001 - the agent is told, and the window goes on
             call.failed, call.text = True, f"abc tool: the call failed: {type(exc).__name__}: {plain(str(exc))}"
 
-    def _allowed(self, asker: Asker, server: servers.Server, tool: Any) -> bool:
-        """Whether the owner allowed `asker` this tool, as it is, for this chat or always."""
-        mark = servers.mark(server, tool)
-        return (server.name, mark) in asker.allowed or servers.always(self.state_dir, server.name, asker.kept).get(tool.name) == mark
+    def _allowed(self, asker: Asker, server: servers.Server, *tools: Any) -> list[Any]:
+        """Those of `tools` that the owner allowed `asker`, as they are, for this chat or always."""
+        always = servers.always(self.state_dir, server.name, asker.kept)
+        return [tool for tool in tools if (server.name, mark := servers.mark(server, tool)) in asker.allowed or always.get(tool.name) == mark]
 
     def _seen(self, asker: Asker, server: servers.Server, tools: Sequence[Any]) -> list[Any]:
         """Those of `tools` that `asker` may use, or may ask for."""
-        return [tool for tool in tools if asker.asks or self._allowed(asker, server, tool)]
+        return list(tools) if asker.asks else self._allowed(asker, server, *tools)
 
     async def _agreed(self, call: Call) -> None:
         """Waits until the owner agreed to the call: to itself, or to its tool as the server has it now."""

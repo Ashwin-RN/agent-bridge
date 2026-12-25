@@ -4658,9 +4658,7 @@ def _own_names(result: Any) -> tuple[str, ...] | None:
     """The MCP servers of a `config/read` reply's effective `config`; None when the reply cannot be read."""
     config = result.get("config") if isinstance(result, dict) else None
     servers = config.get("mcp_servers") if isinstance(config, dict) else None
-    if not isinstance(config, dict) or servers is not None and not isinstance(servers, dict):
-        return None
-    return tuple(servers or ())
+    return tuple(servers) if isinstance(servers, dict) else None  # Codex names an empty table when there are none
 
 
 def _user_layer(result: Any) -> tuple[str | None, str | None, set[str]]:

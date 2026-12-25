@@ -127,7 +127,7 @@ def job_env(base: Mapping[str, str] | None, job_id: str, *, route: str, settings
       to start jobs;
     - what the bridge leaves out of its own jobs' environments (`runners.job_env`): names that look like
       credentials unless `child_env` is `inherit` or `child_env_keep` names them (the route of a provider reached
-      with a key keeps its own key, the Claude Code route its plan's sign-in token), and
+      with a key keeps its own key, the Claude Code route what is set for Claude Code itself: `CLAUDE_CODE_*`), and
       Claude Code's API credentials unless `claude_auth` is `inherit`. `paid.py` decides on the same settings, so a
       key that would make a job bill by use is not handed to it;
     - every provider's key (`keyed.key_names`: NVIDIA's, OpenRouter's free one and `OPENROUTER_API_KEY`) whatever
@@ -142,11 +142,9 @@ def job_env(base: Mapping[str, str] | None, job_id: str, *, route: str, settings
     blank = [name for name in present for other in key_names(settings)
              if env_name_matches(name, other) and not (own is not None and env_name_matches(name, own))]
     if settings.child_env != "inherit":
-        from agent_bridge.backends.claude import CLAUDE_PLAN_CREDENTIAL_ENV
-
         blank += [name for name in credential_env_names(present) if name not in settings.child_env_keep
                   and not (own is not None and env_name_matches(name, own))
-                  and not (route == "claude" and name.upper() in CLAUDE_PLAN_CREDENTIAL_ENV)]
+                  and not (route == "claude" and name.upper().startswith("CLAUDE_CODE_"))]
     if settings.claude_auth != "inherit":
         from agent_bridge.backends.claude import CLAUDE_API_CREDENTIAL_ENV
 

@@ -337,6 +337,73 @@ async def test_a_tick_ends_when_the_server_changes_the_tool(window, tmp_path):
     assert code == 1 and "has not ticked" in said and helper.called() == []
 
 
+@pytest.mark.parametrize("mode", ["read", "edit"])
+async def test_a_tick_ends_when_the_tool_changes_while_the_window_is_open(window, tmp_path, mode):
+    state, changed = tmp_path / "state", tmp_path / "changed"
+    add(state, tmp_path, CHANGES_WITH=str(changed))
+    await ticked(state, "log")
+    helper = await window(mode)
+    assert (await helper.run("call", "body", "log", "item=x"))[0] == 0
+    changed.touch()  # the window has the tool as it was still, and reads it anew before a call nobody looks at
+    code, said = await helper.run("call", "body", "log", "item=y", **({"answer": "no"} if mode == "edit" else {}))
+    assert code == 1 and ("has not ticked" in said) is (mode == "read") and len(helper.called()) == 1
+
+
+async def test_a_stop_while_a_lost_connection_is_made_again_calls_nothing(window, tmp_path):
+    state = tmp_path / "state"
+    add(state, tmp_path)
+    helper = await window("edit")
+    calling = asyncio.create_task(helper.run("call", "body", "log", "item=x"))
+    asked = await helper.asked()
+    tools = helper.session.tools
+    tools._drop("body")
+    link, waits, go = tools._link(servers.load(state)["body"]), asyncio.Event(), asyncio.Event()
+    ready = link.ready
+
+    async def slowly():
+        waits.set()
+        await go.wait()
+        await ready()
+
+    link.ready = slowly
+    await helper.session.answer(asked.request_id, "once")
+    await asyncio.wait_for(waits.wait(), 10)
+    await helper.session.jobs.stop(helper.job.id)
+    go.set()
+    assert (await calling)[0] == 1 and helper.called() == []
+
+
+async def test_a_reply_left_in_the_working_folder_does_not_stay_there(window, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from agent_bridge.chat.agents import server, wire
+
+    monkeypatch.setattr(server, "DROP_KEPT", 0.3)
+    add(tmp_path / "state", tmp_path)
+    helper = await window("edit", "nvidia")
+    drop = Path(helper.env[wire.PASS_ENV[2]])
+    asked = {"token": helper.env[wire.PASS_ENV[1]], "op": "tool", "args": {"do": "result", "id": "t0"}, "cwd": ""}
+    (drop / "left.tmp").write_text(json.dumps(asked), encoding="utf-8")
+    os.replace(drop / "left.tmp", drop / "left.req")
+    await until((drop / "left.res").exists)
+    await until(lambda: list(drop.iterdir()) == [])
+
+
+def test_a_claude_code_job_keeps_what_the_owner_set_for_claude_code(tmp_path):
+    outer = {**os.environ, "CLAUDE_CODE_CLIENT_KEY": "C:/keys/mine.pem", "ANTHROPIC_API_KEY": "sk-2", "MY_API_KEY": "3"}
+    outer.pop("CLAUDECODE", None)
+
+    def child(route):
+        from agent_bridge.chat import claude
+
+        extra = routes.job_env(None, "a1", route=route, settings=_settings(tmp_path), environ=outer)
+        return (claude.host_env if route == "claude" else child_env)(outer, extra)
+
+    assert child("claude")["CLAUDE_CODE_CLIENT_KEY"] == "C:/keys/mine.pem"
+    assert "CLAUDE_CODE_CLIENT_KEY" not in child("codex")
+    assert not {"ANTHROPIC_API_KEY", "MY_API_KEY"} & set(child("claude"))
+
+
 @pytest.mark.parametrize("route, mode, reached", [("codex", "read", True), ("agy", "read", True), ("nvidia", "edit", True), ("nvidia", "read", False)])
 async def test_each_route_gets_the_line_and_the_pass_but_where_its_shell_cannot_reach_the_window(window, tmp_path, route, mode, reached):
     from agent_bridge.chat.agents import wire

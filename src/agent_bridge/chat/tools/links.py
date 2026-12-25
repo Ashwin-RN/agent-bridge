@@ -164,6 +164,10 @@ class Link:
                 self._tools, self.left_out = (time.monotonic(), found), left_out - len(found)
             return self._tools[1]
 
+    async def ready(self) -> None:
+        """Waits for the connection. Raises `LinkError` when there is none."""
+        await asyncio.shield(self._ready)
+
     async def about(self) -> str:
         """What the server says of itself."""
         return (await asyncio.shield(self._ready)).instructions or ""
