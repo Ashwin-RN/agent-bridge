@@ -560,6 +560,36 @@ def _recover_job_row_cur(cur: sqlite3.Cursor, row: sqlite3.Row, now: float) -> b
     return changed
 
 
+# A job's row with what is known of the window that runs it
+_JOB_AND_OWNER = """
+SELECT j.*, o.pid AS owner_pid, o.exited_at AS owner_exited_at, o.process_identity AS owner_process_identity
+FROM jobs j
+LEFT JOIN owners o ON j.owner_id = o.owner_id
+"""
+
+
+def _job_owner_alive(
+    row: sqlite3.Row,
+    is_pid_alive_fn: Callable[[int], bool],
+    process_identity_fn: Callable[[int], str | None] | None,
+) -> bool:
+    """Whether the window that runs the job of `row` (`_JOB_AND_OWNER`) is still there."""
+    return _is_owner_row_alive(
+        row["owner_pid"],
+        row["owner_exited_at"],
+        row["owner_process_identity"],
+        is_pid_alive_fn=is_pid_alive_fn,
+        process_identity_fn=process_identity_fn,
+    )
+
+
+def _mark_job_owner_exited_cur(cur: sqlite3.Cursor, row: sqlite3.Row, now: float) -> None:
+    cur.execute(
+        "UPDATE owners SET exited_at = ? WHERE owner_id = ? AND exited_at IS NULL",
+        (now, str(row["owner_id"])),
+    )
+
+
 def _live_session_holder_cur(
     cur: sqlite3.Cursor,
     backend: str,
@@ -586,11 +616,8 @@ def _live_session_holder_cur(
         return None
     holder_id = str(claim["job_id"])
     holder_row = cur.execute(
-        """
-        SELECT j.*, o.pid AS owner_pid, o.exited_at AS owner_exited_at,
-               o.process_identity AS owner_process_identity
-        FROM jobs j
-        LEFT JOIN owners o ON j.owner_id = o.owner_id
+        f"""
+        {_JOB_AND_OWNER}
         WHERE j.job_id = ?
         """,
         (holder_id,),
@@ -603,22 +630,11 @@ def _live_session_holder_cur(
         return None
     if is_pid_alive_fn is None:
         return holder_id
-    holder_alive = str(holder_row["owner_id"]) == owner_id or _is_owner_row_alive(
-        holder_row["owner_pid"],
-        holder_row["owner_exited_at"],
-        holder_row["owner_process_identity"],
-        is_pid_alive_fn=is_pid_alive_fn,
-        process_identity_fn=process_identity_fn,
-    )
-    if holder_alive:
+    if str(holder_row["owner_id"]) == owner_id or _job_owner_alive(holder_row, is_pid_alive_fn, process_identity_fn):
         return holder_id
     # Dead owner held the claim: recover its job atomically, which releases the claim.
     _recover_job_row_cur(cur, holder_row, now)
-    if holder_row["owner_pid"] is not None and holder_row["owner_exited_at"] is None:
-        cur.execute(
-            "UPDATE owners SET exited_at = ? WHERE owner_id = ? AND exited_at IS NULL",
-            (now, str(holder_row["owner_id"])),
-        )
+    _mark_job_owner_exited_cur(cur, holder_row, now)
     return None
 
 
@@ -720,6 +736,25 @@ def _reconcile_session_safety_cur(
     return None
 
 
+def _fill_quota_pools_cur(cur: sqlite3.Cursor, table: str, model: str) -> None:
+    """Give each row of `table` without a quota pool the one its backend and `model`, an expression, draw on."""
+    if cur.execute(f"SELECT 1 FROM {table} WHERE quota_pool IS NULL LIMIT 1").fetchone() is None:
+        return
+    other_makers = " OR ".join(
+        f"LOWER({model}) LIKE '%{name}%'" for name in ("claude", "gpt", "opus", "sonnet", "haiku", "oss")
+    )
+    cur.execute(
+        f"""
+        UPDATE {table} SET quota_pool = CASE
+            WHEN backend IN ('codex', 'claude', 'nvidia', 'openrouter') THEN backend
+            WHEN {other_makers} THEN 'agy_claude_gpt'
+            ELSE 'agy_gemini'
+        END
+        WHERE quota_pool IS NULL
+        """
+    )
+
+
 class BridgeStore:
     """Concurrency-safe SQLite store shared across multiple bridge processes."""
 
@@ -806,26 +841,7 @@ class BridgeStore:
             cur.execute("ALTER TABLE jobs ADD COLUMN response_chars INTEGER")
 
         # Always backfill any NULL quota_pool rows atomically (recovers interrupted prior migrations too).
-        if cur.execute("SELECT 1 FROM jobs WHERE quota_pool IS NULL LIMIT 1").fetchone() is not None:
-            cur.execute(
-                """
-                UPDATE jobs SET quota_pool = CASE
-                    WHEN backend = 'codex' THEN 'codex'
-                    WHEN backend = 'claude' THEN 'claude'
-                    WHEN backend = 'nvidia' THEN 'nvidia'
-                    WHEN backend = 'openrouter' THEN 'openrouter'
-                    WHEN LOWER(COALESCE(model, requested_model, '')) LIKE '%claude%'
-                      OR LOWER(COALESCE(model, requested_model, '')) LIKE '%gpt%'
-                      OR LOWER(COALESCE(model, requested_model, '')) LIKE '%opus%'
-                      OR LOWER(COALESCE(model, requested_model, '')) LIKE '%sonnet%'
-                      OR LOWER(COALESCE(model, requested_model, '')) LIKE '%haiku%'
-                      OR LOWER(COALESCE(model, requested_model, '')) LIKE '%oss%'
-                    THEN 'agy_claude_gpt'
-                    ELSE 'agy_gemini'
-                END
-                WHERE quota_pool IS NULL
-                """
-            )
+        _fill_quota_pools_cur(cur, "jobs", "COALESCE(model, requested_model, '')")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_jobs_quota_pool ON jobs(quota_pool)")
 
         usage_cols = {
@@ -916,26 +932,7 @@ class BridgeStore:
             cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_parent_run ON usage_events(parent_run)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_job_attempt ON usage_events(job_id, attempt_number)")
 
-        if cur.execute("SELECT 1 FROM usage_events WHERE quota_pool IS NULL LIMIT 1").fetchone() is not None:
-            cur.execute(
-                """
-                UPDATE usage_events SET quota_pool = CASE
-                    WHEN backend = 'codex' THEN 'codex'
-                    WHEN backend = 'claude' THEN 'claude'
-                    WHEN backend = 'nvidia' THEN 'nvidia'
-                    WHEN backend = 'openrouter' THEN 'openrouter'
-                    WHEN LOWER(COALESCE(model, '')) LIKE '%claude%'
-                      OR LOWER(COALESCE(model, '')) LIKE '%gpt%'
-                      OR LOWER(COALESCE(model, '')) LIKE '%opus%'
-                      OR LOWER(COALESCE(model, '')) LIKE '%sonnet%'
-                      OR LOWER(COALESCE(model, '')) LIKE '%haiku%'
-                      OR LOWER(COALESCE(model, '')) LIKE '%oss%'
-                    THEN 'agy_claude_gpt'
-                    ELSE 'agy_gemini'
-                END
-                WHERE quota_pool IS NULL
-                """
-            )
+        _fill_quota_pools_cur(cur, "usage_events", "COALESCE(model, '')")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_quota_pool ON usage_events(quota_pool)")
 
         # Always reconcile any latest-uncertain terminal rows in `jobs` into durable
@@ -1327,37 +1324,19 @@ class BridgeStore:
         now = time.time()
         with self._tx(write=True) as cur:
             rows = cur.execute(
-                """
-                SELECT j.*, o.pid AS owner_pid, o.exited_at AS owner_exited_at,
-                       o.process_identity AS owner_process_identity
-                FROM jobs j
-                LEFT JOIN owners o ON j.owner_id = o.owner_id
+                f"""
+                {_JOB_AND_OWNER}
                 WHERE j.status IN ('queued', 'running') AND j.owner_id != ?
                 """,
                 (current_owner_id,),
             ).fetchall()
 
-            dead_owners_to_mark: set[str] = set()
             for row in rows:
-                alive = _is_owner_row_alive(
-                    row["owner_pid"],
-                    row["owner_exited_at"],
-                    row["owner_process_identity"],
-                    is_pid_alive_fn=is_pid_alive_fn,
-                    process_identity_fn=process_identity_fn,
-                )
-                if alive:
+                if _job_owner_alive(row, is_pid_alive_fn, process_identity_fn):
                     continue
                 if _recover_job_row_cur(cur, row, now):
                     recovered.append(str(row["job_id"]))
-                if row["owner_pid"] is not None and row["owner_exited_at"] is None:
-                    dead_owners_to_mark.add(str(row["owner_id"]))
-
-            for dead_oid in dead_owners_to_mark:
-                cur.execute(
-                    "UPDATE owners SET exited_at = ? WHERE owner_id = ? AND exited_at IS NULL",
-                    (now, dead_oid),
-                )
+                _mark_job_owner_exited_cur(cur, row, now)
 
             # Prune any dangling session claims referencing terminal or missing jobs.
             cur.execute(
@@ -1430,11 +1409,8 @@ class BridgeStore:
 
             # Defensive check: ensure no active RUNNING job on `(backend, session_id)` lacks a claim row.
             running_rows = cur.execute(
-                """
-                SELECT j.*, o.pid AS owner_pid, o.exited_at AS owner_exited_at,
-                       o.process_identity AS owner_process_identity
-                FROM jobs j
-                LEFT JOIN owners o ON j.owner_id = o.owner_id
+                f"""
+                {_JOB_AND_OWNER}
                 WHERE j.backend = ? AND j.session_id = ?
                   AND j.status = 'running' AND j.job_id != ?
                 ORDER BY j.created_at ASC
@@ -1443,17 +1419,7 @@ class BridgeStore:
             ).fetchall()
 
             for rrow in running_rows:
-                running_alive = (
-                    str(rrow["owner_id"]) == owner_id
-                    or _is_owner_row_alive(
-                        rrow["owner_pid"],
-                        rrow["owner_exited_at"],
-                        rrow["owner_process_identity"],
-                        is_pid_alive_fn=is_pid_alive_fn,
-                        process_identity_fn=process_identity_fn,
-                    )
-                )
-                if running_alive:
+                if str(rrow["owner_id"]) == owner_id or _job_owner_alive(rrow, is_pid_alive_fn, process_identity_fn):
                     cur.execute(
                         """
                         INSERT OR REPLACE INTO session_claims (
@@ -1464,11 +1430,7 @@ class BridgeStore:
                     )
                     return "busy", str(rrow["job_id"]), None
                 _recover_job_row_cur(cur, rrow, now)
-                if rrow["owner_pid"] is not None and rrow["owner_exited_at"] is None:
-                    cur.execute(
-                        "UPDATE owners SET exited_at = ? WHERE owner_id = ? AND exited_at IS NULL",
-                        (now, str(rrow["owner_id"])),
-                    )
+                _mark_job_owner_exited_cur(cur, rrow, now)
 
             # Durable safety gate (independent of jobs pruning AND reconciled against older writers!):
             safety = _reconcile_session_safety_cur(cur, backend, session_id, persist=True)
