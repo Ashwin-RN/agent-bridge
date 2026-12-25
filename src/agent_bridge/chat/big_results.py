@@ -71,7 +71,6 @@ import math
 import os
 import re
 import shlex
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -158,6 +157,8 @@ def trust_command(override: str, *, windows: bool | None = None) -> str:
     if '"' not in override:
         return f'codex -c "{override}"'
     if windows:
+        import subprocess  # not at the top: the hook, a process of its own after each shell command, does without it
+
         return "codex --% -c " + subprocess.list2cmdline([override])
     return "codex -c " + shlex.quote(override)
 
