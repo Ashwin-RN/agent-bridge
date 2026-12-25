@@ -295,11 +295,13 @@ class Tools:
         self._asks[request_id], call.asking = (call, answered), True
         sent = json.dumps(call.arguments, indent=2, ensure_ascii=False) if call.arguments else "Nothing but the call itself."
         about = _sentence(call.tool.description or call.tool.title)
-        asker.tell(ApprovalRequested(
-            request_id, "mcp", f"Use {tool} of {name}", HELPER_OPTIONS if asker.helper else OPTIONS, tool=f"{name} {tool}", input=call.arguments, detail=plain(sent),
+        question = ApprovalRequested(
+            request_id, "mcp", f"Use {tool} of {name}", HELPER_OPTIONS if asker.helper else OPTIONS, tool=f"{name} {tool}",
+            input=call.arguments, detail=plain(sent),
             heading=plain(f"{name}: {tool}"), about=f"{name} says of it: {about}" if about else "", can_add_message=True,
-            question=f"Let the {'sub-agent' if asker.helper else 'agent'} use this tool, with what is shown?"))
+            question=f"Let the {'sub-agent' if asker.helper else 'agent'} use this tool, with what is shown?")
         try:
+            asker.tell(question)
             option, note = await answered
         except asyncio.CancelledError:
             asker.tell(ApprovalClosed(request_id, "cancelled"))

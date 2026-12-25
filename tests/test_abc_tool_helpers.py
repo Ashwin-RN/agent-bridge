@@ -47,8 +47,8 @@ async def window(make, home, tmp_path):  # noqa: F811
     scripts = Routes()
     session.jobs.make, session.jobs.routes, session.jobs._settings = scripts, ("claude", "codex", "agy", "nvidia"), _settings(tmp_path)
 
-    async def helper(mode="read", route="claude", works=True, turn=()):
-        agent = ScriptedOrchestrator(job_ready(MODES[route, mode]), [[TurnStarted("t1"), *turn, *(() if works else (TurnEnded("t1"),))]])
+    async def helper(mode="read", route="claude", works=True, turn=(), kind=ScriptedOrchestrator):
+        agent = kind(job_ready(MODES[route, mode]), [[TurnStarted("t1"), *turn, *(() if works else (TurnEnded("t1"),))]])
         scripts.scripts.setdefault(route, []).append(agent)
         named = {"claude": "claude:opus", "codex": "codex:astra", "agy": "agy:neon", "nvidia": "nvidia:super"}[route]
         job = await session.jobs.start(request(tmp_path, mode=mode, model=named, name=f"{mode}er", kind="build" if mode == "edit" else "review"))
@@ -204,6 +204,16 @@ async def test_a_question_goes_when_the_job_ends_and_not_when_the_leads_turn_doe
     assert helper.window.of(ApprovalClosed) == [ApprovalClosed(asked.request_id, "cancelled")]
 
 
+async def test_a_question_goes_when_the_jobs_turn_ends_by_itself(window, tmp_path):
+    add(tmp_path / "state", tmp_path)
+    helper = await window("edit")
+    calling = asyncio.create_task(helper.run("call", "body", "log", "item=x"))
+    await helper.asked()
+    helper.agent.push(TurnEnded("t1"))
+    code, said = await asyncio.wait_for(calling, 5)
+    assert code == 1 and "nothing was called" in said and helper.called() == []
+
+
 async def test_a_ticked_call_that_waits_for_its_server_is_not_made_once_the_job_is_stopped(window, tmp_path):
     state, gate = tmp_path / "state", tmp_path / "gate"
     add(state, tmp_path, WAITS_FOR=str(gate))
@@ -229,6 +239,91 @@ async def test_a_ticked_call_that_waits_for_its_server_is_not_made_once_the_job_
     go.set()
     code, said = await calling
     assert code == 1 and calls.LEFT in said and helper.called() == []
+
+
+class Slow(ScriptedOrchestrator):
+    """An agent whose stop takes a while."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.go, self.stopping = asyncio.Event(), asyncio.Event()
+
+    async def interrupt(self):
+        self.stopping.set()
+        await self.go.wait()
+        await super().interrupt()
+
+
+@pytest.mark.parametrize("left", [False, True])
+async def test_a_yes_while_the_job_is_being_stopped_or_its_chat_left_calls_nothing_and_the_question_closes_once(window, tmp_path, left):
+    add(tmp_path / "state", tmp_path)
+    helper = await window("edit", kind=Slow)
+    session, job = helper.session, helper.job
+    calling = asyncio.create_task(helper.run("call", "body", "log", "item=x"))
+    asked = await helper.asked()
+    if left:
+        session._forget_jobs()
+    else:
+        stopping = asyncio.create_task(session.jobs.stop(job.id))
+    await helper.agent.stopping.wait()
+    await helper.window.until(ApprovalClosed(asked.request_id, "cancelled"))  # at once, not when the stop is through
+    await session.answer(asked.request_id, "once")
+    code, said = await calling
+    assert code == 1 and "nothing was called" in said and helper.called() == []
+    helper.agent.go.set()
+    await (until(lambda: job.session_over) if left else stopping)
+    await asyncio.sleep(0.05)
+    assert helper.window.of(ApprovalClosed) == [ApprovalClosed(asked.request_id, "cancelled")]
+
+
+async def test_a_call_made_ready_while_its_job_is_stopped_asks_nobody(window, tmp_path):
+    state = tmp_path / "state"
+    add(state, tmp_path)
+    helper = await window("edit", kind=Slow)
+    link = helper.session.tools._link(servers.load(state)["body"])
+    tools, reading, go = await link.tools(), asyncio.Event(), asyncio.Event()
+
+    async def slowly(anew=False):
+        reading.set()
+        await go.wait()
+        return tools
+
+    link.tools = slowly
+    calling = asyncio.create_task(helper.run("call", "body", "log", "item=x"))
+    await reading.wait()
+    stopping = asyncio.create_task(helper.session.jobs.stop(helper.job.id))
+    await helper.agent.stopping.wait()
+    go.set()
+    assert (await calling)[0] == 1 and helper.window.of(ApprovalRequested) == [] and helper.called() == []
+    helper.agent.go.set()
+    await stopping
+
+
+async def test_a_lead_that_waits_for_the_job_hears_that_it_asks_about_a_tool(window, tmp_path):
+    add(tmp_path / "state", tmp_path)
+    helper = await window("edit")
+    waiting = asyncio.create_task(helper.session.jobs.settle(helper.job.id, 60))
+    await asyncio.sleep(0.05)
+    calling = asyncio.create_task(helper.run("call", "body", "log", "item=x"))
+    asked = await helper.asked()
+    assert (await asyncio.wait_for(waiting, 2)).state == WAITING
+    await helper.session.answer(asked.request_id, "no")
+    await calling
+
+
+def test_a_sub_agent_on_agy_is_told_of_a_server_agy_has_too(home, tmp_path):  # noqa: F811
+    from agent_bridge.chat.contract import SessionOptions
+
+    state, config = tmp_path / "state", home / ".gemini" / "config" / "mcp_config.json"
+    servers.save(state, servers.Server("body", url="https://body.example/mcp"))
+    servers.tick(state, "body", {"log": "m"})
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps({"mcpServers": {"mine": {"serverUrl": "https://body.example/mcp"}}}), encoding="utf-8")
+    env = {"USERPROFILE": str(home), "HOME": str(home)}
+    lead = SessionOptions(cwd=str(tmp_path), env=env)
+    assert servers.reach(lead, "agy", state).tools.of(None) == ""
+    job = SessionOptions(cwd=str(tmp_path), env=env, own_servers=False)
+    assert "body" in servers.reach(job, "agy", state, helper="read").tools.of(None)
 
 
 async def test_a_tick_ends_when_the_server_changes_the_tool(window, tmp_path):
@@ -347,7 +442,8 @@ def test_the_owner_ticks_tools_by_number_and_sees_which_changed(home, tmp_path):
     assert set(servers.always(state, "body", servers.HELPERS)) == {names[1], names[3], names[4]}
     assert "free for sub-agents: die, get_weights, surroundings" in mcp(state, "list")[1]
     assert "2 [x] get_weights" in mcp(state, "helpers", "body", replies=[""])[1]
-    assert not any(owner._numbers(typed, 5) for typed in ("9", "0", "3-1", "x", "1 -2", "1,6"))
+    assert not any(owner._numbers(typed, 5) for typed in ("9", "0", "3-1", "x", "1 -2", "1,6", ","))
+    assert owner._numbers(",", 5) is None and owner._numbers("none", 5) == []
     code, said = mcp(state, "helpers", "body", replies=["1 9"])
     assert code == 1 and "nothing was changed" in said and len(servers.always(state, "body", servers.HELPERS)) == 3
     assert mcp(state, "helpers", "body", replies=["1"])[0] == 0 and list(servers.always(state, "body", servers.HELPERS)) == ["log"]

@@ -1047,6 +1047,8 @@ class Session:
         if (asked := self._asks.get(request_id)) is not None:  # an edit job's
             await self.jobs.answer(*asked, option_id, edited_input=edited_input, message=message, **extra)
             return
+        if ":tool:" in request_id:
+            return  # a job's about a tool, over already
         await self._live().orchestrator.answer(request_id, option_id, edited_input=edited_input, message=message,
                                                **extra)
 
@@ -1437,8 +1439,8 @@ class Session:
         """What an edit job asks, as the window's approval: named for the job, its id the job's and its own."""
         request_id = f"{job_id}:{event.request_id}"
         if isinstance(event, ApprovalClosed):
-            self._asks.pop(request_id, None)
-            self.tell(dataclasses.replace(event, request_id=request_id))
+            if self._asks.pop(request_id, None) is not None:  # else its conversation was left, and the window told
+                self.tell(dataclasses.replace(event, request_id=request_id))
             return
         self._asks[request_id] = (job_id, event.request_id)
         name = self.jobs.jobs[job_id].name

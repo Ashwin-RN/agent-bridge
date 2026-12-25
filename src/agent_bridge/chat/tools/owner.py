@@ -205,7 +205,7 @@ def _numbers(typed: str, most: int) -> list[int] | None:
         if not 1 <= first <= last <= most:
             return None
         chosen.update(range(first, last + 1))
-    return sorted(chosen)
+    return sorted(chosen) or None
 
 
 async def _try(state: Path, server: servers.Server) -> tuple[list[Any], Exception | None]:

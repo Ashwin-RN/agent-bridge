@@ -504,6 +504,7 @@ class AgentManager:
         job.state, job.detail = WAITING, one_line(f"waiting for an answer: {event.title or event.kind}")
         self._emit_task(job, "progress")
         self.on_approval(job.id, event)
+        self._touch(job)  # for a `read --wait`
 
     def _closed_question(self, job: Job, event: ApprovalClosed) -> None:
         if job.approvals.pop(event.request_id, None) is not None and self.on_approval is not None:
@@ -774,9 +775,15 @@ class AgentManager:
         job = self.job(job_id)
         if job.session_over and not job.run_open:
             return f"{job.id} had already ended ({job.outcome})."
-        job.stopping = True
+        self._stopping(job)
         await self._stop(job)
         return f"Stopped {job.id}: {job.outcome or 'stopped'}; its session is closed."
+
+    def _stopping(self, job: Job) -> None:
+        """The job is being stopped, which may take its session a while: no call of its `abc tool` is made from now."""
+        job.stopping = True
+        if job.asker is not None:
+            self.tools.let_go(job.asker)
 
     async def _stop(self, job: Job) -> None:
         job.rested = False  # stopped by name: a message does not reopen it
@@ -812,7 +819,7 @@ class AgentManager:
         by what this gives, to be awaited."""
         left = list(self.jobs.values())
         for job in left:
-            job.stopping = True
+            self._stopping(job)
         self.jobs.clear()
         self.traces = []
         self._left += left
@@ -826,7 +833,7 @@ class AgentManager:
 
     async def _stop_all(self, jobs: list[Job]) -> list[BaseException | None]:
         for job in jobs:
-            job.stopping = True
+            self._stopping(job)
             if job.idle_timer is not None:
                 job.idle_timer.cancel()
         return await asyncio.gather(*(self._stop(job) for job in jobs if not job.session_over),

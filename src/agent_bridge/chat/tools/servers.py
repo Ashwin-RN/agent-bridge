@@ -253,7 +253,7 @@ def reach(options: SessionOptions, agent: str, state_dir: Path, *, helper: str |
     env = {**os.environ, **{key: value for key, value in (options.env or {}).items() if value is not None}}
     try:
         known = {name: one for name, one in load(state_dir).items() if helper != "read" or always(state_dir, name, HELPERS)}
-        own = theirs(agent, Path(options.cwd), env) if known and (options.own_servers or agent == "agy") else []
+        own = theirs(agent, Path(options.cwd), env) if known and options.own_servers else []
         told = [f"{one.name} ({one.about})" if one.about else one.name for one in known.values()
                 if not any(_same(one, other) for other in own)]
         line = LINE.format(names=", ".join(told)) + (TICKED if helper == "read" else ASKED) if told else ""
