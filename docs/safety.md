@@ -20,7 +20,7 @@ Also true in every mode:
 
 - The bridge adds `AGENT_BRIDGE_PARENT_JOB` and `AGENT_BRIDGE_PARENT_OWNER` to every subagent's environment (see [A bridge inside a bridge](#a-bridge-inside-a-bridge)).
 - The bridge never commits, pushes or merges. A subagent may commit. A Claude edit job is started with deny rules for the plain forms of `git push`, because its classifier can otherwise allow a push asked for in the prompt (see [verification log](verification-log.md#claude-modes-and-git-push)); a push hidden in a script would not be caught. Codex's sandbox normally blocks network access for commands, but the `unelevated` Windows sandbox, which `nvidia` jobs use when MXC isn't available, let a direct connection out in testing. `agy` has neither rule.
-- A `claude` job gets no MCP servers. Jobs on `codex` and `neon` use the MCP servers registered in their CLI's config. Jobs on `nvidia` use their separate Codex home and its config.
+- A `claude` job gets no MCP servers. A `codex` job gets none of those set up in your Codex config or in the project's `.codex/config.toml`, and no tools of your ChatGPT account, such as mail or Drive. Your Codex settings stay as they are. The server of a Codex plugin, or one set up for the whole PC, stays on. So do those in a config file the bridge cannot read, and then `model_notice` says so. Jobs on `neon` use the MCP servers registered in agy's config. Jobs on `nvidia` and `openrouter` use their separate Codex home and its config, without account tools.
 - Your prompt and the files the subagent reads go to the job's model provider. For `nvidia` this is the operator of your configured endpoint. Keep private material and secrets off hosted endpoints.
 - `agy` cannot ask for an approval when run this way. An action that needs one is denied, the turn ends with no reply, and the job fails with `permission_error`.
 - The bridge starts `agy` with no `--mode` on purpose. With `--mode plan` or `--mode accept-edits`, every shell command needs an approval that a headless run cannot give (see [verification log](verification-log.md#agy-headless-mode)).
@@ -67,7 +67,7 @@ Refused: a folder that is not a Git repository, a repository with no commits, `w
 
 ## A bridge inside a bridge
 
-Once the bridge is registered in more than one CLI, a subagent can see the bridge's tools too. Codex started by the bridge would find the bridge among its own MCP servers, and could start a Claude job, which could start another, and so on.
+Once the bridge is registered in more than one CLI, a subagent can see the bridge's tools too. An `agy` started by the bridge finds the bridge among its own MCP servers, and could start a Claude job, which could start another, and so on.
 
 The bridge stops this at the first step. A bridge that finds itself running inside a bridge job refuses `run`:
 
@@ -82,7 +82,7 @@ How a bridge knows:
 
 - **A marker variable.** Every subagent is started with `AGENT_BRIDGE_PARENT_JOB` set to its job id. A bridge that sees it is nested. This catches nested runs when the CLI passes the marker to its MCP servers.
 - **The process tree.** The Codex CLI can limit the environment variables it passes to its MCP servers. The bridge checks its ancestors for a live owner in its database or a `python -m agent_bridge` command line. The command line also identifies bridges with separate state directories. If the process tree is unavailable, `run` retries the check and proceeds while the answer is unknown.
-- **No MCP servers.** A Claude subagent is started with none, so it has no bridge to call.
+- **No MCP servers.** A Claude subagent is started with none, and a Codex one without those in its config, so neither has the bridge's tools to call. The checks above still stand behind this.
 
 See the [verification log](verification-log.md#nesting-detection-checks) for what has been tested on Windows versus macOS and Linux.
 

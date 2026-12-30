@@ -588,3 +588,23 @@ One fault neither review named came up during the repairs: python-dotenv cannot 
 **The full suite,** for this branch and `page-files` together: six files at a time and those that time things alone, 17 minutes: 4,877 passed, 2 skipped, 1 failed. The failure was a test of time, `test_the_guard_on_a_long_paste_takes_time_in_step_with_its_length`: it allows 5.0 s and took 5.16 with five other files beside it. Alone it passed six times out of six, in about 1.5 s, and the code it times is the same as before. The suite was not run a second time. The two skipped ones need the right to make symlinks. After it only this page changed.
 
 **Not tested:** a PC with a graphics card, a larger model, macOS and Linux.
+
+## Codex jobs without account tools and MCP servers (2026-12-30, Windows 11, branch `codex-job-start`)
+
+**What a job had until now.** Asked without a model turn, Codex 0.179.0 named 256 tools of the owner's ChatGPT account, 5 of agent-bridge and 5 of a documentation server. With `--disable apps` and each server named as off, none were left.
+
+**On the real Codex, with a stand-in for the model,** in throwaway homes: a new job, a resumed one, a review, an edit in a worktree, one in a folder below the project's and one in a project that is not trusted. Before, 2 or 3 servers started with each; now none does. A job was about 1 s shorter.
+
+**Two real jobs,** the same small one on Astra 6.3 (low), once each: 25,130 input tokens before, 23,390 now.
+
+**Two reviews,** by GPT-6.3 Astra and Gemini 4 Neon (both high). Both found that a folder which changes one setting of the project's server stopped the job. Also repaired: a config file in a newer TOML than Python reads left its servers on without a word, a relative `CODEX_HOME` was looked for in the wrong folder, and an empty `.git` folder was taken for the project's root. Each was seen on the real Codex, before and after.
+
+A last look at the finished change found that a server's name in a project's config could run a command where Codex is started by a `.cmd` file: `cmd.exe` read an `&` in it. Seen with a stand-in, and repaired: a name now goes on the command line as letters, digits and codes only.
+
+**Not repaired:** a project with some 700 servers can keep a job from starting.
+
+**Web search** still works in a job: one on Astra 6.3 (low) searched once and gave the right title.
+
+**The full suite,** five files at a time, 20 minutes: 4,895 passed, 2 skipped, 1 failed. The failure was the test of time `test_the_guard_on_a_long_paste_takes_time_in_step_with_its_length`: it allows 5.0 s and took 6.1 beside the others; its file passed three times by itself.
+
+**Not tested:** servers of Codex plugins in a job, macOS and Linux.

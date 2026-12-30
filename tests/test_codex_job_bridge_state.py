@@ -43,6 +43,7 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
 print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}), flush=True)
 '''
 
+BRIDGE_OFF = 'mcp_servers={ "agent-bridge" = { command = "off", enabled = false } }'  # every Codex job's servers are off
 BRIDGE_BY_COMMAND = '[mcp_servers.agent-bridge]\ncommand = "python"\nargs = ["-m", "agent_bridge"]\n'
 
 
@@ -145,25 +146,28 @@ async def test_with_no_state_folder_given_a_codex_job_is_started_as_before(
     request = RunRequest(backend="codex", prompt="hi", cwd=str(tmp_path))
     seen = await _seen(runner, request)
     model, effort = runner._effective_model(None), runner._effective_effort(None)
-    plain, _ = build_codex_args(request, base=[], effective_model=model, effective_effort=effort)
+    plain, _ = build_codex_args(request, base=[], effective_model=model, effective_effort=effort,
+                                extra_config_flags=["-c", BRIDGE_OFF])
     assert seen["handed"] == {} and seen["argv"] == plain
 
 
-@pytest.mark.parametrize("config", [
-    None,  # no config.toml at all
-    '[mcp_servers.other]\ncommand = "python"\n',  # no bridge server
-    '[mcp_servers.agent-bridge]\nurl = "http://127.0.0.1:9/mcp"\n',  # the bridge reached by URL
-    "[mcp_servers.agent-bridge\ncommand = ",  # a config that does not parse
+@pytest.mark.parametrize(("config", "off"), [
+    (None, []),  # no config.toml at all
+    ('[mcp_servers.other]\ncommand = "python"\n',  # no bridge server
+     ['mcp_servers={ "other" = { command = "off", enabled = false } }']),
+    ('[mcp_servers.agent-bridge]\nurl = "http://127.0.0.1:9/mcp"\n',  # the bridge reached by URL
+     ['mcp_servers={ "agent-bridge" = { url = "http://127.0.0.1/off", enabled = false } }']),
+    ("[mcp_servers.agent-bridge\ncommand = ", []),  # a config that does not parse
 ], ids=["no-config", "no-bridge-server", "bridge-by-url", "unreadable"])
 async def test_a_codex_config_with_no_bridge_server_started_by_command_gets_no_bridge_flags(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: str | None) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: str | None, off: list[str]) -> None:
     """Codex refuses to start on an env flag for a server it does not have ("invalid transport") or one reached by
     URL ("env is not supported for streamable_http")."""
     _bridge_env(monkeypatch, tmp_path, str(tmp_path / "state"))
     monkeypatch.setenv("CODEX_HOME", str(_codex_home(tmp_path, config)))
     runner = _StandInCodex(Settings.from_env(), _stand_in(tmp_path))
     seen = await _seen(runner, RunRequest(backend="codex", prompt="hi", cwd=str(tmp_path)))
-    assert seen["handed"] == {} and seen["other"] == []
+    assert seen["handed"] == {} and seen["other"] == off
 
 
 async def test_an_nvidia_job_hands_the_state_folder_when_the_nvidia_home_names_the_bridge_server(

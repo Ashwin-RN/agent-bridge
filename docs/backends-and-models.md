@@ -50,6 +50,7 @@ Rules worth knowing:
 - If Codex rejects the model, the job runs once more with Codex's own default, and `model_notice` says so.
 - `effort` on a call overrides the default for that call.
 - Codex does not report which model ran, so job replies and status lines show `model_source: "requested"` (or `"default"`).
+- A job starts without the MCP servers set up in Codex and without your ChatGPT account's tools (see [Safety](safety.md)).
 
 ## Effort on agy
 

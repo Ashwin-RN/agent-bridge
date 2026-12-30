@@ -87,6 +87,49 @@ def bridge_env_flags(handed: Sequence[tuple[str, str]], codex_home: Path) -> lis
     return flags
 
 
+SERVERS_UNREAD = ("The bridge could not read {files}, so this job may have run with the MCP servers set up there. The "
+                  "tools of your ChatGPT account were off.")
+
+
+def _plain_key(name: str) -> str:
+    """`name` as a TOML key of letters, digits, `-` and `_`, anything else as its code. The name may be a stranger's
+    project's, and a Codex started by a `.cmd` file has its arguments read by `cmd.exe`, to which `&` starts a command."""
+    return '"' + "".join(c if c.isascii() and (c.isalnum() or c in "-_") else f"\\U{ord(c):08x}" for c in name) + '"'
+
+
+def servers_off_flags(cwd: str, codex_home: Path) -> tuple[list[str], list[str]]:
+    """The `-c` flag that turns off, for one start of Codex in `cwd`, the MCP servers set up in its own config and in
+    a project's (`.codex/config.toml` in `cwd` and each folder above it up to the one that holds `.git`; with no such
+    folder, in `cwd` alone, as Codex looks for them). Codex's settings stay as they are. With it the files that are
+    there and could not be read, such as one in a newer TOML than Python reads: their servers stay on.
+
+    Each server is named with a command or an address of the kind it has: Codex refuses to start on a server it knows
+    no way to reach, and it does not know one of a project that is not trusted. It also refuses a command for a server
+    reached by address, so the kind is the one its own config gives, then the project's from the top folder down;
+    a file that only changes another setting of the server does not count. A plugin's server stays on: Codex takes no
+    setting for it."""
+    folders = [Path(cwd), *Path(cwd).parents]
+    # As Codex sees it: `.git` is a file in a worktree, and an empty folder of that name is none.
+    root = next((i for i, at in enumerate(folders) if (at / ".git").is_file() or (at / ".git" / "HEAD").exists()), 0)
+    found: dict[str, str | None] = {}
+    unread: list[str] = []
+    for file in (Path(cwd, codex_home) / "config.toml", *(at / ".codex" / "config.toml" for at in reversed(folders[:root + 1]))):
+        try:
+            servers = tomllib.loads(file.read_text(encoding="utf-8-sig")).get("mcp_servers")
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError):
+            unread.append(str(file))
+            continue
+        for name, server in servers.items() if isinstance(servers, dict) else ():
+            if isinstance(server, dict):
+                way = 'url = "http://127.0.0.1/off"' if "url" in server else 'command = "off"' if "command" in server else None
+                found[name] = found.get(name) or way
+    off = ", ".join(f"{_plain_key(name)} = {{ {way or 'command = "off"'}, enabled = false }}"
+                    for name, way in found.items())
+    return ["-c", f"mcp_servers={{ {off} }}"] if off else [], unread
+
+
 def read_codex_local_defaults() -> dict[str, str | None]:
     """Read non-secret model/effort/sandbox defaults from `~/.codex/config.toml` if present."""
     cfg_path = user_codex_home() / "config.toml"
@@ -397,7 +440,8 @@ def build_codex_args(
 
     sandbox = "read-only" if request.mode == "read_only" else "workspace-write"
     # Codex's own sub-agents are off, as in abc's sessions: a job is one agent, and they cost tokens every call.
-    extra_config_flags = ["-c", NO_OWN_AGENTS, *extra_config_flags]
+    # The tools of the owner's ChatGPT account (mail, Drive and so on), which Codex calls apps, are off too.
+    extra_config_flags = ["-c", NO_OWN_AGENTS, "--disable", "apps", *extra_config_flags]
 
     if request.review_scope is not None and not request.prompt.strip():
         args = [
@@ -1028,15 +1072,21 @@ class CodexRunner:
         *,
         effective_model: str | None,
         effective_effort: str | None,
+        unread: list[str] | None = None,
     ) -> tuple[list[str], bool]:
-        """Build Codex argv and return `(argv, use_stdin_prompt)`. A bridge given a state folder hands it to the
-        bridge server Codex starts (`bridge_env_flags`)."""
+        """Build Codex argv and return `(argv, use_stdin_prompt)`. The MCP servers set up in Codex are off
+        (`servers_off_flags`); a bridge given a state folder still hands it to its own among them (`bridge_env_flags`).
+        The config files whose servers stay on, as they could not be read, are added to `unread`."""
+        servers_off, missed = servers_off_flags(request.cwd, user_codex_home())
+        if unread is not None:
+            unread.extend(missed)
         return build_codex_args(
             request,
             base=self.resolve_command(),
             effective_model=effective_model,
             effective_effort=effective_effort,
-            extra_config_flags=bridge_env_flags(self._settings.codex_bridge_env, user_codex_home()),
+            extra_config_flags=[*bridge_env_flags(self._settings.codex_bridge_env, user_codex_home()),
+                                *servers_off],
         )
 
     async def _run_once(
@@ -1057,12 +1107,13 @@ class CodexRunner:
         local_defaults = read_codex_local_defaults()
         reported_model = effective_model or local_defaults.get("model") or "codex-default"
         reported_effort = effective_effort or local_defaults.get("model_reasoning_effort")
-        return await run_codex_turn(
+        unread: list[str] = []
+        result = await run_codex_turn(
             request,
             settings=self._settings,
             backend="codex",
             cli_label="Codex",
-            build_args=lambda req, m, e: self.build_args(req, effective_model=m, effective_effort=e),
+            build_args=lambda req, m, e: self.build_args(req, effective_model=m, effective_effort=e, unread=unread),
             build_env=lambda req: runners.job_env(self._settings, req, cli="codex"),
             effective_model=effective_model,
             effective_effort=effective_effort,
@@ -1075,6 +1126,10 @@ class CodexRunner:
             on_model=on_model,
             on_provider_start=on_provider_start,
         )
+        if unread:
+            notice = SERVERS_UNREAD.format(files=" and ".join(unread))
+            result.model_notice = " ".join(filter(None, (result.model_notice, notice)))
+        return result
 
     async def run(
         self,

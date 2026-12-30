@@ -332,6 +332,8 @@ def test_nvidia_pool_and_flags_on_all_three_launch_forms(tmp_path: Path) -> None
 
 def test_plain_codex_argv_and_env_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CODEX_HOME", raising=False)
+    for name in ("USERPROFILE", "HOME"):  # no server of this PC's owner to turn off
+        monkeypatch.setenv(name, str(tmp_path / "home"))
     settings = _make_settings(tmp_path)
     runner = StubCodexRunner(settings, _write_fake_codex(tmp_path))
 
@@ -350,6 +352,8 @@ def test_plain_codex_argv_and_env_unchanged(tmp_path: Path, monkeypatch: pytest.
         str(tmp_path),
         "-c",
         "agents.enabled=false",
+        "--disable",
+        "apps",
         "-c",
         'model_reasoning_effort="high"',
         "-c",

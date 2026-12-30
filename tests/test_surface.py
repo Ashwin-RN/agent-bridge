@@ -407,6 +407,7 @@ async def test_codex_fast_cli_override(tmp_path: Path, form: str) -> None:
 
 
 async def test_codex_fast_is_opt_in_on_each_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-home"))  # no server of this PC's owner to turn off
     monkeypatch.setattr("agent_bridge.backends.codex.read_codex_local_defaults", lambda: {})
     mcp, manager = _bridge(tmp_path)
     args = {"backend": "codex", "prompt": "ARGV", "wait_seconds": 30}
