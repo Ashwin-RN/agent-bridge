@@ -51,7 +51,13 @@ async def carried(agent: Any, text: str, tell: Callable[[Any], None]) -> str:
 async def _earlier(agent: Any, session: str, text: str) -> str | None:
     """What was set aside and matches the message, for a session that started from a handover now."""
     agent.given, agent.asked = set(), session
-    return await asyncio.to_thread(handover.earlier, agent.record.state_dir, session, text, agent.given)
+    return await _found(agent, session, text)
+
+
+async def _found(agent: Any, session: str, text: str) -> str | None:
+    """What matches the message and is not in the session yet. It is in it once the message went (`Agent.found`)."""
+    agent.found = set(agent.given)
+    return await asyncio.to_thread(handover.earlier, agent.record.state_dir, session, text, agent.found)
 
 
 async def with_earlier(agent: Any, text: str) -> str:
@@ -65,8 +71,7 @@ async def with_earlier(agent: Any, text: str) -> str:
             agent.given = set()
     if agent.given is None:
         return text
-    return handover.marked(text, await asyncio.to_thread(handover.earlier, agent.record.state_dir, session, text,
-                                                         agent.given))
+    return handover.marked(text, await _found(agent, session, text))
 
 
 async def fresh_start(agent: Any, text: str, tell: Callable[[Any], None],

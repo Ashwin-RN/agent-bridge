@@ -119,6 +119,7 @@ class Agent:
     # entries' numbers); None when nothing was set aside for it.
     given: set[int] | None = None
     asked: str | None = None
+    found: set[int] | None = None  # `given` as it is once the message being sent has gone
     # The session and the wall time a message was handed to it, and the same for the latest such message the agent
     # then made a model call for (its usage came): a fresh start cannot be due while that is newer than the cache's life.
     handed: tuple[str, float] | None = None
@@ -202,6 +203,7 @@ class Session:
         self.mcp = McpAsk(self.tell)
         self.shell: asyncio.Task[Any] | None = None
         self._shells = 0
+        self._left = 0  # counts the conversations left: a `!` command gives nothing to a later one
         self.limits: dict[str, RateLimit] = {}
         self._asked: set[str] = set()  # of model, effort and mode: those the user asked for here
         self._saved_said: set[str] = set()
@@ -524,7 +526,7 @@ class Session:
         if moved:
             agent.carry = None  # the handover was for the first session only
             if self.fresh is None:
-                self.notes.clear()  # what `!` gave was for the conversation left
+                self._drop_notes()
                 self.tools.left()  # also when the agent changed it by itself, as Claude Code's `/resume ID` does
             if self.switching is not None:
                 self.reopenable = self.switching == "open_session"
@@ -577,9 +579,15 @@ class Session:
         waited for it go, and the window clears."""
         self._forget_jobs()
         self._leave_session()
+        self._drop_notes()
         self._give_queue_back()
         self.chats += 1
         self.tell(Cleared())
+
+    def _drop_notes(self) -> None:
+        """What `!` commands gave was for the conversation left, and so is what one still running will give."""
+        self.notes.clear()
+        self._left += 1
 
     def _give_queue_back(self, *before: str) -> None:
         if before or self.queue:
@@ -909,6 +917,7 @@ class Session:
             raise OrchestratorError(carried.line or images.NOT_SENT)
         self.busy = True
         self._preparing, self._stopped = True, False
+        agent.found = None
         self._working()  # before anything slow
         carrying = own and agent.carry is not None and not text.lstrip().startswith("/")
         try:
@@ -956,6 +965,8 @@ class Session:
             self._working()
             raise
         del self.notes[:notes]
+        if agent.found is not None:
+            agent.given = agent.found
         if carrying:
             agent.carry = None
         if not own:
@@ -1033,12 +1044,12 @@ class Session:
         self._shells += 1
         item = f"shell-{self._shells}"
         self.tell(Activity(StreamEvent("command", text=command, tool="Shell", item_id=item)))
-        self.shell = self._spawn(self._run_shell(command, item))
+        self.shell = self._spawn(self._run_shell(command, item, self._left))
         self._working()
 
-    async def _run_shell(self, command: str, item: str) -> None:
+    async def _run_shell(self, command: str, item: str, left: int) -> None:
         """`!`: the owner's own command, in the session's folder with no agent asked. What it gave is shown at once and
-        goes to the agent with the next message."""
+        goes to the agent with the next message, unless the conversation it was typed in (`left`) was left since."""
         def result(output: str, status: str, code: int | None = None) -> None:
             self.tell(Activity(StreamEvent("command_result", text=command, tool="Shell", output=output,
                                            exit_code=code, item_id=item, status=status)))
@@ -1054,7 +1065,8 @@ class Session:
             self.shell = None
             self._working()
         result(ran.output, "failed" if ran.stopped or ran.exit_code != 0 else "completed", ran.exit_code)
-        self.notes.append(owner_shell.note(command, ran))
+        if left == self._left:
+            self.notes.append(owner_shell.note(command, ran))
 
     async def interrupt(self) -> None:
         if self.shell is not None:

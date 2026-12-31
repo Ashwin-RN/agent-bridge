@@ -674,3 +674,11 @@ Each such job started `agy models` by itself when the kept list was over 15 minu
 Left out of this round, with the reason: a read-only job that fails late on a passing service error starts again from the beginning (none of 226 stored jobs did), a shorter `backends` reply (12 calls found, some 1,200 characters each to save), and the server's load time (about 1.3 s here on battery, nearly all of it the MCP library).
 
 **Review of the three parts above.** Neon at high read the diff and gave eight findings. Repaired, each shown by a test first: the shared lookup belonged to the first job and died with it; a cancel at the moment a job hit its limit lost the job's end; the project of a new worktree could come from a later job's folder; the advice to give a `kind` was given to callers who had, or with nowhere to go, or on a free tier; a damaged quota reading stopped every job on that backend. Left: when Codex refuses the bridge's own default model and does not say which one answered, a resumed job asks for that default again and falls back again; and a job queued on a session while its first turn is falling back can ask for the refused model once more.
+
+## Three faults of abc repaired (2026-12-31, Windows 11, branch `abc-fixes`)
+
+- One damaged character in the message history file (`chat/history.jsonl`) stopped abc from starting. It is read now with that character replaced.
+- A `!` command still running at a `/clear`, or when another session was opened, gave its output to the new conversation's first message. It gives nothing to a conversation it was not typed in; the output is still shown.
+- With Esc, or a refusal, while a message was on its way, the parts of the earlier conversation found for it counted as given, and the next try went without them. They count once the message has gone.
+
+Three new tests, one on both kinds of `/clear`, seen failing first and with each part broken.

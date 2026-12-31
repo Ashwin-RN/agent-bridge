@@ -40,7 +40,7 @@ class History:
         """The texts the file holds, oldest first, and how many lines it has."""
         assert self.path is not None
         try:
-            raw = self.path.read_text(encoding="utf-8")
+            raw = self.path.read_text(encoding="utf-8", errors="replace")  # one damaged character must not stop abc
         except OSError:
             return [], 0
         entries: list[str] = []
