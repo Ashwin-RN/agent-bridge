@@ -367,6 +367,7 @@ class NeonModelCatalog:
         self._models: list[dict[str, str]] = []
         self._fetched_at: float = 0.0
         self._last_status: str = "unavailable"
+        self._lookup: tuple[Any, list[int]] | None = None  # the one under way, and how many wait for it
         self._load_disk_cache()
 
     def _load_disk_cache(self) -> None:
@@ -423,6 +424,23 @@ class NeonModelCatalog:
             "models_age_seconds": round(age, 1),
         }
 
+    async def _fetch_shared(self) -> list[dict[str, str]]:
+        """The live list. Who asks while a lookup is under way waits for that one, and the last to give up ends it."""
+        import asyncio
+
+        if self._lookup is None or self._lookup[0].done():
+            self._lookup = (asyncio.ensure_future(self._fetcher()), [0])
+        lookup, waiting = self._lookup
+        waiting[0] += 1
+        try:
+            return await asyncio.shield(lookup)
+        finally:
+            waiting[0] -= 1
+            if not waiting[0] and not lookup.done():
+                self._lookup = None
+                lookup.cancel()
+                await asyncio.wait([lookup])
+
     async def get_models(
         self,
         *,
@@ -436,7 +454,7 @@ class NeonModelCatalog:
                 self._last_status = "cached"
             return list(self._models)
         try:
-            coro = self._fetcher()
+            coro = self._fetch_shared()
             live = await (
                 asyncio.wait_for(coro, timeout=timeout_seconds)
                 if timeout_seconds is not None

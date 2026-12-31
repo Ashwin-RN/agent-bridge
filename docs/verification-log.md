@@ -666,3 +666,9 @@ Two faults of resuming. With the job's worktree removed, `worktree=True` and no 
 Of 226 stored jobs, 7 on a subscription ended at its limit, 5 of them after some 6 minutes of work. A job now says as it starts when its plan has under 10% of its 5-hour or weekly limit left, by the last reading kept, so nothing waits. The readings are refreshed as before, beside a job the bridge picked the model for, so where every job names its backend the figure can be old. Reading the plan beside those jobs too was tried and dropped: it starts a second CLI next to each. A job ended by the limit names the backend and model that would take it over; it starts afresh there, as no session moves between plans.
 
 Two new tests, seen failing first and with each part broken. **Not known:** how much was left when those 7 started, as only the latest reading is kept, so how many of them would have been warned. The 10% is a judgement. **Not tested:** a real job at a real limit. A host that shows a job as a task row gets the warning only where it shows the first reply.
+
+## Jobs on agy that start together ask for its models once (2026-12-31, Windows 11, branch `before-push`)
+
+Each such job started `agy models` by itself when the kept list was over 15 minutes old: five jobs, five lookups. They now wait for the one under way, within one bridge. A job that gives up leaves it to the others, and the last to give up ends it. Three new tests with a stand-in for the lookup, seen failing first and with each part broken. **Not tested:** the time saved with the real agy.
+
+Left out of this round, with the reason: a read-only job that fails late on a passing service error starts again from the beginning (none of 226 stored jobs did), a shorter `backends` reply (12 calls found, some 1,200 characters each to save), and the server's load time (about 1.3 s here on battery, nearly all of it the MCP library).
