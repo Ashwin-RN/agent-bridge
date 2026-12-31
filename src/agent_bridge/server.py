@@ -49,6 +49,8 @@ PROGRESS_INTERVAL_SECONDS = 5.0
 # Characters of model names in `run`'s description: with more, the five tools outgrow what a host is given for them.
 RUN_MODELS_MOST = 105
 
+# The same text inside a job as in a host: agy keeps a server's instructions in one folder for all its sessions, so
+# what the bridge says in a job is read by the owner's own sessions too.
 SERVER_INSTRUCTIONS = """
 agent-bridge runs the other AI coding CLIs on this machine as subagent jobs, whichever CLI you \
 are: `codex`, `neon` (agy; also `agy-claude`, `agy-opus`, `agy-gpt`), `claude`, `nvidia`, `openrouter`. \
@@ -60,13 +62,7 @@ its `response`.
 - Claude Code starts Claude models with its own Agent tool, all others with `run`. Give each job a short `label` \
 naming its task. To the user, name the model, not this server.
 - Collect a job with the call in its receipt's `next`. `response_file=True` keeps a long reply out of the conversation.
-- A job the bridge started cannot start bridge jobs: there `run` is refused with `nested_bridge`.
-""".strip()
-
-NESTED_INSTRUCTIONS = """
-agent-bridge is running inside one of its own jobs: you are a subagent that another session started \
-through the bridge. `run` is refused here with `nested_bridge`: do the work yourself and put the \
-answer in your reply. `jobs`, `cancel`, `usage` and `backends` still work.
+- Where agent-bridge runs inside one of its own jobs, `run` is refused with `nested_bridge`: a job does its work itself.
 """.strip()
 
 # Each thing is said once: what every host must know in the instructions' first paragraph (Codex keeps only their
@@ -453,7 +449,7 @@ def create_server(
             "NVIDIA-hosted subagents from any MCP host, with shared SQLite state, dynamic models, "
             "and usage/quota visibility."
         ),
-        instructions=NESTED_INSTRUCTIONS if nest.nested else SERVER_INSTRUCTIONS,
+        instructions=SERVER_INSTRUCTIONS,
         lifespan=lifespan,
         extensions=[job_tasks],
     )

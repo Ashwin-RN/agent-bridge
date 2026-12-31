@@ -225,6 +225,26 @@ async def test_real_bridge_with_the_marker_refuses_every_job_tool(tmp_path: Path
             assert nesting == {"nested": True, "via": "env", "parent_job": "codex-feedbeef"}
 
 
+async def test_a_bridge_inside_a_job_gives_the_instructions_every_bridge_gives(tmp_path: Path) -> None:
+    """agy keeps a server's instructions in one folder for all its sessions, so what a job's bridge says there is read
+    by the owner's own sessions too: it may not tell them that they are a subagent."""
+    said: dict[str, str | None] = {}
+    for kind, extra in (("host", {}), ("job, by the marker", {ENV_PARENT_JOB: "neon-feedbeef"}), ("job, by its ancestry", {})):
+        home = tmp_path / kind.replace(", ", "-").replace(" ", "-")
+        home.mkdir()
+        if "ancestry" in kind:
+            BridgeStore(home / "state").register_owner("pid-outer-bridge", os.getpid())
+        params = StdioServerParameters(command=sys.executable, args=["-m", "agent_bridge"], env=_server_env(home, **extra))
+        async with stdio_client(params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                said[kind] = (await session.initialize()).instructions
+                refused = "nested_bridge" in _text(await session.call_tool("run", {"backend": "claude", "prompt": "hi"}))
+                assert refused is (kind != "host"), kind
+    assert said["host"]
+    assert said["job, by the marker"] == said["host"]
+    assert said["job, by its ancestry"] == said["host"]
+
+
 async def test_real_bridge_under_a_live_bridge_process_refuses_with_no_marker(tmp_path: Path) -> None:
     """The case a marker cannot cover: a CLI that does not pass its environment to its MCP servers."""
     # This test process plays the outer bridge: it is registered as a live owner in the shared

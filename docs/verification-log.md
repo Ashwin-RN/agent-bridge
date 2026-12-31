@@ -608,3 +608,13 @@ A last look at the finished change found that a server's name in a project's con
 **The full suite,** five files at a time, 20 minutes: 4,895 passed, 2 skipped, 1 failed. The failure was the test of time `test_the_guard_on_a_long_paste_takes_time_in_step_with_its_length`: it allows 5.0 s and took 6.1 beside the others; its file passed three times by itself.
 
 **Not tested:** servers of Codex plugins in a job, macOS and Linux.
+
+## Jobs on agy and the MCP servers set up there (2026-12-31, Windows 11, branch `same-instructions`)
+
+**Nothing turns them off for one job.** agy 1.6.6 refuses `mcpServers` in `--settings`, and `agy mcp disable` holds for every session. 70 kept jobs made 3,101 tool calls, none of them to the bridge. Its copy in a job answered after 1.4 s and held 57 MB (on battery); a tiny server took 0.08 s and 7 MB. In the log of one job agy was busy with its own network calls for longer than that before it sent the message.
+
+**A bridge without tools inside a job was considered and not built.** agy keeps a server's tools and instructions in one folder for all its sessions (`~/.gemini/antigravity-cli/mcp/<server>/`) and seems to take out what the server no longer offers. A job could then take the bridge's tools from a session of your own that is open. This was not tried on a signed-in agy.
+
+**Repaired:** a job's bridge had instructions of its own ("you are a subagent ... `run` is refused here"), and the last job had left them in that folder, where your own sessions read them. A bridge now gives the same instructions everywhere, and still refuses `run` inside a job.
+
+**Not tested:** whether a model was ever misled by them, and the folder after a real job on the new code.

@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from agent_bridge.nesting import NOT_NESTED
-from agent_bridge.server import NESTED_INSTRUCTIONS, SERVER_INSTRUCTIONS, create_server
+from agent_bridge.server import SERVER_INSTRUCTIONS, create_server
 
 from test_replies import _job
 from test_surface import _settings
@@ -54,7 +54,6 @@ def test_the_instructions_fit_and_their_first_512_characters_stand_alone() -> No
         "Default mode is read_only",
     ):
         assert needed in head, needed
-    assert len(NESTED_INSTRUCTIONS) <= CODEX_KEEPS
 
 
 def test_tool_definitions_and_instructions_are_stable_across_processes(tmp_path: Path) -> None:
