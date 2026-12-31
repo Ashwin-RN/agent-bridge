@@ -88,14 +88,23 @@ def listed_at(state_dir: Path, agent: str) -> float:
     return float(at) if isinstance(at, (int, float)) else 0.0
 
 
+def read_at(state_dir: Path, agent: str) -> float:
+    """When the list kept of `agent` was read, by a window or by the bridge; 0 for never."""
+    at = _entry(load(state_dir), agent).get("read_at")
+    return max(listed_at(state_dir, agent), float(at) if isinstance(at, (int, float)) else 0.0)
+
+
 def refreshed(state_dir: Path, agent: str, models: Sequence[ModelChoice], efforts: Sequence[str] = (), *,
-              plan: str = "", now: float | None = None) -> tuple[list[str], list[str]]:
+              plan: str = "", now: float | None = None, told: bool = True) -> tuple[list[str], list[str]]:
     """Keeps a list read beside the sessions: the model and level last used stay. Gives the names that are new and
-    those that went since the last such list; none at the first."""
+    those that went since the last such list; none at the first. With `told` off nobody is there to read them (the
+    bridge, `facts.py`): a window asks for its list as if this one had not been read, and gives them then."""
     now = time.time() if now is None else now
     labels = list(dict.fromkeys(m.label for m in models))
     before = _entry(load(state_dir), agent).get("listed")
-    fields: dict[str, Any] = {"models": [asdict(m) for m in models], "listed": labels, "listed_at": now}
+    fields: dict[str, Any] = {"models": [asdict(m) for m in models], "read_at": now}
+    if told:
+        fields.update(listed=labels, listed_at=now)
     if efforts:
         fields["efforts"] = list(efforts)
     if plan:

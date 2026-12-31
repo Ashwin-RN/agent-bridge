@@ -94,7 +94,8 @@ LOST = "The agent stopped without a word."
 NO_FAST, FAST_STARTING = "This session has no faster tier.", "The session is starting. Switch the faster tier once it is ready."
 FAST_TAKES = "/fast takes on or off, or nothing to switch it."
 MCP_SWITCHING = "The window is switching sessions. Add or remove the server once it is done."
-_NOT_SETTINGS = ("path", "problem", "record_unknown", "record_share_unknown", "discord_user", "discord_name")
+_NOT_SETTINGS = ("path", "problem", "record_unknown", "record_share_unknown", "updates_unknown", "discord_user",
+                 "discord_name")
 
 
 @dataclass

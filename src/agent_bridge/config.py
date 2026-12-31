@@ -150,6 +150,8 @@ class Settings:
     child_env: str = "trim"
     # Exact variable names exempted from trimming, using Windows' uppercase environment keys there.
     child_env_keep: frozenset[str] = frozenset()
+    # "on": the bridge reads the plans' model lists and the public scores again, once a day (`facts.py`). "off": never.
+    refresh: str = "on"
     default_nvidia_model: str = DEFAULT_NVIDIA_MODEL
     default_nvidia_effort: EffortLevel | None = DEFAULT_NVIDIA_EFFORT
     nvidia_key_env: str = DEFAULT_NVIDIA_KEY_ENV
@@ -268,6 +270,9 @@ class Settings:
             raise ValueError(
                 f"Unknown AGENT_BRIDGE_CHILD_ENV {raw_child_env!r}. Expected 'trim' or 'inherit'."
             )
+        raw_refresh = os.environ.get("AGENT_BRIDGE_REFRESH", "").strip().lower() or "on"
+        if raw_refresh not in {"on", "off"}:
+            raise ValueError(f"Unknown AGENT_BRIDGE_REFRESH {raw_refresh!r}. Expected 'on' or 'off'.")
         child_env_keep = frozenset(
             name.upper() if os.name == "nt" else name
             for part in os.environ.get("AGENT_BRIDGE_CHILD_ENV_KEEP", "").split(",")
@@ -320,6 +325,7 @@ class Settings:
             default_openrouter_effort=default_openrouter_effort,
             openrouter_codex_home=openrouter_codex_home,
             codex_bridge_env=handed_to_codex_bridge(os.environ, state_dir),
+            refresh=raw_refresh,
         )
 
 

@@ -223,6 +223,8 @@ class Settings:
     record_unknown: bool = field(default=False, compare=False)
     # The same for `record_share`: a sub-agent's `abc recall` then gets nothing (`record_cli.shared`).
     record_share_unknown: bool = field(default=False, compare=False)
+    # The same for `updates`: the bridge then asks nobody what is new (`facts.wanted`).
+    updates_unknown: bool = field(default=False, compare=False)
 
     def agent(self, name: str) -> dict[str, str]:
         """The saved model, effort and mode of one agent, those that are saved."""
@@ -297,7 +299,8 @@ def load_settings(path: Path | None) -> Settings:
         return Settings(None)
     raw, whole = _read_raw(path)
     if whole is not None:
-        return Settings(path, problem=UNREADABLE.format(path=path), record_unknown=True, record_share_unknown=True)
+        return Settings(path, problem=UNREADABLE.format(path=path), record_unknown=True, record_share_unknown=True,
+                        updates_unknown=True)
     values, problems = _clean(raw, path)
     values.problem = " ".join(problems) or None
     return values
@@ -439,6 +442,7 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
     problems = [BAD_VALUES.format(path=path, keys=", ".join(bad))] if bad else []
     settings.record_unknown = "record" in bad
     settings.record_share_unknown = "record_share" in bad
+    settings.updates_unknown = "updates" in bad
     return settings, problems + dropped
 
 
@@ -526,10 +530,10 @@ def _patch(raw: dict[str, Any], key: tuple[str, ...], value: str | bool | None) 
 
 
 @contextlib.contextmanager
-def _locked(path: Path, wait: float = LOCK_WAIT) -> Iterator[None]:
+def _locked(path: Path, wait: float = LOCK_WAIT) -> Iterator[bool]:
     """Holds a state file's lock for the length of one save (the settings file's, and `models_seen`'s and the prompt
     history's): the file `<name>.lock`, made only if it is not there and removed after the save. A lock left by a window that died (older than `LOCK_STALE`) is removed.
-    A lock that cannot be made, or is not had within `wait`, does not stop the save: it goes on without it."""
+    A lock that cannot be made, or is not had within `wait`, does not stop the save: it goes on without it, and is told so (False)."""
     lock = path.with_name(path.name + LOCK_SUFFIX)
     held = False
     end = time.monotonic() + wait
@@ -557,7 +561,7 @@ def _locked(path: Path, wait: float = LOCK_WAIT) -> Iterator[None]:
             break
         time.sleep(0.02)
     try:
-        yield
+        yield held
     finally:
         if held:
             with contextlib.suppress(OSError):

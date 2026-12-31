@@ -24,7 +24,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from agent_bridge import host_limits, model_names
+from agent_bridge import facts, host_limits, model_names
 from agent_bridge.backends.base import BackendAdapter, unhealthy_payload
 from agent_bridge.backends.registry import get_adapter, get_adapter_optional
 from agent_bridge.config import EffortLevel, Settings
@@ -532,6 +532,7 @@ def create_server(
         )
         if req.pick and "why" in req.pick:
             job_manager.freshen_quota()
+        job_manager.freshen_facts()
         # A host that shows the call as a task row collects the job through the task, never by waiting.
         as_task = TASK_CALL.get()
         wait, wait_note = (0, None) if as_task else await _effective_wait(ctx, wait_seconds)
@@ -782,7 +783,8 @@ def _configure_stderr_logging() -> None:
 
 def main() -> None:
     _configure_stderr_logging()
-    server, _manager = create_server()
+    server, manager = create_server()
+    manager.refresh_facts = facts.refresh
     server.run(transport="stdio")
 
 

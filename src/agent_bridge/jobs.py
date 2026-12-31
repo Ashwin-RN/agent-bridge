@@ -10,14 +10,14 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from agent_bridge import file_changes, model_names, paid, stop_requests, stream_log
+from agent_bridge import facts, file_changes, model_names, paid, stop_requests, stream_log
 from agent_bridge import pick as picking
 from agent_bridge.backends.base import BackendAdapter
 from agent_bridge.backends import keyed
@@ -239,6 +239,9 @@ class JobManager:
         self._resting: dict[str, float] = {}  # pools that refused a job for its limits, and until when none is picked
         self._quota_asked = -QUOTA_ASKED_EVERY
         self._quota_task: asyncio.Task[None] | None = None
+        self.refresh_facts: Callable[[Settings], Awaitable[None]] | None = None  # `facts.refresh`, given by the program
+        self._facts_asked = -QUOTA_ASKED_EVERY
+        self._facts_task: asyncio.Task[None] | None = None
         # Looks for stop requests left by another window (`stop_requests.py`) while a job runs here.
         self._stop_watch: asyncio.Task[None] | None = None
 
@@ -762,9 +765,26 @@ class JobManager:
         found = [c for c in picking.candidates(self.settings.state_dir) if c.backend in able]
         resting = [pool for pool, until in self._resting.items() if until > now]
         # with every plan resting the job is tried all the same: a limit may have been lifted since
-        return picking.pick(
+        picked = picking.pick(
             found, kind, size, pools, pool_of=classify_quota_pool, resting=resting, effort=effort
         ) or picking.pick(found, kind, size, pools, pool_of=classify_quota_pool, effort=effort)
+        agent = next((a for a, name in picking.AGENTS.items() if picked is not None and name == picked.backend), None)
+        day = facts.old(self.settings.state_dir, agent) if agent else None
+        return replace(picked, why=f"{picked.why}, by facts last read on {day}") if picked is not None and day else picked
+
+    def freshen_facts(self) -> None:
+        """Has the plans' lists and the public scores read again when they are due, for later picks: no job waits."""
+        under_way = self._facts_task is not None and not self._facts_task.done()
+        if self.refresh_facts is None or under_way or time.monotonic() - self._facts_asked < QUOTA_ASKED_EVERY:
+            return
+        self._facts_asked = time.monotonic()
+        refresh = self.refresh_facts
+
+        async def read() -> None:
+            with contextlib.suppress(Exception):
+                await refresh(self.settings)
+
+        self._facts_task = asyncio.create_task(read(), name="facts-for-picks")
 
     def freshen_quota(self) -> None:
         """Reads the plans again beside the job just started, for the next pick: no job waits for it."""
@@ -2507,9 +2527,10 @@ class JobManager:
                                 db_call=self._db, ttl_seconds=self.settings.quota_cache_ttl_seconds, save=store)
 
     async def shutdown(self, *, flush_timeout: float = 20.0) -> None:
-        if self._quota_task is not None and not self._quota_task.done():
-            self._quota_task.cancel()
-            await asyncio.gather(self._quota_task, return_exceptions=True)
+        reading = [task for task in (self._quota_task, self._facts_task) if task is not None and not task.done()]
+        for task in reading:
+            task.cancel()
+        await asyncio.gather(*reading, return_exceptions=True)
         # 1. Cancel ONLY active jobs that have NOT already reached terminal finalization.
         non_finalizing = [
             jid for jid in list(self._tasks.keys()) if jid not in self._finalizing_records

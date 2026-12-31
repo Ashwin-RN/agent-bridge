@@ -482,6 +482,7 @@ AGENT_BRIDGE_DEFAULT_TIMEOUT = "900"
 | `AGENT_BRIDGE_MAX_CONCURRENT` | `8` | Jobs running at once in one window. At least 1 |
 | `AGENT_BRIDGE_MAX_STORED_JOBS` | `500` | Jobs kept in the database. At least 20 |
 | `AGENT_BRIDGE_MODELS_TTL_SECONDS` | `900` | How long the `agy` model list is cached. At least 30 |
+| `AGENT_BRIDGE_REFRESH` | `on` | `off`: the bridge never reads the plans' model lists and the public scores again for its picks. `/update off` in abc does the same |
 | `AGENT_BRIDGE_QUOTA_TTL_SECONDS` | `120` | How long a quota reading is cached. At least 10 |
 | `AGENT_BRIDGE_HOST_LIMIT_SECONDS` | unset | The host's tool-call limit in seconds, taken before the host's config and for any host, read on every call. A value that is not a positive, finite number is ignored. abc's NVIDIA route sets it to 600 for the bridge it hands Codex |
 | `AGENT_BRIDGE_STATE_DIR` | `~/.agent-bridge` | Where the database, model cache, reply files and worktrees live |
@@ -527,7 +528,8 @@ The test suite uses stand-ins for the CLIs, a throwaway state folder, and spends
 | `chat/record.py`, `chat/record_cli.py` | abc's work record (`record.db`), and `abc recall` and `abc record` |
 | `chat/models_seen.py` | The models each agent listed, remembered for the model picker (`chat/models.json`) |
 | `chat/fresh.py`, `chat/updates.py`, `model_names.py`, `one_shot.py` | What keeps abc current: a window's `Refresher` (lists, plan words, newer CLIs), the install after the window has closed, the names `run` and the server's instructions give the lead agent, and one short talk with a CLI that speaks JSON lines |
-| `pick.py`, `scores.py`, `agent_scores.json`, `paid.py` | The model for a job whose caller gave its `kind` and no model: the cheapest good enough, weighed by what is left of each plan; the public scores it goes by (LMArena, CC BY 4.0), shipped and then read again daily by a window, with a score of their own for code; and the refusal of a backend that bills by use |
+| `facts.py` | Has the plans' model lists and the public scores read again, once a day beside a job, by one bridge of those running |
+| `pick.py`, `scores.py`, `agent_scores.json`, `paid.py` | The model for a job whose caller gave its `kind` and no model: the cheapest good enough, weighed by what is left of each plan; the public scores it goes by (LMArena, CC BY 4.0), shipped and then read again daily, with a score of their own for code; and the refusal of a backend that bills by use |
 | `chat/launches.py` | The words for a sub-agent started through the bridge: the same as for the agent's own |
 | `model_homes.py` | Which backend runs which family of models; a job sent to the wrong one is refused with the right one |
 | `chat/owner_shell.py` | The prompt's `!` and `@`: the shell run and the folder's files |

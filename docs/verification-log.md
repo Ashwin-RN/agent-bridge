@@ -630,3 +630,15 @@ A last look at the finished change found that a server's name in a project's con
 **Not changed:** how good each model is still comes from one table, which only abc's window reads again. The bridge holds Antigravity's Claude and GPT pool back even when its week is about to lapse, so the skill still tells hosts to name it then. In abc, a Codex chat shows no live progress for a waited `run` that names no backend.
 
 **Not tested:** a real job on a model picked this way, macOS and Linux.
+
+## The bridge keeps the facts of its picks fresh (2026-12-31, Windows 11, branch `choice-repairs`)
+
+**What stood in the way.** Only an open window of abc read the plans' model lists and the public scores again. Without one, the bridge went on picking by what it had, or by what the install shipped.
+
+**Built.** Any job starts a reading of what is due, beside it (`facts.py`): each list and the scores at most once a day, by one bridge of those running, and again after four hours when it failed. No message is sent and no model is asked. `/update off` and `AGENT_BRIDGE_REFRESH=off` stop it, and so does a settings file that cannot be read. abc still says what is new on a plan when the bridge saw it first. `picked` names the day of facts over 14 days old.
+
+**Checked.** One real reading into an empty temp folder: 10.4 s, the lists of Claude Code, Codex and agy, and scores published 2026-12-28 where the shipped ones are of 2026-12-12; the second call asked nothing. Of six processes started at once, one read. A source that hangs does not hold up the end of the program. Each new behaviour was broken on purpose in a copy and noticed. A review by Neon found six faults, all repaired: among them a claim taken without the lock, abc's news up to four hours late, and a reading that shutdown could lose sight of.
+
+**Not changed.** NVIDIA's and OpenRouter's lists stay with abc, whose check of them sends requests. A new table can move a choice at once; asking for proof first is the next part.
+
+**Not tested:** the full suite, a day of real use, macOS and Linux.

@@ -1,7 +1,7 @@
 """How good and how dear each model is, for the pick (`pick.py`): a public table, read again every day.
 
-The shipped one (`agent_scores.json`) holds until a window has fetched a newer one (`refresh`, from `chat/fresh.py`,
-never a job or the server), kept as `<state dir>/chat/scores.json`. Source: the LMArena leaderboard dataset, CC BY 4.0:
+The shipped one (`agent_scores.json`) holds until a newer one was fetched (`refresh`, from a window by `chat/fresh.py`,
+or from the bridge beside a job by `facts.py`), kept as `<state dir>/chat/scores.json`. Source: the LMArena leaderboard dataset, CC BY 4.0:
 its agent table (a score and the median list price of a task) and, for code, its agent capability table.
 
 The pick's bars are numbers on the shipped table's scale, and the source's scores move as models come and go. So a new
@@ -17,6 +17,7 @@ import re
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,18 @@ def table(state_dir: Path | None = None) -> tuple[str, tuple[Row, ...]]:
         except (OSError, ValueError, KeyError, TypeError):
             pass
     return ours
+
+
+def read_at(state_dir: Path) -> float:
+    """When the table held was last read from the source; for the shipped one, the day it was published."""
+    day, _ = table(state_dir)
+    try:
+        kept = json.loads(kept_path(state_dir).read_text(encoding="utf-8"))
+        if kept["published"] == day:
+            return float(kept["asked_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return datetime.fromisoformat(day).timestamp()
 
 
 def fetch(config: str, *, timeout: float = 15.0, open_url: Callable[..., Any] | None = None) -> list[dict[str, Any]]:
@@ -150,7 +163,8 @@ def _code(capability: Iterable[Mapping[str, Any]], laid: Mapping[tuple[str, str]
 
 
 def refresh(state_dir: Path, *, now: float | None = None, get: Callable[[str], list[dict[str, Any]]] = fetch) -> bool:
-    """Reads the source again when a day has passed; whether the table held changed. Raises nothing."""
+    """Reads the source again when a day has passed, or `facts.RETRY` after a reading that failed; of several windows
+    and bridges one reads (`facts.claim`). Whether the table held changed. Raises nothing."""
     now = time.time() if now is None else now
     path = kept_path(state_dir)
     try:
@@ -159,12 +173,18 @@ def refresh(state_dir: Path, *, now: float | None = None, get: Callable[[str], l
         asked = None
     if asked is not None and 0 <= now - asked < EVERY:
         return False
+    from agent_bridge.facts import claim
+
+    if not claim(state_dir, "scores", now):
+        return False
     held = table(state_dir)
     try:
         found = combined(get("agent"), get("agent_capability"), held)
     except Exception:  # noqa: BLE001 - no network, another shape: the table held stays
         found = None
-    day, rows = found or held
+    if found is None:
+        return False
+    day, rows = found
     from agent_bridge.chat.models_seen import write_json
 
     try:
