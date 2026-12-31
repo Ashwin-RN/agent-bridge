@@ -29,9 +29,9 @@ from agent_bridge.chat.contract import (Activity, ApprovalClosed, ApprovalOption
                                         TurnEnded, TurnStarted, UserMessage, Working)
 from agent_bridge.chat.discord import words
 from agent_bridge.chat.discord.wire import Discord, Refused
-from agent_bridge.chat.models_seen import write_json
+from agent_bridge.state_files import write_json
 from agent_bridge.chat.remote import LEFT
-from agent_bridge.chat.settings import locked
+from agent_bridge.state_files import locked
 from agent_bridge.nesting import process_identity
 from agent_bridge.process_control import is_pid_alive
 

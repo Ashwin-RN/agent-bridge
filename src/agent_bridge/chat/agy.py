@@ -485,6 +485,8 @@ from agent_bridge.chat.images import IMAGE_NO_BYTES, IMAGE_TOO_LARGE
 from agent_bridge.chat.rpc import METHOD_NOT_FOUND, Reply, RequestId, RpcClosed, RpcError, RpcPeer, RpcStartError
 from agent_bridge.chat.settings import AGY_ASKING_MODES
 from agent_bridge.nesting import process_identity
+from agent_bridge.plan_lists import is_orchestrator, orchestrator_description
+from agent_bridge.plan_lists import listed_models  # noqa: F401 - agy's list read beside a session
 from agent_bridge.process_control import is_pid_alive
 from agent_bridge.storage import _is_owner_row_alive, _reconcile_session_safety_cur
 from agent_bridge.stream_events import StreamEvent, counts_of as _counts, int_of as _int, text_of as _str
@@ -3006,21 +3008,6 @@ def _effort_problem(effort: str, model: str | None, models: Sequence[ModelChoice
     return NO_LEVEL.format(label=label, effort=effort) if offered else NO_LEVELS.format(label=label)
 
 
-# agy's Orchestrators (`gemini-pro-orchestrator`, `-neon`, `-argon`) are two models in one: by agy's docs a larger
-# planner model plans and reviews the work, and a faster executor model does the searches, edits, builds and tests.
-# The planner is the one their label names; the executor is set in agy, not here.
-ORCHESTRATOR_WORD = "orchestrator"
-ORCHESTRATOR_DESCRIPTION = "agy's own pair: {planner} plans and reviews, a faster model does the edits and commands"
-
-
-def _is_orchestrator(value: str) -> bool:
-    return ORCHESTRATOR_WORD in value.lower().split("-")
-
-
-def _orchestrator_description(label: str) -> str:
-    """The line for an Orchestrator: the planner is the name in its label's brackets, "Orchestrator (Neon)"."""
-    inner = label[label.find("(") + 1: label.rfind(")")].strip() if "(" in label and label.endswith(")") else ""
-    return ORCHESTRATOR_DESCRIPTION.format(planner=inner or "a larger model")
 
 
 def _model_choices(config: list[dict[str, Any]], available: list[dict[str, Any]],
@@ -3045,32 +3032,13 @@ def _model_choices(config: list[dict[str, Any]], available: list[dict[str, Any]]
     for value, label in bases:
         levels = [level for owner, level in flat.values() if owner == value]
         ordered = [level for level in order if level in levels] + [level for level in levels if level not in order]
-        if _is_orchestrator(value):
-            choices.append(ModelChoice(value, label, _orchestrator_description(label), efforts=tuple(ordered)))
+        if is_orchestrator(value):
+            choices.append(ModelChoice(value, label, orchestrator_description(label), efforts=tuple(ordered)))
         else:
             choices.append(ModelChoice(value, label, efforts=tuple(ordered)))
     return tuple(choices), flat
 
 
-_LEVEL_LABEL = re.compile(r"^(.*\S) \((Minimal|Low|Medium|High|XHigh|Max)\)$")
-
-
-def listed_models(entries: Sequence[dict[str, str]]) -> tuple[ModelChoice, ...]:
-    """The models of `agy models`, which lists one line a level, as the session lists them: one a model, with its
-    levels."""
-    found: dict[str, tuple[str, list[str]]] = {}
-    for entry in entries:
-        value, label = entry["id"], entry["label"]
-        match = _LEVEL_LABEL.match(label)
-        if match and value.endswith("-" + match[2].lower()):
-            value, label = value[: -len(match[2]) - 1], match[1]
-            found.setdefault(value, (label, []))[1].append(match[2].lower())
-        else:
-            found.setdefault(value, (label, []))
-    order = ("minimal", "low", "medium", "high", "xhigh", "max")
-    return tuple(ModelChoice(value, label, _orchestrator_description(label) if _is_orchestrator(value) else "",
-                             efforts=tuple(sorted(levels, key=order.index)))
-                 for value, (label, levels) in found.items())
 
 
 def _option_values(config: list[dict[str, Any]], option_id: str) -> list[dict[str, Any]]:

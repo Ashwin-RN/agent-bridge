@@ -34,7 +34,7 @@ from typing import Any
 
 from agent_bridge.chat.agents import wire
 from agent_bridge.chat.contract import add_env
-from agent_bridge.chat.settings import locked
+from agent_bridge.state_files import locked
 from agent_bridge.chat.tools import keys
 from agent_bridge.chat.tools.keys import KeysError
 from agent_bridge.chat.tools.servers import plain

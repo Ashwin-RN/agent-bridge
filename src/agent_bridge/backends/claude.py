@@ -293,7 +293,7 @@ async def read_claude_plan(
 def claude_quota_from_usage(body: Any, *, fetched_at: str | None = None) -> dict[str, Any] | None:
     """A quota reading from Claude Code's reply on the plan's limits, read as the chat window reads it. A week scoped
     to one model is a window of its own, with the model's name. None when it holds no window."""
-    from agent_bridge.chat.claude import claude_limits
+    from agent_bridge.plan_lists import claude_limits
     from agent_bridge.quota import _iso_now
 
     windows = []
@@ -518,7 +518,7 @@ def build_claude_args(
     effective_effort: str | None,
 ) -> list[str]:
     """Build the `claude` argv. The prompt always goes in on stdin."""
-    from agent_bridge.chat.claude import LEFT_OUT_TOOLS
+    from agent_bridge.cli_start import LEFT_OUT_TOOLS
 
     args = [
         *base,
@@ -612,8 +612,7 @@ class ClaudeRunner:
         )
 
     def build_env(self, request: RunRequest) -> dict[str, str]:
-        from agent_bridge.chat.claude import short_cache_env, small_start_env
-        from agent_bridge.chat.settings import CLAUDE_PARTS
+        from agent_bridge.cli_start import CLAUDE_PARTS, short_cache_env, small_start_env
         from agent_bridge.nesting import CLAUDE_SESSION_ENV
         from agent_bridge.runners import job_env
 

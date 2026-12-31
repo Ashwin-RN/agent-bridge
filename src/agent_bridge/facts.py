@@ -31,8 +31,7 @@ PLANS = ("claude", "codex", "agy")
 def claim(state_dir: Path, name: str, now: float) -> bool:
     """Takes the reading of `name` for this process; False when another took it within `RETRY`, and when that cannot be
     told or kept for certain (the lock not had, the file not read or not written): a later job looks again."""
-    from agent_bridge.chat.models_seen import write_json
-    from agent_bridge.chat.settings import locked
+    from agent_bridge.state_files import locked, write_json
 
     path = Path(state_dir) / "chat" / "refresh.json"
 
@@ -57,17 +56,17 @@ def claim(state_dir: Path, name: str, now: float) -> bool:
 
 def wanted(settings: Any) -> bool:
     """Whether the owner lets the bridge ask. Not when what the settings file says of it cannot be read: it may be no."""
-    from agent_bridge.chat.settings import load_settings
+    from agent_bridge.state_files import read_object
 
-    kept = load_settings(settings.state_dir / "chat" / "config.json")
-    return settings.refresh != "off" and not kept.updates_unknown and kept.updates != "off"
+    raw, unread = read_object(settings.state_dir / "chat" / "config.json")
+    return settings.refresh != "off" and unread is None and raw.get("updates", "ask") in ("ask", "always")
 
 
 def _due(settings: Any, now: float) -> list[str]:
     """The plans on this PC whose list is a day old, claimed."""
     from agent_bridge.backends.registry import get_adapter
-    from agent_bridge.chat.models_seen import read_at
     from agent_bridge.pick import AGENTS
+    from agent_bridge.plan_lists import read_at
 
     out = []
     for agent in PLANS:
@@ -91,14 +90,14 @@ async def refresh(settings: Any, *, now: float | None = None, read: Callable[...
 
 
 async def _lists(settings: Any, now: float, read: Callable[..., Awaitable[Any]] | None) -> None:
-    from agent_bridge.chat import fresh, models_seen
+    from agent_bridge import plan_lists
 
     agents = await asyncio.to_thread(_due, settings, now)
 
     async def one(agent: str) -> None:
-        found = await (read or fresh.read)(agent, settings)
+        found = await (read or plan_lists.read)(agent, settings)
         if found is not None and found.models:
-            await asyncio.to_thread(models_seen.refreshed, settings.state_dir, agent, found.models, found.efforts,
+            await asyncio.to_thread(plan_lists.refreshed, settings.state_dir, agent, found.models, found.efforts,
                                     plan=found.plan, now=now, told=False)
 
     await asyncio.gather(*(one(agent) for agent in agents), return_exceptions=True)
@@ -123,7 +122,7 @@ async def _scores(state_dir: Path, now: float, get: Callable[[str], list[dict[st
 def old(state_dir: Path, agent: str, now: float | None = None) -> str | None:
     """The day of the oldest facts a pick of one of `agent`'s models rests on, when that is more than `OLD` ago."""
     from agent_bridge import scores
-    from agent_bridge.chat.models_seen import read_at
+    from agent_bridge.plan_lists import read_at
 
     now = time.time() if now is None else now
     read = min(at for at in (scores.read_at(state_dir), read_at(state_dir, agent) or None) if at is not None)

@@ -91,7 +91,7 @@ changes and web searches. `thread/tokenUsage/updated` and `account/rateLimits/up
 `UsageUpdated`; `turn/completed` ends the turn with its status, error, the last token counts and its
 duration. An `error` that Codex will retry is a notice; a final one is left to `TurnEnded.error`. `read_limits()`
 (contract rule 15, `/usage`) writes `account/rateLimits/read` too, and its reply alone is the call's outcome: each
-window labelled by the length Codex reports for it (`LIMIT_LABELS`, `_length_label`), and the limits Codex lists
+window labelled by the length Codex reports for it (`plan_lists.codex_limits`), and the limits Codex lists
 under another id named with that limit's name. In a turn `UsageUpdated.tokens` is the turn so far: the thread's
 `total` now less what it was before the turn's first request (`last` is one model request, and a turn may make
 several; `TurnEnded.usage` is still `last`, as it was); `refresh_usage()` writes the same call after a turn and is unchanged.
@@ -598,7 +598,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import math
 import os
 import sys
 import tempfile
@@ -673,7 +672,9 @@ from agent_bridge.chat.contract import (
 )
 from agent_bridge.chat.images import IMAGE_NO_BYTES, IMAGE_TOO_LARGE
 from agent_bridge.chat.rpc import METHOD_NOT_FOUND, Reply, RequestId, RpcClosed, RpcError, RpcPeer, RpcStartError
+from agent_bridge.cli_start import NO_OWN_AGENTS
 from agent_bridge.nesting import ENV_PARENT_JOB, ENV_PARENT_OWNER
+from agent_bridge.plan_lists import codex_limits, codex_models
 from agent_bridge.stream_events import StreamEvent, counts_of as _counts, int_of as _int, text_of as _str, unwrap_shell_command
 from agent_bridge.chat import tools_policy
 from agent_bridge.toolsvc import launch as tools_launch
@@ -685,9 +686,6 @@ ROUTE_ARGS: tuple[str, ...] = ("app-server", "--stdio")
 # against 10 of 10 with it off and 10 of 10 for `codex exec`; Codex 0.177.3, gpt-6.3-astra). abc has no screen for a
 # plugin suggestion, so it is switched off. It goes before every other `-c`, so one given later wins.
 NO_TOOL_SUGGEST = "features.tool_suggest=false"
-# Codex's own sub-agents, off without `SessionOptions.own_agents`. Its `multi_agent` features do not take them away: a
-# gpt-6 thread had `spawn_agent` with both off, and none with this (Codex 0.177.4), and about 1,400 fewer tokens a call.
-NO_OWN_AGENTS = "agents.enabled=false"
 CLIENT_NAME = "abc"
 NOT_LOGGED_IN = "Codex is not logged in. Run `codex login` in a terminal, then start abc again."
 DECLINED_NOTICE = "Codex asked for approval ({what}); it was declined, because abc does not handle {method} yet."
@@ -886,7 +884,6 @@ SWITCH_ENDED = "Codex did not switch {asked}: the session ended first."
 SESSION_SWITCH_ENDED = "The window did not switch sessions: the session ended first."
 # Limits on request (contract rule 15): `account/rateLimits/read`, with a label for the windows `_limits` names.
 LIMITS_READ = "account/rateLimits/read"
-LIMIT_LABELS = {300: "5-hour window", 10080: "Week"}  # by the minutes Codex reports for the window
 LIMITS_BUSY = "abc is reading the limits from Codex already: the answer comes in a moment."
 LIMITS_REFUSED = "Codex did not report the limits: {message}"
 LIMITS_UNANSWERED = "Codex did not report the limits within {seconds:g} seconds, so they were not read."
@@ -2010,7 +2007,7 @@ class CodexOrchestrator:
         try:
             peer.request(LIMITS_READ, {}, on_reply=replied)
             reply = await asyncio.wait_for(asyncio.shield(answer), timeout)
-            return _labelled_limits(reply.result) if reply.error is None else None
+            return codex_limits(reply.result) if reply.error is None else None
         except (Exception, asyncio.TimeoutError):  # noqa: BLE001 - the record goes without this reading
             return None
         finally:
@@ -2025,7 +2022,7 @@ class CodexOrchestrator:
             self._limits_outcome(read, CallFailed("read_limits", LIMITS_REFUSED.format(message=message)))
             return
         try:
-            limits = _labelled_limits(reply.result)
+            limits = codex_limits(reply.result)
         except Exception:  # noqa: BLE001 - whatever the reply holds, the call has its one outcome
             self._limits_outcome(read, CallFailed("read_limits", LIMITS_REFUSED.format(message=LIMITS_UNREADABLE)))
             return
@@ -2894,7 +2891,7 @@ class CodexOrchestrator:
     def _offered_models(self, model_list: dict[str, Any]) -> tuple[ModelChoice, ...]:
         """The models `SessionReady` offers: those of the `model/list` reply that are not hidden. A route built on
         this one may offer others."""
-        return offered_models(model_list)
+        return codex_models(model_list)
 
     def _bridge_config(self) -> dict[str, Any]:
         """The `config` every `thread/start` and `thread/resume` carries (see `_open_thread`). A route built on this
@@ -4812,27 +4809,6 @@ def _mcp_output(item: dict[str, Any]) -> str | None:
     return None
 
 
-def offered_models(model_list: Any) -> tuple[ModelChoice, ...]:
-    """The models of a `model/list` reply that are not hidden."""
-    data = model_list.get("data") if isinstance(model_list, dict) else None
-    return tuple(_model_choice(m) for m in data if isinstance(m, dict) and m.get("id") and not m.get(
-        "hidden")) if isinstance(data, list) else ()
-
-
-def _model_choice(raw: dict[str, Any]) -> ModelChoice:
-    efforts = tuple(
-        str(e["reasoningEffort"]) for e in raw.get("supportedReasoningEfforts") or ()
-        if isinstance(e, dict) and e.get("reasoningEffort")
-    )
-    return ModelChoice(
-        id=str(raw["id"]),
-        label=str(raw.get("displayName") or raw["id"]),
-        description=str(raw.get("description") or ""),
-        efforts=efforts,
-        default_effort=_str(raw.get("defaultReasoningEffort")),
-    )
-
-
 def _refused_for_limit(error: dict[str, Any]) -> bool:
     """Whether a turn's error is the plan's usage limit: Codex names it so, and a provider reached with a key (NVIDIA,
     OpenRouter) says 429 or "rate-limited" in the text."""
@@ -4841,48 +4817,6 @@ def _refused_for_limit(error: dict[str, Any]) -> bool:
 
     said = _str(error.get("message")) or ""
     return error.get("codexErrorInfo") == "usageLimitExceeded" or is_quota_error(said) or bool(RATE_LIMITED.search(said))
-
-
-def _labelled_limits(result: Any) -> tuple[RateLimit, ...]:
-    """The windows of an `account/rateLimits/read` reply for `/usage`, each labelled by the length Codex reports for
-    it (`windowDurationMins`: "5-hour window", "Week", else that length in its own unit), never by the nearest
-    window abc knows. The reply's other limits (`rateLimitsByLimitId`, any id but the main one's) follow, named and
-    labelled with the limit's own name."""
-    if not isinstance(result, dict):
-        return ()
-    main = result.get("rateLimits") if isinstance(result.get("rateLimits"), dict) else {}
-    parts: list[tuple[str | None, dict[str, Any]]] = [(None, main)]
-    others = result.get("rateLimitsByLimitId")
-    for key, bucket in others.items() if isinstance(others, dict) else ():
-        if isinstance(bucket, dict) and bucket != main and (_str(bucket.get("limitId")) or key) != main.get("limitId"):
-            parts.append((_str(bucket.get("limitName")) or _str(bucket.get("limitId")) or str(key), bucket))
-    from agent_bridge.backends.codex import parse_codex_rate_limits
-
-    out: list[RateLimit] = []
-    for owner, bucket in parts:
-        reading = parse_codex_rate_limits({"rateLimits": bucket})
-        for window in reading.get("windows") or () if reading.get("status") == "ok" else ():
-            slot = bucket.get(window.get("slot"))
-            label = _length_label(slot.get("windowDurationMins") if isinstance(slot, dict) else None)
-            name = str(window.get("window"))
-            if owner is not None:
-                name, label = f"{owner}:{name}", f"{owner}: {label}" if label else owner
-            out.append(RateLimit(name=name, used_percent=window.get("used_percent"),
-                                 resets_at=_str(window.get("reset_time")), label=label))
-    return tuple(out)
-
-
-def _length_label(mins: Any) -> str | None:
-    """A window's label from its length in minutes as Codex reports it; None when it reports none."""
-    if isinstance(mins, bool) or not isinstance(mins, (int, float)) or not math.isfinite(mins) or mins <= 0:
-        return None
-    whole = int(mins)
-    if whole in LIMIT_LABELS:
-        return LIMIT_LABELS[whole]
-    for unit, word in ((1440, "day"), (60, "hour")):
-        if whole % unit == 0:
-            return f"{whole // unit}-{word} window"
-    return f"{whole}-minute window"
 
 
 def _limits(result: Any) -> tuple[RateLimit, ...]:

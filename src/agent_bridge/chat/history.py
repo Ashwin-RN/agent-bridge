@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 
 from agent_bridge.chat.mcp_edit import mcp_kind, private_line
-from agent_bridge.chat.settings import locked
+from agent_bridge.state_files import locked
 from agent_bridge.config import state_dir_from_env
 
 KEEP = 1000

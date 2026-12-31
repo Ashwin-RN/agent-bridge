@@ -90,34 +90,26 @@ The command line, `abc doctor` and `abc -p` read the settings too, without the w
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import re
 import shutil
 import tempfile
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from agent_bridge.cli_start import CLAUDE_PARTS
 from agent_bridge.config import state_dir_from_env
+from agent_bridge.state_files import LOCK_REFUSALS, LOCK_SUFFIX, LOCK_WAIT  # noqa: F401 - of the lock a save here holds
+from agent_bridge.state_files import NOT_OPENED, locked, read_object
 
 FILE_NAME = "config.json"
 BAD_SUFFIX = ".bad"
-LOCK_SUFFIX = ".lock"  # held for the length of one save, so two windows' saves follow each other
-LOCK_WAIT = 2.0  # seconds a save waits for another window's; then it goes on without the lock
-LOCK_STALE = 10.0  # seconds after which a lock is taken for one a dead window left
-LOCK_REFUSALS = 5  # times a refusal to make the lock is tried again before the save goes on without it
 REPLACE_TRIES = 10  # times the new file is put in place before the save is given up
-READ_TRIES = 5  # times the file is opened before it is taken as one that cannot be opened now
-NOT_OPENED = "not opened"  # why `_read_raw` has no object: the file is there and could not be opened
 AGENT_KEYS = ("model", "effort", "mode")  # what is saved for each agent
-# The parts of Claude Code's start that abc leaves out unless one is turned back on (`claude.py`, the small start), and
-# the word that turns them all back on, as Claude Code starts by itself. Kept here as words, so the command line need
-# not load the route to read them.
-CLAUDE_PARTS = ("connectors", "workflow", "scheduling", "findings")
 # Not a part Claude Code loads but a word abc adds: by default every sub-agent is asked not to consult the adviser
 # unless its task says to (`claude.py`); turned on, sub-agents keep the adviser as Claude Code gives it.
 CLAUDE_SUBAGENT_ADVISER = "subagent-adviser"
@@ -241,7 +233,7 @@ class Settings:
             return None
         try:
             with _locked(self.path):  # read and written under one lock: another window's save is not lost
-                raw, whole = _read_raw(self.path)
+                raw, whole = read_object(self.path)
                 if whole == NOT_OPENED:
                     # Not a broken file: one that could not be opened just now (another program has it). Writing
                     # would put this one key in place of everything in it, so nothing is written.
@@ -297,38 +289,13 @@ def load_settings(path: Path | None) -> Settings:
     """The settings in `path`: empty for a missing file (or None), never raising. The file is only read."""
     if path is None:
         return Settings(None)
-    raw, whole = _read_raw(path)
+    raw, whole = read_object(path)
     if whole is not None:
         return Settings(path, problem=UNREADABLE.format(path=path), record_unknown=True, record_share_unknown=True,
                         updates_unknown=True)
     values, problems = _clean(raw, path)
     values.problem = " ".join(problems) or None
     return values
-
-
-def _read_raw(path: Path) -> tuple[dict[str, Any], str | None]:
-    """The file's object as it is, and None; or an empty object and why it could not be read as a whole. A missing
-    file is an empty object."""
-    text = ""
-    for attempt in range(READ_TRIES):
-        try:
-            text = path.read_text(encoding="utf-8-sig")
-            break
-        except FileNotFoundError:
-            return {}, None
-        except UnicodeDecodeError as exc:
-            return {}, type(exc).__name__
-        except OSError:  # Windows refuses for a moment while another window puts its new file in place
-            if attempt == READ_TRIES - 1:
-                return {}, NOT_OPENED
-            time.sleep(0.02)
-    try:
-        raw = json.loads(text)
-    except (ValueError, RecursionError) as exc:  # not JSON, or nested deeper than Python reads
-        return {}, type(exc).__name__
-    if not isinstance(raw, dict):
-        return {}, "not an object"
-    return raw, None
 
 
 def _text(value: Any) -> bool:
@@ -529,46 +496,9 @@ def _patch(raw: dict[str, Any], key: tuple[str, ...], value: str | bool | None) 
         entry[key[2]] = value
 
 
-@contextlib.contextmanager
-def _locked(path: Path, wait: float = LOCK_WAIT) -> Iterator[bool]:
-    """Holds a state file's lock for the length of one save (the settings file's, and `models_seen`'s and the prompt
-    history's): the file `<name>.lock`, made only if it is not there and removed after the save. A lock left by a window that died (older than `LOCK_STALE`) is removed.
-    A lock that cannot be made, or is not had within `wait`, does not stop the save: it goes on without it, and is told so (False)."""
-    lock = path.with_name(path.name + LOCK_SUFFIX)
-    held = False
-    end = time.monotonic() + wait
-    refused = 0
-    while True:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            held = True
-            break
-        except FileExistsError:
-            with contextlib.suppress(OSError):
-                if time.time() - lock.stat().st_mtime > LOCK_STALE:
-                    lock.unlink()
-                    continue
-        except PermissionError:
-            # Windows, while another window removes its lock: tried again, a few times. A folder that cannot be
-            # written refuses every time, and the save says so itself without the wait.
-            refused += 1
-            if refused >= LOCK_REFUSALS:
-                break
-        except OSError:
-            break
-        if time.monotonic() >= end:
-            break
-        time.sleep(0.02)
-    try:
-        yield held
-    finally:
-        if held:
-            with contextlib.suppress(OSError):
-                lock.unlink()
 
 
-locked = _locked  # the same lock for the other state files several windows write (`models_seen`, `history`)
+_locked = locked  # the lock a save here holds
 
 
 def _write_atomic(path: Path, raw: Mapping[str, Any]) -> None:

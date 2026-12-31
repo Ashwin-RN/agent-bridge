@@ -46,7 +46,7 @@ The rules of `contract.py` hold here:
 8. No method waits for Claude's reply; replies come back as events.
 9. `SessionEnded` is the last event, whichever way the session stopped, and `events()` then ends.
 15. `read_limits()` writes `get_usage {"skip_behaviors": true}`, which Claude Code 2.1.345 answered at once with no
-   turn. Its reply's `rate_limits.limits[]` are the windows, one `RateLimit` per row with a percent (`LIMIT_NAMES`);
+   turn. Its reply's `rate_limits.limits[]` are the windows, one `RateLimit` per row with a percent (`plan_lists.LIMIT_NAMES`);
    `rate_limits_available` false, or no row with a percent, is an answer with no window. An error reply is the
    call's `CallFailed`, and so is a reply abc cannot read, one that does not come within `limits_seconds` (counted
    from before the line is written, so a Claude Code that has stopped reading is bounded too), or the session's
@@ -157,12 +157,11 @@ import base64
 import collections
 import difflib
 import json
-import math
 import os
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -189,7 +188,6 @@ from agent_bridge.chat.contract import (
     McpChangeReady,
     McpServer,
     MessageGuess,
-    ModelChoice,
     Notice,
     OrchestratorError,
     Question,
@@ -213,7 +211,10 @@ from agent_bridge.chat.contract import (
 from agent_bridge.chat.images import IMAGE_NO_BYTES, IMAGE_TOO_LARGE  # noqa: F401 - the route's refusals
 from agent_bridge.chat.images import ImageError, attachment_bytes, elsewhere
 from agent_bridge.chat.settings import CLAUDE_SUBAGENT_ADVISER
+from agent_bridge.cli_start import CONNECTORS_ENV, CONNECTORS_OFF, SHORT_CACHE, SHORT_CACHE_ENV  # noqa: F401 - beside what sets them
+from agent_bridge.cli_start import LEFT_OUT_TOOLS, short_cache_env, small_start_env
 from agent_bridge.nesting import CLAUDE_SESSION_ENV, ENV_PARENT_JOB, ENV_PARENT_OWNER
+from agent_bridge.plan_lists import EFFORT_SETTING_LEVELS, claude_limits, claude_models
 from agent_bridge.status_text import line_model
 from agent_bridge.stream_events import StreamEvent, StreamParser, counts_of as _counts, int_of as _int, text_of as _str
 from agent_bridge.toolsvc import launch as tools_launch
@@ -230,15 +231,6 @@ ROUTE_ARGS: tuple[str, ...] = (
 # Set in the child: without them Claude Code reports no background tasks on this route.
 CHILD_ENV: dict[str, str] = {"CLAUDE_AUTO_BACKGROUND_TASKS": "1", "MCP_PROTOCOL_NEGOTIATION": "auto"}
 
-# The small start (see the module's docstring): the variable that leaves the claude.ai connectors out, and the tools
-# each other part removes from the model's context, by the part's name in `settings.CLAUDE_PARTS`.
-CONNECTORS_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"
-CONNECTORS_OFF = "false"
-LEFT_OUT_TOOLS: dict[str, tuple[str, ...]] = {
-    "workflow": ("Workflow",),
-    "scheduling": ("ScheduleWakeup", "CronCreate", "CronDelete", "CronList"),
-    "findings": ("ReportFindings",),
-}
 DISALLOWED_FLAGS = ("--disallowedTools", "--disallowed-tools")  # Claude Code's two names for the one flag
 ALLOWED_FLAGS = ("--allowedTools", "--allowed-tools")  # the same, for the tools approved in advance
 MCP_CONFIG_FLAG = "--mcp-config"
@@ -282,8 +274,6 @@ _OTHER_MODES = {"dontAsk": Choice("dontAsk", "Don't ask", "Refuse anything that 
 # `--permission-mode` has no `default`; its `manual` starts in the mode the session reports as `default`.
 _MODE_FLAG = {"default": "manual"}
 
-# The levels `apply_flag_settings {"effortLevel"}` accepts (Claude Code's settings schema).
-EFFORT_SETTING_LEVELS = ("low", "medium", "high", "xhigh")
 
 BRIDGE_BACKEND = "claude"  # the backend name of the bridge's Claude jobs
 CONTINUE_NONE = "There is no earlier Claude Code session in this folder, so this is a new session."
@@ -308,9 +298,6 @@ NAME_HELD = ("A bridge job holds Claude Code session {id}, named {name}, so abc 
 LIMITS_REQUEST = {"subtype": "get_usage", "skip_behaviors": True}
 LIMITS_WAIT = 30.0  # seconds a `get_usage` reply is waited for (Claude Code 2.1.345 answered at once)
 QUIET_LIMITS = "abc_trace_get_usage"  # the pending mark of abc's own read of the limits (`read_limits_quietly`)
-LIMIT_NAMES = {"session": ("five_hour", "5-hour session"), "weekly_all": ("seven_day", "Week, all models")}
-SCOPED_WEEK = "weekly_scoped"
-SCOPED_LABEL = "Week, {model}"
 PUSHED_LABELS = {"five_hour": "5-hour session", "seven_day": "Week, all models", "seven_day_opus": "Week, Opus",
                  "seven_day_sonnet": "Week, Sonnet"}
 LIMITS_BUSY = "abc is reading the limits from Claude Code already: the answer comes in a moment."
@@ -408,27 +395,6 @@ def host_env(base: Mapping[str, str] | None = None,
     return env
 
 
-def small_start_env(env: dict[str, str], left_out: frozenset[str]) -> dict[str, str]:
-    """`env` with the claude.ai connectors left out when `left_out` names them, unless the environment already says
-    whether they load (any case of the name, as Windows reads it): the user's own value wins."""
-    if "connectors" in left_out and not any(key.upper() == CONNECTORS_ENV for key in env):
-        env[CONNECTORS_ENV] = CONNECTORS_OFF
-    return env
-
-
-# A program that starts Claude Code gets a prompt cache of an hour, whose writes cost 2 where those of the five-minute
-# cache cost 1.25 (an uncached token costs 1). Each use renews either. Claude Code's own sub-agents get five minutes.
-SHORT_CACHE_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"
-SHORT_CACHE = "5m"
-_CACHE_ENV = frozenset({SHORT_CACHE_ENV, "ENABLE_PROMPT_CACHING_1H", "FORCE_PROMPT_CACHING_5M"})
-
-
-def short_cache_env(env: dict[str, str]) -> dict[str, str]:
-    """`env` for a session that works without a pause, such as a sub-agent's: its prompt cache lasts five minutes,
-    unless the environment already says how long: the user's own value wins."""
-    if not any(key.upper() in _CACHE_ENV for key in env):
-        env[SHORT_CACHE_ENV] = SHORT_CACHE
-    return env
 
 
 def _split_disallowed(extra: Sequence[str], flags: Sequence[str] = DISALLOWED_FLAGS) -> tuple[list[str], list[str]]:
@@ -2268,62 +2234,6 @@ class ClaudeOrchestrator:
 # --- helpers ------------------------------------------------------------------------------------
 
 
-def claude_models(raw: Iterable[dict[str, Any]]) -> tuple[ModelChoice, ...]:
-    """The models of an `initialize` reply's list."""
-    return tuple(
-        ModelChoice(
-            id=str(m["value"]),
-            label=str(m.get("displayName") or m["value"]),
-            description=str(m.get("description") or ""),
-            efforts=tuple(str(e) for e in m.get("supportedEffortLevels") or () if str(e) in EFFORT_SETTING_LEVELS)
-            if m.get("supportsEffort") else (),
-        )
-        for m in raw if m.get("value")
-    )
-
-
-def claude_limits(body: Any) -> tuple[RateLimit, ...]:
-    """The windows of a `get_usage` reply (see rule 15 above): one per row of `rate_limits.limits` with a percent,
-    `percent_precise` before `percent`, the severity as the status when it is not `normal`. No window when Claude Code
-    says the limits are not available."""
-    rate = body.get("rate_limits") if isinstance(body, dict) else None
-    if not isinstance(rate, dict) or body.get("rate_limits_available") is False:
-        return ()
-    from agent_bridge.quota import _parse_iso_utc
-
-    limits: list[RateLimit] = []
-    for row in rate.get("limits") if isinstance(rate.get("limits"), list) else ():
-        if not isinstance(row, dict) or not _str(row.get("kind")):
-            continue
-        used = next((value for value in (row.get("percent_precise"), row.get("percent"))
-                     if isinstance(value, (int, float)) and not isinstance(value, bool)), None)
-        try:
-            used = float(used) if used is not None else None
-        except OverflowError:  # a number no percent can be
-            used = None
-        if used is None or not math.isfinite(used):
-            continue
-        name, label = _limit_name(str(row["kind"]), row.get("scope"))
-        severity = _str(row.get("severity"))
-        try:
-            resets = _parse_iso_utc(_str(row.get("resets_at")))
-        except (OverflowError, ValueError):  # a time at the edge of what a date can hold
-            resets = None
-        limits.append(RateLimit(name=name, used_percent=float(used),
-                                resets_at=resets.isoformat(timespec="seconds") if resets else None,
-                                status=severity if severity and severity != "normal" else None, label=label))
-    return tuple(limits)
-
-
-def _limit_name(kind: str, scope: Any) -> tuple[str, str]:
-    """A `get_usage` row's window name and label (`LIMIT_NAMES`); any kind abc does not know keeps its own word."""
-    if kind in LIMIT_NAMES:
-        return LIMIT_NAMES[kind]
-    model = scope.get("model") if isinstance(scope, dict) else None
-    shown = _str(model.get("display_name")) if isinstance(model, dict) else None
-    if kind == SCOPED_WEEK and shown:
-        return "seven_day_" + re.sub(r"[^a-z0-9]", "_", shown.lower()), SCOPED_LABEL.format(model=shown)
-    return kind, kind.replace("_", " ")
 def _hide_reply(obj: dict[str, Any]) -> dict[str, Any]:
     """A copy of a control reply with its body and its error replaced: the `mcp_status` reply lists the session's
     servers, and a refusal may echo them."""

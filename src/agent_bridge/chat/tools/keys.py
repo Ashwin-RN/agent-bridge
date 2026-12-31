@@ -21,7 +21,8 @@ from urllib.parse import quote
 
 import httpx2
 
-from agent_bridge.chat.settings import _write_atomic, locked
+from agent_bridge.chat.settings import _write_atomic
+from agent_bridge.state_files import locked
 from agent_bridge.chat.tools.servers import safe
 
 FOLDER = "keys"

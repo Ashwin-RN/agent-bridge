@@ -185,7 +185,7 @@ def refresh(state_dir: Path, *, now: float | None = None, get: Callable[[str], l
     if found is None:
         return False
     day, rows = found
-    from agent_bridge.chat.models_seen import write_json
+    from agent_bridge.state_files import write_json
 
     try:
         write_json(path, {**CREDIT, "published": day, "asked_at": now, "models": [asdict(row) for row in rows]})

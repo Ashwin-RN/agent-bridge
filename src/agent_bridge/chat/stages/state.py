@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.chat.contract import OrchestratorError
-from agent_bridge.chat.settings import _write_atomic, locked
+from agent_bridge.chat.settings import _write_atomic
+from agent_bridge.state_files import locked
 from agent_bridge.chat.stages.plan import FOLDER, Plan, Stage, found
 from agent_bridge.nesting import process_identity
 from agent_bridge.process_control import is_pid_alive

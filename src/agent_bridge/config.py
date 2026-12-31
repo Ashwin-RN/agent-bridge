@@ -331,11 +331,11 @@ class Settings:
 
 def handed_to_codex_bridge(environ: Mapping[str, str], state_dir: Path) -> tuple[tuple[str, str], ...]:
     """What the bridge hands the bridge server a Codex job starts: as abc does for its own Codex sessions
-    (`chat.cli.codex_bridge_env`), the state folder when one was given, and the CLI paths named beside it; nothing
+    (`cli_start.codex_bridge_env`), the state folder when one was given, and the CLI paths named beside it; nothing
     when none was given. The folder goes as the absolute path this bridge uses, since that server starts elsewhere."""
     if not (environ.get("AGENT_BRIDGE_STATE_DIR") or "").strip():
         return ()
-    from agent_bridge.chat.cli import codex_bridge_env
+    from agent_bridge.cli_start import codex_bridge_env
 
     handed = codex_bridge_env(environ)
     if not handed:

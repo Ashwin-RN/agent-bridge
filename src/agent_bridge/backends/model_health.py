@@ -187,8 +187,7 @@ def checked_at(state_dir: Path, provider: str) -> float | None:
 
 def _write(state_dir: Path, provider: str, change: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
     """Puts `change(entry)` in place of the provider's entry, the file read again under the lock just before."""
-    from agent_bridge.chat.models_seen import write_json
-    from agent_bridge.chat.settings import locked
+    from agent_bridge.state_files import locked, write_json
 
     path = record_path(state_dir)
 

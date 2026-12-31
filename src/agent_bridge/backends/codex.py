@@ -446,7 +446,7 @@ def build_codex_args(
     allow_fast: bool = True,
 ) -> tuple[list[str], bool]:
     """Build Codex argv and return `(argv, use_stdin_prompt)`."""
-    from agent_bridge.chat.codex import NO_OWN_AGENTS
+    from agent_bridge.cli_start import NO_OWN_AGENTS
 
     sandbox = "read-only" if request.mode == "read_only" else "workspace-write"
     # Codex's own sub-agents are off, as in abc's sessions: a job is one agent, and they cost tokens every call.

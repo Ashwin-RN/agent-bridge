@@ -26,7 +26,8 @@ from urllib.parse import urlsplit
 
 from agent_bridge.chat import tools_policy
 from agent_bridge.chat.contract import McpChange
-from agent_bridge.chat.settings import _write_atomic, locked
+from agent_bridge.chat.settings import _write_atomic
+from agent_bridge.state_files import locked
 from agent_bridge.hosts import SERVER_NAME
 
 if TYPE_CHECKING:

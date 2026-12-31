@@ -207,6 +207,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from agent_bridge.plan_lists import ModelChoice, RateLimit
 from agent_bridge.stream_events import StreamEvent
 
 # --- What an orchestrator offers ------------------------------------------------------------------
@@ -219,15 +220,6 @@ class Choice:
     id: str
     label: str
     description: str = ""
-
-
-@dataclass(frozen=True)
-class ModelChoice:
-    id: str
-    label: str
-    description: str = ""
-    efforts: tuple[str, ...] = ()
-    default_effort: str | None = None
 
 
 @dataclass(frozen=True)
@@ -518,15 +510,6 @@ class TaskAnswer:
     text: str
     name: str | None = None  # the sub-agent's own name, when known
     label: str | None = None  # the task's label
-
-
-@dataclass(frozen=True)
-class RateLimit:
-    name: str  # the route's own name for the window: "five_hour", "weekly", ...
-    used_percent: float | None = None
-    resets_at: str | None = None  # ISO 8601, UTC
-    status: str | None = None
-    label: str | None = None  # the window's name for people, as the route words it
 
 
 @dataclass(frozen=True)

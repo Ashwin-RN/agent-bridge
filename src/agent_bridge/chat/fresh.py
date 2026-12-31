@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import json
 import re
 import threading
@@ -36,11 +35,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agent_bridge import pick, scores
+from agent_bridge import pick, plan_lists, scores
 from agent_bridge.backends import model_health
 from agent_bridge.chat import models_seen
-from agent_bridge.chat.contract import ModelChoice, RateLimit
 from agent_bridge.config import classify_quota_pool
+from agent_bridge.plan_lists import Listed, plan_words
 
 FIRST_AFTER = 3.0
 REST_AFTER = 120.0  # after the first round, the other agents and the scores when nothing has asked for them yet
@@ -66,73 +65,20 @@ QUEUED = "{it} installed when you close this window."
 
 
 @dataclass(frozen=True)
-class Listed:
-    """What one agent offers now."""
-
-    models: tuple[ModelChoice, ...]
-    efforts: tuple[str, ...] = ()
-    plan: str = ""
-
-
-@dataclass(frozen=True)
 class Outdated:
     agent: str
     have: str
     latest: str
 
 
-def plan_words(limits: Sequence[RateLimit]) -> str:
-    """The plan window with the least left, in the few words a column has."""
-    known = [limit for limit in limits if limit.used_percent is not None]
-    if not known:
-        return ""
-    least = max(known, key=lambda limit: limit.used_percent or 0)
-    return f"{(least.label or least.name).replace('_', ' ')} {max(0, 100 - (least.used_percent or 0)):.0f}% left"
-
-
 async def read(agent: str, settings: Any) -> Listed | None:
     """What `agent` offers now, or None when it is not on this PC or did not say. Raises nothing."""
+    if agent not in _KEYED:
+        return await plan_lists.read(agent, settings)
     try:
-        return await _READERS[agent](settings)
-    except Exception:  # noqa: BLE001 - not installed, not signed in, changed: the list kept stays
+        return await _keyed(agent, settings)
+    except Exception:  # noqa: BLE001 - no key, changed: the list kept stays
         return None
-
-
-async def _claude(settings: Any) -> Listed | None:
-    from agent_bridge.backends.claude import read_claude_plan, resolve_claude_command
-    from agent_bridge.chat.claude import claude_limits, claude_models
-    from agent_bridge.runners import probe_env
-
-    said = await read_claude_plan(resolve_claude_command(settings.claude_bin), env=probe_env(settings))
-    models = claude_models(said.get("models") or [])
-    return Listed(models, plan=plan_words(claude_limits(said.get("usage")))) if models else None
-
-
-async def _codex(settings: Any) -> Listed | None:
-    from agent_bridge.backends.codex import resolve_codex_command
-    from agent_bridge.chat.codex import _labelled_limits, offered_models
-    from agent_bridge.one_shot import ask
-    from agent_bridge.runners import probe_env
-
-    said = await ask(
-        [*resolve_codex_command(settings.codex_bin), "app-server"],
-        [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
-          "params": {"clientInfo": {"name": "agent-bridge", "version": "1"}, "capabilities": {}}},
-         {"jsonrpc": "2.0", "method": "initialized", "params": {}},
-         {"jsonrpc": "2.0", "id": 2, "method": "model/list", "params": {}},
-         {"jsonrpc": "2.0", "id": 3, "method": "account/rateLimits/read", "params": {}}],
-        lambda obj: str(obj["id"]) if obj.get("id") in (2, 3) and "method" not in obj else None, 2,
-        env=probe_env(settings))
-    models = offered_models(said.get("2", {}).get("result"))
-    return Listed(models, plan=plan_words(_labelled_limits(said.get("3", {}).get("result")))) if models else None
-
-
-async def _agy(settings: Any) -> Listed | None:
-    from agent_bridge.backends.agy import NeonRunner
-    from agent_bridge.chat.agy import listed_models
-
-    models = listed_models(await NeonRunner(settings)._fetch_live_models())
-    return Listed(models) if models else None
 
 
 async def _keyed(name: str, settings: Any) -> Listed | None:
@@ -185,9 +131,7 @@ def check(provider: str, base_url: str, key: str, state_dir: Path) -> threading.
     return thread
 
 
-_READERS: dict[str, Callable[[Any], Awaitable[Listed | None]]] = {
-    "claude": _claude, "codex": _codex, "agy": _agy, "nvidia": functools.partial(_keyed, "nvidia"),
-    "openrouter": functools.partial(_keyed, "openrouter")}
+_KEYED = ("nvidia", "openrouter")
 
 
 def version(text: str | None) -> str | None:

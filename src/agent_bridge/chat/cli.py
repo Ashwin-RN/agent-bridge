@@ -13,7 +13,7 @@ import os
 import shlex
 import sys
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 NO_WINDOW = ("abc's window is not in this install: it is built for Windows so far. abc -p works here, and so does the "
@@ -197,6 +197,8 @@ def _orchestrator_options(name: str) -> dict[str, Any]:
 
         options: dict[str, Any] = {"bridge_state_dir": state_dir_from_env()}
         if name == "codex":
+            from agent_bridge.cli_start import codex_bridge_env
+
             handed = codex_bridge_env(os.environ)
             if handed:
                 options["bridge_env"] = handed
@@ -206,22 +208,6 @@ def _orchestrator_options(name: str) -> dict[str, Any]:
     return {}
 
 
-HANDED_WITH_STATE = ("AGENT_BRIDGE_AGY_BIN", "AGENT_BRIDGE_CODEX_BIN", "AGENT_BRIDGE_CLAUDE_BIN",
-                     "AGENT_BRIDGE_NVIDIA_CODEX_HOME", "AGENT_BRIDGE_OPENROUTER_CODEX_HOME")
-
-
-def codex_bridge_env(environ: Mapping[str, str]) -> dict[str, str]:
-    """What abc hands the bridge server Codex starts when abc itself was given a state folder
-    (`AGENT_BRIDGE_STATE_DIR`): that folder, and where the bridge is to find its CLIs when those are named too.
-    Codex gives its MCP servers only the variables its config names, so without this the bridge would open the
-    usual folder while abc reads the one it was given. With no state folder given, nothing: Codex starts the bridge
-    as its own config says."""
-    state = (environ.get("AGENT_BRIDGE_STATE_DIR") or "").strip()
-    if not state:
-        return {}
-    handed = {"AGENT_BRIDGE_STATE_DIR": state}
-    handed.update({name: environ[name] for name in HANDED_WITH_STATE if (environ.get(name) or "").strip()})
-    return handed
 
 
 def claude_left_out(args: argparse.Namespace, saved: Any) -> frozenset[str]:

@@ -675,11 +675,12 @@ Left out of this round, with the reason: a read-only job that fails late on a pa
 
 **Review of the three parts above.** Neon at high read the diff and gave eight findings. Repaired, each shown by a test first: the shared lookup belonged to the first job and died with it; a cancel at the moment a job hit its limit lost the job's end; the project of a new worktree could come from a later job's folder; the advice to give a `kind` was given to callers who had, or with nowhere to go, or on a free tier; a damaged quota reading stopped every job on that backend. Left: when Codex refuses the bridge's own default model and does not say which one answered, a resumed job asks for that default again and falls back again; and a job queued on a session while its first turn is falling back can ask for the refused model once more.
 
-## Three faults of abc repaired (2026-12-31, Windows 11, branch `abc-fixes`)
+## Four faults of abc repaired (2026-12-31, Windows 11, branch `abc-fixes`)
 
 - One damaged character in the message history file (`chat/history.jsonl`) stopped abc from starting. It is read now with that character replaced.
 - A `!` command still running at a `/clear`, or when another session was opened, gave its output to the new conversation's first message. It gives nothing to a conversation it was not typed in; the output is still shown.
 - With Esc, or a refusal, while a message was on its way, the parts of the earlier conversation found for it counted as given, and the next try went without them. They count once the message has gone.
+- `/jobs` took the cached tokens off the Gemini jobs' totals, which already leave them out. For the 95 stored Gemini jobs that made almost nothing of 26.2 million tokens. `tests/test_router.py` expected the wrong figure and was corrected on the owner's yes.
 
 Three new tests, one on both kinds of `/clear`, seen failing first and with each part broken.
 
@@ -689,3 +690,13 @@ Three new tests, one on both kinds of `/clear`, seen failing first and with each
 - Worked out from the sessions on this PC, input only: over 862 sessions started by a program, five minutes would have cost 26% less, with 6 pauses longer than that. Over 44 sessions typed in by hand it would have cost 21% more, with 246 such pauses.
 - So abc's sub-agents, a new `abc -p` and the bridge's Claude jobs get five minutes (`CLAUDE_CODE_PROMPT_CACHE_TTL=5m`), unless the environment already says how long. The window, and `abc -p` with `--continue` or `--resume`, stay as they were.
 - One real message with `abc -p` on Haiku wrote 25,594 tokens to the five-minute cache and none to the other. How the plan's own limits count the two is not known.
+
+## The server without abc (2026-12-31, Windows 11, branch `abc-fixes`)
+
+The bridge's server took the model lists, a lock, two start settings and more from abc's folder (`chat/`), in six of its modules. These pieces have files of their own now, which both use: `state_files.py`, `cli_start.py` and `plan_lists.py`. A new test runs the server's work with every import of abc refused, and another finds any such import, also inside a function. `toolsvc/` still uses abc's code: it is the tool server abc gives its own agents.
+
+3,643 tests of 175 files were run in four groups side by side. Five failed: two pass by themselves and failed under the load; three were real, and the code was repaired.
+
+## Not kept: asking a job to read several files at once (2026-12-31, GPT-6.3 Astra at medium)
+
+One added line asked Codex jobs to combine reads that do not depend on each other. Three read-only questions, once with it and once without: 712,690 tokens with it, 684,467 without. The answers to two were the same; the code review found five faults without it and four with it, and missed the worst. One run each, so the difference in tokens means little, but nothing speaks for the line.
