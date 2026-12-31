@@ -62,10 +62,12 @@ def counts(state_dir: Path) -> dict[str, dict[str, Counter[str]]]:
 
     def add_bridge(backend: str, model: str | None, effort: str | None, status: str, usage: str | None, raw: str) -> None:
         picked, used = json.loads(raw)["pick"], json.loads(usage or "{}")
+        # agy's total leaves out what came from the cache; the others' holds it.
+        cached = 0 if backend.startswith(("neon", "agy")) else used.get("cached_tokens") or 0
         if status in BRIDGE and (level := _LEVEL.fullmatch(model or "")) is not None:  # agy's ids end in the level
             model = names.get((backend, level[1]), level[1])
             add(picked["kind"], backend, names.get((backend, model), model), effort or level[2],
-                {BRIDGE[status]: 1, "tokens": max(0, (used.get("total_tokens") or 0) - (used.get("cached_tokens") or 0))})
+                {BRIDGE[status]: 1, "tokens": max(0, (used.get("total_tokens") or 0) - cached)})
 
     with contextlib.suppress(sqlite3.Error, OSError, ValueError, TypeError, AttributeError):
         conn = trace._open_ro(state_dir)

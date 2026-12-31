@@ -379,7 +379,7 @@ async def test_a_job_counts_once_and_only_listed_names_are_written(plans: Path) 
             add_bridge_job(conn, name, "neon" if "neon" in model else "codex", model, effort, status, usage, kind)
     found = tally.counts(state)["review"]
     assert found["another model on claude"]["finished"] == 1 and found["another model on claude"]["failed"] == 0
-    assert (found["Neon xhigh"]["finished"], found["Neon xhigh"]["tokens"]) == (1, 200)
+    assert (found["Neon xhigh"]["finished"], found["Neon xhigh"]["tokens"]) == (1, 900)
     assert found["Astra 6.3 low"]["failed"] == 1
 
 

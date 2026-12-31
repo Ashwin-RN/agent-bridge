@@ -119,7 +119,6 @@ class Agent:
     # entries' numbers); None when nothing was set aside for it.
     given: set[int] | None = None
     asked: str | None = None
-    found: set[int] | None = None  # `given` as it is once the message being sent has gone
     # The session and the wall time a message was handed to it, and the same for the latest such message the agent
     # then made a model call for (its usage came): a fresh start cannot be due while that is newer than the cache's life.
     handed: tuple[str, float] | None = None
@@ -917,7 +916,7 @@ class Session:
             raise OrchestratorError(carried.line or images.NOT_SENT)
         self.busy = True
         self._preparing, self._stopped = True, False
-        agent.found = None
+        before = agent.given if agent.given is None else set(agent.given), agent.asked
         self._working()  # before anything slow
         carrying = own and agent.carry is not None and not text.lstrip().startswith("/")
         try:
@@ -949,6 +948,7 @@ class Session:
                     self.guesser.withdraw(guessed)
                 raise
         except Busy:
+            agent.given, agent.asked = before  # what was found for the message did not go with it
             if self.turn is not None:  # a turn the route started that this side has not seen: it waits behind it
                 if own:
                     self.queue.insert(0, text)
@@ -960,13 +960,12 @@ class Session:
             self._working()
             raise
         except BaseException:
+            agent.given, agent.asked = before
             self._preparing = False
             self.busy = self.turn is not None
             self._working()
             raise
         del self.notes[:notes]
-        if agent.found is not None:
-            agent.given = agent.found
         if carrying:
             agent.carry = None
         if not own:
