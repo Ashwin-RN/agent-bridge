@@ -16,7 +16,7 @@ Writing
   up/down on the first or last line: earlier messages · ctrl+r: search them
   @: name a file · !command: run it in your shell; the agent sees the result with your next message
   alt+v, or ctrl+v where the terminal passes it on: paste the clipboard's image · a pasted image path attaches it
-  tab or → in the empty prompt: take the guessed next message · vim keys: /config
+  tab or → in the empty prompt: take the guessed next message
 Moving
   esc: close what is open, or interrupt the agent · esc twice: clear what is typed
   pageup/pagedown or the mouse wheel: scroll · ctrl+end: newest text

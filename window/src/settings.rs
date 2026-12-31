@@ -56,7 +56,6 @@ pub fn all(facts: &Facts, themes: &Themes) -> Vec<Setting> {
             row("guess_nvidia", "Next-message guess by NVIDIA", on_off(about), "off")
         });
     }
-    rows.push(row("vim", "Vim keys", on_off(""), "off"));
     let looks = themes.themes.iter().map(|t| Item::new(&t.id, &t.label, &t.about)).collect();
     rows.push(row("theme", "Theme", looks, crate::theme::DEFAULT_THEME));
     let cycles = themes.cycles.iter().map(|c| Item::new(&c.id, &c.label, &c.about));
@@ -101,7 +100,6 @@ impl Setting {
     pub fn saves(&self, picked: &str) -> Value {
         let value = match (self.key[0].as_str(), picked) {
             (_, NONE) => Value::Null,
-            ("vim", word) => json!(word == "on"),
             (_, word) => json!(word),
         };
         json!({"key": self.key, "value": value})
@@ -120,7 +118,7 @@ pub fn list(rows: &[Setting], facts: &Facts, at: &str) -> List {
     };
     let mut list = List::new(What::Settings, "Settings", rows.iter().map(item).collect(), None);
     list.at = list.items.iter().position(|item| item.id == at).unwrap_or(0);
-    list.note = "The look and vim keys change now, the rest from the next start.".into();
+    list.note = "The look changes now, the rest from the next start.".into();
     list
 }
 
@@ -138,7 +136,7 @@ mod tests {
         let unattended_modes = vec!["full-access".into()];
         let capabilities = Capabilities { models: vec![model], modes, unattended_modes, ..Default::default() };
         Facts {
-            hello: Hello { agents: vec![agent], settings: json!({"vim": true}), ..Default::default() },
+            hello: Hello { agents: vec![agent], settings: json!({"strip": "off"}), ..Default::default() },
             ready: SessionReady { orchestrator: "codex".into(), capabilities, ..Default::default() },
             ..Default::default()
         }
@@ -151,14 +149,14 @@ mod tests {
     fn a_value_is_given_to_abc_under_its_key_and_shown_by_its_name() {
         let mut facts = facts();
         let rows = all(&facts, &Themes::read());
-        let (model, vim) = (row(&facts, "Model"), row(&facts, "Vim keys"));
+        let (model, strip) = (row(&facts, "Model"), row(&facts, "Working strip"));
         assert_eq!(rows[model].saves("m"), json!({"key": ["agents", "codex", "model"], "value": "m"}));
         assert_eq!(rows[model].saves(NONE)["value"], Value::Null);
-        assert_eq!(rows[vim].saves("off")["value"], json!(false));
-        assert_eq!(saved(&facts, &rows[vim].key).as_deref(), Some("on"));
+        assert_eq!(rows[strip].saves("off")["value"], json!("off"));
+        assert_eq!(saved(&facts, &rows[strip].key).as_deref(), Some("off"));
         facts.hello.settings = json!({"agents": {"codex": {"model": "m"}}});
-        let list = list(&rows, &facts, "vim");
-        assert_eq!((list.items[model].description.as_str(), list.at), ("M", vim));
+        let list = list(&rows, &facts, "strip");
+        assert_eq!((list.items[model].description.as_str(), list.at), ("M", strip));
     }
 
     #[test]

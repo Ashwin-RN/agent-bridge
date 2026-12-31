@@ -31,19 +31,18 @@ def _on_disk(path: Path) -> object:
 def test_a_missing_file_is_empty_settings_with_no_line_and_nothing_is_made(tmp_path: Path) -> None:
     path = tmp_path / "chat" / "config.json"
     loaded = load_settings(path)
-    assert (loaded.default_agent, loaded.agents, loaded.theme, loaded.vim, loaded.problem) == (None, {}, None, None,
-                                                                                                None)
+    assert (loaded.default_agent, loaded.agents, loaded.theme, loaded.problem) == (None, {}, None, None)
     assert not path.parent.exists()
 
 
 def test_a_good_file_reads_every_known_key(tmp_path: Path) -> None:
     path = _file(tmp_path, {"default_agent": "codex", "agents": {"codex": {"model": "m", "effort": "high",
                                                                            "mode": "ask"}},
-                            "theme": "dark", "vim": True})
+                            "theme": "dark"})
     loaded = load_settings(path)
     assert loaded.problem is None
-    assert (loaded.default_agent, loaded.agent("codex"), loaded.theme, loaded.vim) == (
-        "codex", {"model": "m", "effort": "high", "mode": "ask"}, "dark", True)
+    assert (loaded.default_agent, loaded.agent("codex"), loaded.theme) == (
+        "codex", {"model": "m", "effort": "high", "mode": "ask"}, "dark")
 
 
 @pytest.mark.parametrize("content", ["{not json", "[1, 2]", "\"text\"", b"\xff\xfe\x00bad"])
@@ -63,13 +62,13 @@ def test_a_file_that_does_not_read_as_an_object_is_left_out_with_one_line_and_no
 
 
 def test_a_value_of_the_wrong_type_is_left_out_on_its_own_and_named_in_one_line(tmp_path: Path) -> None:
-    path = _file(tmp_path, {"default_agent": 3, "theme": ["dark"], "vim": "yes",
+    path = _file(tmp_path, {"default_agent": 3, "theme": ["dark"], "strip": "yes",
                             "agents": {"codex": {"model": 5, "effort": "high"}, "agy": "fast"}})
     loaded = load_settings(path)
-    assert (loaded.default_agent, loaded.theme, loaded.vim) == (None, None, None)
+    assert (loaded.default_agent, loaded.theme, loaded.strip) == (None, None, None)
     assert loaded.agents == {"codex": {"effort": "high"}}  # the good value beside a bad one is kept
     assert loaded.problem == (f"abc left out what it could not read in its settings file {path}: default_agent, "
-                              "theme, vim, agents.codex.model, agents.agy. It uses its own defaults there.")
+                              "theme, strip, agents.codex.model, agents.agy. It uses its own defaults there.")
 
 
 @pytest.mark.parametrize("mode", sorted(NEVER_SAVED_MODES))
@@ -142,7 +141,7 @@ def test_two_windows_keep_each_others_settings(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("key", "value"), [
     (("agents", "claude", "mode"), "bypassPermissions"), (("agents", "codex", "mode"), "full-access"),
-    (("vim",), "yes"), (("agents", "codex", "model"), 3), (("agents", "codex", "colour"), "red"), (("nope",), "x"),
+    (("strip",), "yes"), (("agents", "codex", "model"), 3), (("agents", "codex", "colour"), "red"), (("nope",), "x"),
 ])
 def test_save_refuses_a_mode_that_asks_nothing_a_wrong_type_and_an_unknown_key(
         tmp_path: Path, key: tuple[str, ...], value: object) -> None:

@@ -2,7 +2,7 @@
 
     {"default_agent": "codex",
      "agents": {"codex": {"model": "...", "effort": "...", "mode": "..."}},
-     "theme": "dark", "scene": "auto", "vim": false,
+     "theme": "dark", "scene": "auto",
      "claude_start": {"connectors": true, "workflow": true, "scheduling": true, "findings": true,
                       "subagent-adviser": true, "all": true},
      "codex_results": "short", "claude_results": "short", "claude_tools": "off", "codex_tools": "off",
@@ -25,7 +25,7 @@ it was. A file that could not be read as a whole is kept as `config.json.bad` fi
 
 A permission mode that asks nothing is never saved (`NEVER_SAVED_MODES`): `save` refuses one, and one found in the
 file is left out when it is read, in any case and punctuation; a saved mode with anything but plain id characters
-in it is a value of the wrong type. `theme`, `scene` and `vim` are kept here for the parts of abc that use them.
+in it is a value of the wrong type. `theme` and `scene` are kept here for the parts of abc that use them.
 
 `discord_user` is the one Discord account abc hears from the phone (`discord/`), saved by `abc discord on`; without it
 Discord is off. It is a string of digits, as JSON's numbers do not hold one whole everywhere. `discord_name` is what the
@@ -190,7 +190,6 @@ class Settings:
     agents: dict[str, dict[str, str]] = field(default_factory=dict)
     theme: str | None = None
     scene: str | None = None  # the opening scene's look (`theme.LOOKS`), `auto` or `off`, when the file sets it
-    vim: bool | None = None
     claude_start: dict[str, bool] = field(default_factory=dict)  # the known switches of `claude_start` that are set
     codex_results: str | None = None  # one of `CODEX_RESULTS`, when the file sets it
     claude_results: str | None = None  # one of `CLAUDE_RESULTS`, when the file sets it
@@ -223,7 +222,7 @@ class Settings:
         return dict(self.agents.get(name, {}))
 
     def save(self, key: tuple[str, ...], value: str | bool | None) -> str | None:
-        """Saves one setting, or removes it when `value` is None: `("default_agent",)`, `("theme",)`, `("scene",)`, `("vim",)` or
+        """Saves one setting, or removes it when `value` is None: `("default_agent",)`, `("theme",)`, `("scene",)` or
         `("agents", NAME, "model" | "effort" | "mode")`. Only that key of the file changes. None when it was written;
         else the line saying the setting holds for this window only (it holds here all the same). Raises ValueError
         for a key it does not know, a value of the wrong type, or a mode that asks nothing."""
@@ -247,9 +246,8 @@ class Settings:
             self._set_memory(key, value)
             return NOT_WRITTEN.format(path=self.path)
         values, _ = _clean(raw, self.path)
-        self.default_agent, self.agents, self.theme, self.vim = (values.default_agent, values.agents, values.theme,
-                                                                 values.vim)
-        self.scene = values.scene
+        self.default_agent, self.agents, self.theme, self.scene = (values.default_agent, values.agents, values.theme,
+                                                                   values.scene)
         self.claude_start, self.codex_results = values.claude_start, values.codex_results
         self.claude_results, self.claude_tools, self.codex_tools = (values.claude_results, values.claude_tools,
                                                                     values.codex_tools)
@@ -330,11 +328,6 @@ def _clean(raw: Mapping[str, Any], path: Path) -> tuple[Settings, list[str]]:
             settings.scene = raw["scene"]
         else:
             bad.append("scene")
-    if "vim" in raw:
-        if isinstance(raw["vim"], bool):
-            settings.vim = raw["vim"]
-        else:
-            bad.append("vim")
     start = raw.get("claude_start")
     if "claude_start" in raw and not isinstance(start, dict):
         bad.append("claude_start")
@@ -425,8 +418,6 @@ def _names(value: object) -> bool:
 def _check(key: tuple[str, ...], value: str | bool | None) -> None:
     if key in (("default_agent",), ("theme",), ("scene",)):
         ok = value is None or (_text(value) if key[0] == "default_agent" else isinstance(value, str))
-    elif key == ("vim",):
-        ok = value is None or isinstance(value, bool)
     elif key == ("guess",):
         ok = value is None or value in GUESS
     elif key == ("strip",):

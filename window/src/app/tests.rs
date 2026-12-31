@@ -383,7 +383,7 @@ fn an_answer_is_only_given_to_a_question_that_has_been_seen() {
 fn a_second_click_before_the_next_frame_takes_nothing_from_the_list_that_comes() {
     let mut w = Window::new();
     w.app.command("config");
-    let at = w.find("Vim");
+    let at = w.find("Theme");
     w.mouse(MouseEventKind::Down(MouseButton::Left), at);
     w.mouse(MouseEventKind::Down(MouseButton::Left), at);
     assert!(w.calls().is_empty(), "the first opened the setting's choices; the second was not for them");

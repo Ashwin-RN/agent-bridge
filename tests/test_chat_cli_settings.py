@@ -252,7 +252,7 @@ def test_doctor_has_one_row_for_the_settings_file(tmp_path: Path) -> None:
 def test_doctor_shows_the_settings_row_in_its_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
     home.mkdir()
-    _save(home / "state", {"vim": "yes"})
+    _save(home / "state", {"strip": "yes"})
     lines: list[str] = []
     doctor.run(["--json"], env={"AGENT_BRIDGE_STATE_DIR": str(home / "state")}, home=home,
                runner=lambda argv: (_ for _ in ()).throw(FileNotFoundError(argv[0])),
@@ -261,7 +261,7 @@ def test_doctor_shows_the_settings_row_in_its_run(tmp_path: Path, monkeypatch: p
                path_lookup=lambda name: None, lookup_all=lambda name: [],
                terminal=(True, None, "utf-8"), out=lines.append)
     rows = {c["name"]: c for c in json.loads("\n".join(lines))["checks"]}
-    assert rows["settings"]["status"] == "warn" and "vim" in rows["settings"]["detail"]
+    assert rows["settings"]["status"] == "warn" and "strip" in rows["settings"]["detail"]
 
 
 # --- the names the settings are kept under ----------------------------------------------------------------------

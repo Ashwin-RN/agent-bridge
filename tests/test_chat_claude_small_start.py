@@ -213,7 +213,7 @@ def test_a_key_this_abc_does_not_know_is_no_problem_and_survives_a_save(tmp_path
                     encoding="utf-8")
     loaded = settings.load_settings(path)
     assert loaded.problem is None and loaded.claude_start == {settings.CLAUDE_PARTS[0]: True}
-    assert loaded.save(("vim",), True) is None
+    assert loaded.save(("theme",), "dark") is None
     assert json.loads(path.read_text(encoding="utf-8"))["claude_start"] == {"later_part": True,
                                                                             settings.CLAUDE_PARTS[0]: True}
 

@@ -21,7 +21,6 @@ use crate::settings;
 use crate::tasks::Tasks;
 use crate::theme::{NO_SCENE, Skin, Themes};
 use crate::transcript::{Art, Part, Transcript, WHEEL};
-use crate::vim::Vim;
 use chrono::{Local, TimeDelta, Timelike};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use draw::Hit;
@@ -225,7 +224,6 @@ impl App {
                 self.facts.hello.settings = value;
                 match id.as_str() {
                     "theme" | "scene" => self.look(),
-                    "vim" => self.vim(),
                     "guess_nvidia" => self.prompt.guess.clear(),
                     _ => {}
                 }
@@ -418,7 +416,6 @@ impl App {
         self.painter.cwd = hello.cwd.clone();
         self.facts.hello = hello;
         self.look();
-        self.vim();
         self.commands();
         self.fresh();
         for key in ["theme", "scene"] {
@@ -540,10 +537,6 @@ impl App {
         self.painter.view.redo();
         self.chat.painter.view.redo();
         self.tasks.list.iter_mut().for_each(|t| t.painter.view.redo());
-    }
-    fn vim(&mut self) {
-        let on = settings::saved(&self.facts, &["vim"]).as_deref() == Some("on");
-        self.prompt.vim = on.then(Vim::default);
     }
 
     /// The opening scene stands still from here on.
@@ -935,7 +928,7 @@ impl App {
             self.open_task(None);
         } else if self.working.is_some() || self.resuming.is_some() {
             self.call("interrupt", json!({}));
-        } else if !self.prompt.editor.text.is_empty() && self.prompt.vim.is_none() {
+        } else if !self.prompt.editor.text.is_empty() {
             if again {
                 self.prompt.remember(self.prompt.editor.text.clone()); // Up brings it back
                 self.prompt.set("");

@@ -25,7 +25,6 @@ mod tasks;
 mod terminal;
 mod theme;
 mod transcript;
-mod vim;
 
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};

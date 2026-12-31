@@ -9,7 +9,6 @@ use crate::prompt::Prompt;
 use crate::settings;
 use crate::style::{Ln, Palette, Run};
 use crate::transcript::{Art, text_lines};
-use crate::vim::Vim;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -114,7 +113,7 @@ impl App {
             under.line(&self.working_line(since), None);
         } else if let Some(at) = self.resuming.as_ref().filter(|_| !talks) {
             let mut line = Ln::of(palette.fg("BRAND"), format!("Resuming at {at}"));
-            line.push(palette.fg("DIM"), &format!(" · {} to cancel", self.esc()));
+            line.push(palette.fg("DIM"), " · esc to cancel");
             under.line(&Ln::default(), None);
             under.line(&line, None);
         }
@@ -140,11 +139,6 @@ impl App {
         self.hits = hits;
     }
 
-    /// What Esc has to be pressed for to reach the agent: vim takes the first one while text is typed.
-    fn esc(&self) -> &'static str {
-        if !self.talking() && self.prompt.vim.as_ref().is_some_and(Vim::types) { "esc esc" } else { "esc" }
-    }
-
     fn working_line(&self, since: Instant) -> Ln {
         let (palette, glyphs) = (&self.skin.palette, &self.skin.glyphs);
         let mut line = Ln::of(palette.fg("BRAND"), format!("{} ", glyphs[self.frame % glyphs.len()]));
@@ -154,7 +148,7 @@ impl App {
             let bright = self.skin.scene.is_some() && (n as f32 - spot).abs() < 1.5;
             line.push(palette.fg(if bright { "BRAND_SHIMMER" } else { "BRAND" }), c.encode_utf8(&mut [0; 4]));
         }
-        line.push(palette.fg("DIM"), &format!(" ({}s · {} to interrupt)", since.elapsed().as_secs(), self.esc()));
+        line.push(palette.fg("DIM"), &format!(" ({}s · esc to interrupt)", since.elapsed().as_secs()));
         line
     }
 
@@ -181,8 +175,6 @@ impl App {
             let mut line = Ln::of(palette.fg(colour(mode)), format!("  {mark}{name} on"));
             let more = if !self.queued.is_empty() {
                 "ctrl+enter sends it now".into()
-            } else if let Some(vim) = &self.prompt.vim {
-                vim.mode().to_string()
             } else if mode == Mode::Asks {
                 "? for shortcuts".into()
             } else {

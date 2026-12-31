@@ -1,11 +1,10 @@
 //! The prompt: the text being written, and what helps write it: earlier messages, the menu of commands, files and
-//! earlier messages, vim keys and the guessed next message.
+//! earlier messages and the guessed next message.
 
 use crate::dialog::{Item, in_view};
 use crate::editor::Editor;
 use crate::keys;
 use crate::style::{Ln, Palette, Run, cut};
-use crate::vim::Vim;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
@@ -53,7 +52,6 @@ pub enum Act {
 #[derive(Default)]
 pub struct Prompt {
     pub editor: Editor,
-    pub vim: Option<Vim>,
     pub history: Vec<String>,
     pub commands: Vec<Item>,
     pub guess: String,
@@ -70,15 +68,8 @@ pub struct Prompt {
 
 impl Prompt {
     pub fn set(&mut self, text: &str) {
-        self.replace(text);
-        self.changed();
-    }
-    /// Other text in place of the prompt's, which vim's insertion under way was not about.
-    fn replace(&mut self, text: &str) {
         self.editor.set(text);
-        if let Some(vim) = &mut self.vim {
-            vim.replaced();
-        }
+        self.changed();
     }
     /// Puts a message that did not go before what was typed since.
     /// A message that did not go: ahead of what was typed since, behind those that came back before it.
@@ -116,9 +107,6 @@ impl Prompt {
         (self.past, self.menu, self.pasting) = (None, None, None);
         self.returned.clear();
         self.message += 1;
-        if let Some(vim) = &mut self.vim {
-            vim.start_typing();
-        }
         self.editor.take()
     }
 
@@ -130,7 +118,7 @@ impl Prompt {
         } else if self.shortcuts {
             self.shortcuts = false;
         } else if self.menu.take().is_none() {
-            return self.vim.as_mut().is_some_and(|vim| vim.escape(&mut self.editor));
+            return false;
         }
         true
     }
@@ -146,8 +134,7 @@ impl Prompt {
         }
         match key.code {
             KeyCode::Enter if self.search.is_some() => return Act::Done, // nothing found: no message is in the prompt
-            KeyCode::Char('r') if ctrl && self.types() => return self.find_earlier(),
-            KeyCode::Char('r') if ctrl => self.editor.redo(),
+            KeyCode::Char('r') if ctrl => return self.find_earlier(),
             KeyCode::Char('v') if ctrl || alt => return Act::PasteImage,
             KeyCode::Enter if ctrl => return Act::SendNow(self.take()),
             KeyCode::Enter if shift || alt => self.editor.insert("\n"),
@@ -157,14 +144,10 @@ impl Prompt {
                 let guess = std::mem::take(&mut self.guess);
                 self.editor.insert(if guess.is_empty() { EXAMPLE } else { &guess });
             }
-            _ if self.vim.as_mut().is_some_and(|vim| vim.key(&mut self.editor, key)) => {}
-            KeyCode::Char('?') if self.editor.text.is_empty() && self.types() => {
+            KeyCode::Char('?') if self.editor.text.is_empty() => {
                 self.shortcuts = !self.shortcuts;
                 return Act::Done;
             }
-            // vim's own modes leave these two on the first and the last line
-            KeyCode::Char('k') if !ctrl && !alt && !self.types() => self.recall(-1),
-            KeyCode::Char('j') if !ctrl && !alt && !self.types() => self.recall(1),
             KeyCode::Up if !shift && !self.editor.vertical(-1, false) => self.recall(-1),
             KeyCode::Down if !shift && !self.editor.vertical(1, false) => self.recall(1),
             KeyCode::Up | KeyCode::Down if !shift => {}
@@ -175,11 +158,6 @@ impl Prompt {
             }
         }
         self.changed()
-    }
-
-    /// Whether a letter now goes into the text, so that the menu may open on it.
-    fn types(&self) -> bool {
-        self.vim.as_ref().is_none_or(Vim::types)
     }
 
     fn enter(&mut self) -> Act {
@@ -244,13 +222,13 @@ impl Prompt {
         match self.history.get(to) {
             Some(text) => {
                 let text = text.clone();
-                self.replace(&text);
+                self.editor.set(&text);
                 if way < 0 {
                     self.editor.go(self.editor.line_end(0), false); // so that Up goes on to the one before
                 }
                 self.past = Some((to, typed));
             }
-            None => self.replace(&typed),
+            None => self.editor.set(&typed),
         }
         self.menu = None;
     }
@@ -260,7 +238,7 @@ impl Prompt {
     /// The text changed: the menu and the shortcuts follow it.
     fn changed(&mut self) -> Act {
         self.shortcuts = false;
-        let wanted = self.file_word().is_some() && self.types() && self.files.is_none() && self.search.is_none();
+        let wanted = self.file_word().is_some() && self.files.is_none() && self.search.is_none();
         self.look();
         if wanted { Act::Files } else { Act::Done }
     }
@@ -270,7 +248,7 @@ impl Prompt {
         let list = |names: Vec<String>| names.iter().map(|name| Item::new(name, name, "")).collect();
         let found = if self.search.is_some() {
             Some((Lists::Earlier, list(earlier(&self.history, text))))
-        } else if self.past.as_ref().is_some_and(|(n, _)| self.history.get(*n) == Some(text)) || !self.types() {
+        } else if self.past.as_ref().is_some_and(|(n, _)| self.history.get(*n) == Some(text)) {
             None
         } else if let Some(typed) = self.file_word() {
             Some((Lists::Files, list(matching(self.files.as_deref().unwrap_or_default(), typed))))
@@ -297,9 +275,6 @@ impl Prompt {
             return self.menu_key(KeyCode::Down).unwrap_or(Act::Done);
         }
         self.search = Some(self.editor.take());
-        if let Some(vim) = &mut self.vim {
-            vim.replaced(); // what is typed now is what to look for
-        }
         self.changed()
     }
 
@@ -334,7 +309,7 @@ impl Prompt {
             }
             Lists::Earlier => {
                 self.search = None;
-                self.replace(name);
+                self.editor.set(name);
             }
         }
         Act::Done
@@ -578,47 +553,5 @@ mod tests {
         assert_eq!(press(&mut p, KeyCode::Enter), Act::Submit("run the tests".into()));
         press(&mut p, KeyCode::Right);
         assert_eq!(press(&mut p, KeyCode::Enter), Act::Submit(EXAMPLE.into()), "what is offered is what is taken");
-    }
-    #[test]
-    fn with_vim_on_j_and_k_reach_the_history_and_ctrl_r_does_again_what_was_undone() {
-        let mut p = prompt();
-        p.vim = Some(Vim::default());
-        p.set("now");
-        p.escape();
-        p.key(KeyEvent::from(KeyCode::Char('k')));
-        assert_eq!(p.editor.text, "second\nline");
-        p.key(KeyEvent::from(KeyCode::Char('j')));
-        p.key(KeyEvent::from(KeyCode::Char('j')));
-        assert_eq!(p.editor.text, "now");
-        for c in ['x', 'u'] {
-            p.key(KeyEvent::from(KeyCode::Char(c)));
-        }
-        assert_eq!(p.editor.text, "now");
-        p.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
-        assert_eq!(p.editor.text.len(), 2);
-    }
-
-    #[test]
-    fn with_vim_on_a_message_put_in_from_outside_ends_the_insertion_under_way() {
-        let mut p = prompt();
-        p.editor.layout(40, 9);
-        p.vim = Some(Vim::default());
-        p.escape();
-        write(&mut p, "3iab");
-        press(&mut p, KeyCode::Up);
-        p.escape();
-        assert_eq!(p.editor.text, "second\nline", "what was typed before is not put in again");
-        write(&mut p, "i");
-        p.set("given back");
-        write(&mut p, "x");
-        p.escape();
-        write(&mut p, "0.");
-        assert_eq!(p.editor.text, "xgiven backx", "`.` does again what was typed since");
-        write(&mut p, "3i");
-        p.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
-        write(&mut p, "fir");
-        press(&mut p, KeyCode::Enter);
-        p.escape();
-        assert_eq!(p.editor.text, "first", "a message found by its words");
     }
 }

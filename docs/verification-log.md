@@ -700,3 +700,8 @@ The bridge's server took the model lists, a lock, two start settings and more fr
 ## Not kept: asking a job to read several files at once (2026-12-31, GPT-6.3 Astra at medium)
 
 One added line asked Codex jobs to combine reads that do not depend on each other. Three read-only questions, once with it and once without: 712,690 tokens with it, 684,467 without. The answers to two were the same; the code review found five faults without it and four with it, and missed the worst. One run each, so the difference in tokens means little, but nothing speaks for the line.
+
+## Vim editing removed, and new cost targets (2026-12-31, on the owner's decision)
+
+- **Vim editing of the prompt box is gone:** `vim.rs` (1,475 lines), its hooks in the prompt and the editor, its row in `/config` and its setting. A `vim` key left in a settings file is an unknown key: it stays in the file and does nothing. Two window tests of the vim keys went with it. The tests of the settings and of the `/config` list that used `vim` as their example use the theme or the strip.
+- **The aim of 75% fewer tokens is replaced** in `AGENTS.md` by two of total cost: 30% less with the same model and effort on long work, 60% less with abc choosing them. No study was found that reaches 75% with the model, the effort and the quality unchanged. HarnessTax (arXiv 2612.05657) has Claude Code at 2.1 times the cost of a four-tool agent in one test and level with it in another; a maker's own measurement (arXiv 2612.11850) has 28% to 51% less than its earlier version, and 65% less than Claude Code on Opus by sending work to a smaller model; shorter command output raised the bill by 6.8% (arXiv 2607.12161).

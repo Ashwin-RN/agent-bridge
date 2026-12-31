@@ -19,14 +19,12 @@ pub struct Editor {
     pub at: usize,
     pub from: Option<usize>,                 // where a selection started
     pub hidden: Vec<std::ops::Range<usize>>, // spans drawn as dots: a key's value
-    pub held: Option<(usize, usize)>,        // a span drawn as selected wherever the cursor is: vim's visual modes
     undo: Vec<Past>,
     redo: Vec<Past>,
     typing: bool,          // the last change was typing: the next letter joins its undo step
     column: Option<usize>, // the cell Up and Down keep to
     top: usize,            // the first line in view
     width: usize,          // the width it was last laid out at
-    group: Option<bool>,   // the changes are one undo step until it ends; true once that step is kept
     /// The lines `layout` found, for the `draw` of the same frame.
     laid: Option<Vec<Seg>>,
 }
@@ -41,14 +39,11 @@ const UNDO_MOST: usize = 200;
 
 impl Editor {
     fn keep(&mut self, typing: bool) {
-        if !(typing && self.typing) && self.group != Some(true) {
+        if !(typing && self.typing) {
             self.undo.push(Past { text: self.text.clone(), at: self.at });
             if self.undo.len() > UNDO_MOST {
                 self.undo.remove(0);
             }
-        }
-        if self.group.is_some() {
-            self.group = Some(true);
         }
         self.redo.clear();
         self.typing = typing;
@@ -58,18 +53,15 @@ impl Editor {
         self.keep(false);
         self.text = text.to_string();
         self.at = self.text.len();
-        (self.from, self.held) = (None, None);
+        self.from = None;
     }
     pub fn take(&mut self) -> String {
         let text = std::mem::take(&mut self.text);
         *self = Editor::default();
         text
     }
-    pub fn selection(&self) -> Option<(usize, usize)> {
-        self.held.or(self.picked())
-    }
     /// What is selected with Shift.
-    fn picked(&self) -> Option<(usize, usize)> {
+    pub fn selection(&self) -> Option<(usize, usize)> {
         self.from.filter(|f| *f != self.at).map(|f| (f.min(self.at), f.max(self.at)))
     }
     fn cut_range(&mut self, a: usize, b: usize) {
@@ -82,7 +74,7 @@ impl Editor {
         let s: String = s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
         let s = s.as_str();
         let one = s.chars().count() == 1 && s != "\n" && s != " ";
-        let picked = self.picked();
+        let picked = self.selection();
         self.keep(one && picked.is_none());
         if let Some((a, b)) = picked {
             self.cut_range(a, b);
@@ -90,20 +82,6 @@ impl Editor {
         self.from = None;
         self.text.insert_str(self.at, s);
         self.at += s.len();
-    }
-
-    /// Puts `with` in place of the text from `a` to `b`; the cursor goes after it.
-    pub fn splice(&mut self, a: usize, b: usize, with: &str) {
-        if a == b && with.is_empty() {
-            return;
-        }
-        self.keep(false);
-        self.text.replace_range(a..b, with);
-        (self.at, self.from) = (a + with.len(), None);
-    }
-    /// While on, the changes made are one undo step; turning it off says whether any was made.
-    pub fn one_step(&mut self, on: bool) -> bool {
-        std::mem::replace(&mut self.group, on.then_some(false)) == Some(true)
     }
 
     pub fn left(&self, at: usize) -> usize {
@@ -141,7 +119,7 @@ impl Editor {
     }
     /// Deletes from the cursor to `to`, or the selection when there is one.
     pub fn delete_to(&mut self, to: usize) {
-        let (a, b) = self.picked().unwrap_or((self.at.min(to), self.at.max(to)));
+        let (a, b) = self.selection().unwrap_or((self.at.min(to), self.at.max(to)));
         if a == b {
             return;
         }
