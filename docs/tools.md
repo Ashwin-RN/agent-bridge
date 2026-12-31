@@ -12,12 +12,12 @@ A host that declares the MCP tasks extension (`io.modelcontextprotocol/tasks`) r
 
 | Argument | Default | What it does |
 |---|---|---|
-| `backend` | `None` | `codex`, `neon`, `agy-claude`, `agy-opus`, `agy-gpt`, `claude`, `nvidia` or `openrouter`. Required for new jobs and when resuming by session ID. With a prior job ID, the bridge can infer it. See [Backend names](backends-and-models.md#backend-names) |
+| `backend` | `None` | `codex`, `neon`, `agy-claude`, `agy-opus`, `agy-gpt`, `claude`, `nvidia` or `openrouter`. Not needed when the bridge picks (`kind` or `review`). Required for other new jobs and when resuming by session ID. With a prior job ID, the bridge can infer it. See [Backend names](backends-and-models.md#backend-names) |
 | `prompt` | `""` | The task. Required unless `review` is set; with `review`, optional and appended to `review.focus` |
 | `cwd` | `None` | Working folder (defaults to `AGENT_BRIDGE_DEFAULT_CWD` or where the bridge started). Pass on new jobs; leave out on `resume_from` unless `relocate_cwd=True` |
 | `mode` | `"read_only"` | `"read_only"` or `"edit"` |
 | `model` | `None` | Model ID or backend shortcut. Examples: `hydrogen-medium` on `neon`, `sonnet` on `claude`, or on `nvidia` and `openrouter` a model ID or a short name such as `super` or `qwen` (see [API-key backends](backends-and-models.md#api-key-backends)); on `openrouter` only a free one. Defaults to the backend's model |
-| `effort` | `None` | `"low"`, `"medium"`, `"high"` or `"xhigh"`. Defaults to the backend's |
+| `effort` | `None` | `"low"`, `"medium"`, `"high"` or `"xhigh"`. Defaults to the backend's. When the bridge picks the model, it compares the models at this level |
 | `timeout_seconds` | `None` | The job's own deadline in seconds, clamped to 10 through 3600 (defaults to `AGENT_BRIDGE_DEFAULT_TIMEOUT`, 300) |
 | `wait_seconds` | `0` | Wait up to this many seconds before answering (max 300, also capped by the host's limit). Ignored on MCP task calls |
 | `response_file` | `False` | Save a finished non-empty reply to `<state_dir>/replies/<job_id>.md` and return a preview instead of `response`. The file is deleted after 30 days. Applies to the final task result and is forwarded into `next` on a receipt |
@@ -29,7 +29,7 @@ A host that declares the MCP tasks extension (`io.modelcontextprotocol/tasks`) r
 | `extra_dirs` | `None` | Additional folders the subagent may use. Refused on resumes for `codex`, `nvidia` and `openrouter` |
 | `label` | `None` | Short name shown in `line` and status tables |
 | `parent_run` | `None` | Group label for filtering in `jobs` and `usage` |
-| `review` | `None` | Read-only code review object: `scope` (`"uncommitted"`, `"base"` or `"commit"`, default `"uncommitted"`), `base` (branch for `"base"`, default `"main"`), `commit` (SHA, required for `"commit"`), `focus` (optional focus text). Must keep `mode="read_only"`, `worktree=False` and `resume_from=None`. `codex`, `nvidia` and `openrouter` run `codex exec review` when both `focus` and `prompt` are empty. A focus or prompt uses the prompt-based review, as `neon` and `claude` always do |
+| `review` | `None` | Read-only code review object: `scope` (`"uncommitted"`, `"base"` or `"commit"`, default `"uncommitted"`), `base` (branch for `"base"`, default `"main"`), `commit` (SHA, required for `"commit"`), `focus` (optional focus text). With no `backend`, the bridge picks one as for `kind="review"`. Must keep `mode="read_only"`, `worktree=False` and `resume_from=None`. `codex`, `nvidia` and `openrouter` run `codex exec review` when both `focus` and `prompt` are empty. A focus or prompt uses the prompt-based review, as `neon` and `claude` always do |
 | `relocate_cwd` | `False` | Move a resumed session to `cwd` on purpose |
 | `confirm_prior_job_id` | `None` | The prior turn's `job_id`, once you have confirmed it stopped, to resume an uncertain session |
 | `allow_cross_pool_fallback` | `False` | Allow an `agy` job to fall back to its other quota pool |
@@ -53,7 +53,7 @@ Returns a receipt when the job is still queued or running (or the full job detai
 Refused as a tool error before any job is created when:
 
 - The bridge is running inside one of its own jobs (`nested_bridge`).
-- Required inputs are missing or invalid (empty `prompt` without `review`, missing `backend` on a new job, unknown `backend`/`mode`/`effort`, non-existent `cwd` or `extra_dirs`, unknown `job_id` in `resume_from`, or a prior job with no `session_id` yet).
+- Required inputs are missing or invalid (empty `prompt` without `review`, a new job with none of `backend`, `kind` and `review`, unknown `backend`/`mode`/`effort`, non-existent `cwd` or `extra_dirs`, unknown `job_id` in `resume_from`, or a prior job with no `session_id` yet).
 - Options conflict (`worktree=True` on `neon` or without `mode="edit"`, `extra_dirs` on a `codex`, `nvidia` or `openrouter` resume, `review` combined with `mode="edit"`, `worktree=True`, `resume_from`, or `scope="commit"` without `commit`, or a resumed session's recorded worktree is missing without `relocate_cwd=True` or `worktree=True`).
 - A prior job belongs to a different backend. For `nvidia` and `openrouter`, a raw session ID must also be known to belong to that backend.
 

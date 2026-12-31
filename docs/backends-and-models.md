@@ -23,9 +23,8 @@ Shortcuts carry no version number. The bridge reads the live list from `agy mode
 
 | `model` | Picks |
 |---|---|
-| `neon`, `neon-low`, `neon-medium`, `neon-high`, `neon-xhigh` | Gemini Neon at that effort. For builds, design and reviews |
-| `hydrogen`, `hydrogen-medium`, `hydrogen-high` | Gemini Hydrogen. For reading and exploring a codebase |
-| `flash`, `flash-low` | Gemini Flash. For quick, light checks |
+| `neon`, `neon-low`, `neon-medium`, `neon-high`, `neon-xhigh` | Gemini Neon at that effort |
+| `hydrogen`, `hydrogen-medium`, `hydrogen-high` | Gemini Hydrogen |
 | `carbon`, `argon` | Those Gemini families |
 | `claude`, `claude-sonnet`, `claude-sonnet-medium`, `claude-sonnet-high` | Claude Sonnet |
 | `claude-opus`, `claude-opus-medium`, `claude-opus-high` | Claude Opus |

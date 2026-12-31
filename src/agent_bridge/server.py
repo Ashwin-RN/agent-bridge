@@ -71,7 +71,7 @@ RUN_DESCRIPTION = (
     "Start ONE subagent job. Give `kind` and `size`, and no backend or model unless the user named one: the "
     "bridge picks a model with quota left. For several jobs, call `run` once per job, in parallel. "
     "`wait_seconds` waits that long first: a job that ends in time is returned in full, one still running gets "
-    "a receipt. `review` makes it a read-only code review by this backend (`prompt` is then optional). "
+    "a receipt. `review` makes it a read-only code review (`prompt` is then optional). "
     "`resume_from` continues a session and inherits its cwd, worktree, model, effort and parent_run; pass `cwd` "
     "on new jobs only."
 )
@@ -174,6 +174,16 @@ def _build_review_prompt(
     )
 
 
+def _check_review(review: Review, *, mode: str, worktree: bool, resume_from: str | None) -> None:
+    """Refuses a review that asks for what no review can be, whichever backend it goes to."""
+    if mode != "read_only" or worktree:
+        raise ValueError("A review is read-only: leave mode at 'read_only' and worktree off.")
+    if resume_from and resume_from.strip():
+        raise ValueError("A review starts a new session: resume_from cannot be combined with review.")
+    if review.scope == "commit" and not (review.commit and review.commit.strip()):
+        raise ValueError("review.commit (a SHA) is required when review.scope='commit'.")
+
+
 def _review_request(
     review: Review,
     *,
@@ -185,16 +195,11 @@ def _review_request(
     label: str | None,
 ) -> dict[str, Any]:
     """The request fields that make a job a review. Codex with no focus runs its built-in review."""
+    _check_review(review, mode=mode, worktree=worktree, resume_from=resume_from)
     if not backend or not backend.strip():
         raise ValueError("A review needs a backend.")
-    if mode != "read_only" or worktree:
-        raise ValueError("A review is read-only: leave mode at 'read_only' and worktree off.")
-    if resume_from and resume_from.strip():
-        raise ValueError("A review starts a new session: resume_from cannot be combined with review.")
     scope = review.scope
     base = (review.base or "main") if scope == "base" else review.base
-    if scope == "commit" and not (review.commit and review.commit.strip()):
-        raise ValueError("review.commit (a SHA) is required when review.scope='commit'.")
     focus = "\n\n".join(p.strip() for p in (review.focus, prompt) if p and p.strip())
     adapter = get_adapter(backend)
     name = adapter.name
@@ -467,7 +472,7 @@ def create_server(
         backend: Annotated[
             str | None,
             Field(description="codex, neon (agy), agy-claude, agy-opus, agy-gpt, claude, nvidia or openrouter. "
-                  "Not needed with kind or resume_from."),
+                  "Not needed with kind, review or resume_from."),
         ] = None,
         prompt: str = "",
         cwd: str | None = None,
@@ -500,12 +505,10 @@ def create_server(
         size: Literal["small", "normal", "large"] = "normal",
     ) -> dict[str, Any]:
         _refuse_if_nested("run")
-        fields: dict[str, Any] = {"prompt": prompt, "label": label}
-        if review is not None:
-            fields = _review_request(
-                review, backend=backend, prompt=prompt, mode=mode, worktree=worktree,
-                resume_from=resume_from, label=label,
-            )
+        if review is not None:  # before a model is picked, so that the answer names what is wrong with the call
+            _check_review(review, mode=mode, worktree=worktree, resume_from=resume_from)
+        as_review = None if review is None else lambda picked: _review_request(
+            review, backend=picked, prompt=prompt, mode=mode, worktree=worktree, resume_from=resume_from, label=label)
         req = await job_manager.prepare_request_async(
             backend=backend,
             cwd=cwd,
@@ -523,7 +526,9 @@ def create_server(
             fast=fast,
             kind=kind,
             size=size,
-            **fields,
+            prompt=prompt,
+            label=label,
+            review=as_review,
         )
         if req.pick and "why" in req.pick:
             job_manager.freshen_quota()

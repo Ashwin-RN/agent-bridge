@@ -43,7 +43,8 @@ KEPT_BACK = {"agy_claude_gpt": 3.0, "claude": 1.5}
 NAMED_ONLY = frozenset({"fable"})  # the dearest, with a week of its own on the plan: only when it is asked for
 NEARLY_OUT = {"five_hour": 3.0, "weekly": 10.0}  # percent left under which a plan is kept for jobs that name it
 REST_SECONDS = 3600.0  # how long no job is given unasked to a plan that just refused one for its limits
-KNOWN_IDS = {"codex": ("Astra", "Sol", "Terra", "Luna"), "agy": ("Neon", "Carbon", "Hydrogen")}  # with no list kept
+KNOWN_IDS = {"codex": ("Astra", "Sol", "Terra", "Luna"), "agy": ("Neon", "Carbon", "Hydrogen"),  # with no list kept
+             "claude": ("Haiku", "Sonnet", "Opus")}
 
 
 @dataclass(frozen=True)
@@ -196,9 +197,11 @@ def _left(window: Any, now: datetime) -> tuple[float | None, datetime | None]:
 
 
 def pick(found: Iterable[Candidate], kind: str, size: str, pools: Mapping[str, Mapping[str, Any]], *,
-         pool_of: Any, resting: Collection[str] = (), now: datetime | None = None) -> Picked | None:
+         pool_of: Any, resting: Collection[str] = (), now: datetime | None = None,
+         effort: str | None = None) -> Picked | None:
     """The model for a job, or None when there is none to pick from. `pools` is the quota view's entries by pool,
-    `pool_of(backend, model)` a model's pool, `resting` the pools that just refused a job."""
+    `pool_of(backend, model)` a model's pool, `resting` the pools that just refused a job. With an `effort` the job is
+    to run at, the models are compared at that one."""
     now = now or datetime.now(timezone.utc)
     bar = KINDS[kind] + SIZES[size]
     weighed = []
@@ -209,6 +212,8 @@ def pick(found: Iterable[Candidate], kind: str, size: str, pools: Mapping[str, M
             weighed.append((one, pool, one.cost * by))
     if not weighed:
         return None
+    at = [w for w in weighed if w[0].effort == effort]
+    weighed = at or weighed  # with no score at that level, what there is of others is the nearest thing to go by
     enough = [w for w in weighed if w[0].fits(kind, bar)]
 
     def of(some: list[Any]) -> Any:
@@ -224,8 +229,13 @@ def pick(found: Iterable[Candidate], kind: str, size: str, pools: Mapping[str, M
     one, pool, _ = best
     left, _ = _left((pools.get(pool) or {}).get("weekly"), now)
     job = " ".join([*([size] if size != "normal" else []), "hard job" if kind == "hard" else kind])
-    why = f"{job}: " + ("cheapest that is good enough" if enough else "the best there is now")
-    return Picked(one.backend, one.model, one.effort, why + (f", {left:.0f}% of its week left" if left is not None else ""))
+    if effort and not at:
+        why = f"{job}: no score at {effort}, judged at {one.effort or 'its own level'}"
+    elif enough:
+        why = f"{job}: cheapest that is good enough"
+    else:
+        why = f"{job}: the best there is now" + (f", none is good enough at {effort}" if effort else "")
+    return Picked(one.backend, one.model, effort or one.effort, why + (f", {left:.0f}% of its week left" if left is not None else ""))
 
 
 def leaders(state_dir: Path, pool_of: Any, agents: Collection[str]) -> dict[str, Candidate]:

@@ -618,3 +618,15 @@ A last look at the finished change found that a server's name in a project's con
 **Repaired:** a job's bridge had instructions of its own ("you are a subagent ... `run` is refused here"), and the last job had left them in that folder, where your own sessions read them. A bridge now gives the same instructions everywhere, and still refuses `run` inside a job.
 
 **Not tested:** whether a model was ever misled by them, and the folder after a real job on the new code.
+
+## Leaving the choice of model to the bridge (2026-12-31, Windows 11, branch `choice-repairs`)
+
+**What stood in the way.** On a PC with Claude alone and no list read yet, no kind of job got a model. A review was refused unless it named a backend. With an `effort` given, a model was judged at one level and run at another. The routing skill handed out models by name, one of them no longer listed, and the texts for hosts disagreed about who chooses.
+
+**Repaired.** Haiku, Sonnet and Opus stand in until Claude's list is read. A review goes where a job of kind `review` would. With an `effort`, models are compared at that level, and `picked` says so when none is good enough there or none has a score there. The skill and the host instructions say to leave the choice to the bridge; the skill names a backend only for the few cases the bridge does not cover.
+
+**Checked** on the real server as a process, with a stand-in for Claude and no other CLI: a look-up, a hard job and a review were refused before and got Haiku, Opus and Opus after. 6 new tests, each seen failing first; the repairs were broken on purpose in a copy, and each break was noticed. A review by Neon found faults in the first version: a wrong review was answered with "No model could be picked", and a model with no score at the level asked was called good enough. Both are repaired and held by a test. 614 tests in and around the change passed; the full suite was not run.
+
+**Not changed:** how good each model is still comes from one table, which only abc's window reads again. The bridge holds Antigravity's Claude and GPT pool back even when its week is about to lapse, so the skill still tells hosts to name it then. In abc, a Codex chat shows no live progress for a waited `run` that names no backend.
+
+**Not tested:** a real job on a model picked this way, macOS and Linux.

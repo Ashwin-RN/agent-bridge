@@ -427,16 +427,22 @@ class JobManager:
         fast: bool = False,
         kind: str | None = None,
         size: str | None = None,
+        review: Callable[[str | None], dict[str, Any]] | None = None,
     ) -> RunRequest:
-        if not prompt.strip() and review_scope is None:
+        """The request for a job. `review` gives the fields of a code review (`prompt`, `label`, `review_scope`...) for
+        the backend it goes to, which may be known only once the model is picked."""
+        if review is None and not prompt.strip() and review_scope is None:
             raise ValueError("Prompt must be non-empty.")
+        if review is not None and not (backend and backend.strip()):
+            kind = kind or "review"
 
         size = size or "normal"
         if (kind is not None and kind not in picking.KINDS) or size not in picking.SIZES:
             raise ValueError(f"kind is one of {', '.join(picking.KINDS)}; size one of {', '.join(picking.SIZES)}.")
         job_pick: dict[str, Any] | None = {"kind": kind, "size": size} if kind else None
         if kind and not (model and model.strip()) and not (resume_from and resume_from.strip()):
-            chosen = self._pick(kind, size, backend, worktree=worktree, extra_dirs=bool(extra_dirs), fast=fast)
+            chosen = self._pick(kind, size, backend, worktree=worktree, extra_dirs=bool(extra_dirs), fast=fast,
+                                effort=normalize_effort(effort))
             if chosen is not None:
                 backend, model, effort = chosen.backend, chosen.model, effort or chosen.effort or None
                 job_pick = {"kind": kind, "size": size, "why": chosen.why}
@@ -446,6 +452,10 @@ class JobManager:
             named = picking.find(self.settings.state_dir, model)  # a model named alone: whose it is, the lists say
             if named is not None:
                 backend, model, effort = named[0], named[1], effort or named[3]
+        if review is not None:
+            fields = review(backend)
+            prompt, label = fields["prompt"], fields["label"]
+            review_scope, review_base, review_commit = (fields.get(f"review_{part}") for part in ("scope", "base", "commit"))
 
         resolved_session_id: str | None = None
         resume_from_job_id: str | None = None
@@ -714,8 +724,9 @@ class JobManager:
         )
 
     def _pick(self, kind: str, size: str, backend: str | None, *, worktree: bool, extra_dirs: bool,
-              fast: bool) -> picking.Picked | None:
-        """The model for a job whose caller named none (`pick.py`), on `backend` alone when one is named."""
+              fast: bool, effort: str | None = None) -> picking.Picked | None:
+        """The model for a job whose caller named none (`pick.py`), on `backend` alone when one is named, compared at
+        `effort` when the caller set it."""
         only = "codex" if fast else None
         if backend and backend.strip():
             only, hint = self.registry.resolve_backend_and_model_hint(backend, None)
@@ -751,8 +762,9 @@ class JobManager:
         found = [c for c in picking.candidates(self.settings.state_dir) if c.backend in able]
         resting = [pool for pool, until in self._resting.items() if until > now]
         # with every plan resting the job is tried all the same: a limit may have been lifted since
-        return picking.pick(found, kind, size, pools, pool_of=classify_quota_pool, resting=resting) or picking.pick(
-            found, kind, size, pools, pool_of=classify_quota_pool)
+        return picking.pick(
+            found, kind, size, pools, pool_of=classify_quota_pool, resting=resting, effort=effort
+        ) or picking.pick(found, kind, size, pools, pool_of=classify_quota_pool, effort=effort)
 
     def freshen_quota(self) -> None:
         """Reads the plans again beside the job just started, for the next pick: no job waits for it."""

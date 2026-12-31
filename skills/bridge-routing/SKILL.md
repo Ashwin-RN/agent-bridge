@@ -1,6 +1,6 @@
 ---
 name: bridge-routing
-description: Use before you delegate work to a subagent through the agent-bridge run tool, to pick its backend, model and mode, and to brief, collect and cancel the job.
+description: Use before you delegate work to a subagent through the agent-bridge run tool, to describe the job so that the bridge picks its model, and to brief, collect and cancel it.
 ---
 
 # Bridge routing
@@ -9,35 +9,22 @@ The tools are those of the MCP server named `agent-bridge`. Its own instructions
 
 ## Let the bridge pick
 
-Give `run` a `kind` (look-up, read, edit, writing, build, review, hard) and a `size` (small, normal, large), and no `backend` or `model`: the bridge takes the cheapest model good enough, with the plans' quota weighed in, and the receipt's `picked` says why. Name a model when the user did, or when you know something the bridge cannot. The tables below are for that.
+Give `run` a `kind` (look-up, read, edit, writing, build, review, hard) and a `size` (small, normal, large), and no `backend` or `model`: the bridge picks the cheapest model good enough, with what is left of each plan weighed in, and the receipt's `picked` says why. A `review` needs no `kind`. With an `effort`, models are compared at that level.
 
-## Pool
+Name a `backend` or `model` only when the user did, or in these cases:
 
-`order` in `usage(quota=True)` lists quota pools, not backends:
-
-| Pool | Backend |
+| Case | What to give |
 |---|---|
-| `agy_gemini` | `neon` |
-| `codex` | `codex` |
-| `agy_claude_gpt` | `agy-claude`, `agy-opus`, `agy-gpt` |
-| `claude` | `claude`. Never in `order`: it is the user's own plan, shared with their own sessions |
-| `nvidia`, `openrouter` | `nvidia` (`nemotron`, `nim`) and `openrouter`, free tiers, rate-limited. Never in `order`: NVIDIA has no quota read-out; for OpenRouter `unread` gives today's free requests left |
+| A second opinion from another maker | `backend`: one other than the first job's |
+| Reading non-private code in bulk, at no cost to a plan | `nvidia`, or `openrouter`. Never private material or secrets: they go to the provider. Rate-limited free tiers, so not for long builds; `backends` lists the models that work |
+| `agy_claude_gpt` is `use_before_reset` in `usage(quota=True)` | `agy-claude` or `agy-opus`, for jobs they can do: the bridge holds that pool back even when its week is about to lapse |
+| Work that must start from the last turn | `resume_from`, which keeps the backend and model |
 
-- A `pools` entry with `priority` `use_before_reset` loses its unused weekly quota soon. Give it every job it can do, even where another backend fits a little better.
-- `fast=True` on a `codex` job is quicker at about twice the quota. Pass it only when the `codex` entry is `use_before_reset`.
+## Quota
 
-## Backend and model
+Before many jobs at once, call `usage(quota=True)` to see whether the plans can take them. The bridge weighs the same figures for each job it picks for, so there is no pool to choose beyond the case above. The pools in the answer: `codex`; `agy_gemini` is `neon`; `agy_claude_gpt` is `agy-claude`, `agy-opus` and `agy-gpt`, which few jobs drain; `claude` is the user's own plan, shared with their sessions. `unread` gives OpenRouter's free requests left today.
 
-| Work | `backend` and `model` |
-|---|---|
-| Quick, light check | `neon`, `flash` |
-| Reading and exploring a codebase | `neon`, `hydrogen-medium`; `hydrogen-high` for a wide sweep |
-| Build, design, review | `neon`, `neon-medium`; `neon-high` (its default) when it is hard |
-| Focused code review | `codex` with `review`, `gpt-6.3-astra` (its default) at `high` |
-| Unattended edit | `codex`, or `claude` (see Edits) |
-| More Claude or GPT capacity | `agy-claude`, `agy-opus`, `agy-gpt`: only when `agy_claude_gpt` is `use_before_reset`, or the user's Claude plan is low. They drain that pool fast |
-| The user's own Claude plan | `claude`, with `sonnet`, `opus`, `haiku` or `fable` |
-| Read-only scoping, second opinions, bulk reading (non-private code) | `nvidia` (`nemotron`, `nim`), or `openrouter` for another maker's free model. Leave `model` out for the default, or give a short name (`super`, `qwen`); `backends` lists the models that work. Never private material or secrets (they go to the provider); rate-limited free tiers, so not for long builds |
+`fast=True` on a `codex` job is quicker at about twice the quota. Pass it only when the `codex` entry's `priority` is `use_before_reset`.
 
 ## Shape
 
