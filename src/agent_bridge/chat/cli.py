@@ -397,6 +397,8 @@ def session_options(args: argparse.Namespace, cwd: str | None = None, saved: Any
         guess=saved is not None and not getattr(args, "print_mode", False) and getattr(saved, "guess", None) == "on",
         guess_nvidia=(saved is not None and not getattr(args, "print_mode", False)
                       and getattr(saved, "guess_nvidia", None) == "on"),
+        # One that goes on with a conversation may be one of several, minutes apart.
+        short_cache=bool(getattr(args, "print_mode", False)) and args.resume is None and not args.continue_last,
     )
 
 

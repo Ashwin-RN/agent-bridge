@@ -612,7 +612,7 @@ class ClaudeRunner:
         )
 
     def build_env(self, request: RunRequest) -> dict[str, str]:
-        from agent_bridge.chat.claude import small_start_env
+        from agent_bridge.chat.claude import short_cache_env, small_start_env
         from agent_bridge.chat.settings import CLAUDE_PARTS
         from agent_bridge.nesting import CLAUDE_SESSION_ENV
         from agent_bridge.runners import job_env
@@ -627,7 +627,8 @@ class ClaudeRunner:
             drop=CLAUDE_SESSION_ENV if inherit else (*CLAUDE_SESSION_ENV, *CLAUDE_API_CREDENTIAL_ENV),
             keep=(*CLAUDE_PLAN_CREDENTIAL_ENV, *CLAUDE_API_CREDENTIAL_ENV) if inherit else CLAUDE_PLAN_CREDENTIAL_ENV,
         )
-        return small_start_env(env, frozenset(CLAUDE_PARTS))  # abc's small start, as in its own sessions
+        # abc's small start, as in its own sessions, and the cache of its sub-agents.
+        return short_cache_env(small_start_env(env, frozenset(CLAUDE_PARTS)))
 
     async def _run_once(
         self,

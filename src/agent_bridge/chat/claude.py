@@ -416,6 +416,21 @@ def small_start_env(env: dict[str, str], left_out: frozenset[str]) -> dict[str, 
     return env
 
 
+# A program that starts Claude Code gets a prompt cache of an hour, whose writes cost 2 where those of the five-minute
+# cache cost 1.25 (an uncached token costs 1). Each use renews either. Claude Code's own sub-agents get five minutes.
+SHORT_CACHE_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"
+SHORT_CACHE = "5m"
+_CACHE_ENV = frozenset({SHORT_CACHE_ENV, "ENABLE_PROMPT_CACHING_1H", "FORCE_PROMPT_CACHING_5M"})
+
+
+def short_cache_env(env: dict[str, str]) -> dict[str, str]:
+    """`env` for a session that works without a pause, such as a sub-agent's: its prompt cache lasts five minutes,
+    unless the environment already says how long: the user's own value wins."""
+    if not any(key.upper() in _CACHE_ENV for key in env):
+        env[SHORT_CACHE_ENV] = SHORT_CACHE
+    return env
+
+
 def _split_disallowed(extra: Sequence[str], flags: Sequence[str] = DISALLOWED_FLAGS) -> tuple[list[str], list[str]]:
     """`extra` without the user's `--disallowedTools` flags (or those of `flags`), and the values they gave, each as it
     was given: the word after `=`, or every word after the flag up to the next one that starts with `-`, as Claude
@@ -862,6 +877,8 @@ class ClaudeOrchestrator:
 
                 base = resolve_claude_command(self.configured_claude_bin())
             env = small_start_env(host_env(self._base_env, options.env), options.left_out)
+            if options.short_cache:
+                env = short_cache_env(env)
             tools_launch.clean_env(tools_launch.absolute_state(env))
             server, approved = await asyncio.to_thread(self._tools_at_start, options, env, session_id)
             argv = [*base, *build_args(options, session_id=session_id, tools_server=server, approved=approved)]

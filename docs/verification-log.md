@@ -682,3 +682,10 @@ Left out of this round, with the reason: a read-only job that fails late on a pa
 - With Esc, or a refusal, while a message was on its way, the parts of the earlier conversation found for it counted as given, and the next try went without them. They count once the message has gone.
 
 Three new tests, one on both kinds of `/clear`, seen failing first and with each part broken.
+
+## A shorter prompt cache where nobody types (2026-12-31, Windows 11, Claude Code 2.1.358, branch `abc-fixes`)
+
+- Claude Code started by another program writes a prompt cache of an hour, at 2 times the price of an uncached token; one of five minutes costs 1.25 times, and each use renews either. Its own sub-agents already get five minutes.
+- Worked out from the sessions on this PC, input only: over 862 sessions started by a program, five minutes would have cost 26% less, with 6 pauses longer than that. Over 44 sessions typed in by hand it would have cost 21% more, with 246 such pauses.
+- So abc's sub-agents, a new `abc -p` and the bridge's Claude jobs get five minutes (`CLAUDE_CODE_PROMPT_CACHE_TTL=5m`), unless the environment already says how long. The window, and `abc -p` with `--continue` or `--resume`, stay as they were.
+- One real message with `abc -p` on Haiku wrote 25,594 tokens to the five-minute cache and none to the other. How the plan's own limits count the two is not known.

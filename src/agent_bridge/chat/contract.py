@@ -309,6 +309,8 @@ class SessionOptions:
     fresh_start: bool = True
     # The fresh start also in a long conversation whose cache is still warm (`fresh_start` set to `warm`). Off.
     fresh_start_warm: bool = False
+    # Claude Code only: nobody types in this session, so it is not kept waiting between calls (`claude.short_cache_env`).
+    short_cache: bool = False
     # Whether the route is to guess the owner's next message after each turn (`MessageGuess`). Off, as here;
     # `cli.py` turns it on for a window, not for print mode.
     guess: bool = False
