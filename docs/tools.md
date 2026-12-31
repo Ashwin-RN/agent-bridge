@@ -286,10 +286,10 @@ Null fields are omitted.
 | `response` | Paged reply text (default up to 20,000 chars, max 100,000). On the Codex CLI, the answer without the notes the model wrote while it worked, where the model labels them (Astra 6.3 and Terra do). A job that ended before its answer returns its notes, and a model that labels nothing (Sol, Astra 6.2) returns every message. Omitted when `response_file=True` writes a file |
 | `response_offset`, `response_truncated`, `response_total_chars`, `next_offset`, `response_note` | Present when a reply is paged or was cut at the 200,000-character storage cap |
 | `response_file`, `response_head`, `response_total_chars` | File path, first 400 characters, and original reply length. If the reply was cut at the storage cap, the file contains the kept portion and the tool result includes `response_truncated: true` and `response_note` |
-| `warning` | Present on an empty completed reply, when `fast=True` is used on `codex` (higher quota burn) or a backend without a fast tier, or when `response_file=True` fell back to a paged reply |
+| `warning` | On a job just started, when its plan has under 10% of its 5-hour or weekly limit left by the last reading kept. Also present on an empty completed reply, when `fast=True` is used on `codex` (higher quota burn) or a backend without a fast tier, or when `response_file=True` fell back to a paged reply |
 | `files_changed`, `files_changed_count` | A finished `read_only` job on `agy` in a Git repository only: the paths that changed in the job's folder while it ran (`[]` when none), and their number when more than 200. Left out when not known |
 | `usage`, `usage_status` | `{"total_tokens": N}` by default (full token breakdown with `verbose=True`). `usage_status` is omitted when `"exact"` and shown for `"delta"`, `"partial"` or `"missing"` |
-| `failure_reason`, `provider_state`, `retry_guidance`, `error`, `exit_code`, `cleanup_seconds`, `stderr_tail` | Present on non-completed terminal jobs |
+| `failure_reason`, `provider_state`, `retry_guidance`, `error`, `exit_code`, `cleanup_seconds`, `stderr_tail` | Present on non-completed terminal jobs. When a plan's limit ended the job, `retry_guidance` names the backend and model that would take it over |
 | `provider_metrics`, `attempts` | Included only with `verbose=True` (`attempts` when more than one attempt ran). `provider_metrics.notes` holds the notes left out of `response`, up to 20,000 characters |
 
 ### Paging and reply files

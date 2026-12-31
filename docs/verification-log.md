@@ -660,3 +660,9 @@ The usage ledger outlives its job, so the notes are kept out of it. Keys are str
 ## A resumed job goes on in its own project and on the model that answered (2026-12-31, Windows 11, branch `before-push`)
 
 Two faults of resuming. With the job's worktree removed, `worktree=True` and no `cwd`, the new worktree was made of the bridge's own default folder, so the edit was made on a copy of another project (tried with two throwaway projects; that project's own files were not touched). It is now made of the folder the session was started in, and refused with a request for `cwd` when that is gone. And a job whose model was refused, and which finished on another, asked for the refused one again when resumed; it now asks for the one that answered. Three new tests, seen failing first and with each part broken.
+
+## A plan that is running out is said as the job starts (2026-12-31, Windows 11, branch `before-push`)
+
+Of 226 stored jobs, 7 on a subscription ended at its limit, 5 of them after some 6 minutes of work. A job now says as it starts when its plan has under 10% of its 5-hour or weekly limit left, by the last reading kept, so nothing waits. The readings are refreshed as before, beside a job the bridge picked the model for, so where every job names its backend the figure can be old. Reading the plan beside those jobs too was tried and dropped: it starts a second CLI next to each. A job ended by the limit names the backend and model that would take it over; it starts afresh there, as no session moves between plans.
+
+Two new tests, seen failing first and with each part broken. **Not known:** how much was left when those 7 started, as only the latest reading is kept, so how many of them would have been warned. The 10% is a judgement. **Not tested:** a real job at a real limit. A host that shows a job as a task row gets the warning only where it shows the first reply.

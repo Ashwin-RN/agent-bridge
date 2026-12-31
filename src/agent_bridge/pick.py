@@ -43,6 +43,7 @@ KEPT_BACK = {"agy_claude_gpt": 3.0, "claude": 1.5}
 LAPSING = 0.1  # a week about to end with much of it unused: a job on that plan costs next to nothing
 NAMED_ONLY = frozenset({"fable"})  # the dearest, with a week of its own on the plan: only when it is asked for
 NEARLY_OUT = {"five_hour": 3.0, "weekly": 10.0}  # percent left under which a plan is kept for jobs that name it
+SAID_UNDER = 10.0  # percent left of a window under which a job that starts on the plan says so
 REST_SECONDS = 3600.0  # how long no job is given unasked to a plan that just refused one for its limits
 KNOWN_IDS = {"codex": ("Astra", "Sol", "Terra", "Luna"), "agy": ("Neon", "Carbon", "Hydrogen"),  # with no list kept
              "claude": ("Haiku", "Sonnet", "Opus")}
@@ -187,6 +188,18 @@ def weight(pool: str, view: Mapping[str, Any] | None, now: datetime) -> float | 
         return LAPSING * min(DEARER_MOST, hurry)
     pace = max(CHEAPER_MOST, paces.get("weekly", 1.0)) * hurry
     return KEPT_BACK.get(pool, 1.0) * min(DEARER_MOST, pace)
+
+
+def running_out(view: Mapping[str, Any] | None) -> list[str]:
+    """What a plan has nearly used up, in words: "4% of its 5-hour limit (resets in 1h 5m)"."""
+    said = []
+    for name, words in (("five_hour", "5-hour"), ("weekly", "weekly")):
+        window = (view or {}).get(name)
+        left, reset = _left(window, datetime.now(timezone.utc))
+        if left is not None and left < SAID_UNDER:
+            back = f" (resets in {window['resets_in']})" if reset and window.get("resets_in") else ""
+            said.append(f"{left:g}% of its {words} limit{back}")
+    return said
 
 
 def _left(window: Any, now: datetime) -> tuple[float | None, datetime | None]:

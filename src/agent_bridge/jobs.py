@@ -10,7 +10,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
@@ -762,15 +762,7 @@ class JobManager:
             return picking.Picked(own[0], own[1], own[2] or "", f"{kind} jobs go there by your own choice (/jobs)")
         names = [name for name in picking.AGENTS.values() if only in (None, name)]
         able = {name for name in names if usable(name)}
-        readings = {}
-        for name in able:
-            try:
-                reading = self.store.get_cached_quota(name, float("inf"))
-            except Exception:  # noqa: BLE001 - a reading only weighs the choice
-                reading = None
-            if reading:
-                readings[name] = reading
-        pools = {entry["pool"]: entry for entry in build_quota_view(readings)["pools"]}
+        pools = self._plans(able)
         now = time.monotonic()
         found = [c for c in picking.candidates(self.settings.state_dir) if c.backend in able]
         resting = [pool for pool, until in self._resting.items() if until > now]
@@ -781,6 +773,36 @@ class JobManager:
         agent = next((a for a, name in picking.AGENTS.items() if picked is not None and name == picked.backend), None)
         day = facts.old(self.settings.state_dir, agent) if agent else None
         return replace(picked, why=f"{picked.why}, by facts last read on {day}") if picked is not None and day else picked
+
+    def _plans(self, backends: Iterable[str]) -> dict[str, Any]:
+        """The quota view's entries by pool, from the last readings kept: no CLI is asked."""
+        readings = {}
+        for name in backends:
+            with contextlib.suppress(Exception):  # a reading only weighs a choice or adds a warning
+                if reading := self.store.get_cached_quota(name, float("inf")):
+                    readings[name] = reading
+        return {entry["pool"]: entry for entry in build_quota_view(readings)["pools"]}
+
+    def plan_warning(self, request: RunRequest) -> str | None:
+        """That the plan a job is about to run on is nearly used up, by its last reading. None when it is not."""
+        pool = classify_quota_pool(request.backend, request.model)
+        out = picking.running_out(self._plans([request.backend]).get(pool))
+        if not out:
+            return None
+        elsewhere = "" if request.session_id else " Give `kind` and no `backend`, and the bridge picks a plan with room."
+        return f"The {pool} plan has {' and '.join(out)} left, so this job may stop before its answer.{elsewhere}"
+
+    def _go_on_elsewhere(self, record: JobRecord) -> str:
+        """Where a job that hit its plan's limit can be done instead."""
+        job = record.pick or {}
+        kind, size = job.get("kind"), job.get("size") or "normal"
+        afresh = "It starts afresh, so pass on what `response` and any worktree already hold."
+        other = self._pick(kind, size, None, worktree=bool(record.worktree_path), extra_dirs=False,
+                           fast=False) if kind else None
+        if other is None or classify_quota_pool(other.backend, other.model) == record.pool():
+            return f"To have it done on another plan, run it again with `kind` and no `backend`. {afresh}"
+        return (f"To have it done on another plan, run it again with kind={kind!r}, size={size!r} and no `backend`: "
+                f"it would go to {other.backend} ({other.model}, {other.effort}). {afresh}")
 
     def freshen_facts(self) -> None:
         """Has the plans' lists and the public scores read again when they are due, for later picks: no job waits."""
@@ -1190,6 +1212,10 @@ class JobManager:
             record.provider_metrics = {**(record.provider_metrics or {}), "pick": record.pick}
         if record.failure_reason == "quota_exceeded":
             self._resting[record.pool()] = time.monotonic() + picking.REST_SECONDS
+            if self.registry.get(record.backend).quota_pools:  # a provider's free tier has words of its own
+                with contextlib.suppress(Exception):
+                    elsewhere = await asyncio.to_thread(self._go_on_elsewhere, record)
+                    record.retry_guidance = " ".join(filter(None, (record.retry_guidance, elsewhere)))
         self._finalizing_records[record.job_id] = record
         stalled = asyncio.Event()  # set once a write has failed with something other than a lock
 

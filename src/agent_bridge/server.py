@@ -530,6 +530,7 @@ def create_server(
             label=label,
             review=as_review,
         )
+        running_out = await asyncio.to_thread(job_manager.plan_warning, req)
         if req.pick and "why" in req.pick:
             job_manager.freshen_quota()
         job_manager.freshen_facts()
@@ -561,7 +562,7 @@ def create_server(
                 timeout_seconds=req.timeout_seconds,
                 next_call=_next_call(record.job_id, cap, response_file=response_file),
             )
-            _add_warnings(reply, record)
+            _add_warnings(reply, record, running_out)
         # The note says the job is still running, so it goes only on a wait that ended before the job did.
         if wait_note and not record.is_terminal:
             reply["wait_note"] = wait_note
