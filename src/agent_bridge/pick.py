@@ -40,6 +40,7 @@ CHEAPER_MOST, DEARER_MOST = 0.5, 4.0  # how far a plan's pace can move a cost
 CLOSE = 1.5  # costs are rough: of those within this much of the least, the best model has the job
 # A plan drained fast by few jobs, and the owner's own one, which their sessions live on: dearer than they look.
 KEPT_BACK = {"agy_claude_gpt": 3.0, "claude": 1.5}
+LAPSING = 0.1  # a week about to end with much of it unused: a job on that plan costs next to nothing
 NAMED_ONLY = frozenset({"fable"})  # the dearest, with a week of its own on the plan: only when it is asked for
 NEARLY_OUT = {"five_hour": 3.0, "weekly": 10.0}  # percent left under which a plan is kept for jobs that name it
 REST_SECONDS = 3600.0  # how long no job is given unasked to a plan that just refused one for its limits
@@ -169,7 +170,8 @@ def candidates(state_dir: Path) -> list[Candidate]:
 def weight(pool: str, view: Mapping[str, Any] | None, now: datetime) -> float | None:
     """What a plan's state makes of a cost: under 1 with plenty of its week left for the time to the reset, over 1 when
     that is going fast; its five hours make it dearer when they go fast, and never cheaper. None when either is all but
-    used up. 1 with no reading."""
+    used up. 1 with no reading. Any plan, one kept back too, is spent while its week is about to lapse with much of it
+    unused (the quota view's `use_before_reset`, which it never says of the owner's own Claude plan)."""
     paces = {}
     for name, whole in WINDOWS.items():
         left, reset = _left((view or {}).get(name), now)
@@ -180,7 +182,10 @@ def weight(pool: str, view: Mapping[str, Any] | None, now: datetime) -> float | 
         if reset is not None:
             hours = min(whole, max(whole / WINDOWS["weekly"], (reset - now).total_seconds() / 3600))
             paces[name] = (hours / whole) / (left / 100)
-    pace = max(CHEAPER_MOST, paces.get("weekly", 1.0)) * max(1.0, paces.get("five_hour", 1.0))
+    hurry = max(1.0, paces.get("five_hour", 1.0))
+    if (view or {}).get("priority") == "use_before_reset":
+        return LAPSING * min(DEARER_MOST, hurry)
+    pace = max(CHEAPER_MOST, paces.get("weekly", 1.0)) * hurry
     return KEPT_BACK.get(pool, 1.0) * min(DEARER_MOST, pace)
 
 

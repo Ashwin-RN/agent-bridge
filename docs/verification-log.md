@@ -642,3 +642,9 @@ A last look at the finished change found that a server's name in a project's con
 **Not changed.** NVIDIA's and OpenRouter's lists stay with abc, whose check of them sends requests. A new table can move a choice at once; asking for proof first is the next part.
 
 **Not tested:** the full suite, a day of real use, macOS and Linux.
+
+## Quota that is about to lapse is spent (2026-12-31, Windows 11, branch `lapsing-quota`)
+
+The pick holds back Antigravity's pool of Claude and GPT models, as few jobs drain it. It did so also hours before the pool's week ended with much of it unused. A job on any plan now counts as costing next to nothing while the quota view marks its pool `use_before_reset` (the week ends soon, at least 20% of it unused, some of its five hours left), and as dear as before otherwise; the owner's own Claude plan is never marked. Taking the penalty away alone changed no choice: on a copy of the real lists Astra stayed cheaper. With the change and that pool lapsing, look-ups, reading, edits, writing and builds go to Sonnet there, reviews and hard jobs stay with Astra. The skill no longer tells hosts to name the pool themselves.
+
+One new test, seen failing first and with each part broken. The names picked were resolved against the kept list of agy's models. **Not tested:** a real job sent there by the pick, and the full suite.

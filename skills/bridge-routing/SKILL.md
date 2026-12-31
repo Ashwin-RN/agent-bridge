@@ -17,12 +17,11 @@ Name a `backend` or `model` only when the user did, or in these cases:
 |---|---|
 | A second opinion from another maker | `backend`: one other than the first job's |
 | Reading non-private code in bulk, at no cost to a plan | `nvidia`, or `openrouter`. Never private material or secrets: they go to the provider. Rate-limited free tiers, so not for long builds; `backends` lists the models that work |
-| `agy_claude_gpt` is `use_before_reset` in `usage(quota=True)` | `agy-claude` or `agy-opus`, for jobs they can do: the bridge holds that pool back even when its week is about to lapse |
 | Work that must start from the last turn | `resume_from`, which keeps the backend and model |
 
 ## Quota
 
-Before many jobs at once, call `usage(quota=True)` to see whether the plans can take them. The bridge weighs the same figures for each job it picks for, so there is no pool to choose beyond the case above. The pools in the answer: `codex`; `agy_gemini` is `neon`; `agy_claude_gpt` is `agy-claude`, `agy-opus` and `agy-gpt`, which few jobs drain; `claude` is the user's own plan, shared with their sessions. `unread` gives OpenRouter's free requests left today.
+Before many jobs at once, call `usage(quota=True)` to see whether the plans can take them. The bridge weighs the same figures for each job it picks for, so there is no pool to choose. The pools in the answer: `codex`; `agy_gemini` is `neon`; `agy_claude_gpt` is `agy-claude`, `agy-opus` and `agy-gpt`, which few jobs drain; `claude` is the user's own plan, shared with their sessions. `unread` gives OpenRouter's free requests left today.
 
 `fast=True` on a `codex` job is quicker at about twice the quota. Pass it only when the `codex` entry's `priority` is `use_before_reset`.
 

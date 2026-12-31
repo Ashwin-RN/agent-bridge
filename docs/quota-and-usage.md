@@ -51,7 +51,7 @@ Pool `priority` values:
 
 | `priority` | Meaning |
 |---|---|
-| `use_before_reset` | Weekly window resets soon with at least 20% unused (and 5h > 5%). Ranked first in `order` |
+| `use_before_reset` | Weekly window resets soon with at least 20% unused (and 5h > 5%). Ranked first in `order`. A job on this pool counts as costing next to nothing when the bridge picks the model |
 | `high` | Untouched, healthy headroom (>= 70% or ahead of pace), or expiring 5h window |
 | `normal` | Moderate headroom |
 | `conserve` | Running low or burning fast |

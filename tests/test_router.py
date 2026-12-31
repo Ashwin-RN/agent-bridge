@@ -20,6 +20,8 @@ from agent_bridge.chat.agents.job import AgentError
 from agent_bridge.chat.contract import TaskUpdated, TurnEnded, TurnStarted
 from agent_bridge.chat.scripted import ScriptedOrchestrator
 from agent_bridge.chat.settings import load_settings
+from agent_bridge.config import classify_quota_pool
+from agent_bridge.quota import build_quota_view
 from agent_bridge.storage import BridgeStore
 from test_abc_agent_command import abc_agent, shell_env
 from test_abc_agent_manager import Routes, make_manager, ready, request, settle, turn
@@ -393,3 +395,34 @@ async def test_with_tracing_off_nothing_is_counted(plans: Path) -> None:
     await manager.close()
     trace.writer_for(state).flush(5)
     assert tally.counts(state) == {}
+
+
+def test_a_plan_is_spent_while_its_week_is_about_to_lapse() -> None:
+    now = datetime.now(timezone.utc)
+
+    def plan(left: float, hours: float, five: float = 100, group: str = "Claude and GPT models") -> dict[str, Any]:
+        """One pool of agy's as the quota view has it, from a reading as agy gives it."""
+        def window(name: str, percent: float, until: float) -> dict[str, Any]:
+            return {"id": f"{'gemini' if group.startswith('Gemini') else '3p'}-{name}", "window": name, "remaining_percent": percent, "reset_time": (
+                now + timedelta(hours=until)).isoformat()}
+
+        view = build_quota_view({"neon": {"backend": "neon", "status": "ok", "fetched_at": now.isoformat(), "groups": [
+            {"name": group, "windows": [window("weekly", left, hours), window("5h", five, 4)]}]}})
+        return {entry["pool"]: entry for entry in view["pools"]}
+
+    found = [pick.Candidate("codex", "astra", "Astra", "medium", 0.21, 0.26),
+             pick.Candidate("neon", "claude-sonnet", "Claude Sonnet 5.5", "high", 0.13, 0.99),
+             pick.Candidate("neon", "gemini-neon", "Gemini Neon", "high", 0.17, 1.10)]
+
+    def goes(pools: dict[str, Any], kind: str = "build") -> str | None:
+        picked = pick.pick(found, kind, "normal", pools, pool_of=classify_quota_pool, now=now)
+        return picked and picked.model
+
+    lapsing = plan(70, 8)
+    assert lapsing["agy_claude_gpt"]["priority"] == "use_before_reset"
+    assert goes(lapsing) == "claude-sonnet"  # it costs next to nothing now
+    assert goes(lapsing, "hard") == "astra"  # and is still not given what it is not good enough for
+    for held in (plan(70, 90), plan(15, 8), plan(70, 8, five=2)):  # time enough, little left, its five hours gone
+        assert goes(held) == "astra"
+    assert goes(plan(70, 8, group="Gemini Models")) == "gemini-neon"  # a plan that is not kept back, just the same
+    assert goes(plan(70, 90, group="Gemini Models")) == "astra"
