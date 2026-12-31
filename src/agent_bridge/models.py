@@ -71,6 +71,7 @@ class RunRequest:
 class RunResult:
     status: JobStatus
     response: str = ""
+    notes: str | None = None  # what the agent wrote on the way, where its CLI tells that from the answer
     session_id: str | None = None
     model: str | None = None
     effort: str | None = None

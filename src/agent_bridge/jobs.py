@@ -1958,6 +1958,8 @@ class JobManager:
                 record.worktree_commit = result.worktree_commit
             record.usage = result.usage
             record.provider_metrics = result.provider_metrics
+            if result.notes:
+                record.provider_metrics = {**(record.provider_metrics or {}), "notes": result.notes}
             _note_files_changed(files_changed)
             record.usage_status = result.usage_status
             record.attempts = result.attempts if len(result.attempts) > 1 else None

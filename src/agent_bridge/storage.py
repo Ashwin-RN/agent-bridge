@@ -349,6 +349,8 @@ def _insert_usage_event_row_cur(
     keep_existing: bool = False,
 ) -> None:
     iso_time = datetime.fromtimestamp(now_ts).astimezone().isoformat(timespec="seconds")
+    # The ledger outlives the job and holds figures only: what the agent wrote stays with the job.
+    provider_metrics = {k: v for k, v in (provider_metrics or {}).items() if k != "notes"}
     conflict = "ON CONFLICT(job_id, attempt_number) DO NOTHING" if keep_existing else ""
     cur.execute(
         f"""

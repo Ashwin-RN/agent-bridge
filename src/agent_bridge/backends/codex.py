@@ -285,14 +285,21 @@ def normalize_codex_usage(
     return normalized, provider_metrics
 
 
+NOTES_MOST = 20_000  # characters kept of what a job wrote on the way to its answer; the stream log has it all
+
+
 def parse_codex_jsonl_events(lines: list[str], *, backend: str = "codex") -> dict[str, Any]:
     """Parse Codex `--json` JSONL events into session_id, response, usage, and errors.
 
     `turn_completed` says whether the stream reached its final `turn.completed` event. A `turn.failed`
     with no message is still an error.
+
+    Newer models label each message (`phase`: `commentary` or `final_answer`). Once there is an answer, what is
+    labelled commentary goes to `notes` and not into the response. With no answer, or no labels, every message is
+    the response.
     """
     session_id: str | None = None
-    messages: list[str] = []
+    messages: list[tuple[str, Any]] = []
     usage: dict[str, Any] | None = None
     errors: list[str] = []
     turn_completed = False
@@ -320,7 +327,7 @@ def parse_codex_jsonl_events(lines: list[str], *, backend: str = "codex") -> dic
             if isinstance(item, dict) and item.get("type") == "agent_message":
                 text = item.get("text")
                 if isinstance(text, str) and text.strip():
-                    messages.append(text.strip())
+                    messages.append((text.strip(), item.get("phase")))
         elif etype == "turn.completed":
             turn_completed = True
             raw_usage = event.get("usage")
@@ -335,9 +342,12 @@ def parse_codex_jsonl_events(lines: list[str], *, backend: str = "codex") -> dic
             elif etype == "turn.failed":
                 errors.append(f"{backend} reported that the turn failed, and gave no message")
 
+    answered = any(phase == "final_answer" for _, phase in messages)
+    notes = [text for text, phase in messages if answered and phase == "commentary"]
     return {
         "session_id": session_id,
-        "response": "\n\n".join(messages).strip(),
+        "response": "\n\n".join(text for text, phase in messages if not (answered and phase == "commentary")),
+        "notes": "\n\n".join(notes) or None,
         "usage": usage,
         "errors": errors,
         "turn_completed": turn_completed,
@@ -905,6 +915,7 @@ async def run_codex_turn(
     parsed = parse_codex_jsonl_events(stdout_lines, backend=backend)
     session_id = parsed["session_id"] or request.session_id
     response = _redact_text(parsed["response"], redact_values)
+    notes = _redact_text(parsed["notes"] or "", redact_values)[:NOTES_MOST] or None
     errors = [_redact_text(e, redact_values) for e in parsed["errors"]]
     if proc.returncode == 0 and not errors and not response:
         response = _redact_text(runners._plain_stdout_reply(stdout_lines), redact_values)
@@ -953,6 +964,7 @@ async def run_codex_turn(
     final = functools.partial(
         RunResult,
         response=response,
+        notes=notes,
         session_id=session_id,
         model=reported_model,
         effort=reported_effort,

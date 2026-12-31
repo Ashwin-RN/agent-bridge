@@ -648,3 +648,11 @@ A last look at the finished change found that a server's name in a project's con
 The pick holds back Antigravity's pool of Claude and GPT models, as few jobs drain it. It did so also hours before the pool's week ended with much of it unused. A job on any plan now counts as costing next to nothing while the quota view marks its pool `use_before_reset` (the week ends soon, at least 20% of it unused, some of its five hours left), and as dear as before otherwise; the owner's own Claude plan is never marked. Taking the penalty away alone changed no choice: on a copy of the real lists Astra stayed cheaper. With the change and that pool lapsing, look-ups, reading, edits, writing and builds go to Sonnet there, reviews and hard jobs stay with Astra. The skill no longer tells hosts to name the pool themselves.
 
 One new test, seen failing first and with each part broken. The names picked were resolved against the kept list of agy's models. **Not tested:** a real job sent there by the pick, and the full suite.
+
+## The answer without the running commentary (2026-12-31, Windows 11, branch `answer-only`, Codex CLI 0.179.0)
+
+Codex writes short notes while it works, and the bridge put them in front of the answer. Newer models label each message (`phase`: `commentary` or `final_answer`). Once a job has an answer, what is labelled commentary is now left out of `response` and kept under `provider_metrics.notes`, shown with `verbose=True`. A job that ended before its answer returns its notes, and messages with no label stay joined as before.
+
+Measured on the 94 kept outputs of jobs on the Codex CLI, by reading them with the old and the new code: 34 replies change, with 14% less text; no word is lost between the reply and the notes; the first 400 characters missed the answer's start in 32 of the 34 before and in none after. The other 60 stay as they were: 46 finished jobs of models that label nothing, 3 with an answer alone, 11 that never reached their answer.
+
+The usage ledger outlives its job, so the notes are kept out of it. Keys are struck out of the notes as they are of the reply. Five new tests, each part broken on purpose. **Not tested:** a new real job, and the full suite.
