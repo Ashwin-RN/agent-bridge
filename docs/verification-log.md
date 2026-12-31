@@ -656,3 +656,7 @@ Codex writes short notes while it works, and the bridge put them in front of the
 Measured on the 94 kept outputs of jobs on the Codex CLI, by reading them with the old and the new code: 34 replies change, with 14% less text; no word is lost between the reply and the notes; the first 400 characters missed the answer's start in 32 of the 34 before and in none after. The other 60 stay as they were: 46 finished jobs of models that label nothing, 3 with an answer alone, 11 that never reached their answer.
 
 The usage ledger outlives its job, so the notes are kept out of it. Keys are struck out of the notes as they are of the reply. Five new tests, each part broken on purpose. **Not tested:** a new real job, and the full suite.
+
+## A resumed job goes on in its own project and on the model that answered (2026-12-31, Windows 11, branch `before-push`)
+
+Two faults of resuming. With the job's worktree removed, `worktree=True` and no `cwd`, the new worktree was made of the bridge's own default folder, so the edit was made on a copy of another project (tried with two throwaway projects; that project's own files were not touched). It is now made of the folder the session was started in, and refused with a request for `cwd` when that is gone. And a job whose model was refused, and which finished on another, asked for the refused one again when resumed; it now asks for the one that answered. Three new tests, seen failing first and with each part broken.

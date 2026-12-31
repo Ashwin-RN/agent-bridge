@@ -1484,7 +1484,7 @@ class BridgeStore:
                 rows = cur.execute(
                     """
                     SELECT cwd, effective_cwd, worktree_path, worktree_branch, worktree_commit,
-                           requested_model, model, quota_pool, effort, parent_run
+                           requested_model, model, quota_pool, effort, parent_run, provider_metrics_json
                     FROM jobs
                     WHERE backend = ? AND session_id = ?
                       AND provider_invoked = 1
@@ -1499,7 +1499,7 @@ class BridgeStore:
                 rows = cur.execute(
                     """
                     SELECT cwd, effective_cwd, worktree_path, worktree_branch, worktree_commit,
-                           requested_model, model, quota_pool, effort, parent_run
+                           requested_model, model, quota_pool, effort, parent_run, provider_metrics_json
                     FROM jobs
                     WHERE backend = ? AND session_id = ?
                       AND provider_invoked = 1
@@ -1516,7 +1516,7 @@ class BridgeStore:
                 chosen = cur.execute(
                     """
                     SELECT cwd, effective_cwd, worktree_path, worktree_branch, worktree_commit,
-                           requested_model, model, quota_pool, effort, parent_run
+                           requested_model, model, quota_pool, effort, parent_run, provider_metrics_json
                     FROM jobs
                     WHERE job_id = ?
                     """,
@@ -1539,7 +1539,16 @@ class BridgeStore:
                 ),
                 "effort": chosen["effort"],
                 "parent_run": chosen["parent_run"],
+                "provider_metrics": _loads_opt(chosen["provider_metrics_json"]),
             }
+
+    def session_folders(self, backend: str, session_id: str) -> list[str]:
+        """The folders the jobs of a session were started in, the newest first."""
+        with self._tx(write=False) as cur:
+            return [row["cwd"] for row in cur.execute(
+                "SELECT cwd FROM jobs WHERE backend = ? AND session_id = ? ORDER BY created_at DESC, rowid DESC",
+                (backend, session_id),
+            )]
 
     # --- Per-job CRUD ---
 

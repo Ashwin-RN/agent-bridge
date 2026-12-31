@@ -148,9 +148,13 @@ def _preview(prompt: str, max_chars: int = 120) -> str:
     return flat[: max_chars - 1] + "…"
 
 
-def _resume_model(backend: str, requested_model: str | None, model: str | None) -> str | None:
+def _resume_model(
+    backend: str, requested_model: str | None, model: str | None, metrics: Mapping[str, Any] | None
+) -> str | None:
+    """The model a resumed job asks for: what its last turn asked for, or what answered when that was refused."""
     placeholder = f"{backend}-default"
-    if requested_model and requested_model != placeholder:
+    refused = any(one.get("failure_reason") == "model_unavailable" for one in (metrics or {}).get("attempts", ())[:-1])
+    if requested_model and requested_model != placeholder and not refused:
         return requested_model
     return model if model != placeholder else None
 
@@ -494,7 +498,8 @@ class JobManager:
                 inferred_worktree_path = prior.worktree_path
                 inferred_worktree_branch = prior.worktree_branch
                 inferred_worktree_commit = prior.worktree_commit
-                inferred_model = _resume_model(prior.backend, prior.requested_model, prior.model)
+                inferred_model = _resume_model(
+                    prior.backend, prior.requested_model, prior.model, prior.provider_metrics)
                 inferred_effort = prior.effort
                 inferred_parent_run = prior.parent_run
                 prior_model_label = prior.model or prior.requested_model
@@ -580,6 +585,7 @@ class JobManager:
                 if not inferred_model:
                     inferred_model = _resume_model(
                         resolved_backend, latest_ctx.get("requested_model"), latest_ctx.get("model"),
+                        latest_ctx.get("provider_metrics"),
                     )
                 if not inferred_effort:
                     inferred_effort = latest_ctx.get("effort")
@@ -645,12 +651,16 @@ class JobManager:
                         "to create a new worktree."
                     )
                 if worktree:
-                    fallback_cwd = (
-                        cwd
-                        if explicit_cwd
-                        else (inferred_cwd if inferred_cwd and Path(inferred_cwd).is_dir() else None)
-                    )
-                    resolved_cwd = self._validate_cwd(fallback_cwd)
+                    folders = [cwd] if explicit_cwd else [
+                        folder for folder in self.store.session_folders(resolved_backend, resolved_session_id)
+                        if Path(folder).is_dir()
+                    ]
+                    if not folders:  # never the bridge's own default folder, which may be another project
+                        raise ValueError(
+                            f"The worktree of session {resolved_session_id!r} is gone, and so is the project folder it "
+                            "was made from. Pass cwd with the folder of the project to make the new worktree of."
+                        )
+                    resolved_cwd = self._validate_cwd(folders[0])
                 else:
                     resolved_cwd = self._validate_cwd(cwd if explicit_cwd else inferred_cwd)
         else:
@@ -1090,7 +1100,8 @@ class JobManager:
                 record.effective_cwd = resolved
 
         if not request.model:
-            prior_m = _resume_model(request.backend, ctx.get("requested_model"), ctx.get("model"))
+            prior_m = _resume_model(
+                request.backend, ctx.get("requested_model"), ctx.get("model"), ctx.get("provider_metrics"))
             if prior_m:
                 request.model = str(prior_m)
                 record.requested_model = request.model
