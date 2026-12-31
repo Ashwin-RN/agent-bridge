@@ -1542,13 +1542,15 @@ class BridgeStore:
                 "provider_metrics": _loads_opt(chosen["provider_metrics_json"]),
             }
 
-    def session_folders(self, backend: str, session_id: str) -> list[str]:
-        """The folders the jobs of a session were started in, the newest first."""
+    def worktree_project(self, worktree_path: str) -> str | None:
+        """The project folder a worktree was made from: where the job that made it was started. Later jobs in it have
+        folders of their own. None when that job is no longer kept."""
         with self._tx(write=False) as cur:
-            return [row["cwd"] for row in cur.execute(
-                "SELECT cwd FROM jobs WHERE backend = ? AND session_id = ? ORDER BY created_at DESC, rowid DESC",
-                (backend, session_id),
-            )]
+            row = cur.execute(
+                "SELECT cwd FROM jobs WHERE worktree_path = ? AND worktree = 1 ORDER BY created_at, rowid LIMIT 1",
+                (worktree_path,),
+            ).fetchone()
+        return row["cwd"] or None if row else None
 
     # --- Per-job CRUD ---
 

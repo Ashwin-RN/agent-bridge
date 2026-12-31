@@ -427,9 +427,16 @@ class NeonModelCatalog:
     async def _fetch_shared(self) -> list[dict[str, str]]:
         """The live list. Who asks while a lookup is under way waits for that one, and the last to give up ends it."""
         import asyncio
+        import contextvars
+
+        from agent_bridge.process_control import CURRENT_PROCESS_TRACKER
 
         if self._lookup is None or self._lookup[0].done():
-            self._lookup = (asyncio.ensure_future(self._fetcher()), [0])
+            context = contextvars.copy_context()
+            context.run(CURRENT_PROCESS_TRACKER.set, None)  # it is no job's own: the end of one must not kill it
+            task = asyncio.create_task(self._fetcher(), context=context)  # type: ignore[arg-type]
+            task.add_done_callback(lambda done: done.cancelled() or done.exception())  # read, if nobody waits any more
+            self._lookup = (task, [0])
         lookup, waiting = self._lookup
         waiting[0] += 1
         try:

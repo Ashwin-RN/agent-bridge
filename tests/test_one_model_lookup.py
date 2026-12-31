@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from agent_bridge.model_resolver import NeonModelCatalog
+from agent_bridge.process_control import (
+    CURRENT_PROCESS_TRACKER,
+    ProcessTracker,
+    communicate_managed,
+    spawn_managed_process,
+)
 
 MODELS = [{"id": "gemini-4-neon-high", "label": "Gemini Neon (High)"}]
 
@@ -67,3 +74,26 @@ async def test_a_job_that_gives_up_leaves_the_lookup_to_the_others(tmp_path: Pat
     alone: Any = Agy(seconds=30)
     assert await _catalog(alone, tmp_path / "other").get_models(timeout_seconds=0.05) == []
     assert alone.stopped == 1  # nobody is left to wait for it, so agy is not left running
+
+
+async def test_the_end_of_one_job_does_not_end_the_lookup_of_the_others(tmp_path: Path) -> None:
+    """A job's end kills every process it started; the shared lookup is no job's own."""
+    async def agy() -> list[dict[str, str]]:
+        process, managed = await spawn_managed_process(
+            sys.executable, "-c", "import time; time.sleep(1.5); print('listed')",
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        said, _, _ = await communicate_managed(process, managed, timeout=20)
+        return MODELS if b"listed" in said else []
+
+    catalog = NeonModelCatalog(fetcher=agy, cache_path=tmp_path / "models.json")
+    first = ProcessTracker()
+
+    async def job(tracker: ProcessTracker) -> list[dict[str, str]]:
+        CURRENT_PROCESS_TRACKER.set(tracker)
+        return await catalog.get_models()
+
+    one, other = asyncio.create_task(job(first)), asyncio.create_task(job(ProcessTracker()))
+    await asyncio.sleep(0.7)
+    one.cancel()
+    first.terminate_all_sync()
+    assert await other == MODELS

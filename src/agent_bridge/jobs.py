@@ -153,7 +153,7 @@ def _resume_model(
 ) -> str | None:
     """The model a resumed job asks for: what its last turn asked for, or what answered when that was refused."""
     placeholder = f"{backend}-default"
-    refused = any(one.get("failure_reason") == "model_unavailable" for one in (metrics or {}).get("attempts", ())[:-1])
+    refused = any(one.get("failure_reason") == "model_unavailable" for one in ((metrics or {}).get("attempts") or ())[:-1])
     if requested_model and requested_model != placeholder and not refused:
         return requested_model
     return model if model != placeholder else None
@@ -651,16 +651,14 @@ class JobManager:
                         "to create a new worktree."
                     )
                 if worktree:
-                    folders = [cwd] if explicit_cwd else [
-                        folder for folder in self.store.session_folders(resolved_backend, resolved_session_id)
-                        if Path(folder).is_dir()
-                    ]
-                    if not folders:  # never the bridge's own default folder, which may be another project
+                    project = cwd if explicit_cwd else self.store.worktree_project(inferred_worktree_path)
+                    if not explicit_cwd and not (project and Path(project).is_dir()):
+                        # never the bridge's own default folder, which may be another project
                         raise ValueError(
                             f"The worktree of session {resolved_session_id!r} is gone, and so is the project folder it "
                             "was made from. Pass cwd with the folder of the project to make the new worktree of."
                         )
-                    resolved_cwd = self._validate_cwd(folders[0])
+                    resolved_cwd = self._validate_cwd(project)
                 else:
                     resolved_cwd = self._validate_cwd(cwd if explicit_cwd else inferred_cwd)
         else:
@@ -781,26 +779,34 @@ class JobManager:
             with contextlib.suppress(Exception):  # a reading only weighs a choice or adds a warning
                 if reading := self.store.get_cached_quota(name, float("inf")):
                     readings[name] = reading
-        return {entry["pool"]: entry for entry in build_quota_view(readings)["pools"]}
+        with contextlib.suppress(Exception):
+            return {entry["pool"]: entry for entry in build_quota_view(readings)["pools"]}
+        return {}
 
     def plan_warning(self, request: RunRequest) -> str | None:
         """That the plan a job is about to run on is nearly used up, by its last reading. None when it is not."""
-        pool = classify_quota_pool(request.backend, request.model)
+        model = request.model or self.registry.get(request.backend).defaults(self.settings).model
+        pool = classify_quota_pool(request.backend, model)
         out = picking.running_out(self._plans([request.backend]).get(pool))
         if not out:
             return None
-        elsewhere = "" if request.session_id else " Give `kind` and no `backend`, and the bridge picks a plan with room."
+        chosen_here = "why" in (request.pick or {})  # the bridge weighed the plans already
+        elsewhere = "" if request.session_id or chosen_here else " Give `kind` and no `backend`, and the bridge picks a plan with room."
         return f"The {pool} plan has {' and '.join(out)} left, so this job may stop before its answer.{elsewhere}"
 
-    def _go_on_elsewhere(self, record: JobRecord) -> str:
-        """Where a job that hit its plan's limit can be done instead."""
+    def _go_on_elsewhere(self, record: JobRecord) -> str | None:
+        """Where a job that hit its plan's limit can be done instead. None when there is nowhere, or it ran on a free
+        tier, which is no plan and has words of its own."""
+        if record.backend in keyed.PROVIDERS:
+            return None
         job = record.pick or {}
         kind, size = job.get("kind"), job.get("size") or "normal"
         afresh = "It starts afresh, so pass on what `response` and any worktree already hold."
-        other = self._pick(kind, size, None, worktree=bool(record.worktree_path), extra_dirs=False,
-                           fast=False) if kind else None
-        if other is None or classify_quota_pool(other.backend, other.model) == record.pool():
+        if not kind:
             return f"To have it done on another plan, run it again with `kind` and no `backend`. {afresh}"
+        other = self._pick(kind, size, None, worktree=bool(record.worktree_path), extra_dirs=False, fast=False)
+        if other is None or classify_quota_pool(other.backend, other.model) == record.pool():
+            return None
         return (f"To have it done on another plan, run it again with kind={kind!r}, size={size!r} and no `backend`: "
                 f"it would go to {other.backend} ({other.model}, {other.effort}). {afresh}")
 
@@ -1108,12 +1114,11 @@ class JobManager:
                 record.worktree_path = None
                 record.worktree_branch = None
                 record.worktree_commit = None
-                if not Path(request.cwd).is_dir():
-                    fallback = ctx.get("cwd")
-                    if fallback and Path(fallback).is_dir():
-                        resolved = str(Path(fallback).resolve())
-                        request.cwd = resolved
-                        record.effective_cwd = resolved
+                if not request.explicit_cwd:  # it was asked for while the old one stood, or before it was known
+                    project = await self._db(self.store.worktree_project, str(wt_path))
+                    if not project or not Path(project).is_dir():
+                        raise WorktreeMissingError(session_id=request.session_id, worktree_path=str(wt_path))
+                    request.cwd = record.effective_cwd = str(Path(project).resolve())
         elif not request.explicit_cwd:
             candidate_cwd = ctx.get("effective_cwd") or ctx.get("cwd")
             if candidate_cwd and Path(candidate_cwd).is_dir():
@@ -1212,10 +1217,9 @@ class JobManager:
             record.provider_metrics = {**(record.provider_metrics or {}), "pick": record.pick}
         if record.failure_reason == "quota_exceeded":
             self._resting[record.pool()] = time.monotonic() + picking.REST_SECONDS
-            if self.registry.get(record.backend).quota_pools:  # a provider's free tier has words of its own
-                with contextlib.suppress(Exception):
-                    elsewhere = await asyncio.to_thread(self._go_on_elsewhere, record)
-                    record.retry_guidance = " ".join(filter(None, (record.retry_guidance, elsewhere)))
+            with contextlib.suppress(Exception):  # and no await here: a cancel at it would lose the job's end
+                elsewhere = self._go_on_elsewhere(record)
+                record.retry_guidance = " ".join(filter(None, (record.retry_guidance, elsewhere)))
         self._finalizing_records[record.job_id] = record
         stalled = asyncio.Event()  # set once a write has failed with something other than a lock
 

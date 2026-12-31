@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -57,6 +58,8 @@ async def test_a_new_worktree_for_a_session_is_made_of_its_own_project(world: An
     job = await _run(manager, cwd=str(mine), mode="edit", worktree=True)
     # a second turn ran inside the worktree, so the last job's own folder is gone with it
     job = await _run(manager, resume_from=job.job_id, mode="edit")
+    with sqlite3.connect(manager.store.db_path) as db:  # as one queued by session id while the first still ran is kept
+        db.execute("UPDATE jobs SET cwd = ? WHERE job_id = ?", (str(manager.settings.default_cwd), job.job_id))
     subprocess.run(["git", "-C", str(mine), "worktree", "remove", "--force", job.worktree_path], check=True)
     again = {"resume_from": getattr(job, by), "mode": "edit", "worktree": True}
     fresh = await _run(manager, **again)
@@ -69,6 +72,16 @@ async def test_a_new_worktree_for_a_session_is_made_of_its_own_project(world: An
         manager.prepare_request(backend="codex", prompt="x", **again)
     named = manager.prepare_request(backend="codex", prompt="x", cwd=str(mine.with_name("moved")), **again)
     assert Path(named.cwd).name == "moved"
+
+
+async def test_a_worktree_removed_before_the_job_starts_is_made_anew_of_its_project(world: Any) -> None:
+    manager, mine = world
+    job = await _run(manager, cwd=str(mine), mode="edit", worktree=True)
+    waiting = manager.prepare_request(backend="codex", prompt="x", resume_from=job.job_id, mode="edit", worktree=True)
+    waiting.cwd = str(manager.settings.default_cwd)  # as when the session was not yet known
+    subprocess.run(["git", "-C", str(mine), "worktree", "remove", "--force", job.worktree_path], check=True)
+    fresh = await manager.run(waiting, wait_seconds=30)
+    assert (Path(fresh.worktree_path) / "name.txt").read_text(encoding="utf-8") == "mine"
 
 
 async def test_a_resumed_job_asks_for_the_model_that_answered_and_not_the_one_refused(world: Any) -> None:
