@@ -466,9 +466,9 @@ AGENT_BRIDGE_DEFAULT_TIMEOUT = "900"
 |---|---|---|
 | `AGENT_BRIDGE_NEON_MODEL` | `neon-high` | The model for `backend="neon"` when none is named |
 | `AGENT_BRIDGE_CODEX_MODEL` | `gpt-6.3-astra` | The Codex model. `auto`, `latest`, `default`, `inherit` or `cli` leaves the choice to Codex |
-| `AGENT_BRIDGE_CODEX_EFFORT` | `high` | The Codex effort: `low`, `medium`, `high`, `xhigh`. `inherit`, `cli`, `default` or `auto` uses `~/.codex/config.toml`. An unknown value stops the bridge from starting |
+| `AGENT_BRIDGE_CODEX_EFFORT` | `high` | The Codex effort: `low`, `medium`, `high`, `xhigh`. `inherit`, `cli`, `default`, `auto` or `latest` uses `~/.codex/config.toml`. An unknown value stops the bridge from starting |
 | `AGENT_BRIDGE_CLAUDE_MODEL` | `sonnet` | The model for `backend="claude"` when none is named. `auto`, `latest`, `default`, `inherit` or `cli` leaves the choice to Claude Code |
-| `AGENT_BRIDGE_CLAUDE_EFFORT` | `high` | The Claude effort: `low`, `medium`, `high`, `xhigh`. `inherit`, `cli`, `default` or `auto` leaves it to Claude Code. An unknown value stops the bridge from starting |
+| `AGENT_BRIDGE_CLAUDE_EFFORT` | `high` | The Claude effort: `low`, `medium`, `high`, `xhigh`. `inherit`, `cli`, `default`, `auto` or `latest` leaves it to Claude Code. An unknown value stops the bridge from starting |
 | `AGENT_BRIDGE_CLAUDE_AUTH` | `plan` | `plan` leaves `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` out of a Claude job, so it runs on the plan `claude` is signed in to. `inherit` passes them on. An unknown value stops the bridge from starting |
 | `AGENT_BRIDGE_NVIDIA_MODEL` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Default model ID served by the configured Responses API endpoint |
 | `AGENT_BRIDGE_NVIDIA_EFFORT` | `high` | Default effort: `low`, `medium`, `high` or `xhigh`. `inherit`, `cli`, `default`, `auto` or `latest` leaves it to the backend's separate Codex config |

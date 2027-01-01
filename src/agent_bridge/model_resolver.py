@@ -14,6 +14,7 @@ from typing import Any
 
 from agent_bridge.backends.codex import is_newer_codex_model_in_same_family  # noqa: F401 - also taken from here
 from agent_bridge.config import classify_quota_pool
+from agent_bridge.model_homes import DEFAULT_WORDS
 
 logger = logging.getLogger("agent_bridge.model_resolver")
 
@@ -38,7 +39,7 @@ TIER_FALLBACK_ORDER: dict[str, tuple[str, ...]] = {
     "medium": ("medium", "high", "low", "xhigh"),
     "low": ("low", "medium", "high", "xhigh"),
 }
-DEFAULT_INTENT_TOKENS: frozenset[str] = frozenset({"", "default", "latest", "auto"})
+DEFAULT_INTENT_TOKENS: frozenset[str] = DEFAULT_WORDS | {""}
 
 _CLAUDE_FAMILIES: frozenset[str] = frozenset({"opus", "sonnet", "haiku"})
 _GPT_FAMILIES: frozenset[str] = frozenset({"oss"})

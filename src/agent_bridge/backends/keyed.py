@@ -57,6 +57,7 @@ from agent_bridge.backends.codex import (
     resolve_codex_command,
     run_codex_turn,
 )
+from agent_bridge.model_homes import DEFAULT_WORDS
 from agent_bridge.nesting import DISCORD_TOKEN_ENV
 from agent_bridge.status_text import MODEL_FACTS
 
@@ -72,7 +73,6 @@ if TYPE_CHECKING:
     )
 
 KEY_ENV_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
-DEFAULT_MODEL_TOKENS: frozenset[str] = frozenset({"default", "auto", "latest", "inherit", "cli"})
 # never read for a provider, and left out of every job and probe whatever the settings say
 NEVER_HANDED = ("OPENROUTER_API_KEY", DISCORD_TOKEN_ENV)
 FALLBACK_MIN_REMAINING_SECONDS = 8.0  # time a job must have left to run once more on another model
@@ -121,7 +121,7 @@ class KeyedProvider:
         """False for no model, a word for the default (default/auto/latest/inherit/cli) and the family's name
         alone."""
         raw = (requested or "").strip().lower()
-        return bool(raw) and raw not in DEFAULT_MODEL_TOKENS and raw not in self.family_names
+        return bool(raw) and raw not in DEFAULT_WORDS and raw not in self.family_names
 
     def model(self, settings: Settings | None, requested: str | None) -> str:
         """Always a concrete model id: a word for the default, and the family's name alone, give the configured
@@ -132,7 +132,7 @@ class KeyedProvider:
         configured = (getattr(settings, f"default_{self.name}_model", None) if settings is not None
                       else self.default_model) or ""
         cleaned = configured.strip()
-        return cleaned if cleaned and cleaned.lower() not in DEFAULT_MODEL_TOKENS else self.default_model
+        return cleaned if cleaned and cleaned.lower() not in DEFAULT_WORDS else self.default_model
 
     def effort(self, settings: Settings | None, requested: str | None) -> str | None:
         """The effort asked for, else the configured one; none when neither is set: no effort is made up."""

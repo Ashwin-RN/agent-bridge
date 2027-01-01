@@ -29,13 +29,12 @@ from agent_bridge.backends.nvidia import (
 )
 from agent_bridge.backends.keyed import OPENROUTER
 from agent_bridge.backends.registry import get_default_registry
+from agent_bridge.model_homes import DEFAULT_WORDS
 
 BackendName = str
 QuotaPool = str
 ExecutionMode = Literal["read_only", "edit"]
 EffortLevel = Literal["low", "medium", "high", "xhigh"]
-
-_INHERIT_TOKENS: frozenset[str] = frozenset({"auto", "latest", "default", "inherit", "cli"})
 
 MODE_ALIASES: dict[str, ExecutionMode] = {
     "read_only": "read_only",
@@ -177,7 +176,7 @@ class Settings:
         raw_codex_model = os.environ.get("AGENT_BRIDGE_CODEX_MODEL")
         if raw_codex_model is None or not raw_codex_model.strip():
             default_codex_model: str | None = DEFAULT_CODEX_MODEL
-        elif raw_codex_model.strip().lower() in {"auto", "latest", "default", "inherit", "cli"}:
+        elif raw_codex_model.strip().lower() in DEFAULT_WORDS:
             default_codex_model = None
         else:
             default_codex_model = raw_codex_model.strip()
@@ -185,7 +184,7 @@ class Settings:
         raw_codex_effort = os.environ.get("AGENT_BRIDGE_CODEX_EFFORT")
         if raw_codex_effort is None or not raw_codex_effort.strip():
             default_codex_effort: EffortLevel | None = DEFAULT_CODEX_EFFORT
-        elif raw_codex_effort.strip().lower() in {"inherit", "cli", "default", "auto"}:
+        elif raw_codex_effort.strip().lower() in DEFAULT_WORDS:
             default_codex_effort = None
         else:
             default_codex_effort = normalize_effort(raw_codex_effort)
@@ -193,7 +192,7 @@ class Settings:
         raw_claude_model = os.environ.get("AGENT_BRIDGE_CLAUDE_MODEL")
         if raw_claude_model is None or not raw_claude_model.strip():
             default_claude_model: str | None = DEFAULT_CLAUDE_MODEL
-        elif raw_claude_model.strip().lower() in _INHERIT_TOKENS:
+        elif raw_claude_model.strip().lower() in DEFAULT_WORDS:
             default_claude_model = None
         else:
             default_claude_model = raw_claude_model.strip()
@@ -201,7 +200,7 @@ class Settings:
         raw_claude_effort = os.environ.get("AGENT_BRIDGE_CLAUDE_EFFORT")
         if raw_claude_effort is None or not raw_claude_effort.strip():
             default_claude_effort: EffortLevel | None = DEFAULT_CLAUDE_EFFORT
-        elif raw_claude_effort.strip().lower() in _INHERIT_TOKENS:
+        elif raw_claude_effort.strip().lower() in DEFAULT_WORDS:
             default_claude_effort = None
         else:
             default_claude_effort = normalize_effort(raw_claude_effort)
@@ -210,7 +209,7 @@ class Settings:
         if (
             raw_nvidia_model is None
             or not raw_nvidia_model.strip()
-            or raw_nvidia_model.strip().lower() in _INHERIT_TOKENS
+            or raw_nvidia_model.strip().lower() in DEFAULT_WORDS
         ):
             default_nvidia_model = DEFAULT_NVIDIA_MODEL
         else:
@@ -219,7 +218,7 @@ class Settings:
         raw_nvidia_effort = os.environ.get("AGENT_BRIDGE_NVIDIA_EFFORT")
         if raw_nvidia_effort is None or not raw_nvidia_effort.strip():
             default_nvidia_effort: EffortLevel | None = DEFAULT_NVIDIA_EFFORT
-        elif raw_nvidia_effort.strip().lower() in _INHERIT_TOKENS:
+        elif raw_nvidia_effort.strip().lower() in DEFAULT_WORDS:
             default_nvidia_effort = None
         else:
             default_nvidia_effort = normalize_effort(raw_nvidia_effort)
@@ -243,13 +242,13 @@ class Settings:
         raw_openrouter_model = os.environ.get("AGENT_BRIDGE_OPENROUTER_MODEL", "").strip()
         default_openrouter_model = (
             raw_openrouter_model
-            if raw_openrouter_model and raw_openrouter_model.lower() not in _INHERIT_TOKENS
+            if raw_openrouter_model and raw_openrouter_model.lower() not in DEFAULT_WORDS
             else OPENROUTER.default_model
         )
         raw_openrouter_effort = os.environ.get("AGENT_BRIDGE_OPENROUTER_EFFORT", "").strip()
         default_openrouter_effort = (
             normalize_effort(raw_openrouter_effort)
-            if raw_openrouter_effort and raw_openrouter_effort.lower() not in _INHERIT_TOKENS
+            if raw_openrouter_effort and raw_openrouter_effort.lower() not in DEFAULT_WORDS
             else OPENROUTER.default_effort
         )
         raw_openrouter_codex_home = os.environ.get("AGENT_BRIDGE_OPENROUTER_CODEX_HOME", "").strip()

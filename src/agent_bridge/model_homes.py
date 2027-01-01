@@ -10,6 +10,8 @@ import re
 
 HOMES = {"neon": ("neon", "hydrogen", "carbon", "argon", "gemini"), "codex": ("astra", "sol", "luna", "terra"),
          "claude": ("opus", "sonnet", "haiku", "fable"), "nvidia": ("nemotron",)}
+# Asked for as a model or an effort, each of these means: whatever is the default. Every backend and setting takes them all.
+DEFAULT_WORDS = frozenset({"auto", "cli", "default", "inherit", "latest"})
 # agy and openrouter run models of other makers too (OpenRouter serves Nemotron as well): they are never told no here
 CHECKED = ("codex", "claude", "nvidia")
 

@@ -25,6 +25,7 @@ from agent_bridge.backends.base import (
     to_int,
     unhealthy_payload,
 )
+from agent_bridge.model_homes import DEFAULT_WORDS
 from agent_bridge.status_text import MODEL_FACTS
 
 if TYPE_CHECKING:
@@ -581,7 +582,7 @@ class ClaudeRunner:
         """Resolve the model and effort to pass. None means: leave it to the CLI's own default."""
         raw = (requested_model or "").strip()
         effort_from_name: str | None = None
-        if raw.lower() in {"default", "latest", "auto", "inherit", "cli"}:
+        if raw.lower() in DEFAULT_WORDS:
             model: str | None = None
         elif raw:
             model, effort_from_name = split_claude_model_and_effort(raw)

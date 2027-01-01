@@ -45,7 +45,7 @@ Rules worth knowing:
 
 - The default is `gpt-6.3-astra` at `high` (it needs Codex CLI 0.177 or newer; an older Codex that does not have it falls back to its own default, and the reply says so in `model_notice`), whatever `~/.codex/config.toml` says about effort. This keeps a global `xhigh` there from applying to every delegated job.
 - If your Codex config names a newer model of the same family, that one is used.
-- `model="latest"`, `"default"` or `"auto"` lets Codex choose its own model.
+- `model="latest"`, `"default"`, `"auto"`, `"inherit"` or `"cli"` lets Codex choose its own model.
 - If Codex rejects the model, the job runs once more with Codex's own default, and `model_notice` says so.
 - `effort` on a call overrides the default for that call.
 - Codex does not report which model ran, so job replies and status lines show `model_source: "requested"` (or `"default"`).

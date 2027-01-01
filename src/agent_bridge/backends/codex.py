@@ -30,6 +30,7 @@ from agent_bridge.backends.base import (
     to_int,
     unhealthy_payload,
 )
+from agent_bridge.model_homes import DEFAULT_WORDS
 from agent_bridge.status_text import MODEL_FACTS
 
 if TYPE_CHECKING:
@@ -1057,8 +1058,8 @@ class CodexRunner:
         local_defaults: dict[str, str | None] | None = None,
     ) -> str | None:
         raw = (requested or "").strip()
-        # Explicit "auto" / "latest" / "default" lets Codex CLI choose its own latest default.
-        if raw.lower() in {"default", "latest", "auto"}:
+        # Asked for by one of these words, Codex CLI chooses its own latest default.
+        if raw.lower() in DEFAULT_WORDS:
             return None
         if raw:
             return codex_family_model(raw)

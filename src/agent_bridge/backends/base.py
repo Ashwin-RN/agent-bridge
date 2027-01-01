@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from agent_bridge import stream_log
+from agent_bridge.model_homes import DEFAULT_WORDS
 from agent_bridge.status_text import MODEL_FACTS
 
 if TYPE_CHECKING:
@@ -327,7 +328,7 @@ class BackendAdapter(ABC):
     ) -> tuple[str | None, str | None]:
         defs = self.defaults(settings)
         raw = (requested_model or "").strip()
-        if raw.lower() in {"default", "latest", "auto", "inherit", "cli"}:
+        if raw.lower() in DEFAULT_WORDS:
             model: str | None = None
         elif raw:
             model = raw
