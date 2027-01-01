@@ -214,6 +214,18 @@ class Poll:
     gone: ClassVar[str] = "abc ask: the owner had not answered when your turn ended, so nothing was asked."
 
 
+@dataclass
+class Change:
+    """A helper's changes that the lead wants in the owner's files, or out of them again (`abc agent take`, `undo`)."""
+
+    asker: Asker
+    chat: int
+    turn: int
+    asking: bool = False
+    by: ClassVar[str] = "abc agent"
+    gone: ClassVar[str] = "abc agent: the owner had not answered when your turn ended, so nothing was changed."
+
+
 class Tools:
     def __init__(self, tell: Callable[[Any], None], *, state_dir: Path, cwd: str, window: Callable[[], str]) -> None:
         self.lead, self.state_dir, self.cwd, self.window = Asker(tell), state_dir, cwd, window
@@ -222,7 +234,7 @@ class Tools:
         self._links: dict[str, Link] = {}
         self._count, self._mark = 0, secrets.token_hex(2)  # of all its calls; another window's `t3` is not this one's
         self._going: set[asyncio.Task[None]] = set()
-        self._asks: dict[str, tuple[Call | Run | Poll | Need, tuple[str, str], asyncio.Future[tuple[str, str]]]] = {}  # by their ids: for what, what an "always" counts for, and the answer
+        self._asks: dict[str, tuple[Call | Run | Poll | Need | Change, tuple[str, str], asyncio.Future[tuple[str, str]]]] = {}  # by their ids: for what, what an "always" counts for, and the answer
         self._key_names: tuple[tuple[int, ...], list[str]] = ((), [])  # which writing of their file was read, and the names in it
         self._closing: set[asyncio.Task[Any]] = set()
         self._closed = False
@@ -638,6 +650,13 @@ class Tools:
         if own:
             await asyncio.to_thread(asking.keep_warned, self.state_dir)
 
+    async def agree_to_change(self, heading: str, detail: str, about: str) -> None:
+        """Waits for the owner's yes, in every mode and each time. Raises `AgentError` for a no."""
+        mark = secrets.token_hex(3)
+        question = ApprovalRequested(f"tool:change:{mark}", "other", heading, ASK_OPTIONS, tool="abc agent", detail=plain(detail),
+                                     heading=plain(heading), about=about, can_add_message=True, question="Change your files?")
+        await self._put(Change(self.lead, self.lead.chats, self.lead.turns), question, ("", mark), lambda: None)
+
     def answers(self, poll: Poll) -> str:
         """What a question of the owner's gave, for the lead."""
         return self._cut(poll.text, self.lead, poll)
@@ -709,7 +728,7 @@ class Tools:
             question=f"Let the {'sub-agent' if asker.helper else 'agent'} use this tool, with what is shown?")
         return await self._put(call, question, (name, mark), lambda: servers.allow(self.state_dir, name, tool, mark, asker.kept))
 
-    async def _put(self, call: Call | Run | Poll | Need, question: ApprovalRequested, bound: tuple[str, str], keep: Callable[[], None]) -> bool:
+    async def _put(self, call: Call | Run | Poll | Need | Change, question: ApprovalRequested, bound: tuple[str, str], keep: Callable[[], None]) -> bool:
         """Asks the owner: whether they said yes to this one, and not to its like while another was asked about. Raises
         `AgentError` for a no. `bound` is what a yes for more than once counts for, and `keep` writes one for always."""
         asker, request_id = call.asker, question.request_id

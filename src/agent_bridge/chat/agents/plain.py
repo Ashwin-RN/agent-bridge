@@ -1,8 +1,7 @@
 """A lead's own `abc agent` and `abc page` commands that need no question to the user (`unasked`): those that only
 read or manage this window's jobs, and `start` of a job that only reads, as a bridge job that only reads started
-unasked before (`launches.unasked`). `take`, `undo` and `start --mode edit` always ask,
-as does a `start` given a file (`--files`,
-`--brief-file`) outside the window's folder or one that holds secrets (`toolsvc.gate.is_secret`). `abc page` goes out
+unasked before (`launches.unasked`). For `take` and `undo` the window itself asks, each time and on every agent
+(`manager.change`). `start --mode edit` is always asked, and so is a `start` given a file (`--files`, `--brief-file`) outside the window's folder or one that holds secrets (`toolsvc.gate.is_secret`). `abc page` goes out
 to the network, so it is asked, but for a page this window has kept already (`pages/store.py`), which is read from
 what is kept.
 
@@ -117,8 +116,8 @@ def plain(line: object, folder: str, pages: Path) -> bool:
 
         source = args.source.split("#", 1)[0]
         return is_url(source) and place_file(pages, source).is_file()
-    if args.op != "start":
-        return args.op in ("list", "models", "read", "tell", "stop")
+    if args.op != "start":  # list, models, read, tell, stop; take and undo, as the window asks
+        return True
     given_files = [*args.files, *([args.brief_file] if args.brief_file else [])]
     return args.mode == "read" and not any(map(glob.has_magic, given_files)) and all(
         inside(path, folder) for path in given_files)  # what a pattern names is not told by its text

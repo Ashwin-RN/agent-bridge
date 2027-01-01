@@ -9,10 +9,12 @@ import pytest
 
 from agent_bridge.chat.agents import copies
 from agent_bridge.chat.agents.job import AgentError, RUNNING
-from agent_bridge.chat.agents.plain import plain
-from agent_bridge.chat.contract import TurnStarted
+from agent_bridge.chat.contract import ApprovalRequested, Notice, TurnStarted
 from agent_bridge.chat.scripted import ScriptedOrchestrator
+from agent_bridge.chat.tools.calls import Tools
 from test_abc_agent_command import abc_agent, shell_env
+from test_abc_agent_session import jobs_on, make  # noqa: F401 - a fixture
+from test_session import READY, Starter
 from test_abc_agent_manager import Routes, make_manager, ready, request, turn
 
 
@@ -43,9 +45,47 @@ START = ("start", "--kind", "build", "--size", "normal", "--name", "copy", "--br
          "--model", "claude:opus", "--worktree")
 
 
-@pytest.mark.parametrize("op", ["take", "undo"])
-def test_owner_is_asked(tmp_path, op):
-    assert not plain(f"abc agent {op} a1", str(tmp_path), tmp_path)
+def owner(manager, tmp_path, says="once"):
+    """The window's own questions (`tools.calls`), each answered at once with `says`: the list of them."""
+    asked = []
+
+    def tell(event):
+        if isinstance(event, ApprovalRequested):
+            asked.append(event)
+            if says:
+                asyncio.get_running_loop().call_soon(manager.tools.answered, event.request_id, says, None)
+
+    manager.tools = Tools(tell, state_dir=tmp_path / "state", cwd=str(tmp_path), window=lambda: manager.window_id)
+    return asked
+
+
+async def test_the_window_asks_the_owner_before_each_take_and_undo_whatever_the_agent(tmp_path, repo):
+    manager = make_manager(tmp_path, Routes(claude=[ScriptedOrchestrator(ready("acceptEdits"), [turn("t", "done")])]), [])
+    await manager.open()
+    try:
+        job = await manager.start(request(repo, mode="edit", worktree=True))
+        await manager.ended(job)
+        (Path(job.cwd) / "old").write_bytes(b"helper\r\n")
+        asked = owner(manager, tmp_path, "no")
+        code, _, err = await abc_agent(shell_env(manager), repo, "take", job.id)
+        assert code and "said no" in err and (repo / "old").read_bytes() == b"old\r\n"
+        assert len(asked) == 1 and "old" in asked[0].detail and job.id in asked[0].heading
+        asked = owner(manager, tmp_path, "")
+        waiting = asyncio.create_task(manager.change(job.id, undo=False))
+        while not asked:
+            await asyncio.sleep(.01)
+        (Path(job.cwd) / "old").write_bytes(b"other\r\n")  # not what the owner is looking at
+        manager.tools.answered(asked[0].request_id, "once", None)
+        with pytest.raises(AgentError, match="after the owner was asked"):
+            await waiting
+        assert (repo / "old").read_bytes() == b"old\r\n"
+        asked = owner(manager, tmp_path)
+        await manager.change(job.id, undo=False)
+        assert (repo / "old").read_bytes() == b"other\r\n"
+        await manager.change(job.id, undo=True)
+        assert (repo / "old").read_bytes() == b"old\r\n" and len(asked) == 2
+    finally:
+        await manager.close()
 
 
 async def test_refusals(tmp_path):
@@ -93,6 +133,7 @@ async def test_copy_take_conflicts_and_undo(tmp_path, repo):
     before = index.read_bytes()
     manager = make_manager(tmp_path, Routes(claude=[ScriptedOrchestrator(ready("acceptEdits"), [turn("t", "ok")])]), [])
     await manager.open()
+    owner(manager, tmp_path)
 
     async def command(*args, conflict=False):
         code, out, err = await abc_agent(shell_env(manager), folder, *args)
@@ -220,11 +261,68 @@ async def test_a_copy_kept_at_the_end_is_told_of_after_the_window_is_gone(tmp_pa
 @pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to replace an open file")
 async def test_a_file_another_program_holds_open_leaves_nothing_half_taken(tmp_path, repo):
     (repo / "a").write_bytes(b"a\n")
+    (repo / "b only").mkdir()
+    (repo / "b only/one").write_bytes(b"one\n")
     copy, folder = await copies.prepare("one", str(repo), tmp_path / "state")
     for name, text in (("a", b"A\n"), ("a new one", b"n\n"), ("old", b"OLD\r\n")):
         (Path(folder) / name).write_bytes(text)
+    (Path(folder) / "b only/one").unlink()  # Git takes the emptied folder away
     with (repo / "old").open("rb"), pytest.raises(AgentError):
         copy.change(False)
     assert (repo / "a").read_bytes() == b"a\n" and (repo / "old").read_bytes() == b"old\r\n"
-    assert not (repo / "a new one").exists()
+    assert not (repo / "a new one").exists() and (repo / "b only/one").read_bytes() == b"one\n"
     assert copy.change(False).startswith("Took changes") and (repo / "a").read_bytes() == b"A\n"
+
+
+async def test_a_clear_with_work_not_taken_goes_on_and_tells_where_it_is(make, tmp_path, repo):  # noqa: F811
+    one, window = await make(Starter(tmp_path, claude=[ScriptedOrchestrator(READY), ScriptedOrchestrator(READY)]), "claude")
+    jobs_on(one, tmp_path, claude=[ScriptedOrchestrator(ready("acceptEdits"), [turn("t", "done")])])
+    one.jobs.cwd = str(tmp_path)
+    job = await one.jobs.start(request(repo, mode="edit", worktree=True))
+    await one.jobs.ended(job)
+    (Path(job.cwd) / "old").write_bytes(b"not taken\r\n")
+    await one.jobs.forget()
+    assert any(isinstance(event, Notice) and job.cwd in event.text for event in window.told)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are of Windows")
+async def test_a_junction_brings_in_nothing_from_outside_and_files_named_through_one_are_the_copys(tmp_path, repo):
+    outside, way = tmp_path / ".codex", tmp_path / "way in"
+    outside.mkdir()
+    (outside / "config.toml").write_bytes(b"token")
+    for link, to in ((repo / "j", outside), (way, repo)):
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(to)], check=True, capture_output=True)
+    manager = make_manager(tmp_path, Routes(claude=[ScriptedOrchestrator(ready("acceptEdits"), [turn("t", "done")])]), [])
+    manager.cwd = str(way)
+    try:
+        job = await manager.start(request(way, mode="edit", worktree=True, files=(str(way / "old"),)))
+        await manager.ended(job)
+        assert not (job.copy.path / "j/config.toml").exists() and job.copy.omitted.count("j/config.toml") == 1
+        assert Path(job.scope.files[0].path) == job.copy.path / "old"
+    finally:
+        await manager.close()
+
+
+@pytest.mark.parametrize("leave", ["forget", "close"])
+async def test_a_copy_still_being_made_when_the_conversation_is_left_is_not_left_behind(tmp_path, repo, monkeypatch, leave):
+    manager = make_manager(tmp_path, Routes(claude=[ScriptedOrchestrator(ready("acceptEdits"), [turn("t", "done")])]), [])
+    real, made, go = copies.prepare, asyncio.Event(), asyncio.Event()
+
+    async def slow(*args):
+        done = await real(*args)
+        made.set()
+        await go.wait()
+        return done
+
+    monkeypatch.setattr(copies, "prepare", slow)
+    starting = asyncio.create_task(manager.start(request(repo, mode="edit", worktree=True)))
+    await made.wait()
+    leaving = asyncio.create_task(getattr(manager, leave)())
+    await asyncio.sleep(.05)
+    go.set()
+    with pytest.raises(AgentError, match="left"):
+        await starting
+    await leaving
+    assert not manager.jobs
+    assert git(repo, "worktree", "list", "--porcelain").count(b"worktree ") == 1
+    await manager.close()

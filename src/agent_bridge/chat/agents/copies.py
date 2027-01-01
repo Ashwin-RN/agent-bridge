@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from agent_bridge import runners
-from agent_bridge.chat.agents import scope
 from agent_bridge.chat.agents.job import AgentError
 from agent_bridge.chat.agents.wire import DROP_FOLDER
 from agent_bridge.toolsvc.gate import is_secret
@@ -42,12 +41,16 @@ def _snapshot(root: Path, start: str, state: Path | None = None) -> tuple[str, l
         _git(root, "read-tree", start, index=index)
         names = _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", index=index)
         omitted = []
+        real: dict[Path, str] = {}  # where each folder leads: Git goes into a Windows junction as into a folder
         for raw in names.split(b"\0"):
             if raw:
                 name = os.fsdecode(raw)
-                parts = Path(name).parts
-                link = (root / name).is_symlink()
-                if DROP_FOLDER in parts or is_secret(parts) or link and scope.secret(str(root / name), str(root)):
+                parts, path = Path(name).parts, root / name
+                if path.parent not in real:
+                    real[path.parent] = os.path.realpath(path.parent)
+                leads = Path(os.path.realpath(path) if path.is_symlink() else os.path.join(real[path.parent], path.name))
+                if (DROP_FOLDER in parts or is_secret(parts) or not leads.is_relative_to(root)
+                        or is_secret(leads.relative_to(root).parts)):
                     omitted.append(name)
         paths = [".", *(":(exclude,literal)" + name for name in omitted)]
         if state and state != root and state.is_relative_to(root):
@@ -100,9 +103,16 @@ class Copy:
             raise AgentError(f"abc agent: the repository moved. Check {self.path}")
         return _snapshot(self.path, self.base)
 
-    def change(self, undo: bool) -> str:
-        """Keep the old tree with each patch so undo also restores the next take's starting point."""
-        aside = ""
+    def plan(self, undo: bool) -> tuple[str, list[str]]:
+        """What a take or an undo would do now: the tree it leads to, and the files it changes."""
+        target = (self.taken[-1].base if self.taken else self.base) if undo else self._current()[0]
+        files = _git(self.lead, "diff-tree", "-r", "--no-renames", "--name-only", "-z", self.base, target, "--")
+        return target, [os.fsdecode(raw) for raw in files.split(b"\0") if raw]
+
+    def change(self, undo: bool, agreed: str | None = None) -> str:
+        """Keep the old tree with each patch so undo also restores the next take's starting point. `agreed` is the tree
+        the owner said yes to (`plan`)."""
+        aside, again = "", "abc agent: the files changed after the owner was asked. Run the command again."
         if undo:
             if _root(self.lead) != self.lead:
                 raise AgentError(f"abc agent: the repository moved. Check {self.path}")
@@ -110,11 +120,16 @@ class Copy:
                 return "Nothing to undo."
             last = self.taken[-1]
             target, saved = last.base, last.patch
+            if agreed not in (None, target):
+                raise AgentError(again)
             patch = saved.read_bytes()
         else:
             target, left = self._current()
+            if agreed not in (None, target):
+                raise AgentError(again)
             if left:
-                aside = f"\nNot taken, as they may hold secrets: {', '.join(left)}. They are in {self.path}"
+                aside = ("\nNot taken, as they may hold secrets or lie outside the project: "
+                         f"{', '.join(left)}. They are in {self.path}")
             if target == self.base:
                 return "Nothing to take." + aside
             patch = _git(self.path, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
@@ -129,17 +144,28 @@ class Copy:
         names = ", ".join(paths)
         before = {name: _bytes(self.lead / name) for name in paths}
         fresh = {name for name in paths if not os.path.lexists(self.lead / name)}
+        links = {name: os.readlink(self.lead / name) for name in paths if (self.lead / name).is_symlink()}
         args = ["-c", "apply.ignoreWhitespace=no", "apply", "--whitespace=nowarn", *(["--reverse"] if undo else [])]
         try:
             _git(self.lead, *args, "--check", data=patch)
             _git(self.lead, *args, data=patch)
         except (AgentError, subprocess.TimeoutExpired) as exc:
+            stuck = []
             for name, held in before.items():  # Git may have stopped half way, at a file another program holds open
                 path = self.lead / name
-                if held is not None and _bytes(path) != held:
-                    path.write_bytes(held)
-                elif name in fresh:
-                    path.unlink(missing_ok=True)
+                try:
+                    if held is not None and _bytes(path) != held:
+                        path.parent.mkdir(parents=True, exist_ok=True)  # Git removes a folder it emptied
+                        path.write_bytes(held)
+                    elif name in fresh:
+                        path.unlink(missing_ok=True)
+                    elif name in links and not os.path.lexists(path):
+                        path.symlink_to(links[name])
+                except OSError:
+                    stuck.append(name)
+            if stuck:
+                raise AgentError(f"abc agent: stopped half way, and these could not be put back: {', '.join(stuck)}. "
+                                 f"The patch is {saved}, the worktree {self.path}") from exc
             if not undo:
                 saved.unlink(missing_ok=True)
             raise AgentError(f"abc agent: patch for {names} did not fit. Worktree: {self.path}. {exc}") from exc

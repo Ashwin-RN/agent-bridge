@@ -82,6 +82,10 @@ def queued(max_running: int) -> str:
     return f"when another job ends ({max_running} run at a time, and one that edits the same folder)"
 
 
+def some(names: list[str], most: int = 20) -> str:
+    return ", ".join(names[:most]) + (f" and {len(names) - most} more" if len(names) > most else "")
+
+
 def started(job: Job, max_running: int) -> tuple[str, dict[str, Any]]:
     lines = [f"Started {job.id} ({job.name}) on {model_words(job)}."]
     if job.scope.files:
@@ -94,7 +98,7 @@ def started(job: Job, max_running: int) -> tuple[str, dict[str, Any]]:
         data.update(worktree=str(job.copy.path), omitted=job.copy.omitted)
         lines.append(f"Worktree: {job.copy.path}")
         if job.copy.omitted:
-            lines.append("Left out possible secrets: " + ", ".join(job.copy.omitted))
+            lines.append("Left out, as they may hold secrets or lie outside the project: " + some(job.copy.omitted))
     return "\n".join(lines), data
 
 

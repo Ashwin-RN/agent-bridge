@@ -197,7 +197,8 @@ def count(entries: list[str], cwd: str) -> Scope:
 def in_copy(given: Scope, lead: Path, copy: Path, cwd: str) -> Scope:
     """Count the files again where the job will read them, keeping line ranges."""
     def there(name: str) -> str:  # a file from outside the project stays where it is
-        return str(copy / Path(name).relative_to(lead)) if Path(name).is_relative_to(lead) else name
+        real = Path(os.path.realpath(os.path.dirname(name)), os.path.basename(name))  # the window may be open by way of a link
+        return str(copy / real.relative_to(lead)) if real.is_relative_to(lead) else name
 
     entries = []
     for one in given.files:

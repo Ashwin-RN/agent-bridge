@@ -224,10 +224,11 @@ In abc's window the agent you talk to can give work to another agent, on any pla
 - **What you see.** Each job has a row under the prompt with its model, its time and its latest step. Ctrl+T goes to the rows and Enter opens a job's whole conversation; what you write there goes to that job, into its running turn where its agent can take it, else as its next message. The agent that started it is told when it ends.
 - **What it may do.** A job reads only, unless it was started with `--mode edit`; then what its agent asks is asked of you. One job at a time edits a folder, and four run at once; the others wait.
 - **Separate edits.** Add `--mode edit --worktree` in a Git project to let several helpers edit at once.
-  Each starts with your current files, including uncommitted changes. abc lists possible secrets it leaves out.
+  Each starts with your current files, including uncommitted changes. abc lists what it leaves out: possible secrets, and what lies outside the project.
   When a helper stops, `abc agent take ID` brings its changes into your files without staging them.
   Take again for later changes. Each `abc agent undo ID` reverses one take. You can take the changes again.
-  Both commands ask in modes that ask for permission. If a patch no longer fits, neither changes anything.
+  abc asks you before each of them, in every permission mode, and names the files. If a patch no longer fits,
+  neither changes anything.
   When you leave, abc keeps copies with outstanding work and tells you where they are.
 - **What it read.** With its answer comes a line that says how much of the files it was given came up in what its tools showed it, and which parts did not. It is counted from the tools' own output, not from what the job says.
 

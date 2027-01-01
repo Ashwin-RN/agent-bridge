@@ -77,6 +77,34 @@ async def test_what_was_found_for_a_message_that_did_not_go_is_found_for_the_nex
     await one.close()
 
 
+async def test_a_message_that_fails_right_after_a_fresh_start_leaves_the_new_session_open_to_what_was_set_aside(
+        state, project, tmp_path):  # noqa: F811
+    seed_record(state, project)
+    cold(state)
+    agent = ScriptedOrchestrator(claude_ready(S1, project), [clear_turn(project), *(said("ok", f"t{n}") for n in range(3))])
+    one, window = await opened(tmp_path, Recorded(state, project, agent))
+    real, tried = agent.send, []
+
+    async def refuses_once(text, attachments=()):
+        if not text.startswith("/clear"):
+            tried.append(text)
+            if len(tried) == 1:
+                raise OrchestratorError("not now")
+        await real(text, attachments)
+
+    agent.send = refuses_once
+    try:
+        await one.submit(ASK)
+    except OrchestratorError:
+        pass
+    await until_sent(tried, 1)
+    assert one.agent.asked != S1 and one.agent.given == set()
+    await one.submit(LATER)
+    await until_sent(tried, 2)
+    assert handover.EARLIER in tried[1]
+    await one.close()
+
+
 async def until_sent(tried, count):
     async with asyncio.timeout(8):
         while len(tried) < count:

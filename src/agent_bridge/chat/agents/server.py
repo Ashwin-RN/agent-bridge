@@ -222,7 +222,7 @@ class AgentServer:
             return await manager.models()
         job_id = _text(args, "id")
         if op in ("take", "undo"):
-            line = await (manager.take(job_id) if op == "take" else manager.undo(job_id))
+            line = await manager.change(job_id, undo=op == "undo")
             return line, {"id": job_id, "result": line}
         if op == "read":
             offset = args.get("offset")

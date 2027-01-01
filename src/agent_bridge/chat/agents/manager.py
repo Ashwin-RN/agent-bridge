@@ -80,6 +80,8 @@ from agent_bridge.pick import REST_SECONDS
 from agent_bridge.stream_events import StreamEvent
 
 MAX_RUNNING = 4  # jobs whose sessions start at once; more wait their turn
+CHANGE_WAIT = 90.0  # for the owner's answer to a take, in one command: an agent's shell ends one after two minutes
+CHANGE_NAMED = 30  # files named in that question
 CLOSE_SECONDS = 5.0  # for each session to close, and for its events to end after
 TELL_WAIT = 3.0  # how long `tell` waits to say whether a message went into the running turn
 START_TRIES = 3  # models tried for a job whose picked model's route did not start
@@ -152,6 +154,8 @@ class AgentManager:
         self.jobs: dict[str, Job] = {}
         self._count = 0
         self.kept: list[str] = []  # a line for each worktree left behind, also for the terminal once the window is gone
+        self._changes: dict[tuple[str, bool], asyncio.Task[str]] = {}  # takes and undos the owner is asked about, by job
+        self._talks = 0  # how many conversations were left
         self._applying = asyncio.Lock()  # all copies write back to the same folder
         self._resting: dict[str, float] = {}  # pools that refused a job for their limits, and until when none is picked
         self.traces: list[SessionTrace] = []  # the counts of each job's sessions, for the lead's `/usage`
@@ -251,7 +255,12 @@ class AgentManager:
         job_id = f"a{self._count}"
         copy = None
         if request.worktree:
-            copy, cwd = await copies.prepare(f"{self.window_id}-{job_id}", cwd, self.state_dir)
+            talk = self._talks
+            async with self._applying:  # not in the middle of a take
+                copy, cwd = await copies.prepare(f"{self.window_id}-{job_id}", cwd, self.state_dir)
+            if self._closed or talk != self._talks:
+                await asyncio.to_thread(copy.remove_if_taken)
+                raise AgentError("abc agent: the conversation was left, so the job was not started.")
             if request.files:
                 given = await asyncio.to_thread(scoping.in_copy, given, copy.lead, copy.path, cwd)
         reads = await asyncio.to_thread(ReadRecord, given, cwd)
@@ -765,29 +774,64 @@ class AgentManager:
             pass
         job.read_run = job.run
 
+    async def change(self, job_id: str, *, undo: bool) -> str:
+        """`take` or `undo` for the lead, once the owner said yes to the files it changes. The same command again waits on
+        for an answer that has not come."""
+        job, key = self.job(job_id), (job_id, undo)
+        task = self._changes.get(key)
+        if task is None or task.done() and (task.cancelled() or task.exception()):  # a no, or a turn that ended: asked anew
+            if self.tools is None:
+                raise AgentError("abc agent: the owner cannot be asked here, so nothing was changed.")
+            task = self._changes[key] = asyncio.create_task(self._ask_to_change(job, undo))
+        done, _ = await asyncio.wait({task}, timeout=CHANGE_WAIT)
+        if not done:
+            return "The owner has not answered yet, and nothing is changed. Run the same command again to wait on."
+        if self._changes.get(key) is task:
+            del self._changes[key]
+        return task.result()
+
+    async def _ask_to_change(self, job: Job, undo: bool) -> str:
+        self._can_change(job)
+        try:
+            async with self._applying:
+                target, names = await asyncio.to_thread(job.copy.plan, undo)  # type: ignore[union-attr]
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            raise AgentError(f"abc agent: {exc}") from exc
+        if names:
+            listed = "\n".join(names[:CHANGE_NAMED]) + (f"\nand {len(names) - CHANGE_NAMED} more" if len(names) > CHANGE_NAMED else "")
+            await self.tools.agree_to_change(
+                f"{'Take back out' if undo else 'Bring over'} the changes of {job.id} ({job.name})", listed,
+                "These files of yours are put back as they were before the last take." if undo
+                else "These files of yours are changed. `abc agent undo` takes it back out.")
+        return await self._change(job, undo, target)
+
+    def _can_change(self, job: Job) -> None:
+        if not job.copy:
+            raise AgentError(f"abc agent: {job.id} has no worktree.")
+        if job.state != ENDED or job.copy.busy or self._closed:
+            raise AgentError(f"abc agent: {job.id} is still running or busy.")
+
     async def take(self, job_id: str) -> str:
         return await self._change(self.job(job_id), False)
 
     async def undo(self, job_id: str) -> str:
         return await self._change(self.job(job_id), True)
 
-    async def _change(self, job: Job, undo: bool) -> str:
-        copy = job.copy
-        if not copy:
-            raise AgentError(f"abc agent: {job.id} has no worktree.")
-        if job.state != ENDED or copy.busy or self._closed:
-            raise AgentError(f"abc agent: {job.id} is still running or busy.")
+    async def _change(self, job: Job, undo: bool, agreed: str | None = None) -> str:
+        self._can_change(job)
+        copy = cast(copies.Copy, job.copy)
         copy.busy = True
         try:
             async with self._applying:
                 if self._closed or self.jobs.get(job.id) is not job:
                     raise AgentError(f"abc agent: {job.id} is closing.")
-                work = asyncio.create_task(asyncio.to_thread(copy.change, undo))
+                work = asyncio.create_task(asyncio.to_thread(copy.change, undo, agreed))
                 try:
                     return await asyncio.shield(work)
                 except asyncio.CancelledError:
                     copy.uncertain = True
-                    await work
+                    await asyncio.gather(work, return_exceptions=True)  # to its end: never a change cut off half way
+                    copy.uncertain = False
                     raise
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             raise AgentError(f"abc agent: check {copy.path}. {exc}") from exc
@@ -918,6 +962,10 @@ class AgentManager:
         for job in left:
             self._stopping(job)
         self.jobs.clear()
+        self._talks += 1
+        for task in self._changes.values():
+            task.cancel()
+        self._changes.clear()
         self.traces = []
         self._left += left
         return self._stop_left(left)
@@ -943,8 +991,17 @@ class AgentManager:
         copy, job.copy = job.copy, None
         if copy is None:
             return
-        if (copy.busy or not job.session_over or job.pump and not job.pump.done()
-                or not await asyncio.to_thread(copy.remove_if_taken)):
+        try:
+            await asyncio.wait_for(self._applying.acquire(), CLOSE_SECONDS)  # a take under way ends first
+        except TimeoutError:
+            gone = False
+        else:
+            try:
+                gone = (not copy.busy and job.session_over and not (job.pump and not job.pump.done())
+                        and await asyncio.to_thread(copy.remove_if_taken))
+            finally:
+                self._applying.release()
+        if not gone:
             self.kept.append(f"{job.id} ({job.name}) has work that was not taken. It is kept at {copy.path}")
             self.emit(Notice(self.kept[-1]))
 
@@ -958,6 +1015,8 @@ class AgentManager:
             await asyncio.wait({self._fresh}, timeout=CLOSE_SECONDS)
         if self._server is not None:
             await self._server.close()
+        for task in self._changes.values():
+            task.cancel()
         stopped = await self._stop_all([*self.jobs.values(), *self._left])
         if self._tasks:
             await asyncio.wait(self._tasks, timeout=CLOSE_SECONDS)

@@ -717,3 +717,13 @@ One added line asked Codex jobs to combine reads that do not depend on each othe
 - A folder such as `__pycache__` kept a copy for ever.
 
 The tests use real Git in temporary folders and scripted helpers. Not checked: a real agent working in such a copy, and macOS or Linux.
+
+**Review of the seven changes of this branch** (Gemini 4 Neon at high, read only, 9 minutes): seven findings, all found right in the code, repaired, and each held by a test that was seen failing without its repair:
+
+- Keeping a copy with untaken work ended the conversation with an error, as the window took the line for a job's event.
+- A take that stopped half way did not put back a file whose folder Git had removed.
+- On agents that run a command in the project without asking, take and undo ran unasked. The window asks now, each time and on every agent, and names the files; what changes after the question is not taken.
+- Files behind a Windows junction that leads out of the project, such as into `.codex`, were copied.
+- With the project opened through a junction, `--files` named the owner's own files to the helper.
+- A conversation left while a copy was being made, or while a take was under way, could leave the copy behind or call it untaken.
+- A message that failed just after a fresh start could close the new session to what had been set aside.

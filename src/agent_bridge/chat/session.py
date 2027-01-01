@@ -917,6 +917,13 @@ class Session:
         self.busy = True
         self._preparing, self._stopped = True, False
         before = agent.given if agent.given is None else set(agent.given), agent.asked
+
+        def take_back() -> None:  # what was found for the message did not go with it
+            if agent.asked == before[1]:
+                agent.given = before[0]
+            elif agent.given is not None:  # the session began, or was first looked at, for this message
+                agent.given = set()
+
         self._working()  # before anything slow
         carrying = own and agent.carry is not None and not text.lstrip().startswith("/")
         try:
@@ -948,7 +955,7 @@ class Session:
                     self.guesser.withdraw(guessed)
                 raise
         except Busy:
-            agent.given, agent.asked = before  # what was found for the message did not go with it
+            take_back()
             if self.turn is not None:  # a turn the route started that this side has not seen: it waits behind it
                 if own:
                     self.queue.insert(0, text)
@@ -960,7 +967,7 @@ class Session:
             self._working()
             raise
         except BaseException:
-            agent.given, agent.asked = before
+            take_back()
             self._preparing = False
             self.busy = self.turn is not None
             self._working()
@@ -1540,7 +1547,9 @@ class Session:
     # --- abc's own sub-agents ---
 
     def _job_event(self, event: Any) -> None:
-        if event.task_id in self.jobs.jobs:  # not one of a conversation left, being stopped: its row is gone
+        if isinstance(event, Notice):
+            self.tell(event)
+        elif event.task_id in self.jobs.jobs:  # not one of a conversation left, being stopped: its row is gone
             self._task(event)
             self._file_job(event)
 
