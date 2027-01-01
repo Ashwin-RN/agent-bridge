@@ -214,13 +214,21 @@ works.
 
 In abc's window the agent you talk to can give work to another agent, on any plan you have, by a command in its own shell. abc starts the job itself, on a live session; the bridge and MCP have no part in it. The agent is told of the command in a few lines at its start.
 
-- **The commands.** `abc agent start --kind KIND --size small|normal|large --name NAME --files PATH... --brief "..."`, then `list`, `read ID`, `tell ID --text "..."` and `stop ID`. `--files` takes files, folders, a part of a file (`PATH:START-END`) and patterns (`src/*.py`).
+- **The commands.** `abc agent start --kind KIND --size small|normal|large --name NAME --files PATH... --brief "..."`,
+  then `list`, `read ID`, `tell ID --text "..."` and `stop ID`. For a separate copy, use `take ID` and `undo ID`.
+  `--files` takes files, folders, a part of a file (`PATH:START-END`) and patterns (`src/*.py`).
 - **Which model.** abc picks it in code, from the kind and size of the job, the public scores and what is left of each plan, its week and its five hours (`/jobs` shows and changes it). Of the models that are good enough and cost about the same, the best one gets the job. Low effort is picked only for looking things up and reading.
 - **The agent's own choice.** The agent you talk to may choose the model itself with `--model NAME --why REASON`; the job's row then shows the reason. For a model it says you named, the row says that too, so you can see it if you did not. `abc agent models` gives it a list to choose from: each model with what it is good for, where it is weak, how it scores and what it takes of its plan, and what is left of the plan. What you said comes first: a model you named, then your choice in `/jobs`, then the agent's. It cannot choose a model you avoid, or one on a plan that is all but used up.
 - **How they did.** abc counts, for each kind of job and each model, how many jobs were done, failed or were stopped, how many were given more to do afterwards, and their tokens without those from the cache. `/jobs` shows it, with the bridge's jobs for which it picked the model. The counts stay on your PC and do not change what is picked. For abc's own jobs they are part of [abc's record](#abcs-record-tracing-and-abc-migrate): there are none before `abc migrate --apply`, nor with `tracing` off.
 - **How much work.** abc counts the files before it starts. Over 15,000 lines it refuses and gives a split into smaller jobs, unless `--whole` is given.
 - **What you see.** Each job has a row under the prompt with its model, its time and its latest step. Ctrl+T goes to the rows and Enter opens a job's whole conversation; what you write there goes to that job, into its running turn where its agent can take it, else as its next message. The agent that started it is told when it ends.
 - **What it may do.** A job reads only, unless it was started with `--mode edit`; then what its agent asks is asked of you. One job at a time edits a folder, and four run at once; the others wait.
+- **Separate edits.** Add `--mode edit --worktree` in a Git project to let several helpers edit at once.
+  Each starts with your current files, including uncommitted changes. abc lists possible secrets it leaves out.
+  When a helper stops, `abc agent take ID` brings its changes into your files without staging them.
+  Take again for later changes. Each `abc agent undo ID` reverses one take. You can take the changes again.
+  Both commands ask in modes that ask for permission. If a patch no longer fits, neither changes anything.
+  When you leave, abc keeps copies with outstanding work and tells you where they are.
 - **What it read.** With its answer comes a line that says how much of the files it was given came up in what its tools showed it, and which parts did not. It is counted from the tools' own output, not from what the job says.
 
 ### Work in stages: `abc.md` and `/run`

@@ -578,6 +578,7 @@ async def prepare_job_worktree(
     existing_worktree_commit: str | None = None,
     deadline: float | None = None,
     on_worktree_planned: OnWorktreePlannedCallback | None = None,
+    defer_checkout: bool = False,
 ) -> dict[str, str | None]:
     """Deterministically assign or reuse a per-job Git worktree BEFORE launching the subagent."""
     def _budget(cap: float = 15.0) -> float:
@@ -693,9 +694,10 @@ async def prepare_job_worktree(
             )
 
         last_err = ""
+        checkout = ["--no-checkout"] if defer_checkout else []
         for attempt in range(4):
             rc_add, _out_add, err_add = await _run_git(
-                ["worktree", "add", "-b", wt_branch, str(wt_root), head_commit],
+                ["worktree", "add", *checkout, "-b", wt_branch, str(wt_root), head_commit],
                 cwd=str(repo_root),
                 timeout_seconds=_budget(20.0),
             )

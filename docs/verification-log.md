@@ -705,3 +705,15 @@ One added line asked Codex jobs to combine reads that do not depend on each othe
 
 - **Vim editing of the prompt box is gone:** `vim.rs` (1,475 lines), its hooks in the prompt and the editor, its row in `/config` and its setting. A `vim` key left in a settings file is an unknown key: it stays in the file and does nothing. Two window tests of the vim keys went with it. The tests of the settings and of the `/config` list that used `vim` as their example use the theme or the strip.
 - **The aim of 75% fewer tokens is replaced** in `AGENTS.md` by two of total cost: 30% less with the same model and effort on long work, 60% less with abc choosing them. No study was found that reaches 75% with the model, the effort and the quality unchanged. HarnessTax (arXiv 2612.05657) has Claude Code at 2.1 times the cost of a four-tool agent in one test and level with it in another; a maker's own measurement (arXiv 2612.11850) has 28% to 51% less than its earlier version, and 65% less than Claude Code on Opus by sending work to a smaller model; shorter command output raised the bill by 6.8% (arXiv 2607.12161).
+
+## A copy of its own for an editing helper (2026-12-31 to 2027-01-01, Windows 11, branch `abc-fixes`)
+
+`abc agent start --mode edit --worktree` gives a helper its own copy of the project as it stands, `abc agent take ID` brings its changes over and `abc agent undo ID` takes them back out; both always ask the owner. Built by one Codex job (GPT-6.3 Astra at medium, 11 minutes), then read and tested here. That reading found these faults, now repaired and each held by a test:
+
+- A take gave a file with Unix line ends Windows ones under `core.autocrlf`, and an undo did not give back the same bytes.
+- A file held open by another program left a take half done. Now all files go back.
+- A file the helper made that may hold secrets was left out without a word. It is named now.
+- The line on a copy that is kept went to a window already gone. It is printed in the terminal now.
+- A folder such as `__pycache__` kept a copy for ever.
+
+The tests use real Git in temporary folders and scripted helpers. Not checked: a real agent working in such a copy, and macOS or Linux.

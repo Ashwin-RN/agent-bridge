@@ -89,7 +89,13 @@ def started(job: Job, max_running: int) -> tuple[str, dict[str, Any]]:
     if job.state == QUEUED:
         lines.append(f"Queued: it starts {queued(max_running)}.")
     lines.append(f"Its answer: abc agent read {job.id} --wait 300")
-    return "\n".join(lines), view(job)
+    data = view(job)
+    if job.copy:
+        data.update(worktree=str(job.copy.path), omitted=job.copy.omitted)
+        lines.append(f"Worktree: {job.copy.path}")
+        if job.copy.omitted:
+            lines.append("Left out possible secrets: " + ", ".join(job.copy.omitted))
+    return "\n".join(lines), data
 
 
 def listing(jobs: Iterable[Job]) -> tuple[str, dict[str, Any]]:

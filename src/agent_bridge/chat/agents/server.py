@@ -45,7 +45,7 @@ HOST = "127.0.0.1"
 DROP_POLL = 0.1
 DROP_KEPT = 10.0  # a reply its command has not taken by then: the command has ended
 IGNORED = ".gitignore"
-OPS = frozenset({"start", "list", "models", "read", "tell", "stop", "page", "tool", "key", "ask"})  # `page`: `abc page` (`chat/pages`); `tool`, `key`, `ask`: `abc tool`, `abc key`, `abc ask` (`chat/tools`)
+OPS = frozenset({"start", "list", "models", "read", "tell", "stop", "take", "undo", "page", "tool", "key", "ask"})
 JOB_ONLY = "abc agent: a job cannot do that: its pass is for `abc tool` and `abc key` alone."
 NO_TOKEN = "abc agent: refused: the request did not carry this window's token."
 
@@ -214,13 +214,16 @@ class AgentServer:
             request = StartRequest(kind=_text(args, "kind"), size=_text(args, "size"), name=_text(args, "name"),
                                    brief=_text(args, "brief"), files=tuple(files), mode=_text(args, "mode") or "read",
                                    model=_text(args, "model") or None, why=_text(args, "why"),
-                                   whole=bool(args.get("whole")), cwd=cwd)
+                                   whole=bool(args.get("whole")), cwd=cwd, worktree=bool(args.get("worktree")))
             return replies.started(await manager.start(request), manager.max_running)
         if op == "list":
             return replies.listing(manager.jobs.values())
         if op == "models":
             return await manager.models()
         job_id = _text(args, "id")
+        if op in ("take", "undo"):
+            line = await (manager.take(job_id) if op == "take" else manager.undo(job_id))
+            return line, {"id": job_id, "result": line}
         if op == "read":
             offset = args.get("offset")
             if offset is not None and (not isinstance(offset, int) or isinstance(offset, bool)):

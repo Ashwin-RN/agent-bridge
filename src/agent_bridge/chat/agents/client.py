@@ -6,6 +6,8 @@
     abc agent read a1 --wait 120
     abc agent tell a1 --text "Look at the token check too."
     abc agent stop a1
+    abc agent take a1
+    abc agent undo a1
 
 It only talks to the window that started the lead (`wire.py`): the address and the token come from the environment
 the window gave the lead's process. Everything else (the model, the count, the job) is the window's work, so this
@@ -50,6 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="read (the default): changes nothing; edit: may change files, asking the owner")
     start.add_argument("--model", help="a model the owner named, or your own choice with --why")
     start.add_argument("--why", help="why you chose this model yourself; `abc agent models` lists them")
+    start.add_argument("--worktree", action="store_true", help="edit in a separate Git worktree with --mode edit")
     start.add_argument("--whole", action="store_true", help="start even when the files are over the limit")
     start.add_argument("--brief", help="the brief, in place of stdin")
     start.add_argument("--brief-file", help="a file holding the brief, in place of stdin")
@@ -74,6 +77,11 @@ def build_parser() -> argparse.ArgumentParser:
     tell.add_argument("--text", help="the message, in place of stdin")
     tell.add_argument("--json", action="store_true")
 
+    for op, help_text in (("take", "bring a finished job's changes here"), ("undo", "reverse its last take")):
+        change = sub.add_parser(op, help=help_text)
+        change.add_argument("id")
+        change.add_argument("--json", action="store_true")
+
     stop = sub.add_parser("stop", help="stop a job")
     stop.add_argument("id")
     stop.add_argument("--json", action="store_true")
@@ -90,6 +98,8 @@ def _stdin_text(stdin: Any) -> str:
 def _request_args(args: argparse.Namespace, stdin: Any) -> tuple[dict[str, Any] | None, str | None]:
     """What the window is sent for the command, or None and a line saying what is missing."""
     if args.op == "start":
+        if args.worktree and args.mode != "edit":
+            return None, "abc agent: --worktree needs --mode edit."
         if args.why is not None and not args.why.strip():
             return None, NO_REASON
         if args.why and not (args.model or "").strip():
@@ -107,7 +117,8 @@ def _request_args(args: argparse.Namespace, stdin: Any) -> tuple[dict[str, Any] 
         if not brief.strip():
             return None, NO_BRIEF
         return {"kind": args.kind, "size": args.size, "name": args.name, "files": [path for entry in args.files for path in _paths(entry)],
-                "mode": args.mode, "model": args.model, "why": args.why or "", "whole": args.whole, "brief": brief}, None
+                "mode": args.mode, "model": args.model, "why": args.why or "", "whole": args.whole,
+                "worktree": args.worktree, "brief": brief}, None
     if args.op in ("list", "models"):
         return {}, None
     if args.op == "read":
@@ -159,7 +170,7 @@ def main(argv: Sequence[str] | None = None, *, environ: Any = None, stdin: Any =
     if sent is None:
         print(problem, file=stderr)
         return 2
-    timeout = float(sent.get("wait") or 0.0) + SLACK_SECONDS + (60.0 if args.op == "start" else 0.0)
+    timeout = float(sent.get("wait") or 0.0) + SLACK_SECONDS + (60.0 if args.op in ("start", "take", "undo") else 0.0)
     try:
         reply = wire.request(address, token, args.op, sent, cwd=os.getcwd(), timeout=timeout,
                              drop=(environ.get(wire.DROP_ENV) or "").strip())

@@ -37,6 +37,7 @@ import dataclasses
 import os
 import re
 import secrets
+import subprocess
 import time
 from collections.abc import Callable, Coroutine, Sequence
 from pathlib import Path
@@ -44,7 +45,7 @@ from typing import Any, cast
 
 from agent_bridge import pick
 from agent_bridge.chat import skills
-from agent_bridge.chat.agents import catalog, replies, routes, scope as scoping, tally, wire
+from agent_bridge.chat.agents import catalog, copies, replies, routes, scope as scoping, tally, wire
 from agent_bridge.chat.agents.choose import ChooseError, Chosen, choose
 from agent_bridge.chat.agents.job import (ENDED, QUEUED, RUNNING, STARTING, WAITING, AgentError, Job, StartRequest,
                                           one_line, step_line)
@@ -150,6 +151,8 @@ class AgentManager:
         self.window_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
         self.jobs: dict[str, Job] = {}
         self._count = 0
+        self.kept: list[str] = []  # a line for each worktree left behind, also for the terminal once the window is gone
+        self._applying = asyncio.Lock()  # all copies write back to the same folder
         self._resting: dict[str, float] = {}  # pools that refused a job for their limits, and until when none is picked
         self.traces: list[SessionTrace] = []  # the counts of each job's sessions, for the lead's `/usage`
         self._left: list[Job] = []  # the jobs of conversations left (`forget`), stopped
@@ -227,6 +230,8 @@ class AgentManager:
             raise AgentError("abc agent: the brief is empty.", 2)
         if request.mode not in (routes.READ, routes.EDIT):
             raise AgentError("abc agent: --mode is read or edit.", 2)
+        if request.worktree and request.mode != routes.EDIT:
+            raise AgentError("abc agent: --worktree needs --mode edit.", 2)
         cwd = request.cwd or self.cwd
         if not inside(cwd, self.cwd):  # what names files from elsewhere was not seen as that when it was let through
             raise AgentError(f"abc agent: start a job from the window's folder ({self.cwd}) or one inside it. A file "
@@ -242,10 +247,16 @@ class AgentManager:
         reason = one_line("".join(c if c.isprintable() else " " for c in request.why), REASON_MOST)
         chosen = await asyncio.to_thread(self._choose, request.kind, request.size, request.model, reason)
         self._freshen()  # for the next pick: no job waits for it
-        reads = await asyncio.to_thread(ReadRecord, given, cwd)
         self._count += 1
-        job = Job(f"a{self._count}", name, request.kind, request.size, request.mode, request.brief, cwd, given,
-                  chosen, reads, self.lead_session())
+        job_id = f"a{self._count}"
+        copy = None
+        if request.worktree:
+            copy, cwd = await copies.prepare(f"{self.window_id}-{job_id}", cwd, self.state_dir)
+            if request.files:
+                given = await asyncio.to_thread(scoping.in_copy, given, copy.lead, copy.path, cwd)
+        reads = await asyncio.to_thread(ReadRecord, given, cwd)
+        job = Job(job_id, name, request.kind, request.size, request.mode, request.brief, cwd, given,
+                  chosen, reads, self.lead_session(), copy=copy)
         before = [one for one in self.jobs.values() if (one.name, one.kind, one.state) == (name, job.kind, ENDED)]
         if before and self._counted:
             tally.again(self.state_dir, before[-1])
@@ -258,7 +269,7 @@ class AgentManager:
     def _launch_waiting(self) -> None:
         """Give each free place to the next queued run, in the order the jobs were started: a job's first, one on a
         session to reopen, or a message to its open session. Every run starts here, so `max_running` holds for all. A
-        job that edits runs in the owner's folder itself, so one at a time edits a folder: the next waits for it."""
+        folder has only one editor at a time. A worktree has its own folder."""
         busy = [job for job in self.jobs.values() if job.state in (STARTING, RUNNING, WAITING)]
         running, editing = len(busy), {_folder(job) for job in busy if job.mode == routes.EDIT}
         for job in self.jobs.values():
@@ -690,7 +701,8 @@ class AgentManager:
         try:
             await asyncio.wait_for(job.orchestrator.close(), CLOSE_SECONDS)
         except (OrchestratorError, OSError, TimeoutError):
-            pass  # the route's own close failed or hung: nothing more abc can do for it
+            if job.copy:
+                job.copy.uncertain = True
 
     # --- events to the window ---
 
@@ -753,10 +765,41 @@ class AgentManager:
             pass
         job.read_run = job.run
 
+    async def take(self, job_id: str) -> str:
+        return await self._change(self.job(job_id), False)
+
+    async def undo(self, job_id: str) -> str:
+        return await self._change(self.job(job_id), True)
+
+    async def _change(self, job: Job, undo: bool) -> str:
+        copy = job.copy
+        if not copy:
+            raise AgentError(f"abc agent: {job.id} has no worktree.")
+        if job.state != ENDED or copy.busy or self._closed:
+            raise AgentError(f"abc agent: {job.id} is still running or busy.")
+        copy.busy = True
+        try:
+            async with self._applying:
+                if self._closed or self.jobs.get(job.id) is not job:
+                    raise AgentError(f"abc agent: {job.id} is closing.")
+                work = asyncio.create_task(asyncio.to_thread(copy.change, undo))
+                try:
+                    return await asyncio.shield(work)
+                except asyncio.CancelledError:
+                    copy.uncertain = True
+                    await work
+                    raise
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            raise AgentError(f"abc agent: check {copy.path}. {exc}") from exc
+        finally:
+            copy.busy = False
+
     async def tell(self, job_id: str, text: str) -> tuple[str, bool]:
         """Send a job a message: the line that says what happened to it, and whether it simply went (into the running
         turn, or as a follow-up)."""
         job = self.job(job_id)
+        if job.copy and job.copy.busy:
+            raise AgentError(f"abc agent: {job.id} is busy applying changes.")
         if not text.strip():
             raise AgentError("abc agent: the message is empty.", 2)
         if job.rested:
@@ -767,6 +810,8 @@ class AgentManager:
                                      "message again in a moment.")
                 if not job.rested:
                     return await self.tell(job_id, text)  # another message reopened it meanwhile
+            if job.copy and job.copy.busy:
+                raise AgentError(f"abc agent: {job.id} is busy applying changes.")
             if not (job.can_resume and job.session_id):
                 raise AgentError(f"abc agent: {job.id}'s session was closed after sitting idle, and "
                                  f"{job.route_name()} cannot reopen it. Start a new job.")
@@ -888,8 +933,20 @@ class AgentManager:
             self._stopping(job)
             if job.idle_timer is not None:
                 job.idle_timer.cancel()
-        return await asyncio.gather(*(self._stop(job) for job in jobs if not job.session_over),
-                                    return_exceptions=True)  # every close runs to its end before a fault is raised
+        faults = await asyncio.gather(*(self._stop(job) for job in jobs if not job.session_over),
+                                      return_exceptions=True)
+        await asyncio.gather(*(self._drop_copy(job) for job in jobs))
+        return faults
+
+    async def _drop_copy(self, job: Job) -> None:
+        """Remove a job's worktree when all in it was taken; else keep it and say where it is."""
+        copy, job.copy = job.copy, None
+        if copy is None:
+            return
+        if (copy.busy or not job.session_over or job.pump and not job.pump.done()
+                or not await asyncio.to_thread(copy.remove_if_taken)):
+            self.kept.append(f"{job.id} ({job.name}) has work that was not taken. It is kept at {copy.path}")
+            self.emit(Notice(self.kept[-1]))
 
     async def close(self) -> None:
         """Close the server and every job's session, each within a bound. Safe to call twice."""

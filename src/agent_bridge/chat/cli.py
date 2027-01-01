@@ -798,6 +798,8 @@ def _window(args: argparse.Namespace, token: str) -> int:
 
     session.remote = remote.Remote(session, phone)
     code = window.Window(session).run()
+    for line in session.jobs.kept:
+        print(line)
     if wanted := session.updates_to_install():
         updates.install(wanted, fresh.settings)
     left = session.reopen()

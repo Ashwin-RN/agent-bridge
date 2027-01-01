@@ -61,7 +61,9 @@ LEAD_NOTE = ("Sub-agents: in the shell, `abc agent start --kind " + "|".join(KIN
              + ' --name NAME --brief "TEXT" --files PATH... (all it is to read) [--mode edit] [--model MODEL]`. '
              "abc picks the model; use `--model` for one the owner named, or with `--why REASON` for your own choice from "
              "`abc agent models`. Here it stands in for agent-bridge's `run` tool and its skill. Send one such command a call: joined "
-             "ones ask the owner. It returns at once; you are told when the job ends, then `abc agent read ID`. Also `list`, `tell ID --text`, `stop ID`. " + PAGE_NOTE
+             "ones ask the owner. It returns at once; you are told when the job ends, then `abc agent read ID`. "
+             "Also `list`, `tell ID --text`, `stop ID`. "
+             "For separate edits use `--mode edit --worktree`, then `take ID` or `undo ID`. " + PAGE_NOTE
              + " " + KEY_NOTE + " " + ASK_NOTE)
 # The routes whose jobs can run `abc page`: a job is kept off the window, so the command reads the page in the job's
 # own shell. A job that edits asks the user before it runs a command, and on Claude Code and agy that shell reaches

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_bridge.chat.agents import routes
 from agent_bridge.chat.agents.choose import Chosen
@@ -13,6 +13,9 @@ from agent_bridge.chat.agents.reads import ReadRecord
 from agent_bridge.chat.agents.scope import Scope
 from agent_bridge.chat.contract import ApprovalRequested, OrchestratorError, SessionReady
 from agent_bridge.stream_events import StreamEvent
+
+if TYPE_CHECKING:
+    from agent_bridge.chat.agents.copies import Copy
 
 DETAIL_MOST = 100
 ROUTE_NAMES = {"claude": "Claude Code", "codex": "Codex", "agy": "agy", "nvidia": "NVIDIA", "openrouter": "OpenRouter"}
@@ -39,6 +42,7 @@ class StartRequest:
     why: str = ""  # the lead's reason, when the model is its own choice
     whole: bool = False
     cwd: str = ""
+    worktree: bool = False
 
 
 @dataclass(eq=False)
@@ -93,6 +97,7 @@ class Job:
     tried: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
+    copy: Copy | None = None
 
     def seconds(self) -> float:
         return (self.ended_at if self.state == ENDED and self.ended_at is not None else time.monotonic()) - self.created

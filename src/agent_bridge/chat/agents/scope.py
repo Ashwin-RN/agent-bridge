@@ -13,7 +13,7 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 
 from agent_bridge.chat.agents.wire import DROP_FOLDER
 from agent_bridge.toolsvc.gate import is_secret
@@ -192,6 +192,18 @@ def count(entries: list[str], cwd: str) -> Scope:
             else:
                 scope.files.append(Given(one, shown_path(one, cwd), lines))
     return scope
+
+
+def in_copy(given: Scope, lead: Path, copy: Path, cwd: str) -> Scope:
+    """Count the files again where the job will read them, keeping line ranges."""
+    def there(name: str) -> str:  # a file from outside the project stays where it is
+        return str(copy / Path(name).relative_to(lead)) if Path(name).is_relative_to(lead) else name
+
+    entries = []
+    for one in given.files:
+        entries.append(there(one.path) + (f":{one.start}-{one.end}" if one.start is not None else ""))
+    entries.extend(there(name) for name in given.others)
+    return count(entries, cwd)
 
 
 def split(scope: Scope, limit: int = LINE_LIMIT) -> list[list[tuple[str, int]]]:
