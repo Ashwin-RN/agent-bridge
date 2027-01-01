@@ -24,6 +24,7 @@ This holds for every part of the build, not one step. The aim is to be the best,
 - **Schema:** a table change ships as its own migration, add first and tighten later, applied to the live database only on the owner's yes.
 - **Proof:** one test per new behaviour, shown red by breaking that behaviour on purpose.
 - **Tests of processes:** a test runs a process and checks what comes out of it: what the user sees, what is sent, what is written. No test whose whole content is that a constant equals a literal (a default model, a version, a colour); a value the code holds is read from the code. The tests that exist are to be reworked to this, the pointless ones dropped, each list on the owner's yes.
+- **Docs:** a change to what a user or a developer sees changes its doc in the same commit. Before a batch is pushed, the docs on the parts it touched are read once against the code, and what is no longer true is corrected.
 - **Commits:** the plain message only, in the style of `git log`.
 - **Ask first, each time:**
   - `git push` in any form, `gh pr create`, `gh pr merge`

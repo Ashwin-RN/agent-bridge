@@ -79,7 +79,7 @@ Useful options:
 
 After installing, restart each host or reconnect `agent-bridge` in it. For a new or changed API key, restart the host process so it picks up the environment.
 
-Run `agent-bridge doctor` (or `uv run agent-bridge doctor`) to verify the setup. It only reads: it checks backend CLIs and minimum versions (`agy` 1.5.7+, `claude` 2.1.259+; Windows `.cmd`/`.bat` launchers are printed to run manually rather than executed), each detected host's registration, command path, tool-call time limit, headless approval rule and `bridge-usage`/`bridge-routing` skills, the state folder and `bridge.db`, and whether `AGENT_BRIDGE_PARENT_JOB` is set. Pass `--json` for JSON output.
+Run `agent-bridge doctor` (or `uv run agent-bridge doctor`) to verify the setup. It only reads: it checks backend CLIs and minimum versions (`agy` 1.5.7+, `claude` 2.1.259+; Windows `.cmd`/`.bat` launchers are printed to run manually rather than executed), each detected host's registration, command path, tool-call time limit, headless approval rule and `bridge-usage`/`bridge-routing` skills, the state folder and `bridge.db`, and whether `AGENT_BRIDGE_PARENT_JOB` is set. Pass `--json` for JSON output, and `--state-dir PATH` to check another state folder.
 
 ### What `install` writes for Claude Code, Codex and Antigravity
 
@@ -299,6 +299,7 @@ For notes on how other hosts draw background work or named wrapper agents, see [
 agent-bridge watch                      # the most recently started job
 agent-bridge watch codex-1a2b3c4d       # one job, by its job_id
 agent-bridge watch codex-1a2b3c4d --raw # the CLI's own output lines, as written
+agent-bridge watch --interval 2         # look for new lines every 2 seconds
 ```
 
 It prints the job's backend, model, label, folder and the first lines of its prompt, then one line per event as it arrives, then the job's final status. It follows the job until it ends or you press Ctrl+C, which stops the watching and leaves the job running.

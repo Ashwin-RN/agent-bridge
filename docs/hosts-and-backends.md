@@ -148,10 +148,8 @@ A backend is one adapter: a subclass of `BackendAdapter` (`src/agent_bridge/back
 | Its name, aliases and the pool each draws on | `name`, `cli_name`, `aliases`, `alias_model_hints`, `quota_pools` |
 | Defaults and how a requested model resolves | `defaults`, `resolve_model_and_effort` |
 | What it can do | `capabilities`: resume, worktree edits, built-in review, a model catalogue, a fast tier, extra directories |
-| How to find and check its binary | `resolve_command`, `check_health` |
-| The command line for a new run, a resume and a review | `build_command` |
-| How its output becomes a result | `parse_stream`, which must say whether a terminal event was seen |
-| How its token fields map onto the bridge's five | `normalize_usage` |
+| How to find its binary | `resolve_command` |
+| What runs its jobs | `create_runner`. The runner's `run` starts the CLI for a new run, a resume or a review and returns a `RunResult`: the reply, the token counts mapped onto the bridge's five, and an error when no final event came. Its `check_health` checks the binary |
 | A quota reading, if it has one | `read_quota`; without it the pool shows "no quota read-out" |
 
 `tests/test_fake_backend.py` defines a test adapter. It runs through `run` and `jobs`, appears in `backends`, and is counted in `usage`, the quota view and the dashboard. The built-in [API-key backends](backends-and-models.md#api-key-backends) are an example of a backend that shares another adapter's CLI and turn runner.
