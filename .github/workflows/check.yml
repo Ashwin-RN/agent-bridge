@@ -1,0 +1,49 @@
+# Every test on a clean Windows machine, for each push to main or to a try/ branch. It holds no secret and can only
+# read the repository. The actions are named by commit, so that nobody can change what runs here.
+name: check
+
+on:
+  push:
+    branches: [main, "try/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: # a newer push to a try/ branch ends the run of the one before; on main every commit keeps its own
+  group: check-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || 'newest' }}
+  cancel-in-progress: true
+
+jobs:
+  full:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the check compares with main
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --extra chat
+      - name: Times of earlier runs, to share the work out
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .git/check-times.json
+          key: check-times-${{ github.run_id }}
+          restore-keys: check-times-
+      - run: uv run --no-sync python scripts/check.py --full --base origin/main
+        env: # the usual temp folder has a shortened name here (RUNNER~1), which is not what a user's PC has
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+      - name: What each part said, if it failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: check-output
+          path: |
+            ${{ runner.temp }}/check-*/*.txt
+            ${{ runner.temp }}/check-*/*.rows
+          retention-days: 7
