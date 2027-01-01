@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -32,7 +33,7 @@ ALONE = {f"tests/test_{name}.py" for name in (
 UNKNOWN_SECONDS = 0.2  # a test never timed here
 START_SECONDS = 1.5  # what one more pytest process costs
 SAID = 10  # failures told while the run goes on
-PART_LIMIT = 1200  # seconds after which one part is stopped and counts as failed
+SILENT_LIMIT = 600  # a part in which no test ends for so many seconds is stopped, and counts as failed
 
 
 class CannotList(Exception):
@@ -122,6 +123,21 @@ def _stop(process: subprocess.Popen) -> None:
     process.wait()
 
 
+def _ended(process: subprocess.Popen, rows: Path) -> int | str:
+    """Wait for a part, however long it takes, as long as its tests go on ending."""
+    size, since = 0, time.monotonic()
+    while True:
+        try:
+            return process.wait(1)
+        except subprocess.TimeoutExpired:
+            now = rows.stat().st_size
+            if now != size:
+                size, since = now, time.monotonic()
+            elif time.monotonic() - since > SILENT_LIMIT:
+                _stop(process)
+                return f"a stop, as no test ended for {SILENT_LIMIT} s"
+
+
 def remove(folder: Path) -> None:
     """Delete a temp folder of a run, Git's read-only files in it too. What something still holds open stays."""
     def writable(act: Callable, path: str, _: BaseException) -> None:
@@ -185,11 +201,7 @@ def run(root: Path, out: Path, scratch: Path, names: list[str], seconds: dict[st
             name = f"part{next(number)}"
         temp = scratch / name
         process, rows, log = _start(root, out, name, dict.fromkeys(map(_file, part)), part, [f"--basetemp={temp}"])
-        try:
-            code: int | str = process.wait(PART_LIMIT)
-        except subprocess.TimeoutExpired:
-            _stop(process)
-            code = f"stopped after {PART_LIMIT} s"
+        code = _ended(process, rows)
         ran = _rows(rows)
         bad = [row for row in ran if row["outcome"] == "failed"]
         with lock:

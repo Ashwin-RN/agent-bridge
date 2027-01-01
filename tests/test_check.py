@@ -75,6 +75,18 @@ def test_a_part_that_is_lost_or_runs_twice_fails_the_run(
     assert faults and all(said in fault for fault in faults), faults
 
 
+def test_a_part_that_hangs_is_stopped_and_a_long_one_that_goes_on_is_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(suite, "SILENT_LIMIT", 8)
+    long = "import time\nimport pytest\n\n\n@pytest.mark.parametrize('n', range(4))\ndef test_on(n):\n    time.sleep(3)\n"
+    hangs = "import time\n\n\ndef test_hangs():\n    time.sleep(600)\n"
+    result = _run(tmp_path, {"tests/test_a.py": long, "tests/test_b.py": hangs}, each=1.5)
+    assert sum(row["outcome"] == "passed" for row in result.rows) == 4
+    assert any("no test ended for 8 s" in fault for fault in result.faults())
+    assert any("test_hangs: never finished" in fault for fault in result.faults())
+
+
 def test_nothing_runs_beside_a_test_with_a_time_limit(tmp_path: Path) -> None:
     busy = "import time\nfrom pathlib import Path\n\n\ndef test_busy():\n" \
            "    Path('busy-NAME').touch()\n    time.sleep(3)\n    Path('busy-NAME').unlink()\n"
