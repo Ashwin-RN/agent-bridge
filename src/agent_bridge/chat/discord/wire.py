@@ -169,7 +169,8 @@ class Discord:
                         seen = told.get("s") or seen
                         op, data = told["op"], told.get("d")
                         if op == 10:
-                            beat = asyncio.create_task(self._beat(socket, data["heartbeat_interval"] / 1000, lambda: seen, heard))
+                            beat = asyncio.create_task(
+                                self._beat(socket, data["heartbeat_interval"] / 1000, lambda: seen, heard))  # noqa: B023 - the newest
                             await socket.send(json.dumps(self._hello(session, seen)))
                         elif op == 11:
                             heard[0] = True

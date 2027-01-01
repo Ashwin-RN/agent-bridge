@@ -499,7 +499,7 @@ def _rules(policy: ClaudePolicy, folder: Path, extra: Sequence[str], places: Pla
         if not is_local(base):  # never looked up (`is_local`), and a rule relative to it is not one abc can follow
             policy.unresolved.append(f"the added folder {base} is not a local path")
     patterns: list[str] = []
-    for rule, anchor, where, deny in rules:
+    for rule, anchor, where, _ in rules:
         parsed = _parse_rule(rule)
         if parsed is None:
             policy.unresolved.append(f"the rule {rule!r} in your {where} could not be read")

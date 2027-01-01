@@ -1008,7 +1008,7 @@ def _told_of_exit(proc: asyncio.subprocess.Process) -> list[Callable[[], None]] 
                     each()
 
         exited.told = told  # type: ignore[attr-defined]
-        setattr(proto, "process_exited", exited)
+        proto.process_exited = exited
     return told
 
 

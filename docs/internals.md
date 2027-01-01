@@ -500,8 +500,11 @@ AGENT_BRIDGE_DEFAULT_TIMEOUT = "900"
 
 ```
 uv sync
-uv run pytest
+uv run python scripts/check.py
+uv run python scripts/check.py --full
 ```
+
+The first check is for each change: the linters, the rules on which module may import which (both set in `pyproject.toml`), the changed test files, and the fast tests that import or name what changed. Where the window changed, its own linter and tests run as well. It says which changed files no test knows and which existing tests lost lines. It can miss a fault, so `--full` runs every test before a change goes to `main`. Either passes only if every listed test ran once and passed. It keeps each test's time in `check-times.json` in the `.git` folder, to share the work out.
 
 The test suite uses stand-ins for the CLIs, a throwaway state folder, and spends no quota. For checks against the real `codex`, `agy` and `claude` CLIs (spending a little quota in a temp state folder), see [scripts/live-checks/README.md](../scripts/live-checks/README.md). The checks an agent should run, and the actions it must ask about first, are in [AGENTS.md](../AGENTS.md). The code is in `src/agent_bridge/`:
 

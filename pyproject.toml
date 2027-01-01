@@ -21,9 +21,11 @@ abc = "agent_bridge.chat.cli:main"
 
 [dependency-groups]
 dev = [
+    "import-linter>=2.18",
     "pypdf>=7.4.0",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
+    "ruff>=0.17.8",
 ]
 
 [build-system]
@@ -42,3 +44,43 @@ packages = ["src/agent_bridge"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py312"
+
+[tool.ruff.lint]
+# Few rules, each of which finds faults rather than taste: names that do not exist or are not used (F), broken syntax
+# (E9), likely bugs (B) and what blocks the event loop (ASYNC). A line that is right as it is says so: `# noqa: RULE - why`.
+select = ["E9", "F", "B", "ASYNC", "RUF100"]
+external = ["ANN001", "BLE001", "E402", "E731", "SIM115"]  # marked in the code, not asked for yet
+ignore = ["B905", "ASYNC109", "ASYNC110"]  # asked for a style, not a fix, in every place they named here
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["F401", "F541", "F811", "F841", "B", "ASYNC", "RUF100"]  # a fixture is imported by name and looks unused
+"src/agent_bridge/{jobs,runners,chat/agents/copies,chat/agents/server,chat/stages/hosts}.py" = ["ASYNC240"]  # older; take a file off here once it is clean
+"scripts/{efficiency,live-checks,scenes}/*" = ["B", "ASYNC"]  # run by hand, each on its own
+
+[tool.importlinter]
+root_package = "agent_bridge"
+
+[[tool.importlinter.contracts]]
+id = "bridge-without-abc"
+name = "The bridge never imports abc"
+type = "forbidden"
+source_modules = [
+    "agent_bridge.backends", "agent_bridge.config", "agent_bridge.hosts", "agent_bridge.install_cmd", "agent_bridge.jobs",
+    "agent_bridge.models", "agent_bridge.pick", "agent_bridge.quota", "agent_bridge.runners", "agent_bridge.server",
+    "agent_bridge.storage", "agent_bridge.toolsvc",
+]
+forbidden_modules = ["agent_bridge.chat"]
+ignored_imports = ["agent_bridge.toolsvc.results -> agent_bridge.chat.big_results"]
+broken_contract_guidance = "What both need belongs in a module outside chat/, as cli_start.py is, which both import."
+
+[[tool.importlinter.contracts]]
+id = "leaves"
+name = "The lowest modules import nothing of ours"
+type = "forbidden"
+source_modules = ["agent_bridge.nesting", "agent_bridge.process_control", "agent_bridge.stream_events"]
+forbidden_modules = ["agent_bridge.backends", "agent_bridge.chat", "agent_bridge.config", "agent_bridge.jobs", "agent_bridge.models", "agent_bridge.storage"]
+broken_contract_guidance = "Hand the value in as an argument, or move the code up to the module that needs both."

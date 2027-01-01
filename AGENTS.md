@@ -16,7 +16,7 @@ This holds for every part of the build, not one step. The aim is to be the best,
 
 ## Prod craft
 
-- **Targeted check:** `uv run pytest tests/<file> -k <name>`. **Full check:** `uv run pytest` (35 to 55 minutes, no quota; run nothing beside it, the speed tests are sensitive to load).
+- **While you work:** `uv run pytest tests/<file> -k <name>`. **Each finished change:** `uv run python scripts/check.py` (a minute or two; `--base <branch>` if it goes elsewhere than `main`). **Before main:** the same with `--full`, every test in 15 to 25 minutes, no quota; run nothing beside it, the speed tests are sensitive to load. Only its `PASSED` counts, and only for the files it names. Do not pipe it: a pipe hides its exit code.
 - **Live bridge:** a checkout that a host has registered is running code. Build code or dependency changes in a Git worktree with its own `uv sync`; leave the registered checkout's `.venv` alone.
 - **Throwaway state:** any bridge you start by hand gets `AGENT_BRIDGE_STATE_DIR` set to a temp folder. New code changes `~/.agent-bridge/bridge.db` the first time it opens it.
 - **Tests start no real CLI:** point `agy_bin`, `codex_bin` and `claude_bin` at a path that does not exist, and play the one under test with a stand-in script.

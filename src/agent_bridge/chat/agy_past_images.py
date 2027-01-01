@@ -201,7 +201,7 @@ def _message(payload: bytes, uploaded: Path) -> Message:
         raise _Bad("a message step with no message")
     text: str | None = None
     images = 0
-    for number, wire, value in _fields(bodies[0]):
+    for number, _, value in _fields(bodies[0]):
         if number == 2:
             if not isinstance(value, bytes) or text is not None:
                 raise _Bad("a message's text of another shape")
@@ -217,7 +217,7 @@ def _counts(image: bytes, uploaded: Path) -> int:
     """1 when an image's entry names an image's media type and a file directly in the conversation's own
     `.user_uploaded` folder, else 0."""
     mime = path = None
-    for number, wire, value in _fields(image):
+    for number, _, value in _fields(image):
         if number == 1 and isinstance(value, bytes):
             mime = _text(value)
         elif number == 5 and isinstance(value, bytes):

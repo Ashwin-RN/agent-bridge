@@ -314,7 +314,7 @@ def service_from_env() -> Service:
                           deny_file=os.environ.get("ABC_TOOLS_DENY_FILE", "").strip() or None,
                           counts=os.environ.get("ABC_TOOLS_COUNTS", "").strip().lower() != "off")
     except OSError as exc:
-        raise SystemExit(f"abc-tools: ABC_TOOLS_ROOT is not a folder that can be read ({type(exc).__name__})")
+        raise SystemExit(f"abc-tools: ABC_TOOLS_ROOT is not a folder that can be read ({type(exc).__name__})") from None
     if session and service.base_store.session is None and not service.base_store.session_file:
         print("abc-tools: ABC_TOOLS_SESSION is not a plain name; recall will refuse", file=sys.stderr)
     return service

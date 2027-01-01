@@ -1449,8 +1449,8 @@ def summary_sentences(rows: Sequence[Row], *, whole_record: bool) -> list[str]:
             run = _run_of(max(runs, key=lambda s: s.ts or 0))
             # a call after the result: one that started in a later microsecond than its time (a tie is not after), or
             # with an older line's whole second, from the next second on
-            after = (lambda ts: ts >= at + HOOK_TIME_STEP) if _whole_second(at) else \
-                (lambda ts: _micro(ts) > _micro(at, stamp=True))
+            after = (lambda ts, at=at: ts >= at + HOOK_TIME_STEP) if _whole_second(at) else \
+                (lambda ts, at=at: _micro(ts) > _micro(at, stamp=True))
             later = _sum([u for u in calls_by_run.get(run, []) if after(u.ts or 0)], "calls")
             saved += max(0.0, (_number(row.counts.get("whole")) or 0) - (_number(row.counts.get("sent")) or 0)) \
                 / CHARS_PER_TOKEN * later
