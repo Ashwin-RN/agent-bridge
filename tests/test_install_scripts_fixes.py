@@ -9,7 +9,6 @@ failing update-shell) and the source folder a Git repository. A test of one inst
 from __future__ import annotations
 
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -482,7 +481,8 @@ def test_sh_a_hangup_while_uvs_installer_runs_removes_its_temp_file(rbox: Box) -
     fake.write_text('echo installer >> "$STANDIN_LOG"\nkill -HUP "$PPID"\n', encoding="ascii", newline="\n")
     del rbox.env["ABC_INSTALL_UV_INSTALLER"]
     env = rbox.full_env({"STANDIN_CURL_SERVE": fake.as_posix()})
-    curl = shutil.which("curl", path=env["PATH"])
+    places = [Path(folder) / name for folder in env["PATH"].split(os.pathsep) for name in ("curl", "curl.exe")]
+    curl = next((place for place in places if place.is_file()), None)  # the first one the shell comes to
     assert curl and Path(curl).resolve().is_relative_to(rbox.tmp.resolve()), curl  # never the real installer
     done = rbox.run(*_source_args(rbox), extra={"STANDIN_CURL_SERVE": fake.as_posix()})
     assert done.returncode == 129, done.stdout + done.stderr
